@@ -445,10 +445,10 @@ pub fn update_orbital_radar_system(
         }
     }
 
-    let hud_is_full = hud_state.as_ref().map_or(true, |h| h.mode == crate::ui::HudDisplayMode::Full);
+    let hud_is_visible = hud_state.as_ref().map_or(true, |h| h.mode != crate::ui::HudDisplayMode::Hidden);
 
-    // Apply visibility to UI container (only visible in Full HUD mode when radar is enabled)
-    let show_radar = radar.visible && hud_is_full;
+    // Apply visibility to UI container (visible in both Full and Minimal HUD modes when radar is enabled)
+    let show_radar = radar.visible && hud_is_visible;
     for mut node in radar_root_query.iter_mut() {
         node.display = if show_radar {
             Display::Flex
@@ -458,6 +458,7 @@ pub fn update_orbital_radar_system(
     }
 
     if !show_radar {
+        radar.is_hovered = false;
         return;
     }
 

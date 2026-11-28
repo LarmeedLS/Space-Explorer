@@ -493,119 +493,16 @@ pub fn setup_ui(
             ..default()
         })
         .with_children(|root| {
-            // Compact Minimal HUD Top Bar (Displayed only in HudDisplayMode::Minimal)
-            root.spawn((
-                MinimalHudRoot,
-                Node {
-                    width: Val::Percent(100.0),
-                    justify_content: JustifyContent::SpaceBetween,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::FlexStart,
-                    display: Display::None,
-                    ..default()
-                },
-            ))
-            .with_children(|min_bar| {
-                // Top-Left Compact Kinematics Pill (Line 1: SPD/β/γ, Line 2: ALT & status tags)
-                min_bar
-                    .spawn((
-                        Node {
-                            padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
-                            border: UiRect::all(Val::Px(1.0)),
-                            min_width: Val::Px(310.0),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
-                        BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.45)),
-                    ))
-                    .with_children(|pill| {
-                        pill.spawn((
-                            MinimalKinematicsText,
-                            Text::new("SPD: 0.0 m/s (0.00% c)  •  γ: 1.00×"),
-                            TextFont {
-                                font: font_mono.clone(),
-                                font_size: 12.0,
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.88, 0.95, 1.0)),
-                        ));
-                    });
-
-                // Top-Center Compact Target Lock Pill (strictly centered, immune to left/right width changes)
-                min_bar
-                    .spawn(Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(0.0),
-                        right: Val::Px(0.0),
-                        top: Val::Px(0.0),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::FlexStart,
-                        ..default()
-                    })
-                    .with_children(|center_wrap| {
-                        center_wrap
-                            .spawn((
-                                MinimalTargetBox,
-                                Node {
-                                    padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
-                                    border: UiRect::all(Val::Px(1.0)),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
-                                BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45)),
-                            ))
-                            .with_children(|pill| {
-                                pill.spawn((
-                                    MinimalTargetText,
-                                    Text::new("LOCK: [NO TARGET]"),
-                                    TextFont {
-                                        font: font_mono.clone(),
-                                        font_size: 12.0,
-                                        ..default()
-                                    },
-                                    TextColor(Color::srgb(0.4, 1.0, 0.8)),
-                                ));
-                            });
-                    });
-
-                // Top-Right Compact Clocks & FPS Pill
-                min_bar
-                    .spawn((
-                        Node {
-                            padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
-                            border: UiRect::all(Val::Px(1.0)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
-                        BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.45)),
-                    ))
-                    .with_children(|pill| {
-                        pill.spawn((
-                            MinimalMetricsText,
-                            Text::new("τ: 00:00  |  t: 00:00  •  60 FPS  •  [I] HUD"),
-                            TextFont {
-                                font: font_mono.clone(),
-                                font_size: 12.0,
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.85, 0.92, 1.0)),
-                        ));
-                    });
-            });
-
-            // Top HUD Bar (Left: Speed/Beta/Gamma/Coords, Right: Dual Clocks/Settings/Orientation)
-            root.spawn((
-                FullHudElement,
-                Node {
-                    width: Val::Percent(100.0),
-                    justify_content: JustifyContent::SpaceBetween,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::FlexStart,
-                    ..default()
-                },
-            ))
+            // Unified Top HUD Bar (hosts Full panels, Minimal pills, and the shared Orbital Radar Map)
+            root.spawn(Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::SpaceBetween,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::FlexStart,
+                ..default()
+            })
             .with_children(|top_bar| {
-                // Left Column: Relativistic Avionics Panel + Solar System Orbital Radar Map
+                // Left Column: Active Left Telemetry (Full Avionics OR Minimal Kinematics) + Orbital Radar Map
                 top_bar
                     .spawn(Node {
                         flex_direction: FlexDirection::Column,
@@ -614,9 +511,37 @@ pub fn setup_ui(
                         ..default()
                     })
                     .with_children(|left_col| {
-                        // Top Left Relativistic Telemetry Panel
+                        // Top-Left Compact Minimal Kinematics Pill (Displayed only in HudDisplayMode::Minimal)
                         left_col
                             .spawn((
+                                MinimalHudRoot,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    min_width: Val::Px(310.0),
+                                    display: Display::None,
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
+                                BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.45)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    MinimalKinematicsText,
+                                    Text::new("SPD: 0.0 m/s (0.00% c)  •  γ: 1.00×"),
+                                    TextFont {
+                                        font: font_mono.clone(),
+                                        font_size: 12.0,
+                                        ..default()
+                                    },
+                                    TextColor(Color::srgb(0.88, 0.95, 1.0)),
+                                ));
+                            });
+
+                        // Top Left Relativistic Telemetry Panel (Displayed only in HudDisplayMode::Full)
+                        left_col
+                            .spawn((
+                                FullHudElement,
                                 Node {
                                     flex_direction: FlexDirection::Column,
                                     padding: UiRect::all(Val::Px(12.0)),
@@ -840,9 +765,51 @@ pub fn setup_ui(
                 );
             });
 
-                // Top Center Targeting & Navigation Computer Panel
+                // Top-Center Compact Minimal Target Lock Pill (strictly centered, immune to left/right width changes)
                 top_bar
                     .spawn((
+                        MinimalHudRoot,
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(0.0),
+                            right: Val::Px(0.0),
+                            top: Val::Px(0.0),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::FlexStart,
+                            display: Display::None,
+                            ..default()
+                        },
+                    ))
+                    .with_children(|center_wrap| {
+                        center_wrap
+                            .spawn((
+                                MinimalTargetBox,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
+                                BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    MinimalTargetText,
+                                    Text::new("LOCK: [NO TARGET]"),
+                                    TextFont {
+                                        font: font_mono.clone(),
+                                        font_size: 12.0,
+                                        ..default()
+                                    },
+                                    TextColor(Color::srgb(0.4, 1.0, 0.8)),
+                                ));
+                            });
+                    });
+
+                // Top Center Targeting & Navigation Computer Panel (Displayed only in HudDisplayMode::Full)
+                top_bar
+                    .spawn((
+                        FullHudElement,
                         Node {
                             flex_direction: FlexDirection::Column,
                             padding: UiRect::all(Val::Px(10.0)),
@@ -972,9 +939,36 @@ pub fn setup_ui(
                         ));
                     });
 
-                // Top Right Spacetime Clocks & Settings Panel
+                // Top-Right Compact Minimal Clocks & FPS Pill (Displayed only in HudDisplayMode::Minimal)
                 top_bar
                     .spawn((
+                        MinimalHudRoot,
+                        Node {
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            display: Display::None,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
+                        BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.45)),
+                    ))
+                    .with_children(|pill| {
+                        pill.spawn((
+                            MinimalMetricsText,
+                            Text::new("τ: 00:00  |  t: 00:00  •  60 FPS  •  [I] HUD"),
+                            TextFont {
+                                font: font_mono.clone(),
+                                font_size: 12.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.85, 0.92, 1.0)),
+                        ));
+                    });
+
+                // Top Right Spacetime Clocks & Settings Panel (Displayed only in HudDisplayMode::Full)
+                top_bar
+                    .spawn((
+                        FullHudElement,
                         Node {
                             flex_direction: FlexDirection::Column,
                             padding: UiRect::all(Val::Px(12.0)),
@@ -1971,8 +1965,9 @@ pub fn update_relativistic_gauges_system(
         beta,
     );
 
-    let theta_half_rad = beta.acos();
-    let total_cone_deg = 2.0 * theta_half_rad.to_degrees();
+    let zeta = rel_state.rapidity.length();
+    let total_cone_deg = exact_aberration_cone_deg(zeta);
+    let cone_deg_str = format_aberration_cone_deg(total_cone_deg);
 
     for (mut node, mut bg) in cone_fill_query.iter_mut() {
         if !optics.aberration_enabled {
@@ -1984,7 +1979,7 @@ pub fn update_relativistic_gauges_system(
         } else {
             match beam_alignment {
                 RelativisticBeamAlignment::Forward { .. } => {
-                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.05, 1.0) * 100.0) as f32;
+                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32;
                     node.width = Val::Percent(aperture_pct);
                     if total_cone_deg > 120.0 {
                         *bg = BackgroundColor(Color::srgb(0.2, 0.75, 1.0));
@@ -2002,7 +1997,7 @@ pub fn update_relativistic_gauges_system(
                 }
                 RelativisticBeamAlignment::Lateral { .. } => {
                     // Drifting flight: show aperture width with distinct amber drift color
-                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.05, 1.0) * 100.0) as f32;
+                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32;
                     node.width = Val::Percent(aperture_pct);
                     *bg = BackgroundColor(Color::srgb(1.0, 0.65, 0.15));
                 }
@@ -2023,26 +2018,26 @@ pub fn update_relativistic_gauges_system(
                 RelativisticBeamAlignment::Forward { off_center_deg } => {
                     if off_center_deg <= 15.0 {
                         if total_cone_deg > 120.0 {
-                            **text = format!("ABERRATION: {:>5.1}° [FWD SEARCHLIGHT - IN FOV]", total_cone_deg);
+                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - IN FOV]", cone_deg_str);
                             *color = TextColor(Color::srgb(0.3, 0.85, 1.0));
                         } else if total_cone_deg > 60.0 {
-                            **text = format!("ABERRATION: {:>5.1}° [FWD SEARCHLIGHT - COMPRESSION]", total_cone_deg);
+                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - COMPRESSION]", cone_deg_str);
                             *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
                         } else {
-                            **text = format!("ABERRATION: {:>5.1}° [FWD SEARCHLIGHT - BEAM]", total_cone_deg);
+                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - BEAM]", cone_deg_str);
                             *color = TextColor(Color::srgb(0.9, 0.35, 1.0));
                         }
                     } else {
-                        **text = format!("ABERRATION: {:>5.1}° [FWD SEARCHLIGHT - {:>2.0}° OFF-AXIS]", total_cone_deg, off_center_deg);
+                        **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - {:>2.0}° OFF-AXIS]", cone_deg_str, off_center_deg);
                         *color = TextColor(Color::srgb(0.35, 0.85, 1.0));
                     }
                 }
                 RelativisticBeamAlignment::Aft { .. } => {
-                    **text = format!("ABERRATION: {:>5.1}° [AFT BEAM - FORWARD EXPANSION VOID]", total_cone_deg);
+                    **text = format!("ABERRATION: {} [AFT BEAM - FORWARD EXPANSION VOID]", cone_deg_str);
                     *color = TextColor(Color::srgb(1.0, 0.3, 0.45));
                 }
                 RelativisticBeamAlignment::Lateral { angle_deg, flank } => {
-                    **text = format!("ABERRATION: {:>5.1}° [DRIFT: {:>2.0}° {}]", total_cone_deg, angle_deg, flank);
+                    **text = format!("ABERRATION: {} [DRIFT: {:>2.0}° {}]", cone_deg_str, angle_deg, flank);
                     *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
                 }
             }
@@ -2168,26 +2163,27 @@ pub fn hud_display_update_system(
         return;
     };
 
-    // 1. Minimal Top-Left Kinematics Pill
+    // 1. Minimal Top-Left Kinematics Pill (fixed-width padded columns + always-visible TIME scale)
     let speed = rel_state.velocity.length();
     let speed_str = if speed >= 10_000.0 {
-        format!("{:.2} km/s", speed / 1_000.0)
+        format!("{:>9.2} km/s", speed / 1_000.0)
     } else {
-        format!("{:.1} m/s", speed)
+        format!("{:>10.1} m/s", speed)
     };
 
-    let alt_part = if shuttle.landed_body.is_some() {
-        "ALT: 0 m [TOUCHDOWN]".to_string()
-    } else if let Some(c_alt) = nav.closest_altitude_m {
-        if c_alt < 1.0 {
-            "ALT: 0 m [TOUCHDOWN]".to_string()
-        } else if c_alt < 50_000_000.0 {
-            format!("ALT: {}", crate::navigation::format_nav_distance(c_alt))
-        } else {
-            String::new()
-        }
+    let beta_pct_str = format_minimal_beta_pct(rel_state.beta, rel_state.gamma);
+    let gamma_str = if rel_state.gamma >= 10_000.0 {
+        format!("{:>7.2e}×", rel_state.gamma)
     } else {
-        String::new()
+        format!("{:>7.2}×", rel_state.gamma)
+    };
+
+    let time_scale_part = if (config.time_scale - 1.0).abs() < 0.0005 {
+        format!("TIME: {:>6}", format_time_scale(config.time_scale))
+    } else if config.time_scale < 1.0 {
+        format!("TIME: {:>6} [SLOW-MO]", format_time_scale(config.time_scale))
+    } else {
+        format!("TIME: {:>6} [FAST-FWD]", format_time_scale(config.time_scale))
     };
 
     let mut status_tags: Vec<String> = Vec::new();
@@ -2200,9 +2196,6 @@ pub fn hud_display_update_system(
     } else if shuttle.braking_active {
         status_tags.push("[BRAKE]".to_string());
     }
-    if (config.time_scale - 1.0).abs() >= 0.001 {
-        status_tags.push(format!("[{}]", format_time_scale(config.time_scale)));
-    }
     if !shuttle.flight_assist {
         status_tags.push("[SAS OFF]".to_string());
     }
@@ -2210,34 +2203,47 @@ pub fn hud_display_update_system(
         status_tags.push(tag.to_string());
     }
 
-    let mut second_line_parts: Vec<String> = Vec::new();
-    if !alt_part.is_empty() {
-        second_line_parts.push(alt_part);
-    }
+    let mut second_line_parts: Vec<String> = vec![time_scale_part];
     if !status_tags.is_empty() {
         second_line_parts.push(status_tags.join("  "));
     }
 
     let line1 = format!(
-        "SPD: {} ({:.2}% c)  •  γ: {:.2}×",
+        "SPD: {} ({})  •  γ: {}",
         speed_str,
-        rel_state.beta * 100.0,
-        rel_state.gamma,
+        beta_pct_str,
+        gamma_str,
     );
-    let full_kinematics = if second_line_parts.is_empty() {
-        line1
-    } else {
-        format!("{}\n{}", line1, second_line_parts.join("  •  "))
-    };
+    let full_kinematics = format!("{}\n{}", line1, second_line_parts.join("  •  "));
 
     for mut text in min_kinematics_query.iter_mut() {
         **text = full_kinematics.clone();
     }
 
-    // 2. Minimal Top-Center Target Pill (only visible when a target is locked)
+    // 2. Minimal Top-Center Target & Altitude Pill (visible when a target is locked or near a body surface)
     let has_target = nav.target_entity.is_some();
+    let near_proximity = match (&nav.closest_body_name, nav.closest_altitude_m) {
+        (Some(c_name), Some(c_alt))
+            if c_alt < 50_000_000.0
+                || (shuttle.landed_body.is_some()
+                    && shuttle.landed_body == nav.closest_body_entity) =>
+        {
+            let alt_label = if c_alt < 1.0
+                || (shuttle.landed_body.is_some()
+                    && shuttle.landed_body == nav.closest_body_entity)
+            {
+                "0 m [TOUCHDOWN]".to_string()
+            } else {
+                crate::navigation::format_nav_distance(c_alt)
+            };
+            Some((c_name.to_uppercase(), alt_label))
+        }
+        _ => None,
+    };
+    let show_center_pill = has_target || near_proximity.is_some();
+
     for mut node in minimal_target_box_query.iter_mut() {
-        let target_display = if has_target { Display::Flex } else { Display::None };
+        let target_display = if show_center_pill { Display::Flex } else { Display::None };
         if node.display != target_display {
             node.display = target_display;
         }
@@ -2245,29 +2251,66 @@ pub fn hud_display_update_system(
     if has_target {
         let dist_str = crate::navigation::format_nav_distance(nav.distance_m);
         let rel_spd_str = if nav.relative_speed >= 1_000.0 {
-            format!("{:.2} km/s", nav.relative_speed / 1_000.0)
+            format!("{:>9.2} km/s", nav.relative_speed / 1_000.0)
         } else {
-            format!("{:.1} m/s", nav.relative_speed)
+            format!("{:>10.1} m/s", nav.relative_speed)
         };
-        for mut text in min_target_query.iter_mut() {
-            **text = format!(
-                "{}  •  {}  •  REL: {}",
+        let target_alt_label = if shuttle.landed_body.is_some()
+            && nav.closest_body_entity == nav.target_entity
+        {
+            Some("0 m [TOUCHDOWN]".to_string())
+        } else {
+            nav.altitude_m.map(|alt| {
+                if alt < 1.0 {
+                    "0 m [TOUCHDOWN]".to_string()
+                } else {
+                    crate::navigation::format_nav_distance(alt)
+                }
+            })
+        };
+
+        let mut target_text = if let Some(alt_label) = target_alt_label {
+            format!(
+                "{}  •  DIST: {}\nALT: {}  •  REL: {}",
+                nav.target_name.to_uppercase(),
+                dist_str,
+                alt_label,
+                rel_spd_str
+            )
+        } else {
+            format!(
+                "{}  •  DIST: {}  •  REL: {}",
                 nav.target_name.to_uppercase(),
                 dist_str,
                 rel_spd_str
-            );
+            )
+        };
+
+        if nav.closest_body_entity != nav.target_entity {
+            if let Some((prox_name, prox_alt)) = near_proximity {
+                target_text.push_str(&format!("\nPROXIMITY: {}  •  ALT: {}", prox_name, prox_alt));
+            }
+        }
+
+        for mut text in min_target_query.iter_mut() {
+            **text = target_text.clone();
+        }
+    } else if let Some((prox_name, prox_alt)) = near_proximity {
+        let prox_text = format!("PROXIMITY: {}  •  ALT: {}", prox_name, prox_alt);
+        for mut text in min_target_query.iter_mut() {
+            **text = prox_text.clone();
         }
     }
 
-    // 3. Minimal Top-Right Clocks & FPS Pill
-    let ship_clock = format_timestamp(rel_state.proper_time);
-    let univ_clock = format_timestamp(rel_state.coordinate_time);
+    // 3. Minimal Top-Right Clocks & FPS Pill (stacked 2-line digital-clock column alignment)
+    let ship_clock = format_timestamp_aligned(rel_state.proper_time);
+    let univ_clock = format_timestamp_aligned(rel_state.coordinate_time);
     for mut text in min_metrics_query.iter_mut() {
         **text = format!(
-            "τ {}  |  t {}  •  {:.0} FPS  •  [I] HUD",
+            "τ {}  •  {:>3.0} FPS\nt {}  •  [I] HUD",
             ship_clock,
+            fps_tracker.smoothed_fps,
             univ_clock,
-            fps_tracker.smoothed_fps
         );
     }
 }
@@ -2626,6 +2669,46 @@ fn format_number_with_commas_3(n: f64) -> String {
         result.push(c);
     }
     format!("{}.{}", result, fract_str)
+}
+
+/// Exact relativistic forward-hemisphere aberration cone aperture in degrees from rapidity magnitude `zeta`:
+///   theta_half = 2 * atan(exp(-zeta))  =>  total_cone = 4 * atan(exp(-zeta))
+/// Immune to `beta` clamping/saturation near 1.0 (previously stuck at 0.2° when beta was clamped to 0.999999).
+pub fn exact_aberration_cone_deg(zeta: f64) -> f64 {
+    let z = zeta.max(0.0);
+    if z < 1e-12 {
+        return 180.0;
+    }
+    4.0 * (-z).exp().atan().to_degrees()
+}
+
+/// Formats the aberration cone aperture in degrees with adaptive precision down to ultra-relativistic micro-degrees.
+pub fn format_aberration_cone_deg(deg: f64) -> String {
+    if deg >= 1.0 {
+        format!("{:>5.1}°", deg)
+    } else if deg >= 0.01 {
+        format!("{:>5.2}°", deg)
+    } else if deg >= 0.0001 {
+        format!("{:>6.4}°", deg)
+    } else if deg > 0.0 {
+        format!("{:.2e}°", deg)
+    } else {
+        " 0.00°".to_string()
+    }
+}
+
+/// Fixed-width 9-character `% c` readout for the Simplified/Minimal HUD that never falsely prints `100.00% c`.
+pub fn format_minimal_beta_pct(beta: f64, gamma: f64) -> String {
+    let one_minus_beta = if beta > 0.0 && gamma > 1.0 {
+        1.0 / (gamma * gamma * (1.0 + beta))
+    } else {
+        1.0
+    };
+    if one_minus_beta < 1e-4 {
+        ">99.99% c".to_string()
+    } else {
+        format!("{:>6.2}% c", beta * 100.0)
+    }
 }
 
 fn format_time_scale(scale: f64) -> String {
@@ -3221,25 +3304,36 @@ mod tests {
 
     #[test]
     fn test_aberration_cone_aperture_math() {
-        // At rest (β = 0.0), full hemisphere opening = 180°
-        let beta_0: f64 = 0.0;
-        let total_cone_0 = 2.0 * beta_0.acos().to_degrees();
-        assert!((total_cone_0 - 180.0).abs() < 1e-3);
+        // At rest (ζ = 0.0), full hemisphere opening = 180°
+        assert!((exact_aberration_cone_deg(0.0) - 180.0).abs() < 1e-6);
 
         // At β = 0.5, total cone = 120°
-        let beta_half: f64 = 0.5;
-        let total_cone_half = 2.0 * beta_half.acos().to_degrees();
-        assert!((total_cone_half - 120.0).abs() < 1e-3);
+        assert!((exact_aberration_cone_deg(0.5_f64.atanh()) - 120.0).abs() < 1e-6);
 
-        // At β = 0.8660254 (cos(30°)), total cone = 60°
-        let beta_sqrt3_2: f64 = 3.0_f64.sqrt() / 2.0;
-        let total_cone_60 = 2.0 * beta_sqrt3_2.acos().to_degrees();
-        assert!((total_cone_60 - 60.0).abs() < 1e-3);
+        // At β = sqrt(3)/2 (γ = 2), total cone = 60°
+        assert!((exact_aberration_cone_deg((3.0_f64.sqrt() / 2.0).atanh()) - 60.0).abs() < 1e-6);
 
         // At β = 0.99, cone is narrow searchlight beam (< 20°)
-        let beta_99: f64 = 0.99;
-        let total_cone_99 = 2.0 * beta_99.acos().to_degrees();
-        assert!(total_cone_99 < 20.0);
+        assert!(exact_aberration_cone_deg(0.99_f64.atanh()) < 20.0);
+
+        // Extreme relativistic Lorentz factors must shrink far below the old 0.2° floor!
+        let deg_1k = exact_aberration_cone_deg(1_000.0_f64.acosh());
+        let deg_10k = exact_aberration_cone_deg(10_000.0_f64.acosh());
+        let deg_17m = exact_aberration_cone_deg(17_670_947.0_f64.acosh());
+
+        assert!(deg_1k < 0.12 && deg_1k > 0.11, "At gamma=1000 cone should be ~0.115°, got {}", deg_1k);
+        assert!(deg_10k < 0.012 && deg_10k > 0.011, "At gamma=10000 cone should be ~0.0115°, got {}", deg_10k);
+        assert!(deg_17m < 1e-5 && deg_17m > 0.0, "At gamma=17.6M cone should be ~6.5e-6°, got {}", deg_17m);
+
+        assert_eq!(format_aberration_cone_deg(180.0), "180.0°");
+        assert_eq!(format_aberration_cone_deg(deg_1k), " 0.11°");
+        assert_eq!(format_aberration_cone_deg(0.0042), "0.0042°");
+        assert!(format_aberration_cone_deg(deg_17m).contains("e-6°"));
+
+        // Minimal HUD % c formatting must stay fixed 9-char width and never claim 100.00% c
+        assert_eq!(format_minimal_beta_pct(0.0, 1.0), "  0.00% c");
+        assert_eq!(format_minimal_beta_pct(0.9169, 2.505), " 91.69% c");
+        assert_eq!(format_minimal_beta_pct(0.9999999, 2236.0), ">99.99% c");
     }
 
     #[test]
@@ -3494,6 +3588,36 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Minimal);
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::Flex);
+
+        // 5. Locking a target displays DIST and ALT together in the center pill, not the left pill
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.clear_just_pressed(KeyCode::KeyI);
+            kb.release(KeyCode::KeyI);
+            kb.release(KeyCode::ShiftLeft);
+        }
+        let target_ent = app.world_mut().spawn_empty().id();
+        {
+            let mut nav = app.world_mut().resource_mut::<crate::navigation::NavigationComputer>();
+            nav.target_entity = Some(target_ent);
+            nav.target_name = "Earth".to_string();
+            nav.distance_m = 6_771_000.0;
+            nav.altitude_m = Some(400_000.0);
+            nav.relative_speed = 7_670.0;
+            nav.closest_body_entity = Some(target_ent);
+            nav.closest_body_name = Some("Earth".to_string());
+            nav.closest_altitude_m = Some(400_000.0);
+        }
+        app.update();
+        assert_eq!(app.world().get::<Node>(min_tgt_box_ent).unwrap().display, Display::Flex);
+        let mut kin_q = app.world_mut().query_filtered::<&Text, With<MinimalKinematicsText>>();
+        let kin_text = kin_q.single(app.world()).0.clone();
+        assert!(kin_text.contains("TIME:"), "Minimal left pill must always show TIME: {}", kin_text);
+        assert!(!kin_text.contains("ALT:"), "Altitude should be in the center pill, not left pill: {}", kin_text);
+        let mut tgt_q = app.world_mut().query_filtered::<&Text, With<MinimalTargetText>>();
+        let tgt_text = tgt_q.single(app.world()).0.clone();
+        assert!(tgt_text.contains("DIST:") && tgt_text.contains("ALT:") && tgt_text.contains("REL:"),
+            "Minimal center pill must show DIST, ALT, and REL together: {}", tgt_text);
     }
 
     #[test]
