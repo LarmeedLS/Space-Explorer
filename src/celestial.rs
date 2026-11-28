@@ -1,5 +1,11 @@
 use bevy::math::DVec3;
+use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
+use bevy::render::mesh::MeshVertexBufferLayoutRef;
+use bevy::render::render_resource::{
+    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Face,
+    RenderPipelineDescriptor, ShaderRef, ShaderType, SpecializedMeshPipelineError,
+};
 use bevy::render::renderer::RenderAdapterInfo;
 use crate::coords::UniversalPosition;
 use crate::flight::Shuttle;
@@ -1524,9 +1530,230 @@ pub fn planet_distance_texture_streaming_system(
 #[derive(Component)]
 pub struct PrimaryStar;
 
-/// Marker component for Sol's atmospheric corona halos
+/// Marker component for Sol's atmospheric corona halo
 #[derive(Component)]
 pub struct SolarCorona;
+
+/// Outer radius multiplier of the radial exponential Solar Corona sphere relative to Sol's photosphere
+pub const SOLAR_CORONA_SCALE: f32 = 1.35;
+
+/// Resting uniform linear HDR photosphere tint for each Canopy Visor mode.
+/// - Clear (100%): Realistic pure 5,778 K solar white as seen from space (blazing HDR bloom).
+/// - Polarized (25%): Neutral-density white-light solar filter (Baader AstroSolar look: pure white photosphere + granulation).
+/// - Solar Filter (1% H-Alpha): Deep 656 nm Hydrogen-Alpha crimson-orange observatory view.
+pub fn sol_visor_base_hdr(mode: CanopyVisorMode) -> LinearRgba {
+    match mode {
+        CanopyVisorMode::Clear => LinearRgba::new(24.0, 23.2, 21.8, 1.0),
+        CanopyVisorMode::Polarized => LinearRgba::new(4.8, 4.65, 4.4, 1.0),
+        CanopyVisorMode::SolarFilter => LinearRgba::new(3.2, 0.55, 0.05, 1.0),
+    }
+}
+
+/// Resting uniform linear HDR corona tint for each Canopy Visor mode (compact 1.35 R_sol halo).
+pub fn sol_corona_visor_base_hdr(mode: CanopyVisorMode) -> LinearRgba {
+    match mode {
+        CanopyVisorMode::Clear => LinearRgba::new(2.8, 2.65, 2.4, 1.0),
+        CanopyVisorMode::Polarized => LinearRgba::new(0.65, 0.62, 0.56, 1.0),
+        CanopyVisorMode::SolarFilter => LinearRgba::new(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+/// Computes Sol's ACES-preserving relativistic Doppler color & radiance multiplier for a given
+/// base HDR tint, rest temperature, Doppler factor, and visor mode.
+/// - At rest (`doppler == 1.0`): exact identity (`effective_base`).
+/// - Redshifted (`doppler < 1.0`): smooth Planckian shift to golden -> orange -> crimson -> dark infrared.
+/// - Blueshifted (`doppler > 1.0`): deepens chromaticity toward electric sapphire-blue while keeping
+///   peak HDR inside ACES's saturated blue glow band so high-speed Sol (`> 0.6c`) visibly glows blue
+///   instead of clipping all three RGB channels to flat white.
+pub fn sol_doppler_hdr_color(
+    effective_base: LinearRgba,
+    rest_temperature_k: f32,
+    doppler: f32,
+    visor_mode: CanopyVisorMode,
+    is_corona: bool,
+) -> (f32, f32, f32) {
+    let (shifted_col, beaming) =
+        crate::relativity::blackbody_star_doppler(rest_temperature_k, doppler);
+    let star_scale = match visor_mode {
+        CanopyVisorMode::Clear => beaming.clamp(0.0, 180.0),
+        CanopyVisorMode::Polarized => beaming.clamp(0.0, 180.0),
+        CanopyVisorMode::SolarFilter => beaming.clamp(0.0, 4.0),
+    };
+
+    if doppler > 1.02 {
+        // Blueshift into hot O-star / UV regime: deepen sapphire-blue ratio & shape ACES ceiling
+        // so Sol and its corona unmistakably glow electric blue at relativistic approach speeds.
+        let shifted_temp = doppler * rest_temperature_k;
+        let log_t = ((shifted_temp.ln() - 6200.0_f32.ln()) / (20000.0_f32.ln() - 6200.0_f32.ln()))
+            .clamp(0.0, 1.0);
+        let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
+
+        let rest_peak = effective_base.red.max(effective_base.green).max(effective_base.blue).max(1e-4);
+        let base_norm_r = effective_base.red / rest_peak;
+        let base_norm_g = effective_base.green / rest_peak;
+        let base_norm_b = effective_base.blue / rest_peak;
+
+        let raw_r = shifted_col.red * base_norm_r;
+        let raw_g = shifted_col.green * base_norm_g;
+        let raw_b = shifted_col.blue * base_norm_b;
+        let raw_peak = raw_r.max(raw_g).max(raw_b).max(1e-4);
+
+        let cr = (raw_r / raw_peak) * (1.0 - blue_t) + 0.02 * blue_t;
+        let cg = (raw_g / raw_peak) * (1.0 - blue_t) + 0.22 * blue_t;
+        let cb = (raw_b / raw_peak) * (1.0 - blue_t) + 1.00 * blue_t;
+
+        // Keep ACES blue saturation vivid (avoid 100+ whitewash) while still blazing brightly with Bloom
+        let blue_cap = match (visor_mode, is_corona) {
+            (CanopyVisorMode::Clear, false) => 26.0,
+            (CanopyVisorMode::Clear, true) => 11.0,
+            (CanopyVisorMode::Polarized, false) => 9.0,
+            (CanopyVisorMode::Polarized, true) => 3.5,
+            (CanopyVisorMode::SolarFilter, _) => (rest_peak * 2.5).min(8.0),
+        };
+        let target_peak = (rest_peak * star_scale).min(rest_peak * 4.0);
+        let final_peak = target_peak * (1.0 - blue_t) + target_peak.min(blue_cap) * blue_t;
+
+        (cr * final_peak, cg * final_peak, cb * final_peak)
+    } else {
+        let mut r = shifted_col.red * effective_base.red * star_scale;
+        let mut g = shifted_col.green * effective_base.green * star_scale;
+        let mut b = shifted_col.blue * effective_base.blue * star_scale;
+
+        let rest_peak = effective_base.red.max(effective_base.green).max(effective_base.blue);
+        let max_allowed = rest_peak * 4.0;
+        let peak = r.max(g).max(b);
+        if peak > max_allowed && peak > 1e-6 {
+            let s = max_allowed / peak;
+            r *= s;
+            g *= s;
+            b *= s;
+        }
+        (r, g, b)
+    }
+}
+
+#[allow(dead_code)]
+mod solar_materials {
+    use super::*;
+
+    /// 32-byte GPU uniform for `assets/shaders/sun.wgsl`
+    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    pub struct SolarUniformData {
+        pub hdr_color: Vec4,
+        pub apparent_radius_rad: f32,
+        pub _pad0: f32,
+        pub _pad1: f32,
+        pub _pad2: f32,
+    }
+
+    /// Custom GPU Material for Sol's photosphere (`assets/shaders/sun.wgsl`):
+    /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` tinted uniformly by 5,778 K / Doppler color
+    /// - Applies realistic G2V limb darkening up close
+    /// - Smoothly transitions into an anti-aliased Gaussian star PSF far away, eliminating sub-pixel blinking
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct SolarPhotosphereMaterial {
+        #[uniform(0)]
+        pub uniform_data: SolarUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub photosphere_texture: Handle<Image>,
+    }
+
+    impl Material for SolarPhotosphereMaterial {
+        fn vertex_shader() -> ShaderRef {
+            "shaders/sun.wgsl".into()
+        }
+
+        fn fragment_shader() -> ShaderRef {
+            "shaders/sun.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Blend
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = true;
+                ds.depth_compare = CompareFunction::GreaterEqual;
+            }
+            Ok(())
+        }
+    }
+
+    /// 32-byte GPU uniform for `assets/shaders/solar_corona.wgsl`
+    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    pub struct SolarCoronaUniformData {
+        pub hdr_color: Vec4,
+        pub corona_scale: f32,
+        pub _pad0: f32,
+        pub _pad1: f32,
+        pub _pad2: f32,
+    }
+
+    /// Custom GPU Material for Sol's smooth radial exponential corona (`assets/shaders/solar_corona.wgsl`).
+    /// Rendered on the back inner hemisphere (`Face::Front` culled) with additive blending so hardware depth
+    /// testing cleanly masks Sol's photosphere disk while preserving a silky uniform 360-degree halo even
+    /// when flying inside the outer corona.
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct SolarCoronaMaterial {
+        #[uniform(0)]
+        pub uniform_data: SolarCoronaUniformData,
+    }
+
+    impl Material for SolarCoronaMaterial {
+        fn vertex_shader() -> ShaderRef {
+            "shaders/solar_corona.wgsl".into()
+        }
+
+        fn fragment_shader() -> ShaderRef {
+            "shaders/solar_corona.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Add
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = Some(Face::Front);
+            if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+                if let Some(target) = target {
+                    target.blend = Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                    });
+                }
+            }
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = false;
+                ds.depth_compare = CompareFunction::GreaterEqual;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub use solar_materials::{
+    SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial, SolarUniformData,
+};
 
 /// Marker for ring meshes around gas giants
 #[derive(Component)]
@@ -1577,6 +1804,8 @@ pub fn spawn_demo_celestial_system(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
+    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
     // Equirectangular UV sphere geometry oriented with +Y as North Pole and XZ as Equator
@@ -1599,31 +1828,23 @@ pub fn spawn_demo_celestial_system(
 
     // 1. SOL (The Primary Star)
     let sol_radius = 4_500.0;
-    // Radiant white-hot stellar photosphere (unlit: true ensures self-luminous emission with zero ambient/specular reflection)
-    let sol_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(100.8, 304.2, 1808.5, 1.0)),
-        base_color_texture: Some(sun_texture.clone()),
-        emissive: LinearRgba::BLACK,
-        unlit: true,
-        ..default()
+    let sol_clear_hdr = sol_visor_base_hdr(CanopyVisorMode::Clear);
+    let sol_mat = sun_materials.add(SolarPhotosphereMaterial {
+        uniform_data: SolarUniformData {
+            hdr_color: Vec4::new(sol_clear_hdr.red, sol_clear_hdr.green, sol_clear_hdr.blue, 0.0),
+            apparent_radius_rad: 0.1,
+            ..default()
+        },
+        photosphere_texture: sun_texture.clone(),
     });
 
-    // Inner bright solar corona (additive blending so it never darkens or occludes the star; unlit prevents ambient light reflection)
-    let sol_inner_corona_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(3.0, 3.0, 3.0, 0.40)),
-        emissive: LinearRgba::BLACK,
-        alpha_mode: AlphaMode::Add,
-        unlit: true,
-        ..default()
-    });
-
-    // Outer expansive prominence / solar flare halo (additive blending; unlit prevents ambient light reflection)
-    let sol_outer_corona_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(0.8, 0.8, 0.8, 0.15)),
-        emissive: LinearRgba::BLACK,
-        alpha_mode: AlphaMode::Add,
-        unlit: true,
-        ..default()
+    let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
+    let sol_corona_mat = corona_materials.add(SolarCoronaMaterial {
+        uniform_data: SolarCoronaUniformData {
+            hdr_color: Vec4::new(corona_clear_hdr.red, corona_clear_hdr.green, corona_clear_hdr.blue, 1.0),
+            corona_scale: SOLAR_CORONA_SCALE,
+            ..default()
+        },
     });
 
     let sol_entity = commands
@@ -1647,7 +1868,7 @@ pub fn spawn_demo_celestial_system(
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(sol_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(100.8, 304.2, 1808.5, 1.0),
+                base_color: sol_clear_hdr,
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: true,
                 rest_temperature_k: 5778.0,
@@ -1655,31 +1876,18 @@ pub fn spawn_demo_celestial_system(
             Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::splat(sol_radius as f32)),
         ))
         .with_children(|parent| {
-            // Inner Solar Corona
+            // Smooth Radial Exponential Solar Corona Halo
             parent.spawn((
                 SolarCorona,
                 Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(sol_inner_corona_mat),
+                MeshMaterial3d(sol_corona_mat),
                 RelativisticOpticsBody {
-                    base_color: LinearRgba::new(3.0, 3.0, 3.0, 0.40),
+                    base_color: corona_clear_hdr,
                     base_emissive: LinearRgba::BLACK,
                     is_emissive_star: true,
                     rest_temperature_k: 5778.0,
                 },
-                Transform::from_scale(Vec3::splat(1.04)),
-            ));
-            // Outer Solar Flare & Glare Halo
-            parent.spawn((
-                SolarCorona,
-                Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(sol_outer_corona_mat),
-                RelativisticOpticsBody {
-                    base_color: LinearRgba::new(0.8, 0.8, 0.8, 0.15),
-                    base_emissive: LinearRgba::BLACK,
-                    is_emissive_star: true,
-                    rest_temperature_k: 5778.0,
-                },
-                Transform::from_scale(Vec3::splat(1.10)),
+                Transform::from_scale(Vec3::splat(SOLAR_CORONA_SCALE)),
             ));
         })
         .id();
@@ -1994,9 +2202,11 @@ pub fn spawn_celestial_system(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
+    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
-    spawn_demo_celestial_system(commands, meshes, materials, asset_server);
+    spawn_demo_celestial_system(commands, meshes, materials, sun_materials, corona_materials, asset_server);
 }
 
 /// Returns the starting spawn coordinates, orientation, and orbital velocity for the player's shuttle in 1:1 Solar System mode:
@@ -2048,6 +2258,8 @@ pub fn spawn_realistic_solar_system(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
+    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
 ) {
@@ -2176,28 +2388,23 @@ pub fn spawn_realistic_solar_system(
 
     // 1. SOL (The Sun) - 696,340 km radius at Barycenter (0, 0, 0)
     let sol_radius = 696_340_000.0;
-    let sol_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(100.8, 304.2, 1808.5, 1.0)),
-        base_color_texture: Some(sun_texture.clone()),
-        emissive: LinearRgba::BLACK,
-        unlit: true,
-        ..default()
+    let sol_clear_hdr = sol_visor_base_hdr(CanopyVisorMode::Clear);
+    let sol_mat = sun_materials.add(SolarPhotosphereMaterial {
+        uniform_data: SolarUniformData {
+            hdr_color: Vec4::new(sol_clear_hdr.red, sol_clear_hdr.green, sol_clear_hdr.blue, 0.0),
+            apparent_radius_rad: 0.00465,
+            ..default()
+        },
+        photosphere_texture: sun_texture.clone(),
     });
 
-    let sol_inner_corona_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(3.0, 3.0, 3.0, 0.40)),
-        emissive: LinearRgba::BLACK,
-        alpha_mode: AlphaMode::Add,
-        unlit: true,
-        ..default()
-    });
-
-    let sol_outer_corona_mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(0.8, 0.8, 0.8, 0.15)),
-        emissive: LinearRgba::BLACK,
-        alpha_mode: AlphaMode::Add,
-        unlit: true,
-        ..default()
+    let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
+    let sol_corona_mat = corona_materials.add(SolarCoronaMaterial {
+        uniform_data: SolarCoronaUniformData {
+            hdr_color: Vec4::new(corona_clear_hdr.red, corona_clear_hdr.green, corona_clear_hdr.blue, 1.0),
+            corona_scale: SOLAR_CORONA_SCALE,
+            ..default()
+        },
     });
 
     let sol_entity = commands
@@ -2221,7 +2428,7 @@ pub fn spawn_realistic_solar_system(
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(sol_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(100.8, 304.2, 1808.5, 1.0),
+                base_color: sol_clear_hdr,
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: true,
                 rest_temperature_k: 5778.0,
@@ -2232,26 +2439,14 @@ pub fn spawn_realistic_solar_system(
             parent.spawn((
                 SolarCorona,
                 Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(sol_inner_corona_mat),
+                MeshMaterial3d(sol_corona_mat),
                 RelativisticOpticsBody {
-                    base_color: LinearRgba::new(3.0, 3.0, 3.0, 0.40),
+                    base_color: corona_clear_hdr,
                     base_emissive: LinearRgba::BLACK,
                     is_emissive_star: true,
                     rest_temperature_k: 5778.0,
                 },
-                Transform::from_scale(Vec3::splat(1.04)),
-            ));
-            parent.spawn((
-                SolarCorona,
-                Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(sol_outer_corona_mat),
-                RelativisticOpticsBody {
-                    base_color: LinearRgba::new(0.8, 0.8, 0.8, 0.15),
-                    base_emissive: LinearRgba::BLACK,
-                    is_emissive_star: true,
-                    rest_temperature_k: 5778.0,
-                },
-                Transform::from_scale(Vec3::splat(1.10)),
+                Transform::from_scale(Vec3::splat(SOLAR_CORONA_SCALE)),
             ));
         })
         .id();
@@ -4580,6 +4775,8 @@ pub fn universe_switch_system(
     sector_entities: Query<Entity, With<UniverseEntity>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sun_materials: ResMut<Assets<SolarPhotosphereMaterial>>,
+    mut corona_materials: ResMut<Assets<SolarCoronaMaterial>>,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -4643,7 +4840,14 @@ pub fn universe_switch_system(
             rel_state.coordinate_time = 0.0;
 
             // Spawn Demo Sector
-            spawn_demo_celestial_system(&mut commands, &mut meshes, &mut materials, &asset_server);
+            spawn_demo_celestial_system(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut sun_materials,
+                &mut corona_materials,
+                &asset_server,
+            );
             crate::world::spawn_demo_props(&mut commands, &mut meshes, &mut materials);
         }
         UniverseMode::RealisticSolarSystem => {
@@ -4658,7 +4862,15 @@ pub fn universe_switch_system(
             rel_state.coordinate_time = 0.0;
 
             // Spawn 1:1 Scale Solar System
-            spawn_realistic_solar_system(&mut commands, &mut meshes, &mut materials, &asset_server, None);
+            spawn_realistic_solar_system(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut sun_materials,
+                &mut corona_materials,
+                &asset_server,
+                None,
+            );
         }
     }
 }
@@ -4850,8 +5062,28 @@ pub fn celestial_optics_system(
         Option<&UniversalPosition>,
         Option<&Parent>,
     )>,
+    sun_query: Query<
+        (
+            &MeshMaterial3d<SolarPhotosphereMaterial>,
+            &RelativisticOpticsBody,
+            &CelestialBody,
+            Option<&UniversalPosition>,
+        ),
+        With<PrimaryStar>,
+    >,
+    corona_query: Query<
+        (
+            &MeshMaterial3d<SolarCoronaMaterial>,
+            &RelativisticOpticsBody,
+            Option<&UniversalPosition>,
+            Option<&Parent>,
+        ),
+        With<SolarCorona>,
+    >,
     parent_upos_query: Query<&UniversalPosition>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sun_materials: Option<ResMut<Assets<SolarPhotosphereMaterial>>>,
+    mut corona_materials: Option<ResMut<Assets<SolarCoronaMaterial>>>,
 ) {
     let Ok((rel_state, shuttle_upos)) = shuttle_query.get_single() else {
         return;
@@ -4862,27 +5094,130 @@ pub fn celestial_optics_system(
     // True physical distance from shuttle to Sol (located at universal origin DVec3::ZERO)
     let dist_to_sol = shuttle_upos.0.length();
 
-    // Distance dimming for Sol's visual core at deep outer-system distances (Pluto/Sedna)
+    // Smooth visual brightness scaling across Solar System -> Interstellar space:
+    // - Inside 1 AU: 1.0x (full blazing photosphere)
+    // - Outer Solar System (5..500 AU): 0.72..0.45x (brightest stellar beacon in the sky)
+    // - Interstellar space (>= 1 ly): smoothly settles to ~0.20x foreground-star radiance
     let star_dist_au = (dist_to_sol / ASTRONOMICAL_UNIT).max(0.1);
     let star_lum_scale = if star_dist_au > 1.0 {
-        (1.0 / star_dist_au.powf(0.2) as f32).clamp(0.65, 1.0)
+        (1.0 / star_dist_au.powf(0.18) as f32).clamp(0.20, 1.0)
     } else {
         1.0
     };
 
-    // Corona distance fade: Corona is visible throughout the solar system.
-    // At deep outer-system distances (> 8.0 AU, like Saturn, Uranus, Neptune, Pluto), maintain a minimum
-    // solar halo floor (0.35) so Sol always appears as an intensely radiant, glorious stellar beacon outshining
-    // background stars, while eliminating excessive glare close-up.
-    let corona_dist_fade = if dist_to_sol > 8.0 * ASTRONOMICAL_UNIT {
-        0.35
-    } else if dist_to_sol < 4.0 * ASTRONOMICAL_UNIT {
-        1.0
-    } else {
+    // Smooth corona distance attenuation: full close-up corona (< 4 AU), soft outer-system halo (0.35),
+    // tapering gently down to subtle star-halo level (0.04) at interstellar light-year distances.
+    let corona_dist_fade = if dist_to_sol < 4.0 * ASTRONOMICAL_UNIT {
+        1.0_f32
+    } else if dist_to_sol <= 8.0 * ASTRONOMICAL_UNIT {
         let t = (8.0 * ASTRONOMICAL_UNIT - dist_to_sol) / (4.0 * ASTRONOMICAL_UNIT);
         let smooth_t = (t * t * (3.0 - 2.0 * t)) as f32;
         0.35 + 0.65 * smooth_t
+    } else {
+        let outer_ratio = (star_dist_au / 8.0).max(1.0);
+        (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35)
     };
+
+    let visor_mode_f32 = match visor.mode {
+        CanopyVisorMode::Clear => 0.0_f32,
+        CanopyVisorMode::Polarized => 1.0_f32,
+        CanopyVisorMode::SolarFilter => 2.0_f32,
+    };
+
+    // 1. Update Sol Photosphere custom GPU shader (`assets/shaders/sun.wgsl`)
+    if let Some(ref mut sun_mats) = sun_materials {
+        let base = sol_visor_base_hdr(visor.mode);
+        let effective_base = LinearRgba::new(
+            base.red * star_lum_scale,
+            base.green * star_lum_scale,
+            base.blue * star_lum_scale,
+            1.0,
+        );
+        for (mat_handle, body_optics, body, upos_opt) in sun_query.iter() {
+            let Some(mat) = sun_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
+            let rest_rel = body_pos - shuttle_upos.0;
+            let dist_m = rest_rel.length().max(1.0);
+            let apparent_radius_rad = (body.physical_radius / dist_m).clamp(0.0, 1.5) as f32;
+
+            let (r, g, b) = if has_doppler {
+                let rest_dir = rest_rel / dist_m;
+                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                    rest_dir,
+                    rel_state.rapidity,
+                ) as f32;
+                sol_doppler_hdr_color(
+                    effective_base,
+                    body_optics.rest_temperature_k,
+                    doppler,
+                    visor.mode,
+                    false,
+                )
+            } else {
+                (effective_base.red, effective_base.green, effective_base.blue)
+            };
+
+            mat.uniform_data = SolarUniformData {
+                hdr_color: Vec4::new(r, g, b, visor_mode_f32),
+                apparent_radius_rad,
+                ..default()
+            };
+        }
+    }
+
+    // 2. Update Sol Radial Corona custom GPU shader (`assets/shaders/solar_corona.wgsl`)
+    if let Some(ref mut corona_mats) = corona_materials {
+        let base = sol_corona_visor_base_hdr(visor.mode);
+        let corona_strength = base.alpha * corona_dist_fade;
+        for (mat_handle, body_optics, upos_opt, parent_opt) in corona_query.iter() {
+            let Some(mat) = corona_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            if corona_strength <= 0.001 {
+                mat.uniform_data = SolarCoronaUniformData {
+                    hdr_color: Vec4::ZERO,
+                    corona_scale: SOLAR_CORONA_SCALE,
+                    ..default()
+                };
+                continue;
+            }
+
+            let body_pos = if let Some(u) = upos_opt {
+                u.0
+            } else if let Some(parent) = parent_opt {
+                parent_upos_query.get(parent.get()).map(|u| u.0).unwrap_or(DVec3::ZERO)
+            } else {
+                DVec3::ZERO
+            };
+            let rest_rel = body_pos - shuttle_upos.0;
+            let dist_m = rest_rel.length().max(1.0);
+
+            let (r, g, b) = if has_doppler {
+                let rest_dir = rest_rel / dist_m;
+                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                    rest_dir,
+                    rel_state.rapidity,
+                ) as f32;
+                sol_doppler_hdr_color(
+                    base,
+                    body_optics.rest_temperature_k,
+                    doppler,
+                    visor.mode,
+                    true,
+                )
+            } else {
+                (base.red, base.green, base.blue)
+            };
+
+            mat.uniform_data = SolarCoronaUniformData {
+                hdr_color: Vec4::new(r, g, b, corona_strength),
+                corona_scale: SOLAR_CORONA_SCALE,
+                ..default()
+            };
+        }
+    }
 
     for (_gt, mat_handle, body_optics, primary_star, solar_corona, upos_opt, parent_opt) in query.iter() {
         let Some(mat) = materials.get_mut(&mat_handle.0) else {
@@ -5219,13 +5554,35 @@ mod tests {
 
     #[test]
     fn test_sol_visor_emissive_hierarchy() {
-        // Sol emissive brightness must strictly follow Clear > Polarized > SolarFilter
-        let clear_emissive = LinearRgba::rgb(100.8, 304.2, 1808.5);
-        let polarized_emissive = LinearRgba::rgb(25.2, 76.0, 452.1);
-        let solar_filter_emissive = LinearRgba::rgb(2.5, 0.9, 0.35);
+        // Sol photosphere HDR brightness must strictly follow Clear > Polarized > SolarFilter
+        // AND keep uniform warm-white solar chromaticity (no 18x blue spike / green-pole artifact!).
+        let clear_emissive = sol_visor_base_hdr(CanopyVisorMode::Clear);
+        let polarized_emissive = sol_visor_base_hdr(CanopyVisorMode::Polarized);
+        let solar_filter_emissive = sol_visor_base_hdr(CanopyVisorMode::SolarFilter);
 
         assert!(clear_emissive.red > polarized_emissive.red);
         assert!(polarized_emissive.red > solar_filter_emissive.red);
+
+        // Verify balanced 5,778 K solar white-gold ratios (R >= G >= B, max/min <= 1.25)
+        for col in [clear_emissive, polarized_emissive] {
+            assert!(
+                col.red >= col.green && col.green >= col.blue,
+                "Solar photosphere tint must be warm white-gold (R >= G >= B), got {:?}",
+                col
+            );
+            assert!(
+                col.red / col.blue < 1.3,
+                "Solar photosphere channel ratio must stay balanced (no orange/green split), got {:?}",
+                col
+            );
+        }
+
+        // Corona must follow Clear > Polarized > SolarFilter (0.0)
+        let c_clear = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
+        let c_pol = sol_corona_visor_base_hdr(CanopyVisorMode::Polarized);
+        let c_filt = sol_corona_visor_base_hdr(CanopyVisorMode::SolarFilter);
+        assert!(c_clear.red > c_pol.red && c_pol.red > 0.0);
+        assert_eq!(c_filt.alpha, 0.0, "Corona must be completely filtered out in 1% H-Alpha mode");
 
         // Under any relativistic beaming factor, Polarized must remain strictly brighter than SolarFilter
         for &beaming in &[0.05, 0.20, 0.50, 1.0, 2.0, 5.0] {
@@ -5240,7 +5597,7 @@ mod tests {
 
     #[test]
     fn test_sol_optics_continuity_at_rest() {
-        let effective_emissive = LinearRgba::rgb(100.8, 304.2, 1808.5);
+        let effective_emissive = sol_visor_base_hdr(CanopyVisorMode::Clear);
         let (shifted_star_col, beaming) = crate::relativity::blackbody_star_doppler(5778.0, 1.0);
         assert_eq!(shifted_star_col, LinearRgba::WHITE);
         assert_eq!(beaming, 1.0);
@@ -5257,6 +5614,21 @@ mod tests {
         assert_eq!(r, effective_emissive.red);
         assert_eq!(g, effective_emissive.green);
         assert_eq!(b, effective_emissive.blue);
+
+        // Verify relativistic approach at 0.92c (doppler = 4.8x -> 27,749 K) produces vivid sapphire-blue
+        // chromaticity (B >> G >> R) without clipping all three RGB channels to white under ACES
+        let (br, bg, bb) = sol_doppler_hdr_color(effective_emissive, 5778.0, 4.8, CanopyVisorMode::Clear, false);
+        assert!(bb > 15.0 && bb <= 28.0, "Blueshifted Sol peak B should sit in vivid glowing range, got {}", bb);
+        assert!(bb > bg * 3.5 && bg > br * 5.0, "Blueshifted Sol at 0.92c must be strongly blue-dominant, got ({}, {}, {})", br, bg, bb);
+
+        let (cr, cg, cb) = sol_doppler_hdr_color(
+            sol_corona_visor_base_hdr(CanopyVisorMode::Clear),
+            5778.0,
+            4.8,
+            CanopyVisorMode::Clear,
+            true,
+        );
+        assert!(cb > 8.0 && cb > cg * 3.5 && cg > cr * 5.0, "Blueshifted corona must glow vividly blue, got ({}, {}, {})", cr, cg, cb);
     }
 
     #[test]

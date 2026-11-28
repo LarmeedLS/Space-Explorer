@@ -213,6 +213,8 @@ pub fn spawn_world(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
+    mut sun_materials: ResMut<Assets<crate::celestial::SolarPhotosphereMaterial>>,
+    mut corona_materials: ResMut<Assets<crate::celestial::SolarCoronaMaterial>>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
 ) {
@@ -253,7 +255,15 @@ pub fn spawn_world(
     );
 
     // 4. Spawn 1:1 Scale Authentic Solar System (Default Universe Mode)
-    crate::celestial::spawn_realistic_solar_system(&mut commands, &mut meshes, &mut materials, &asset_server, loading_tracker.as_deref_mut());
+    crate::celestial::spawn_realistic_solar_system(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut sun_materials,
+        &mut corona_materials,
+        &asset_server,
+        loading_tracker.as_deref_mut(),
+    );
 }
 
 /// Spawns flight obstacle course and local landmarks for the Demo Sector

@@ -205,10 +205,10 @@ pub fn floating_origin_system(
 
             let mut render_scale = visual_radius;
 
-            // For primary star (Sol), maintain an apparent size of ~2.5 - 3.0 screen pixels at extreme distances
-            // (Saturn/Pluto/Sedna) so it remains visible as a brilliant pinpoint star without becoming an oversized disc
+            // For primary star (Sol), maintain a smooth ~6px anti-aliased Gaussian star PSF footprint
+            // at outer-system & interstellar distances so sub-pixel rasterization with Msaa::Off never blinks.
             if body.physical_radius > 100_000_000.0 {
-                let min_star_scale = dist * 0.0006;
+                let min_star_scale = dist * 0.0022;
                 render_scale = render_scale.max(min_star_scale);
             }
 

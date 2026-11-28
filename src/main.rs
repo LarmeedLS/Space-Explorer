@@ -92,9 +92,11 @@ fn main() {
                     ..default()
                 }),
         )
-        // Custom GPU Relativistic Starfield & CMB Material Plugins (hardware aberration & Planck HDR blackbody)
+        // Custom GPU Relativistic Starfield, CMB & Solar Photosphere/Corona Material Plugins
         .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light

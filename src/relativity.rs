@@ -172,7 +172,7 @@ impl RelativisticState {
 
 /// System to toggle speed of light presets or continuously adjust c while holding O/P.
 /// Single canonical list of simulation time-scale presets (F6 / '[' slows down, F7 / ']' speeds up, F8 / '\' resets to 1.0x)
-pub const TIME_SCALE_PRESETS: &[f64] = &[0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0];
+pub const TIME_SCALE_PRESETS: &[f64] = &[0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0];
 
 /// Returns the next slower time scale preset below `current` (clamped to the minimum preset)
 pub fn step_time_scale_down(current: f64) -> f64 {
@@ -1467,23 +1467,29 @@ mod tests {
 
     #[test]
     fn test_time_scale_presets_stepping() {
+        assert!(!TIME_SCALE_PRESETS.is_empty(), "TIME_SCALE_PRESETS must not be empty");
         // Verify presets are strictly ascending
         for pair in TIME_SCALE_PRESETS.windows(2) {
             assert!(pair[0] < pair[1], "TIME_SCALE_PRESETS must be strictly ascending");
         }
 
-        // Stepping down from 1.0 reaches 0.005 cleanly (including 0.01 -> 0.005)
-        let mut s = 1.0;
-        for &expected in &[0.50, 0.25, 0.10, 0.05, 0.01, 0.005, 0.005] {
+        // Stepping down from max preset walks every entry down to min preset and clamps there
+        let max_s = *TIME_SCALE_PRESETS.last().unwrap();
+        let min_s = *TIME_SCALE_PRESETS.first().unwrap();
+        let mut s = max_s;
+        for &expected in TIME_SCALE_PRESETS.iter().rev().skip(1) {
             s = step_time_scale_down(s);
             assert!((s - expected).abs() < 1e-9, "Expected {}, got {}", expected, s);
         }
+        assert!((step_time_scale_down(s) - min_s).abs() < 1e-9, "Min preset must clamp");
 
-        // Stepping up from 0.005 reaches 5.0 cleanly
-        for &expected in &[0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 5.0] {
+        // Stepping up from min preset walks every entry up to max preset and clamps there
+        s = min_s;
+        for &expected in TIME_SCALE_PRESETS.iter().skip(1) {
             s = step_time_scale_up(s);
             assert!((s - expected).abs() < 1e-9, "Expected {}, got {}", expected, s);
         }
+        assert!((step_time_scale_up(s) - max_s).abs() < 1e-9, "Max preset must clamp");
     }
 
     #[test]

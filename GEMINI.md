@@ -5,6 +5,7 @@
 ## 2. How I test
 - The output of `./run.sh` (the script to start the game) is always in `/tmp/test-space.txt`, in case the file doesn't exist, read in `./tmp`. This file is useful to see if the game is executed properly.
 - There are screenshots from the game where there can be bugs present, they are placed in `tmp/screenshots`, when needed, look at the pictures in this directory.
+- the file named `tmp/roadmap.md` has known bugs or possible future features written in it.
 - I test this application at 165Hz, CPU Over 2.4GHz up to 5.3Ghz.
 
 ## 3. Autonomous Execution & Destructive Action Policy
