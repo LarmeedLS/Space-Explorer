@@ -132,6 +132,7 @@ pub fn calculate_uv_sphere_sagitta_drop(local_dir: DVec3, radius: f64) -> f64 {
 pub fn floating_origin_system(
     shuttle_query: Query<(&UniversalPosition, &crate::relativity::RelativisticState, &crate::flight::Shuttle), With<Shuttle>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
     mut world_query: Query<
         (
             Entity,
@@ -149,8 +150,7 @@ pub fn floating_origin_system(
     };
 
     let origin = shuttle_upos.0;
-    let c = crate::relativity::REAL_C;
-    let c_sq = c * c;
+    let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(crate::relativity::REAL_C);
 
     for (entity, upos, mut transform, celestial, body_vel_opt, ellipsoid_opt) in world_query.iter_mut() {
         let relative_pos = upos.0 - origin;
@@ -166,21 +166,28 @@ pub fn floating_origin_system(
         if let Some(body) = celestial {
             // Relativistic Aberration depends strictly on the RELATIVE velocity between the observer and the source.
             // If the shuttle is landed on a celestial body, its relative velocity to that body's surface is exactly zero.
-            // In flight, aberration is determined by (v_shuttle - v_body), preventing heliocentric orbital velocity
-            // (e.g. Earth's 30 km/s around Sol) from artificially shifting the planet away from a landed or orbiting shuttle!
+            // At ultra-relativistic speeds (beta >= 0.95) or stationary bodies (Sol), use exact `rel_state.rapidity`
+            // directly instead of round-tripping through `atanh(v_rel / c)`, which loses precision and causes
+            // left/right visual & target-reticle jitter when accelerating near c.
             let is_landed_on_this_body = shuttle.landed_body == Some(entity);
 
             let (obs_dir, visual_radius) = if optics.aberration_enabled && !is_landed_on_this_body {
                 let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-                let v_rel = rel_state.velocity - body_vel;
-                let rel_speed_sq = v_rel.length_squared();
+                let rel_rapidity = if body_vel.length_squared() < 1e-6 {
+                    rel_state.rapidity
+                } else if rel_state.beta >= 0.95 {
+                    rel_state.rapidity - body_vel / c
+                } else {
+                    let v_rel = rel_state.velocity - body_vel;
+                    crate::relativity::rapidity_from_velocity(v_rel, c)
+                };
 
-                if rel_speed_sq > 1.0 {
-                    let rel_rapidity = crate::relativity::rapidity_from_velocity(v_rel, c);
+                let zeta = rel_rapidity.length();
+                if zeta > 1e-9 {
                     let obs_d = crate::relativity::aberrate_direction_from_rapidity(dir, rel_rapidity);
-                    let beta_vec = v_rel / c;
-                    let beta_sq = (rel_speed_sq / c_sq).min(0.9999999999);
-                    let gamma = 1.0 / (1.0 - beta_sq).sqrt();
+                    let beta_mag = zeta.tanh();
+                    let beta_vec = (rel_rapidity / zeta) * beta_mag;
+                    let gamma = zeta.cosh();
                     let vis_r = crate::relativity::penrose_apparent_angular_radius(
                         body.physical_radius,
                         dist,
@@ -249,11 +256,25 @@ pub fn floating_origin_system(
                 DVec3::ZERO
             };
 
-            transform.translation = ((obs_dir * dist) + surface_shift).as_vec3();
-            transform.scale = shape_scale * (render_scale as f32);
+            // Keep rendered coordinates safely within f32 precision range (<= 1.0e15 m ~ 0.1 ly)
+            // by preserving exact angular size (`render_scale * (render_dist / dist)`).
+            // Within 0.1 ly (entire Solar System + Planet Nine), rendering remains 100% true 1:1 Euclidean;
+            // at interstellar/kly scales, this prevents Vec3::length_squared() f32::MAX overflow & far-plane loss.
+            const MAX_RENDER_DIST_M: f64 = 1.0e15;
+            let (render_dist, scaled_render_radius) = if dist > MAX_RENDER_DIST_M {
+                let ratio = MAX_RENDER_DIST_M / dist;
+                (MAX_RENDER_DIST_M, render_scale * ratio)
+            } else {
+                (dist, render_scale)
+            };
+
+            transform.translation = ((obs_dir * render_dist) + surface_shift).as_vec3();
+            transform.scale = shape_scale * (scaled_render_radius as f32);
         } else {
             // Slalom rings, beacons, space stations, asteroids: standard Euclidean mapping
-            transform.translation = (dir * dist).as_vec3();
+            const MAX_RENDER_DIST_M: f64 = 1.0e15;
+            let render_dist = dist.min(MAX_RENDER_DIST_M);
+            transform.translation = (dir * render_dist).as_vec3();
         }
     }
 }

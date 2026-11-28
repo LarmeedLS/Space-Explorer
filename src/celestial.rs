@@ -4858,8 +4858,6 @@ pub fn celestial_optics_system(
     };
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
-    let beta_vec = rel_state.beta_vec.as_vec3();
-    let gamma = rel_state.gamma as f32;
 
     // True physical distance from shuttle to Sol (located at universal origin DVec3::ZERO)
     let dist_to_sol = shuttle_upos.0.length();
@@ -4978,12 +4976,15 @@ pub fn celestial_optics_system(
                 DVec3::ZERO
             };
             let rest_rel = body_pos - shuttle_upos.0;
-            let rest_dir = rest_rel.normalize_or_zero().as_vec3();
-            if rest_dir == Vec3::ZERO {
+            let rest_dir = rest_rel.normalize_or_zero();
+            if rest_dir.length_squared() < 1e-12 {
                 continue;
             }
 
-            let doppler = crate::relativity::relativistic_doppler_factor(rest_dir, beta_vec, gamma);
+            let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                rest_dir,
+                rel_state.rapidity,
+            ) as f32;
 
             if body_optics.is_emissive_star {
                 // Sol and its Coronal atmospheres: Direct thermal blackbody emitter

@@ -43,9 +43,128 @@ pub type CmbRainbowCatalog = InterstellarDustHaloCatalog;
 /// Tag component for the true Cosmic Microwave Background (CMB) thermal blackbody dome.
 /// In the cosmic rest frame, the CMB is isotropic 2.7255 K microwave radiation (invisible).
 /// At extreme relativistic Lorentz factors (gamma > 90), Doppler boosting shifts the forward apex
-/// into near-infrared and visible red ember (T >= 500 K) -> orange -> incandescent white -> sapphire blue.
+/// into near-infrared and visible red ember (T >= 500 K) -> fiery orange -> solar incandescent white -> sapphire blue.
 #[derive(Component)]
 pub struct RealCmbDome;
+
+/// Custom GPU Material for the Relativistic Cosmic Microwave Background (CMB) thermal blackbody sky sphere.
+/// Evaluates per-pixel relativistic Doppler temperature and solar-calibrated HDR blackbody radiance in WGSL,
+/// pinned to the infinite Reversed-Z far plane so planets and spacecraft naturally occlude the CMB.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct RealCmbMaterial {
+    #[uniform(0)]
+    pub uniform_data: CmbUniformData,
+}
+
+/// 32-byte 16-byte-aligned uniform buffer for the GPU CMB shader
+#[derive(ShaderType, Debug, Clone, Copy, Default)]
+pub struct CmbUniformData {
+    pub flight_dir: Vec3,
+    pub beta: f32,
+    pub gamma: f32,
+    pub d_apex: f32,
+    pub visor_scale: f32,
+    pub aberration_enabled: u32,
+}
+
+impl Material for RealCmbMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/cmb.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/cmb.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Add
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline<Self>,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+            if let Some(target) = target {
+                target.blend = Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                });
+            }
+        }
+        if let Some(ds) = descriptor.depth_stencil.as_mut() {
+            ds.depth_write_enabled = false;
+            ds.depth_compare = CompareFunction::GreaterEqual;
+        }
+        Ok(())
+    }
+}
+
+/// Solar-calibrated HDR radiance multiplier for a CMB blackbody temperature T (in Kelvin).
+/// Mirrors `cmb_blackbody_hdr_radiance` in `assets/shaders/cmb.wgsl`:
+/// - Below 500 K: 0.0 (invisible microwave / far-infrared)
+/// - 500 K..1,600 K: deep crimson / ruby ember emerging smoothly from infrared
+/// - ~1,800 K+: crosses camera Bloom prefilter threshold (1.8), producing warm incandescent glow
+/// - 5,778 K (Sol photosphere temperature): 24.0 linear HDR (blazing solar glow + bloom)
+/// - Above 5,778 K (UV-shifted electric blue): settles smoothly into ~9.5 HDR so pure blue stays
+///   intensely glowing & saturated under Bevy's ACES Fitted tonemapper + Bloom without whitewashing.
+pub fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
+    if temp_kelvin <= 500.0 {
+        return 0.0;
+    }
+
+    let onset_t = ((temp_kelvin - 500.0) / 400.0).clamp(0.0, 1.0);
+    let onset = onset_t * onset_t * (3.0 - 2.0 * onset_t);
+
+    let u = (temp_kelvin - 500.0) / 5278.0;
+    let raw = if u <= 1.0 {
+        0.45 + 21.55 * u * u
+    } else {
+        let log_t = ((temp_kelvin.ln() - 5778.0_f32.ln()) / (16000.0_f32.ln() - 5778.0_f32.ln())).clamp(0.0, 1.0);
+        let smooth_t = log_t * log_t * (3.0 - 2.0 * log_t);
+        22.0 + (18.0 - 22.0) * smooth_t
+    };
+
+    onset * raw
+}
+
+/// Computes the exact relativistic CMB Doppler factor D(theta) for a viewing direction `dir`
+/// relative to `flight_dir`. Mirrors the per-pixel Einstein math in `assets/shaders/cmb.wgsl`:
+/// - Aberration ON:  D(theta') = 1 / [1 / (gamma*(1+beta)) + 2 * gamma * beta * sin^2(theta'/2)]
+/// - Aberration OFF: D(theta0) = gamma * (1 + beta * cos(theta0))
+pub fn cmb_local_doppler_factor(
+    dir: Vec3,
+    flight_dir: Vec3,
+    beta: f32,
+    gamma: f32,
+    aberration_enabled: bool,
+) -> f32 {
+    let dir_n = dir.normalize_or_zero();
+    let flight_n = flight_dir.normalize_or_zero();
+    let d_apex = gamma * (1.0 + beta);
+
+    if aberration_enabled {
+        let diff = dir_n - flight_n;
+        let sin_half_sq = 0.25 * diff.length_squared();
+        let inv_d = (1.0 / d_apex.max(1.0)) + 2.0 * gamma * beta * sin_half_sq;
+        1.0 / inv_d.max(1e-30)
+    } else {
+        let cos_theta = dir_n.dot(flight_n).clamp(-1.0, 1.0);
+        let d_min = 1.0 / d_apex.max(1.0);
+        (gamma * (1.0 + beta * cos_theta)).max(d_min)
+    }
+}
 
 /// Custom GPU Material for the Relativistic Celestial Starfield.
 /// Computes analytical relativistic aberration and Doppler shift entirely in hardware via WGSL.
@@ -191,6 +310,7 @@ pub fn spawn_procedural_starfield(
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
     star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
+    cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
 ) {
     let star_count = 12_000;
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
@@ -349,14 +469,17 @@ pub fn spawn_procedural_starfield(
         NoFrustumCulling,
     ));
 
-    // Spawn the Real Cosmic Microwave Background (CMB) Polar Thermal Blackbody Dome
+    // Spawn the Real Cosmic Microwave Background (CMB) GPU Full-Sky Thermal Blackbody Sphere
     let cmb_mesh = generate_real_cmb_dome_mesh(meshes);
-    let cmb_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.0, 0.0, 0.0, 0.0),
-        unlit: true,
-        alpha_mode: AlphaMode::Add,
-        cull_mode: None,
-        ..default()
+    let cmb_mat = cmb_materials.add(RealCmbMaterial {
+        uniform_data: CmbUniformData {
+            flight_dir: Vec3::NEG_Z,
+            beta: 0.0,
+            gamma: 1.0,
+            d_apex: 1.0,
+            visor_scale: 1.0,
+            aberration_enabled: 1,
+        },
     });
 
     commands.spawn((
@@ -373,9 +496,10 @@ pub fn spawn_procedural_starfield(
     ));
 }
 
-/// Constructs a 3D polar cap dome mesh (16 concentric rings x 64 sectors) for the Cosmic Microwave Background (CMB).
-/// Centered on the forward velocity vector, spanning outward from theta = 0 to 45 degrees.
-/// Radial vertex coloring smoothly attenuates the thermal blackbody emission towards the edge.
+/// Constructs a 3D full-sky celestial sphere mesh (16 latitudinal rings x 64 sectors) for the
+/// Cosmic Microwave Background (CMB) GPU shader (`assets/shaders/cmb.wgsl`).
+/// Covering the full 180-degree polar span ensures seamless rendering both when aberration compresses
+/// the CMB into a blazing forward sun-like orb and when aberration is disabled across the forward hemisphere.
 fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     let rings = 16;
     let sectors = 64;
@@ -387,7 +511,7 @@ fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     let mut indices: Vec<u32> = Vec::with_capacity(rings * sectors * 6);
 
     let radius = 370_000.0f32;
-    let max_theta = 45.0f32.to_radians();
+    let max_theta = PI;
 
     for k in 0..=rings {
         let u = k as f32 / rings as f32;
@@ -395,14 +519,7 @@ fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
         let cos_theta = theta.cos();
         let sin_theta = theta.sin();
 
-        // Smooth radial edge falloff
-        let alpha = (1.0 - u * u).clamp(0.0, 1.0);
-        let col_arr = [
-            1.0,
-            (1.0 - 0.4 * u).clamp(0.0, 1.0),
-            (1.0 - 0.8 * u).clamp(0.0, 1.0),
-            alpha,
-        ];
+        let col_arr = [1.0, 1.0, 1.0, 1.0];
 
         for j in 0..=sectors {
             let phi = std::f32::consts::TAU * (j as f32 / sectors as f32);
@@ -693,10 +810,10 @@ pub fn real_cmb_system(
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
     mut cmb_query: Query<
-        (&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>),
+        (&mut Transform, &mut Visibility, &MeshMaterial3d<RealCmbMaterial>),
         (With<RealCmbDome>, Without<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>),
     >,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut cmb_materials: ResMut<Assets<RealCmbMaterial>>,
 ) {
     let Ok((rel_state, shuttle_tf)) = shuttle_query.get_single() else {
         return;
@@ -709,6 +826,8 @@ pub fn real_cmb_system(
     };
 
     cmb_tf.translation = cam_tf.translation;
+    cmb_tf.rotation = Quat::IDENTITY;
+    cmb_tf.scale = Vec3::ONE;
 
     if !optics.doppler_enabled || rel_state.beta < 0.1 || rel_state.gamma < 1.0 {
         if *visibility != Visibility::Hidden {
@@ -740,38 +859,21 @@ pub fn real_cmb_system(
         shuttle_tf.forward().as_vec3()
     };
 
-    let forward = flight_dir.normalize();
-    let up_hint = if forward.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-    let right = forward.cross(up_hint).normalize();
-    let up = right.cross(forward).normalize();
-    cmb_tf.rotation = Quat::from_mat3(&Mat3::from_cols(right, up, -forward));
-
     let visor_scale = match visor.mode {
         crate::celestial::CanopyVisorMode::Clear => 1.0,
-        crate::celestial::CanopyVisorMode::Polarized => 0.40,
-        crate::celestial::CanopyVisorMode::SolarFilter => 0.08,
+        crate::celestial::CanopyVisorMode::Polarized => 0.25,
+        crate::celestial::CanopyVisorMode::SolarFilter => 0.04,
     };
 
-    // Blackbody color from apex temperature
-    let col = crate::relativity::blackbody_temperature_to_linear_rgb(t_apex);
-
-    // Radiant intensity scales smoothly as temperature exceeds 500 K
-    let t_ratio = (t_apex - 500.0) / 1000.0;
-    let base_radiance = t_ratio.powf(1.3).clamp(0.01, 1.5) * 0.35;
-    let total_alpha = (base_radiance * visor_scale).clamp(0.0, 1.0);
-
-    // Relativistic angular disk radius:
-    // With aberration, angular half-width theta_500 scales as ~ 1 / gamma
-    let gamma = rel_state.gamma as f32;
-    let theta_scale = if optics.aberration_enabled {
-        (25.0 / gamma.max(1.0)).clamp(0.0001, 1.5)
-    } else {
-        1.0
-    };
-    cmb_tf.scale = Vec3::new(theta_scale, theta_scale, 1.0);
-
-    if let Some(mat) = materials.get_mut(&mat_handle.0) {
-        mat.base_color = Color::linear_rgba(col.red, col.green, col.blue, total_alpha);
+    if let Some(mat) = cmb_materials.get_mut(&mat_handle.0) {
+        mat.uniform_data = CmbUniformData {
+            flight_dir: flight_dir.normalize_or_zero(),
+            beta: rel_state.beta as f32,
+            gamma: rel_state.gamma as f32,
+            d_apex,
+            visor_scale,
+            aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
+        };
     }
 }
 
@@ -884,5 +986,79 @@ mod tests {
 
         let col_120 = crate::relativity::blackbody_temperature_to_linear_rgb(t_120);
         assert!(col_120.red > col_120.green && col_120.green > col_120.blue, "650 K ember must be crimson red");
+    }
+
+    #[test]
+    fn test_real_cmb_hdr_glow_and_aberration_optics() {
+        // 1. Below 500 K: completely dark (zero HDR radiance)
+        assert_eq!(cmb_blackbody_hdr_radiance(2.7255), 0.0);
+        assert_eq!(cmb_blackbody_hdr_radiance(500.0), 0.0);
+
+        // 2. Smooth monotonic HDR glow progression crossing camera Bloom threshold (1.8)
+        let r_650 = cmb_blackbody_hdr_radiance(650.0);
+        let r_1200 = cmb_blackbody_hdr_radiance(1200.0);
+        let r_2000 = cmb_blackbody_hdr_radiance(2000.0);
+        let r_sol = cmb_blackbody_hdr_radiance(5778.0);
+        let r_15000 = cmb_blackbody_hdr_radiance(15000.0);
+        let r_extreme = cmb_blackbody_hdr_radiance(100_000.0);
+
+        assert!(r_650 > 0.0 && r_650 < 1.0, "650 K ember should be faint, got {}", r_650);
+        assert!(r_1200 > r_650, "1,200 K ember must be brighter than 650 K");
+        assert!(r_2000 > 1.8, "2,000 K incandescent CMB must exceed Bloom threshold (1.8), got {}", r_2000);
+        assert!(
+            (r_sol - 22.0).abs() < 0.05,
+            "At solar photosphere temperature (5,778 K), CMB must emit blazing solar-grade HDR (~22.0), got {}",
+            r_sol
+        );
+        assert!(
+            r_15000 >= 17.5 && r_15000 <= 19.0,
+            "15,000 K UV-shifted sapphire-blue CMB should stay blazing bright (~18.0 HDR), got {}",
+            r_15000
+        );
+        assert!(
+            r_extreme.is_finite() && (r_extreme - 18.0).abs() < 0.05,
+            "Extreme CMB radiance must stay finite & bright (~18.0), got {}",
+            r_extreme
+        );
+
+        // 3. Un-aberrated (F4 off) angular profile at gamma = 1060 (solar apex T ~ 5,778 K):
+        // Forward apex = 2*gamma, 90 deg flanks = gamma (still glowing!), 180 deg aft = dark
+        let gamma = 1060.0_f32;
+        let beta = (1.0 - 1.0 / (gamma as f64 * gamma as f64)).sqrt() as f32;
+        let fwd = Vec3::NEG_Z;
+        let side = Vec3::X;
+        let aft = Vec3::Z;
+
+        let d_fwd_no_aberr = cmb_local_doppler_factor(fwd, fwd, beta, gamma, false);
+        let d_side_no_aberr = cmb_local_doppler_factor(side, fwd, beta, gamma, false);
+        let d_aft_no_aberr = cmb_local_doppler_factor(aft, fwd, beta, gamma, false);
+
+        assert!((d_fwd_no_aberr - gamma * (1.0 + beta)).abs() < 0.5);
+        assert!((d_side_no_aberr - gamma).abs() < 0.5, "90 deg flank must be half peak Doppler (gamma)");
+        assert!(d_side_no_aberr * 2.7255 > 2000.0, "At gamma=1060, flanks must still be glowing incandescent orange");
+        assert!(d_aft_no_aberr * 2.7255 < 500.0, "Directly behind ship must remain pitch dark");
+
+        // 4. Aberrated (F4 on) profile: identical peak straight ahead, tightly focused forward orb
+        let d_fwd_aberr = cmb_local_doppler_factor(fwd, fwd, beta, gamma, true);
+        let d_side_aberr = cmb_local_doppler_factor(side, fwd, beta, gamma, true);
+        assert!((d_fwd_aberr - d_fwd_no_aberr).abs() < 1e-1, "Forward apex Doppler must match with/without aberration");
+        assert!(d_side_aberr * 2.7255 < 1.0, "With aberration ON at gamma=1060, 90 deg flanks must be completely dark");
+
+        // 5. Extreme Lorentz factor (gamma = 17,670,947) with aberration ON:
+        // Must NEVER wrap around the ship! Even 1 degree off-axis, 90 deg flanks, and 180 deg aft must be pitch black.
+        let gamma_extreme = 17_670_947.0_f32;
+        let beta_extreme = 1.0_f32;
+        let one_deg_off = Quat::from_rotation_y(1.0_f32.to_radians()) * fwd;
+        let d_1deg = cmb_local_doppler_factor(one_deg_off, fwd, beta_extreme, gamma_extreme, true);
+        let d_90deg = cmb_local_doppler_factor(side, fwd, beta_extreme, gamma_extreme, true);
+        let d_180deg = cmb_local_doppler_factor(aft, fwd, beta_extreme, gamma_extreme, true);
+
+        assert!(
+            d_1deg * 2.7255 < 1.0,
+            "At gamma=17.6M with aberration ON, 1 deg off-axis must be pitch black, got T={} K",
+            d_1deg * 2.7255
+        );
+        assert!(d_90deg * 2.7255 < 1e-4, "90 deg flank at gamma=17.6M must be pitch black");
+        assert!(d_180deg * 2.7255 < 1e-4, "180 deg aft at gamma=17.6M must be pitch black");
     }
 }

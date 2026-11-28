@@ -391,35 +391,46 @@ pub fn aberrate_direction(dir_to_source: Vec3, beta_vec: Vec3) -> Vec3 {
 
 /// Analytical relativistic aberration using rapidity half-angle formulation:
 /// tan(theta'/2) = exp(-||zeta||) * tan(theta/2)
-/// 100% continuous, zero singularities, zero float quantization jumps.
+///
+/// Uses the exact vector half-angle identity `tan(theta/2) = |dir - beta_hat| / |dir + beta_hat|`
+/// instead of `acos(cos_theta)`, preserving full 53-bit `f64` precision near both theta = 0 and
+/// theta = pi (even for targets light-years behind the ship at extreme Lorentz factors).
 pub fn aberrate_direction_from_rapidity(dir_to_source: DVec3, rapidity: DVec3) -> DVec3 {
     let zeta = rapidity.length();
     if zeta < 1e-12 {
-        return dir_to_source.normalize();
+        return dir_to_source.normalize_or_zero();
     }
 
     let beta_hat = rapidity / zeta;
-    let dir = dir_to_source.normalize();
-
-    let cos_theta = dir.dot(beta_hat).clamp(-1.0, 1.0);
-    let theta = cos_theta.acos();
-
-    if theta < 1e-10 {
+    let dir = dir_to_source.normalize_or_zero();
+    if dir.length_squared() < 1e-12 {
         return beta_hat;
     }
-    if theta > std::f64::consts::PI - 1e-10 {
+
+    let diff = dir - beta_hat;
+    let sum = dir + beta_hat;
+    let diff_len = diff.length();
+    let sum_len = sum.length();
+
+    if diff_len < 1e-14 {
+        return beta_hat;
+    }
+    if sum_len < 1e-14 {
         return -beta_hat;
     }
 
-    // Exact relativistic half-angle formula
-    let half_theta = theta * 0.5;
+    // Exact cancellation-free half-angle tangent: tan(theta/2) = |dir - beta_hat| / |dir + beta_hat|
+    let tan_half_theta = diff_len / sum_len;
     let exp_minus_zeta = (-zeta).exp();
-    let tan_half_prime = exp_minus_zeta * half_theta.tan();
+    let tan_half_prime = exp_minus_zeta * tan_half_theta;
     let theta_prime = 2.0 * tan_half_prime.atan();
 
-    let n_perp = dir - beta_hat * cos_theta;
+    // Stable perpendicular component: project from `sum` when aft (cos < 0) or `diff` when forward (cos >= 0)
+    // to eliminate catastrophic cancellation near both poles.
+    let base_vec = if dir.dot(beta_hat) >= 0.0 { diff } else { sum };
+    let n_perp = base_vec - beta_hat * base_vec.dot(beta_hat);
     let len_perp = n_perp.length();
-    let u_perp = if len_perp > 1e-12 {
+    let u_perp = if len_perp > 1e-15 {
         n_perp / len_perp
     } else {
         DVec3::ZERO
@@ -500,7 +511,7 @@ pub fn penrose_apparent_angular_radius(
     }
 }
 
-/// Calculates the relativistic Doppler shift factor D = nu' / nu.
+/// Calculates the relativistic Doppler shift factor D = nu' / nu (legacy f32 helper).
 /// D > 1.0 indicates blueshift (higher frequency, shorter wavelength).
 /// D < 1.0 indicates redshift (lower frequency, longer wavelength).
 pub fn relativistic_doppler_factor(dir_to_source: Vec3, beta_vec: Vec3, gamma: f32) -> f32 {
@@ -512,6 +523,31 @@ pub fn relativistic_doppler_factor(dir_to_source: Vec3, beta_vec: Vec3, gamma: f
     let cos_theta = dir_to_source.dot(beta_vec);
     let factor = gamma * (1.0 + cos_theta);
     factor.max(0.001)
+}
+
+/// Exact, cancellation-free `f64` relativistic Doppler factor from rest-frame unit direction
+/// `dir_to_source` and rapidity vector `rapidity`:
+///   D(theta_0) = gamma * (1 + beta * cos(theta_0))
+///              = 1 / [gamma * (1 + beta)] + 0.5 * gamma * beta * |dir + beta_hat|^2
+///
+/// Immune to floating-point catastrophic cancellation even directly behind the ship (theta_0 = 180 deg)
+/// at extreme Lorentz factors (gamma > 10^7), eliminating erratic perceived-temperature jumps.
+pub fn relativistic_doppler_factor_from_rapidity(dir_to_source: DVec3, rapidity: DVec3) -> f64 {
+    let zeta = rapidity.length();
+    if zeta < 1e-12 {
+        return 1.0;
+    }
+    let dir = dir_to_source.normalize_or_zero();
+    if dir.length_squared() < 1e-12 {
+        return 1.0;
+    }
+    let beta_hat = rapidity / zeta;
+    let gamma = zeta.cosh();
+    let beta = zeta.tanh();
+    let sum = dir + beta_hat;
+    let cos_half_sq = 0.25 * sum.length_squared();
+    let d_min = 1.0 / (gamma * (1.0 + beta));
+    (d_min + 2.0 * gamma * beta * cos_half_sq).max(0.0)
 }
 
 /// Computes the Doppler-shifted color for an input RGB color based on the Doppler factor D.
@@ -1447,6 +1483,54 @@ mod tests {
         for &expected in &[0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 5.0] {
             s = step_time_scale_up(s);
             assert!((s - expected).abs() < 1e-9, "Expected {}, got {}", expected, s);
+        }
+    }
+
+    #[test]
+    fn test_exact_doppler_and_aberration_stability_at_extreme_gamma() {
+        // 1. Extreme Lorentz factor gamma ~ 56,356 and 17.6M: aft Sol must redshift smoothly to ~0 K
+        // without f32 cancellation spikes (previously jumped 6 K -> 21 K -> 1581 K).
+        let zeta_56k = (56_356.392_f64).acosh();
+        let rap_56k = DVec3::new(0.0, 0.0, -zeta_56k);
+        let d_aft_56k = relativistic_doppler_factor_from_rapidity(DVec3::Z, rap_56k);
+        let t_aft_56k = 5778.0 * d_aft_56k;
+        assert!(
+            t_aft_56k < 0.1,
+            "Sol directly behind ship at gamma=56,356 must be ~0.05 K, got {} K",
+            t_aft_56k
+        );
+
+        let zeta_17m = (17_670_947.446_f64).acosh();
+        let rap_17m = DVec3::new(0.0, 0.0, -zeta_17m);
+        let d_aft_17m = relativistic_doppler_factor_from_rapidity(DVec3::Z, rap_17m);
+        assert!(
+            5778.0 * d_aft_17m < 1e-3,
+            "Sol directly behind ship at gamma=17.6M must be < 0.001 K, got {} K",
+            5778.0 * d_aft_17m
+        );
+        // Forward apex must equal 2 * gamma
+        let d_fwd_17m = relativistic_doppler_factor_from_rapidity(DVec3::NEG_Z, rap_17m);
+        assert!((d_fwd_17m / (2.0 * 17_670_947.446) - 1.0).abs() < 1e-6);
+
+        // 2. Smoothness of aberrate_direction_from_rapidity for Sol 3 ly behind & 1 AU to the right
+        // while accelerating continuously near c (no left/right jitter).
+        let ly = 9.460_730_472_580_8e15_f64;
+        let au = 149_597_870_700.0_f64;
+        let to_sol = DVec3::new(au, 0.0, 3.0 * ly).normalize();
+        let mut prev_fwd_cos = aberrate_direction_from_rapidity(to_sol, DVec3::new(0.0, 0.0, -12.0)).dot(DVec3::NEG_Z);
+        for step in 1..=60 {
+            let z = 12.0 + step as f64 * 0.05;
+            let obs = aberrate_direction_from_rapidity(to_sol, DVec3::new(0.0, 0.0, -z));
+            assert!(obs.x > 0.0 && obs.x.is_finite(), "Aberrated Sol must stay smoothly on the right (+X)");
+            let fwd_cos = obs.dot(DVec3::NEG_Z);
+            // As rapidity increases, Sol sweeps monotonically forward from aft toward -Z without jittering
+            assert!(
+                fwd_cos >= prev_fwd_cos - 1e-12,
+                "Aberrated Sol must sweep smoothly forward while accelerating (prev={}, curr={})",
+                prev_fwd_cos,
+                fwd_cos
+            );
+            prev_fwd_cos = fwd_cos;
         }
     }
 }

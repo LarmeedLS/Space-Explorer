@@ -413,11 +413,11 @@ pub fn navigation_targeting_system(
             let cos_angle = forward.dot(dir_to_target).clamp(-1.0, 1.0);
             nav.bearing_deg = cos_angle.acos().to_degrees() as f32;
 
-            // Relativistic Doppler Factor & Thermodynamic Temperature Sensing
-            let dir_f32 = dir_to_target.as_vec3();
-            let beta_vec = rel_state.beta_vec.as_vec3();
-            let gamma = rel_state.gamma as f32;
-            let doppler = crate::relativity::relativistic_doppler_factor(dir_f32, beta_vec, gamma);
+            // Exact cancellation-free f64 Relativistic Doppler Factor & Thermodynamic Temperature Sensing
+            let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                dir_to_target,
+                rel_state.rapidity,
+            ) as f32;
             nav.doppler_factor = doppler;
 
             // Line of Sight (LOS) Ray-Sphere Occlusion Check:
@@ -434,9 +434,17 @@ pub fn navigation_targeting_system(
                 let to_obs = obs_pos.0 - shuttle_upos.0;
                 let t = to_obs.dot(dir_to_target);
 
-                // Line-of-sight ray-sphere intersection with safety corridor
+                // Line-of-sight ray-sphere intersection with safety corridor.
+                // Measure perpendicular offset from whichever ray endpoint (shuttle or target) is closer
+                // to the obstacle, avoiding `f64` catastrophic cancellation in `|to_obs|^2 - t^2` at kly scales!
                 if t > 0.0 && t < dist {
-                    let dist_sq = (to_obs.length_squared() - t * t).max(0.0);
+                    let anchor_rel = if t > dist * 0.5 {
+                        obs_pos.0 - target_upos.0
+                    } else {
+                        to_obs
+                    };
+                    let perp_vec = anchor_rel - dir_to_target * anchor_rel.dot(dir_to_target);
+                    let dist_sq = perp_vec.length_squared();
                     let r_margin = obs_target.radius_m * 1.15; // 15% safety buffer
                     if dist_sq < r_margin * r_margin {
                         occluded_by = Some(obs_target.name.to_string());
@@ -562,13 +570,26 @@ pub fn update_target_screen_position_system(
 
     if let Ok((target_tf, target_upos)) = targets_query.get(target_ent) {
         let cam_forward = cam_global.forward();
+        let cam_pos = cam_global.translation();
 
-        // 1. Apparent visual target position (with aberration applied by floating_origin_system)
-        let to_apparent = (target_tf.translation - cam_global.translation()).normalize_or_zero();
+        // 1. Apparent visual target position (with aberration applied by floating_origin_system).
+        // Use safe f64 normalization so interstellar coordinates (> 1.95 kly) never overflow f32::MAX in length_squared().
+        let apparent_rel_f64 = target_tf.translation.as_dvec3() - cam_pos.as_dvec3();
+        let apparent_dist_f64 = apparent_rel_f64.length();
+        let to_apparent = if apparent_dist_f64 > 1e-3 {
+            (apparent_rel_f64 / apparent_dist_f64).as_vec3()
+        } else {
+            Vec3::ZERO
+        };
         nav.is_in_front = cam_forward.dot(to_apparent) > 0.0;
 
         if nav.is_in_front {
-            nav.screen_pos = camera.world_to_viewport(&cam_global, target_tf.translation).ok();
+            let proj_point = if apparent_dist_f64 > 100_000.0 {
+                cam_pos + to_apparent * 100_000.0
+            } else {
+                target_tf.translation
+            };
+            nav.screen_pos = camera.world_to_viewport(&cam_global, proj_point).ok();
         } else {
             nav.screen_pos = None;
         }
@@ -576,18 +597,21 @@ pub fn update_target_screen_position_system(
         // 2. True geometric target position in universal rest frame (unaberrated)
         let true_rel_pos = target_upos.0 - shuttle_upos.0;
         let true_dist = true_rel_pos.length();
+        let mut to_true = Vec3::ZERO;
 
         if true_dist > 0.001 {
             let true_dir = (true_rel_pos / true_dist).as_vec3();
-            // Preserve identical rendering depth so depth scaling/projection matches
-            let render_dist = target_tf.translation.length();
-            let true_world_pos = true_dir * render_dist;
+            let proj_point = if true_dist > 100_000.0 {
+                cam_pos + true_dir * 100_000.0
+            } else {
+                true_dir * (true_dist as f32)
+            };
 
-            let to_true = (true_world_pos - cam_global.translation()).normalize_or_zero();
+            to_true = (proj_point - cam_pos).normalize_or_zero();
             nav.true_is_in_front = cam_forward.dot(to_true) > 0.0;
 
             if nav.true_is_in_front {
-                nav.true_screen_pos = camera.world_to_viewport(&cam_global, true_world_pos).ok();
+                nav.true_screen_pos = camera.world_to_viewport(&cam_global, proj_point).ok();
             } else {
                 nav.true_screen_pos = None;
             }
@@ -596,15 +620,21 @@ pub fn update_target_screen_position_system(
             nav.true_is_in_front = false;
         }
 
-        // 3. Screen pixel distance and dual reticle threshold check
-        if optics.aberration_enabled {
+        // 3. Dual reticle activation:
+        // Enable the Amber [TRUE] reticle (and [APPARENT] label) whenever aberration produces a meaningful
+        // separation — EITHER on-screen pixel offset >= threshold OR 3D angular separation >= 0.8 deg!
+        // This guarantees turning around to look behind you still shows the Amber [TRUE] bracket even when
+        // the aberrated [APPARENT] mirage has been pulled all the way in front of the ship.
+        if optics.aberration_enabled && to_apparent.length_squared() > 0.5 && to_true.length_squared() > 0.5 {
+            let angular_sep_deg = to_apparent.dot(to_true).clamp(-1.0, 1.0).acos().to_degrees();
             if let (Some(pos_app), Some(pos_true)) = (nav.screen_pos, nav.true_screen_pos) {
                 let offset = pos_app.distance(pos_true);
                 nav.reticle_pixel_offset = offset;
-                nav.show_true_reticle = offset >= ABERRATION_RETICLE_MIN_PIXEL_OFFSET;
+                nav.show_true_reticle =
+                    offset >= ABERRATION_RETICLE_MIN_PIXEL_OFFSET || angular_sep_deg >= 0.8;
             } else {
                 nav.reticle_pixel_offset = 0.0;
-                nav.show_true_reticle = false;
+                nav.show_true_reticle = angular_sep_deg >= 0.8;
             }
         } else {
             nav.reticle_pixel_offset = 0.0;
@@ -768,14 +798,24 @@ pub fn update_navigation_reticle_system(
             true_node.left = Val::Px(pos.x - 26.0);
             true_node.top = Val::Px(pos.y - 26.0);
 
-            **true_label = format!("TRUE POSITION\n[Δ{:.0}px REST FRAME]", nav.reticle_pixel_offset);
+            if nav.reticle_pixel_offset >= ABERRATION_RETICLE_MIN_PIXEL_OFFSET {
+                **true_label = format!("TRUE POSITION\n[Δ{:.0}px REST FRAME]", nav.reticle_pixel_offset);
+            } else {
+                **true_label = "TRUE POSITION\n[REST FRAME]".to_string();
+            }
         } else {
             true_node.display = Display::None;
         }
     }
 }
 
-/// Formats distance dynamically into meters, kilometers, astronomical light units (ls, lm, lh, ld) and AU
+/// IAU Julian year duration in seconds (exact: 365.25 days)
+pub const SECONDS_PER_JULIAN_YEAR: f64 = 31_557_600.0;
+
+/// Exact IAU Light-Year in meters (c * 1 Julian year ≈ 9.4607e15 m ≈ 63,241.077 AU)
+pub const LIGHT_YEAR_METERS: f64 = 299_792_458.0 * SECONDS_PER_JULIAN_YEAR;
+
+/// Formats distance dynamically into meters, kilometers, astronomical light units (ls, lm, lh, ld, ly, kly) and AU
 pub fn format_nav_distance(dist_m: f64) -> String {
     let au = crate::celestial::ASTRONOMICAL_UNIT;
     let c = 299_792_458.0;
@@ -783,6 +823,13 @@ pub fn format_nav_distance(dist_m: f64) -> String {
         format!("{:.0} m", dist_m)
     } else if dist_m < 10_000_000.0 {
         format!("{:.1} km", dist_m / 1000.0)
+    } else if dist_m >= LIGHT_YEAR_METERS {
+        let ly = dist_m / LIGHT_YEAR_METERS;
+        if ly >= 1_000.0 {
+            format!("{:.2} kly", ly / 1_000.0)
+        } else {
+            format!("{:.2} ly", ly)
+        }
     } else if dist_m >= au * 0.1 {
         let ls = dist_m / c;
         let au_val = dist_m / au;
@@ -804,17 +851,27 @@ pub fn format_nav_distance(dist_m: f64) -> String {
     }
 }
 
-/// Formats ETA into mm:ss, hh:mm:ss, or dd:hh:mm:ss
+/// Formats ETA with fixed-width digital-clock space-padded fields so digits never jump horizontally
+/// (`02m 05s`, ` 1h 01m 05s`, `  1d  1h 01m 05s`, `   1y   9d  5h 25m`).
 pub fn format_eta(eta_secs: f64) -> String {
-    let total_secs = eta_secs.max(0.0) as u64;
+    let clamped = eta_secs.max(0.0);
+    if clamped >= SECONDS_PER_JULIAN_YEAR {
+        let years = (clamped / SECONDS_PER_JULIAN_YEAR).floor() as u64;
+        let rem_secs = (clamped - (years as f64) * SECONDS_PER_JULIAN_YEAR).max(0.0) as u64;
+        let days = rem_secs / 86400;
+        let hours = (rem_secs % 86400) / 3600;
+        let mins = (rem_secs % 3600) / 60;
+        return format!("{:>4}y {:>3}d {:>2}h {:02}m", years, days, hours, mins);
+    }
+    let total_secs = clamped as u64;
     let days = total_secs / 86400;
     let hours = (total_secs % 86400) / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
     if days > 0 {
-        format!("{}d {:02}h {:02}m {:02}s", days, hours, mins, secs)
+        format!("{:>3}d {:>2}h {:02}m {:02}s", days, hours, mins, secs)
     } else if hours > 0 {
-        format!("{:02}h {:02}m {:02}s", hours, mins, secs)
+        format!("{:>2}h {:02}m {:02}s", hours, mins, secs)
     } else {
         format!("{:02}m {:02}s", mins, secs)
     }
@@ -833,14 +890,20 @@ mod tests {
         assert_eq!(format_nav_distance(150_000_000_000.0), "1.00 AU (8.3 lm)");
         assert_eq!(format_nav_distance(40.0 * au), "40.00 AU (5.54 lh)");
         assert_eq!(format_nav_distance(500.0 * au), "500.00 AU (2.89 ld)");
+        assert_eq!(format_nav_distance(4.24 * LIGHT_YEAR_METERS), "4.24 ly");
+        assert_eq!(format_nav_distance(2_500.0 * LIGHT_YEAR_METERS), "2.50 kly");
     }
 
     #[test]
     fn test_format_eta() {
         assert_eq!(format_eta(45.0), "00m 45s");
         assert_eq!(format_eta(125.0), "02m 05s");
-        assert_eq!(format_eta(3665.0), "01h 01m 05s");
-        assert_eq!(format_eta(90065.0), "1d 01h 01m 05s");
+        assert_eq!(format_eta(3665.0), " 1h 01m 05s");
+        assert_eq!(format_eta(90065.0), "  1d  1h 01m 05s");
+        assert_eq!(
+            format_eta(1.0 * SECONDS_PER_JULIAN_YEAR + 9.0 * 86400.0 + 5.0 * 3600.0 + 25.0 * 60.0),
+            "   1y   9d  5h 25m"
+        );
     }
 
     #[test]
@@ -1364,6 +1427,109 @@ mod tests {
             sorted_names,
             vec!["Sol", "Earth", "Luna", "Mars", "Jupiter", "Io", "Europa", "Gate Alpha"],
             "Targets must sort in exact astronomical hierarchy: Sol -> Earth -> Luna -> Mars -> Jupiter -> Io -> Europa -> Gate"
+        );
+    }
+
+    #[test]
+    fn test_interstellar_kly_line_of_sight_no_false_planet_occlusion() {
+        // Reproduce user's exact 4.8 kly scenario: ship at (-3.334 kly, +0.073 kly, +3.446 kly)
+        // targeting Sol at origin, while Earth orbits at 1 AU in front of Sol in the ecliptic plane.
+        // Previously `|to_obs|^2 - t^2` suffered ~4.5 AU f64 cancellation and falsely flagged Earth/Venus!
+        let kly = 1_000.0 * LIGHT_YEAR_METERS;
+        let au = crate::celestial::ASTRONOMICAL_UNIT;
+
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(NavigationComputer::default());
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+
+        app.world_mut().spawn((
+            Shuttle::default(),
+            UniversalPosition(DVec3::new(-3.334 * kly, 0.073 * kly, 3.446 * kly)),
+            RelativisticState::default(),
+            Transform::default(),
+        ));
+
+        let sol_ent = app.world_mut().spawn((
+            NavTarget {
+                name: "Sol".into(),
+                classification: "Star".into(),
+                radius_m: 696_340_000.0,
+            },
+            UniversalPosition(DVec3::ZERO),
+        )).id();
+
+        // Earth at 1 AU on the shuttle-facing side of Sol (in ecliptic y=0, well off the tilted 0.073 kly ray)
+        app.world_mut().spawn((
+            NavTarget {
+                name: "Earth".into(),
+                classification: "Planet".into(),
+                radius_m: 6_371_000.0,
+            },
+            UniversalPosition(DVec3::new(-0.707 * au, 0.0, 0.707 * au)),
+        ));
+
+        app.world_mut().resource_mut::<NavigationComputer>().pending_target_entity = Some(sol_ent);
+        app.add_systems(Update, navigation_targeting_system);
+        app.update();
+
+        let nav = app.world().resource::<NavigationComputer>();
+        assert_eq!(nav.target_entity, Some(sol_ent));
+        assert!(
+            !nav.is_occluded,
+            "Earth at 1 AU in ecliptic must NOT falsely block Sol at 4.8 kly (got blocked by {:?})",
+            nav.occluded_by_name
+        );
+    }
+
+    #[test]
+    fn test_dual_reticle_shows_true_target_when_aberrated_opposite_hemisphere() {
+        // When Sol is physically behind the ship (+Z) at 9.76 ly while aberrated dead ahead (-Z),
+        // looking backward (+Z) must still enable `show_true_reticle` so the Amber [TRUE] bracket renders!
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            beaming_enabled: true,
+        });
+
+        let shuttle_pos = DVec3::new(0.0, 0.0, -9.76 * LIGHT_YEAR_METERS);
+        app.world_mut().spawn((
+            Shuttle::default(),
+            UniversalPosition(shuttle_pos),
+        ));
+
+        // Sol physically at +Z relative to shuttle, but Transform::translation aberrated to -Z (in front)
+        let sol_ent = app.world_mut().spawn((
+            NavTarget {
+                name: "Sol".into(),
+                classification: "Star".into(),
+                radius_m: 696_340_000.0,
+            },
+            UniversalPosition(DVec3::ZERO),
+            Transform::from_translation(Vec3::new(0.0, 0.0, -1.0e15)),
+        )).id();
+
+        // Camera looking backward (+Z) toward Sol's true geometric location
+        app.world_mut().spawn((
+            Camera::default(),
+            Transform::IDENTITY.looking_to(Vec3::Z, Vec3::Y),
+            crate::camera::SpaceCamera::default(),
+        ));
+
+        let mut nav = NavigationComputer::default();
+        nav.target_entity = Some(sol_ent);
+        app.insert_resource(nav);
+
+        app.add_systems(Update, update_target_screen_position_system);
+        app.update();
+
+        let nav_res = app.world().resource::<NavigationComputer>();
+        assert!(!nav_res.is_in_front, "Aberrated mirage (-Z) is behind backward-looking camera");
+        assert!(nav_res.true_is_in_front, "True geometric position (+Z) is in front of backward-looking camera");
+        assert!(
+            nav_res.show_true_reticle,
+            "Amber [TRUE] reticle must be enabled when 3D aberration separation >= 0.8 deg even if apparent mirage is off-screen"
         );
     }
 }

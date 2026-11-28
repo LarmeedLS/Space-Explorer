@@ -1251,21 +1251,36 @@ pub fn update_ui_system(
             "STATIONARY AT REST"
         };
 
-        // Format coordinates
-        let (x_str, y_str, z_str) = if upos.0.length() >= 149_597_870_700.0 * 0.1 {
+        // Format coordinates (m -> km -> M km -> AU -> ly -> kly)
+        let pos_len = upos.0.length();
+        let ly_m = crate::navigation::LIGHT_YEAR_METERS;
+        let (x_str, y_str, z_str) = if pos_len >= ly_m * 1_000.0 {
+            let kly = ly_m * 1_000.0;
+            (
+                format!("{:>+7.3} kly", upos.0.x / kly),
+                format!("{:>+7.3} kly", upos.0.y / kly),
+                format!("{:>+7.3} kly", upos.0.z / kly),
+            )
+        } else if pos_len >= ly_m * 0.1 {
+            (
+                format!("{:>+7.3} ly", upos.0.x / ly_m),
+                format!("{:>+7.3} ly", upos.0.y / ly_m),
+                format!("{:>+7.3} ly", upos.0.z / ly_m),
+            )
+        } else if pos_len >= 149_597_870_700.0 * 0.1 {
             let au = 149_597_870_700.0;
             (
                 format!("{:>+7.3} AU", upos.0.x / au),
                 format!("{:>+7.3} AU", upos.0.y / au),
                 format!("{:>+7.3} AU", upos.0.z / au),
             )
-        } else if upos.0.length() >= 10_000_000.0 {
+        } else if pos_len >= 10_000_000.0 {
             (
                 format!("{:>+7.1}M km", upos.0.x / 1_000_000_000.0),
                 format!("{:>+7.1}M km", upos.0.y / 1_000_000_000.0),
                 format!("{:>+7.1}M km", upos.0.z / 1_000_000_000.0),
             )
-        } else if upos.0.length() > 10000.0 {
+        } else if pos_len > 10000.0 {
             (
                 format!("{:>+8.2} km", upos.0.x / 1000.0),
                 format!("{:>+8.2} km", upos.0.y / 1000.0),
@@ -1279,28 +1294,14 @@ pub fn update_ui_system(
             )
         };
 
-        // High precision speed string (3 decimals when close to c, 2 decimals otherwise)
-        let delta_c = (config.c - speed).max(0.0);
-        let speed_formatted = if delta_c < 10.0 {
-            format_number_with_commas_3(speed)
-        } else {
-            format_number_with_commas_2(speed)
-        };
-
-        // Delta to c readout
-        let delta_str = if delta_c < 0.1 {
-            format!("Δ to c:   -{:.4} m/s", delta_c)
-        } else if delta_c < 10.0 {
-            format!("Δ to c:   -{:.3} m/s", delta_c)
-        } else if delta_c < 10_000.0 {
-            format!("Δ to c:   -{:.1} m/s", delta_c)
-        } else {
-            format!("Δ to c:   -{} m/s", format_number_with_commas_2(delta_c))
-        };
+        // Exact analytical delta to c = c / (gamma^2 * (1 + beta)) — immune to f64 cancellation near c
+        let delta_c = exact_delta_to_c(config.c, rel_state.gamma, rel_state.beta);
+        let (speed_formatted, speed_km_formatted) = format_speed_near_c(config.c, speed, delta_c);
+        let delta_str = format!("Δ to c:   {}", format_delta_to_c(delta_c));
 
         // Speed line with km/s if in real mode
         let speed_line = if config.c >= 1_000_000.0 {
-            format!("SPEED:    {} m/s\n          ({:.5} km/s)", speed_formatted, speed / 1000.0)
+            format!("SPEED:    {} m/s\n          ({} km/s)", speed_formatted, speed_km_formatted)
         } else {
             format!("SPEED:    {} m/s", speed_formatted)
         };
@@ -1496,8 +1497,8 @@ pub fn update_ui_system(
             "FREE".to_string()
         };
 
-        let ship_time = format_timestamp(rel_state.proper_time);
-        let universe_time = format_timestamp(rel_state.coordinate_time);
+        let ship_time = format_timestamp_aligned(rel_state.proper_time);
+        let universe_time = format_timestamp_aligned(rel_state.coordinate_time);
 
         let detected_hz = monitors
             .get_single()
@@ -1524,9 +1525,8 @@ pub fn update_ui_system(
 
         let aberr_str = if optics.aberration_enabled { "ON" } else { "OFF" };
         let fwd_doppler = if rel_state.beta > 0.001 {
-            let fwd = transform.forward().as_vec3();
-            let beta_vec = rel_state.beta_vec.as_vec3();
-            crate::relativity::relativistic_doppler_factor(fwd, beta_vec, rel_state.gamma as f32)
+            let fwd = transform.forward().as_dvec3();
+            crate::relativity::relativistic_doppler_factor_from_rapidity(fwd, rel_state.rapidity) as f32
         } else {
             1.0
         };
@@ -1626,7 +1626,7 @@ pub fn update_ui_system(
                 let gamma = (rel_state.gamma as f64).max(1.0);
                 let proper_eta = eta / gamma;
                 format!(
-                    "ETA (t): {:>12} [UNIV]\nETA (τ): {:>12} [SHIP]",
+                    "ETA (t): {:>18} [UNIV]\nETA (τ): {:>18} [SHIP]",
                     crate::navigation::format_eta(eta),
                     crate::navigation::format_eta(proper_eta)
                 )
@@ -1878,7 +1878,7 @@ pub fn update_relativistic_gauges_system(
 
     // 2. Beta Numeric Tape Text
     for (mut text, mut color) in beta_text_query.iter_mut() {
-        **text = format!("VELOCITY / c: β = {:<8.6} ({:>5.2}% c)", beta, beta * 100.0);
+        **text = format_beta_tape_readout(beta, rel_state.gamma);
         if beta < 0.50 {
             *color = TextColor(Color::srgb(0.3, 0.85, 1.0));
         } else if beta < 0.85 {
@@ -2640,20 +2640,157 @@ fn format_time_scale(scale: f64) -> String {
     }
 }
 
-fn format_timestamp(seconds: f64) -> String {
-    let days = (seconds / 86400.0).floor() as u64;
-    let hours = ((seconds % 86400.0) / 3600.0).floor() as u64;
-    let mins = ((seconds % 3600.0) / 60.0).floor() as u64;
-    let secs = (seconds % 60.0).floor() as u64;
-    let centis = ((seconds % 1.0) * 100.0).floor() as u64;
+/// Analytically computes `c - v = c * (1 - beta) = c / (gamma^2 * (1 + beta))`,
+/// preserving full 15-digit `f64` precision even when `v` rounds to `c` in raw floating-point subtraction.
+pub fn exact_delta_to_c(c: f64, gamma: f64, beta: f64) -> f64 {
+    if beta <= 0.0 || gamma <= 1.0 {
+        return c.max(0.0);
+    }
+    let denom = gamma * gamma * (1.0 + beta);
+    if denom.is_finite() && denom > 0.0 {
+        (c / denom).max(0.0)
+    } else {
+        0.0
+    }
+}
 
-    if days > 0 {
-        format!("{}d {:02}:{:02}:{:02}.{:02}", days, hours, mins, secs, centis)
+/// Formats `Δ to c` dynamically: keeps current precision down to 0.0010 m/s, then expands
+/// to 6 decimals (`1e-5..1e-3`) and scientific notation (`< 1e-5 m/s`) so it never clips to `-0.0000 m/s`.
+pub fn format_delta_to_c(delta_c: f64) -> String {
+    if delta_c >= 10_000.0 {
+        format!("-{} m/s", format_number_with_commas_2(delta_c))
+    } else if delta_c >= 10.0 {
+        format!("-{:.1} m/s", delta_c)
+    } else if delta_c >= 0.1 {
+        format!("-{:.3} m/s", delta_c)
+    } else if delta_c >= 0.001 {
+        format!("-{:.4} m/s", delta_c)
+    } else if delta_c >= 1e-5 {
+        format!("-{:.6} m/s", delta_c)
+    } else if delta_c > 0.0 {
+        format!("-{:.3e} m/s", delta_c)
+    } else {
+        "-0.0000 m/s".to_string()
+    }
+}
+
+/// Formats integer part with thousands commas.
+fn format_u64_with_commas(n: u64) -> String {
+    let int_str = n.to_string();
+    let mut result = String::new();
+    let len = int_str.len();
+    for (i, c) in int_str.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
+}
+
+/// Formats `SPEED` (m/s and km/s): preserves standard 2/3-decimal formatting until `delta_c < 0.001 m/s`,
+/// then switches to exact subtraction from `c` (up to 9 decimals) so speed never falsely rounds up to `c`.
+pub fn format_speed_near_c(c: f64, speed: f64, delta_c: f64) -> (String, String) {
+    if delta_c >= 10.0 {
+        (format_number_with_commas_2(speed), format!("{:.5}", speed / 1000.0))
+    } else if delta_c >= 0.001 {
+        (format_number_with_commas_3(speed), format!("{:.5}", speed / 1000.0))
+    } else {
+        // High-precision near-c decomposition: avoid f64 rounding `c - delta_c` up to `c`
+        let (decimals, suffix) = if delta_c >= 1e-6 {
+            (7usize, "")
+        } else if delta_c >= 1e-9 {
+            (9usize, "")
+        } else {
+            (9usize, "+")
+        };
+
+        let c_floor = c.floor();
+        let c_frac = c - c_floor;
+        let (int_part, frac_part) = if c_frac >= delta_c {
+            (c_floor.max(0.0) as u64, (c_frac - delta_c).clamp(0.0, 1.0))
+        } else {
+            ((c_floor - 1.0).max(0.0) as u64, (1.0 + c_frac - delta_c).clamp(0.0, 1.0))
+        };
+
+        let scale = 10_u64.pow(decimals as u32);
+        let max_frac = if delta_c > 0.0 { scale - 1 } else { scale };
+        let frac_int = ((frac_part * scale as f64).floor() as u64).min(max_frac);
+        let speed_ms = format!(
+            "{}.{:0width$}{}",
+            format_u64_with_commas(int_part),
+            frac_int,
+            suffix,
+            width = decimals
+        );
+
+        // Exact km/s string derived by shifting the decimal point 3 places left on `int_part.frac_int`
+        let km_int = int_part / 1000;
+        let km_rem = int_part % 1000;
+        let speed_kms = format!(
+            "{}.{:03}{:0width$}{}",
+            km_int,
+            km_rem,
+            frac_int,
+            suffix,
+            width = decimals
+        );
+
+        (speed_ms, speed_kms)
+    }
+}
+
+/// Formats the top-left `VELOCITY / c` beta tape header without ever claiming `100.00% c` while `beta < 1`.
+pub fn format_beta_tape_readout(beta: f64, gamma: f64) -> String {
+    let one_minus_beta = if beta > 0.0 && gamma > 1.0 {
+        1.0 / (gamma * gamma * (1.0 + beta))
+    } else {
+        1.0
+    };
+    if one_minus_beta < 5e-5 {
+        if one_minus_beta >= 1e-6 {
+            let pct = (100.0 - one_minus_beta * 100.0).min(99.9999);
+            format!("VELOCITY / c: β = {:.7} ({:.4}% c)", (1.0 - one_minus_beta).min(0.9999999), pct)
+        } else if one_minus_beta >= 1e-8 {
+            let pct = (100.0 - one_minus_beta * 100.0).min(99.999999);
+            format!("VELOCITY / c: β = {:.8} ({:.6}% c)", (1.0 - one_minus_beta).min(0.99999999), pct)
+        } else {
+            "VELOCITY / c: β > 0.99999999 (>99.999999% c)".to_string()
+        }
+    } else {
+        format!("VELOCITY / c: β = {:<8.6} ({:>5.2}% c)", beta, beta * 100.0)
+    }
+}
+
+/// Formats a clock timestamp with fixed-width space-padded internal columns so rapidly changing
+/// days/years (`  1d` -> ` 16d` -> `179d`) never shift surrounding digits horizontally.
+fn format_timestamp(seconds: f64) -> String {
+    let clamped = seconds.max(0.0);
+    let sec_per_year = crate::navigation::SECONDS_PER_JULIAN_YEAR;
+    let years = (clamped / sec_per_year).floor() as u64;
+    let rem_after_years = (clamped - (years as f64) * sec_per_year).max(0.0);
+    let days = (rem_after_years / 86400.0).floor() as u64;
+    let hours = ((rem_after_years % 86400.0) / 3600.0).floor() as u64;
+    let mins = ((rem_after_years % 3600.0) / 60.0).floor() as u64;
+    let secs = (rem_after_years % 60.0).floor() as u64;
+    let centis = ((rem_after_years % 1.0) * 100.0).floor() as u64;
+
+    if years > 0 {
+        format!("{:>4}y {:>3}d {:02}:{:02}:{:02}.{:02}", years, days, hours, mins, secs, centis)
+    } else if days > 0 {
+        format!("{:>3}d {:02}:{:02}:{:02}.{:02}", days, hours, mins, secs, centis)
     } else if hours > 0 {
-        format!("{:02}:{:02}:{:02}.{:02}", hours, mins, secs, centis)
+        format!("{:>2}:{:02}:{:02}.{:02}", hours, mins, secs, centis)
     } else {
         format!("{:02}:{:02}.{:02}", mins, secs, centis)
     }
+}
+
+/// Digital-clock column-aligned timestamp (fixed 22-char minimum width: `   1y   9d 05:25:10.42`)
+/// so stacked `SHIP CLOCK (τ)` and `UNIVERSE CLOCK (t)` lines align digit-for-digit and never shift
+/// when new units (hours, days, years) appear.
+fn format_timestamp_aligned(seconds: f64) -> String {
+    format!("{:>22}", format_timestamp(seconds))
 }
 
 /// Dynamically manages flight crosshair visibility and identifies any navigation object under the crosshair
@@ -3357,5 +3494,56 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Minimal);
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::Flex);
+    }
+
+    #[test]
+    fn test_ultra_relativistic_speed_delta_and_timestamp_formatting() {
+        let c = crate::relativity::REAL_C;
+
+        // 1. Exact delta to c at gamma = 17,670,947.446 (where f64 `c - speed` loses precision)
+        let gamma = 17_670_947.446_f64;
+        let beta = (1.0 - 1.0 / (gamma * gamma)).sqrt();
+        let delta = exact_delta_to_c(c, gamma, beta);
+        assert!(
+            (delta - 4.8003e-7).abs() < 1e-9,
+            "Exact delta_c at gamma=17.67M should be ~4.800e-7 m/s, got {}",
+            delta
+        );
+        assert_eq!(format_delta_to_c(delta), "-4.800e-7 m/s");
+        assert_eq!(format_delta_to_c(0.0052), "-0.0052 m/s");
+        assert_eq!(format_delta_to_c(0.000482), "-0.000482 m/s");
+
+        // 2. Speed formatting near c must keep standard precision >= 0.001 m/s and never falsely round up to c
+        let (s_normal, _) = format_speed_near_c(c, c - 2.5, 2.5);
+        assert_eq!(s_normal, "299,792,455.500");
+
+        let (s_near, km_near) = format_speed_near_c(c, c, delta);
+        assert_eq!(s_near, "299,792,457.999999519");
+        assert_eq!(km_near, "299792.457999999519");
+        assert!(!s_near.starts_with("299,792,458"), "Speed must never display c when v < c");
+
+        // 3. Beta tape must never display 100.00% c
+        let beta_txt = format_beta_tape_readout(beta, gamma);
+        assert!(!beta_txt.contains("100.00%"), "Beta tape must never claim 100.00% c: {}", beta_txt);
+        assert!(beta_txt.contains(">99.999999% c"));
+
+        // 4. Timestamps roll over cleanly from days (d) to Julian years (y) with fixed-width digital-clock columns
+        let y_sec = crate::navigation::SECONDS_PER_JULIAN_YEAR;
+        assert_eq!(format_timestamp(2.0 * 86400.0 + 3661.5), "  2d 01:01:01.50");
+        assert_eq!(
+            format_timestamp(1.0 * y_sec + 9.0 * 86400.0 + 5.0 * 3600.0 + 25.0 * 60.0 + 10.42),
+            "   1y   9d 05:25:10.42"
+        );
+        assert_eq!(
+            format_timestamp(6.0 * y_sec + 304.0 * 86400.0 + 3.0 * 3600.0 + 10.0 * 60.0 + 32.4),
+            "   6y 304d 03:10:32.40"
+        );
+        // Stacked aligned timestamps always reserve identical 22-char column width up to 9999y
+        assert_eq!(format_timestamp_aligned(245.53), "              04:05.53");
+        assert_eq!(format_timestamp_aligned(2.0 * 86400.0 + 3661.5), "        2d 01:01:01.50");
+        assert_eq!(
+            format_timestamp_aligned(1.0 * y_sec + 9.0 * 86400.0 + 5.0 * 3600.0 + 25.0 * 60.0 + 10.42).len(),
+            22
+        );
     }
 }

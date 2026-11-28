@@ -172,7 +172,7 @@ Space-Explorer/
 │   ├── fonts/               # UI fonts (DejaVu Sans & Mono)
 │   ├── icons/               # Window/taskbar PNG icon & Windows .exe ICO resource
 │   ├── models/              # Spacecraft 3D glTF model (ship.glb)
-│   ├── shaders/             # GPU relativistic starfield shader (starfield.wgsl)
+│   ├── shaders/             # GPU relativistic starfield & HDR CMB blackbody shaders (starfield.wgsl, cmb.wgsl)
 │   └── textures/planets/    # High-resolution planetary PBR textures & ring maps
 ├── src/
 │   ├── main.rs              # App entry, ECS system schedule, Reversed-Z HDR camera

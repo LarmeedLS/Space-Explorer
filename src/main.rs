@@ -92,8 +92,9 @@ fn main() {
                     ..default()
                 }),
         )
-        // Custom GPU Relativistic Starfield Material Plugin (hardware vertex aberration & Planck Doppler)
+        // Custom GPU Relativistic Starfield & CMB Material Plugins (hardware aberration & Planck HDR blackbody)
         .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial>::default())
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light

@@ -159,12 +159,25 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let brightness = in.position.z;
 
     if (uniforms.doppler_enabled != 0u && uniforms.beta > 1e-5) {
-        let cos_angle = dot(obs_dir, uniforms.beta_vec);
-        let denom = uniforms.gamma * (1.0 - cos_angle);
-        var doppler = 1.0;
-        if (abs(denom) > 1e-6) {
-            doppler = clamp(1.0 / denom, 0.001, 20.0);
+        // Cancellation-free relativistic Doppler factor computed from rest star direction n0:
+        //   D(theta_0) = gamma * (1 + beta * cos(theta_0))
+        //              = 1 / [gamma * (1 + beta)] + 2 * gamma * beta * cos^2(theta_0 / 2)
+        // Using cos^2(theta_0 / 2) = 0.25 * |n0 + beta_hat|^2 eliminates f32 `1 - cos` underflow
+        // and prevents the forward star cluster from strobing white <-> blue while accelerating near c.
+        let rap_len = length(uniforms.rapidity);
+        var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
+        if (rap_len > 1e-6) {
+            beta_hat = uniforms.rapidity / rap_len;
+        } else {
+            let bv_len = length(uniforms.beta_vec);
+            if (bv_len > 1e-6) {
+                beta_hat = uniforms.beta_vec / bv_len;
+            }
         }
+        let sum_vec = n0 + beta_hat;
+        let cos_half_sq = 0.25 * dot(sum_vec, sum_vec);
+        let d_apex = max(uniforms.gamma * (1.0 + uniforms.beta), 1.0);
+        let doppler = clamp((1.0 / d_apex) + 2.0 * uniforms.gamma * uniforms.beta * cos_half_sq, 0.001, 20.0);
         let shifted_temp = doppler * rest_temp;
         shifted_col = blackbody_temperature_to_linear_rgb(shifted_temp);
         beaming = clamp(doppler * doppler * doppler, 0.0, 10.0);

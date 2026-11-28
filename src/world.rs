@@ -212,6 +212,7 @@ pub fn spawn_world(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
+    mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
 ) {
@@ -242,8 +243,14 @@ pub fn spawn_world(
     // 2. Spawn the Player's Space Shuttle with Universal Coordinates
     spawn_shuttle(&mut commands, &mut meshes, &mut materials, &asset_server, loading_tracker.as_deref_mut());
 
-    // 3. Spawn Procedural 12,000-star Cosmos on GPU (Morgan-Keenan Blackbody Spectra)
-    crate::stars::spawn_procedural_starfield(&mut commands, &mut meshes, &mut materials, &mut star_materials);
+    // 3. Spawn Procedural 12,000-star Cosmos & Real GPU CMB Sphere (Morgan-Keenan Blackbody Spectra)
+    crate::stars::spawn_procedural_starfield(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut star_materials,
+        &mut cmb_materials,
+    );
 
     // 4. Spawn 1:1 Scale Authentic Solar System (Default Universe Mode)
     crate::celestial::spawn_realistic_solar_system(&mut commands, &mut meshes, &mut materials, &asset_server, loading_tracker.as_deref_mut());
@@ -846,6 +853,18 @@ pub fn pulse_runway_lights_system(
     }
 }
 
+/// Computes Sol's directional illuminance multiplier at `dist_au` Astronomical Units.
+/// Inside the planetary Solar System (0.005..60 AU), uses a perceptual exposure-adaptation curve
+/// (`1 / d^0.35`) so worlds from Mercury to Pluto/Eris remain vividly legible.
+/// Beyond the Kuiper Belt (Planet Nine -> Oort Cloud -> Interstellar Space), smooth inverse-square
+/// attenuation extinguishes Sol into an ordinary distant star (~0 lux at >= 1 ly).
+pub fn solar_proximity_illuminance_factor(dist_au: f64) -> f32 {
+    let d = dist_au.max(0.005);
+    let base = (1.0 / d.powf(0.35)).min(2.5);
+    let interstellar_atten = 1.0 / (1.0 + (d / 250.0).powi(2));
+    (base * interstellar_atten) as f32
+}
+
 /// Dynamically aligns the primary DirectionalLight to shine from Sol towards the player's shuttle,
 /// taking relativistic aberration, Doppler shift, and canopy visor transmittance into account.
 pub fn sun_light_tracking_system(
@@ -899,17 +918,16 @@ pub fn sun_light_tracking_system(
 
         let visor_dim = visor.mode.transmittance().clamp(0.15, 1.0);
 
-        // 2. Relativistic Doppler & Beaming for Sunlight:
+        // 2. Relativistic Doppler & Beaming for Sunlight (exact cancellation-free f64 rapidity math):
         let (light_col, beaming) = if doppler_on {
             if let Some(rel) = rel_state_opt {
                 if rel.beta > 0.001 {
-                    let d = crate::relativity::relativistic_doppler_factor(
-                        sun_dir_rest.as_vec3(),
-                        rel.beta_vec.as_vec3(),
-                        rel.gamma as f32,
-                    );
+                    let d = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                        sun_dir_rest,
+                        rel.rapidity,
+                    ) as f32;
                     let (c, b) = crate::relativity::blackbody_star_doppler(5778.0, d);
-                    (c, b.clamp(0.01, 8.0))
+                    (c, b.clamp(0.0, 8.0))
                 } else {
                     (LinearRgba::WHITE, 1.0)
                 }
@@ -924,15 +942,7 @@ pub fn sun_light_tracking_system(
         let dist_to_sol = shuttle_to_sol.length();
         let au = 149_597_870_700.0f64;
         let proximity_factor = if dist_to_sol > 1.0 {
-            let d = (dist_to_sol / au).max(0.005);
-            // Perceptual human/camera adaptation curve: Stevens' power law / Weber-Fechner response (1 / d^0.35)
-            // Models eye pupil dilation and sensor exposure adaptation across interplanetary distances.
-            // At 0.005 AU (corona): 2.5x (11,250 lux)
-            // At 1.0 AU (Earth): 1.0x (4,500 lux)
-            // At 5.2 AU (Jupiter): 0.56x (2,520 lux) - vividly illuminated cloud belts
-            // At 9.5 AU (Saturn): 0.45x (2,025 lux) - crisp rings and atmosphere
-            // At 39.5 AU (Pluto): 0.28x (1,260 lux) - clearly visible icy nitrogen plains
-            (1.0 / d.powf(0.35) as f32).clamp(0.25, 2.5)
+            solar_proximity_illuminance_factor(dist_to_sol / au)
         } else {
             1.0
         };
@@ -948,9 +958,17 @@ pub fn sun_light_tracking_system(
             let to_body = body_upos.0 - ray_origin;
             let proj = to_body.dot(ray_dir);
 
-            // Only bodies between the shuttle and Sol can cast an eclipse shadow on the shuttle
+            // Only bodies between the shuttle and Sol can cast an eclipse shadow on the shuttle.
+            // Measure perpendicular distance from the closer ray endpoint (shuttle or Sol) to avoid
+            // `to_body.length_squared() - proj * proj` f64 cancellation at kly interstellar scales.
             if proj > 0.0 && proj < dist_to_sol {
-                let perp_dist_sq = to_body.length_squared() - proj * proj;
+                let anchor_rel = if proj > dist_to_sol * 0.5 {
+                    body_upos.0 - sol_upos.0
+                } else {
+                    to_body
+                };
+                let perp_vec = anchor_rel - ray_dir * anchor_rel.dot(ray_dir);
+                let perp_dist_sq = perp_vec.length_squared();
                 let r = body.physical_radius;
                 let penumbra = (r * 0.05).max(10_000.0);
                 let outer_r = r + penumbra;
@@ -1457,5 +1475,20 @@ mod tests {
             FlashlightMode::Off,
             "Pressing B while paused must not change beam mode"
         );
+    }
+
+    #[test]
+    fn test_solar_proximity_illuminance_interstellar_falloff() {
+        let f_earth = solar_proximity_illuminance_factor(1.0);
+        let f_pluto = solar_proximity_illuminance_factor(39.5);
+        let f_p9 = solar_proximity_illuminance_factor(500.0);
+        let f_1ly = solar_proximity_illuminance_factor(63_241.0);
+        let f_28ly = solar_proximity_illuminance_factor(28.48 * 63_241.0);
+
+        assert!((f_earth - 1.0).abs() < 0.01, "Earth at 1 AU should have ~1.0x solar illuminance");
+        assert!(f_pluto > 0.20 && f_pluto < 0.35, "Pluto at 39.5 AU must stay clearly lit, got {}", f_pluto);
+        assert!(f_p9 > 0.01 && f_p9 < f_pluto, "Planet Nine at 500 AU should be dimly lit, got {}", f_p9);
+        assert!(f_1ly * 4_500.0 < 0.01, "At 1 ly, Sol should contribute < 0.01 lux, got {} lux", f_1ly * 4_500.0);
+        assert!(f_28ly * 4_500.0 < 1e-5, "At 28.48 ly, Sol must not light up the ship, got {} lux", f_28ly * 4_500.0);
     }
 }

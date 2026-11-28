@@ -507,8 +507,12 @@ pub fn update_orbital_radar_system(
                 (65.0, "KUIPER BELT (PLUTO/HAUMEA)")
             } else if dist_au <= 110.0 {
                 (120.0, "SCATTERED DISC (ERIS)")
-            } else {
+            } else if dist_au <= 2_000.0 {
                 ((dist_au * 1.35).max(150.0), "TRANS-NEPTUNIAN")
+            } else if dist_au < crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT {
+                (dist_au * 1.35, "OORT CLOUD")
+            } else {
+                (dist_au * 1.35, "INTERSTELLAR SPACE")
             };
             radar.target_radius_m = target_r_au * ASTRONOMICAL_UNIT;
             radar.tier_name = name.to_string();
@@ -732,17 +736,26 @@ pub fn update_orbital_radar_system(
         };
 
         let line3 = if ship_is_offscreen {
-            format!("SOL: {:.2} AU | SHIP: {:.2} AU (OFF-SCREEN)", dist_au, dist_au)
+            let d_str = format_radar_distance_au(dist_au);
+            format!("SOL: {} | SHIP: {} (OFF-SCREEN)", d_str, d_str)
         } else {
+            let x_au = shuttle_upos.0.x / ASTRONOMICAL_UNIT;
+            let z_au = shuttle_upos.0.z / ASTRONOMICAL_UNIT;
             format!(
-                "SOL: {:.2} AU | SHIP: (X: {:+.2} AU, Z: {:+.2} AU)",
-                dist_au,
-                shuttle_upos.0.x / ASTRONOMICAL_UNIT,
-                shuttle_upos.0.z / ASTRONOMICAL_UNIT,
+                "SOL: {} | SHIP: (X: {}, Z: {})",
+                format_radar_distance_au(dist_au),
+                format_radar_coord_au(x_au, dist_au),
+                format_radar_coord_au(z_au, dist_au),
             )
         };
 
-        **text = format!("SCALE: {:.2} AU [{}]\n{}\n{}", view_au, radar.tier_name, line2, line3);
+        **text = format!(
+            "SCALE: {} [{}]\n{}\n{}",
+            format_radar_distance_au(view_au),
+            radar.tier_name,
+            line2,
+            line3
+        );
     }
 
     // 5. Software Rasterization onto Radar Image Buffer
@@ -911,6 +924,36 @@ pub fn update_orbital_radar_system(
     } else if let Some((rim_x, rim_y, phi)) = offscreen_ship {
         // Draw bright green arrow on the radar perimeter pointing to the distant ship
         draw_offscreen_arrow(buf, rim_x, rim_y, phi, [80, 255, 140, 255], [220, 255, 240, 255]);
+    }
+}
+
+/// Formats a non-negative radar distance (given in AU) dynamically into AU, ly, or kly.
+pub fn format_radar_distance_au(dist_au: f64) -> String {
+    let au_per_ly = crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT;
+    if dist_au >= au_per_ly * 0.1 {
+        let ly = dist_au / au_per_ly;
+        if ly >= 1_000.0 {
+            format!("{:.2} kly", ly / 1_000.0)
+        } else {
+            format!("{:.2} ly", ly)
+        }
+    } else {
+        format!("{:.2} AU", dist_au)
+    }
+}
+
+/// Formats a signed radar coordinate (given in AU) using the unit appropriate for `ref_dist_au`.
+pub fn format_radar_coord_au(coord_au: f64, ref_dist_au: f64) -> String {
+    let au_per_ly = crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT;
+    if ref_dist_au >= au_per_ly * 0.1 {
+        let ly = coord_au / au_per_ly;
+        if ref_dist_au >= au_per_ly * 1_000.0 {
+            format!("{:+.2} kly", ly / 1_000.0)
+        } else {
+            format!("{:+.2} ly", ly)
+        }
+    } else {
+        format!("{:+.2} AU", coord_au)
     }
 }
 
@@ -1229,5 +1272,16 @@ mod tests {
         let is_dc_5 = radar.last_clicked_entity == Some(dummy_entity_2)
             && (t5 - radar.last_click_time_secs) <= MAP_DOUBLE_CLICK_WINDOW_SECS;
         assert!(!is_dc_5, "Clicking after double click window expired must not trigger double click");
+    }
+
+    #[test]
+    fn test_radar_interstellar_ly_formatting() {
+        let au_per_ly = crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT;
+        assert_eq!(format_radar_distance_au(57.89), "57.89 AU");
+        assert_eq!(format_radar_distance_au(500.0), "500.00 AU");
+        assert_eq!(format_radar_distance_au(6.83 * au_per_ly), "6.83 ly");
+        assert_eq!(format_radar_distance_au(1500.0 * au_per_ly), "1.50 kly");
+        assert_eq!(format_radar_coord_au(-6.67 * au_per_ly, 6.83 * au_per_ly), "-6.67 ly");
+        assert_eq!(format_radar_coord_au(-42.5, 57.89), "-42.50 AU");
     }
 }

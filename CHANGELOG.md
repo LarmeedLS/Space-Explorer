@@ -3,6 +3,28 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.6.31] - 2026-11-28
+
+### Features
+- **GPU HDR Cosmic Microwave Background (`cmb.wgsl`)**: Replaced the flat CMB dome with a per-pixel GPU blackbody shader featuring solar-calibrated HDR Bloom, electric sapphire-blue hot chromaticity (`> 6,500 K`), exact Einstein relativistic aberration physics, infinite-depth occlusion behind planets and the ship, and Canopy Visor (`K`) scaling.
+- **HUD Display Modes (`I` / `Shift+I`)**: Added `Full`, `Minimal` (compact floating telemetry pills), and `Hidden` UI modes, plus fixed-width digital-clock columns for Ship/Universe clocks and ETAs so digits never shift horizontally.
+- **Bow Floodlights & Orbital High Beam (`B`)**: Added toggleable `Off → Landing Flood → Adaptive Orbital High Beam` illumination with visible emissive hull LEDs and HUD status indicators.
+- **Interstellar Units & High-Precision Near-c Telemetry**:
+  - Added light-years (`ly` / `kly`) and Julian years (`y`) across HUD panels, clocks, ETAs, and the Orbital Radar (including `OORT CLOUD` and `INTERSTELLAR SPACE` zoom tiers).
+  - Added cancellation-free analytical `Δ to c`, up to 9-decimal near-$c$ `SPEED`, and high-precision `β` readouts that never falsely round up to `c` or `100.00% c`.
+- **Application Icon & Linux Desktop Integration**: Added an embedded Windows `.exe` icon (`build.rs` + `icon.ico`), X11 runtime PNG window icon, and `./run.sh desktop` (plus bundled `install_desktop.sh` in Linux releases) for Wayland taskbar/titlebar icons and app menu entries.
+- **Unified Time-Scale Presets**: Consolidated slow-motion and fast-forward presets into a single canonical `0.005×`–`5.0×` table (`F6`/`F7` or `[`/`]`, reset with `F8`/`\`).
+
+### Bug Fixes
+- **Window Close Crash & Alt+Tab Free-Look**: Fixed a panic when closing the window via the titlebar `X` button or `Alt+F4`, and prevented `Alt+Tab` from resetting `F3` permanent free-look camera orientation.
+- **Extreme Relativistic & Interstellar Precision (`> 1 kly`, `γ > 10⁷`)**:
+  - Replaced `f32` Doppler math with exact cancellation-free `f64` rapidity formulas, eliminating erratic target temperature spikes behind the ship and white/blue starfield strobing when accelerating near $c$.
+  - Eliminated aberrated target and reticle left/right jitter while accelerating at extreme speeds by preserving exact `f64` rapidity and vector half-angle aberration.
+  - Fixed false `LINE OF SIGHT BLOCKED` planet warnings and disappearing target reticles at kilolight-year distances (`> 1.95 kly`) caused by `f64` cancellation and `f32::MAX` overflow.
+  - Fixed the Amber `[TRUE]` rest-frame target reticle hiding when aberration pulled the `[APPARENT]` mirage into the opposite hemisphere, and hid `[Δ0px]` when the apparent reticle is off-screen.
+  - Added smooth inverse-square interstellar falloff to Sol's directional light beyond the Kuiper Belt so Sol no longer lights up the spacecraft light-years away.
+- **Pause, Packaging & Build Stability**: Fixed slight altitude shift on pause, prevented floodlight toggling while paused, fixed unnecessary Linux `build.rs` recompiles, and fixed Linux `mold` linker flags leaking into Windows MinGW packaging (`./run.sh package windows`).
+
 ## [v0.6.30] - 2026-11-21
 
 ### Features
