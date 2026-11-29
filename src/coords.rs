@@ -240,15 +240,36 @@ pub fn floating_origin_system(
                 };
 
                 if altitude < 50_000.0 {
-                    let sagitta = calculate_uv_sphere_sagitta_drop(local_dir, effective_r);
+                    let (world_surf_normal, sagitta, footprint_margin) = if let Some(ellipsoid) = ellipsoid_opt {
+                        let local_surf_n = ellipsoid.surface_normal_in_local_dir(local_dir);
+                        let world_n = (body_rot * local_surf_n).normalize();
+                        if ellipsoid.surface_grid.is_some() {
+                            // Irregular 3D glTF moon (Phobos/Deimos): no UV-sphere sagitta;
+                            // add concave footprint clearance so hull wings/nose stay above crater bowls.
+                            (world_n, 0.0, ellipsoid.footprint_clearance_margin(local_dir, local_surf_n))
+                        } else {
+                            // Stretched triaxial UV sphere (Haumea/Methone/Proteus): evaluate sagitta
+                            // in unit-sphere parameter space (x/a, y/b, z/c) matching the stretched mesh.
+                            let u_sphere = DVec3::new(
+                                local_dir.x / ellipsoid.radii.x,
+                                local_dir.y / ellipsoid.radii.y,
+                                local_dir.z / ellipsoid.radii.z,
+                            )
+                            .normalize_or_zero();
+                            let sag = calculate_uv_sphere_sagitta_drop(u_sphere, effective_r);
+                            (world_n, sag, 0.0)
+                        }
+                    } else {
+                        let sag = calculate_uv_sphere_sagitta_drop(local_dir, effective_r);
+                        (to_shuttle_normal, sag, 0.0)
+                    };
                     let t = (1.0 - altitude / 50_000.0).clamp(0.0, 1.0);
                     let smooth_blend = t * t * (3.0 - 2.0 * t);
                     // The shuttle model spans 27.9m in height, with its belly / landing skids at -13.95m
-                    // relative to the entity center. Offsetting by (sagitta - 13.95) places the visual
-                    // terrain polygon flush under the ship's landing skids at -13.95m rather than slicing
-                    // through the middle of the ship!
-                    let clearance = crate::flight::SHUTTLE_BELLY_CLEARANCE;
-                    to_shuttle_normal * ((sagitta - clearance) * smooth_blend)
+                    // along its local -Y axis (aligned to -world_surf_normal). Pushing the ground plane
+                    // along -world_surf_normal keeps the skids flush on sloped ellipsoids and crater walls!
+                    let clearance = crate::flight::SHUTTLE_BELLY_CLEARANCE + footprint_margin;
+                    (to_shuttle_normal * sagitta - world_surf_normal * clearance) * smooth_blend
                 } else {
                     DVec3::ZERO
                 }

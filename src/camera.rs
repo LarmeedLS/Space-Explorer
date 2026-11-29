@@ -26,6 +26,11 @@ pub struct SpaceCamera {
     pub rear_view_active: bool,
 }
 
+/// Secondary 3D camera (order 1, Layer 1) synced identically to `SpaceCamera` that renders the player ship
+/// with its own eclipse-occluded sunlight while sharing the main camera's HDR color and Z-depth buffers.
+#[derive(Component)]
+pub struct ShipOverlayCamera;
+
 impl Default for SpaceCamera {
     fn default() -> Self {
         Self {
@@ -66,13 +71,15 @@ pub fn camera_toggle_system(
 /// to guarantee zero gimbal singularity jitter.
 pub fn camera_follow_system(
     time: Res<Time>,
-    shuttle_query: Query<(&Transform, &Shuttle), Without<SpaceCamera>>,
-    mut camera_query: Query<(&mut SpaceCamera, &mut Transform)>,
+    shuttle_query: Query<(&Transform, &Shuttle), (Without<SpaceCamera>, Without<ShipOverlayCamera>)>,
+    mut camera_query: Query<(&mut SpaceCamera, &mut Transform), Without<ShipOverlayCamera>>,
+    mut ship_overlay_query: Query<&mut Transform, (With<ShipOverlayCamera>, Without<SpaceCamera>)>,
 ) {
     let Ok((shuttle_tf, shuttle)) = shuttle_query.get_single() else {
         return;
     };
     let dt = time.delta_secs();
+    let mut synced_cam_tf: Option<Transform> = None;
 
     for (mut cam, mut cam_tf) in camera_query.iter_mut() {
         // 1. Constant-speed smooth camera zoom towards target distance
@@ -143,6 +150,13 @@ pub fn camera_follow_system(
                 cam_tf.rotation = (shuttle_tf.rotation * head_rot * base_cam_rot).normalize();
             }
         }
+        synced_cam_tf = Some(*cam_tf);
+    }
+
+    if let Some(tf) = synced_cam_tf {
+        for mut overlay_tf in ship_overlay_query.iter_mut() {
+            *overlay_tf = tf;
+        }
     }
 }
 
@@ -207,7 +221,10 @@ pub fn app_exit_system(
 /// In SolarFilter mode, cuts bloom to eliminate blown-out glare so sunspots & photospheric granules are crisp.
 pub fn canopy_visor_camera_system(
     visor: Res<crate::celestial::CanopyVisorState>,
-    mut bloom_query: Query<&mut bevy::core_pipeline::bloom::Bloom, With<SpaceCamera>>,
+    mut bloom_query: Query<
+        &mut bevy::core_pipeline::bloom::Bloom,
+        Or<(With<SpaceCamera>, With<ShipOverlayCamera>)>,
+    >,
 ) {
     if !visor.is_changed() {
         return;

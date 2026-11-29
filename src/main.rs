@@ -23,14 +23,15 @@ use bevy::winit::WinitWindows;
 
 use camera::{
     app_exit_system, camera_follow_system, camera_toggle_system, canopy_visor_camera_system,
-    cursor_grab_system, SpaceCamera,
+    cursor_grab_system, ShipOverlayCamera, SpaceCamera,
 };
 use celestial::{
     axial_rotation_system, canopy_visor_input_system, celestial_optics_system,
-    gpu_texture_quality_init_system, planet_distance_texture_streaming_system, planet_orbit_system,
-    satellite_orbit_system, texture_quality_input_system, texture_quality_scaling_system,
-    universe_switch_system, CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache,
-    TextureQualityConfig, UniverseConfig,
+    configure_celestial_model_materials_system, gpu_texture_quality_init_system,
+    planet_distance_texture_streaming_system, planet_orbit_system, satellite_orbit_system,
+    texture_quality_input_system, texture_quality_scaling_system, universe_switch_system,
+    CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache, TextureQualityConfig,
+    UniverseConfig,
 };
 use coords::floating_origin_system;
 use flight::{
@@ -97,6 +98,7 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::AtmosphereShellMaterial>::default())
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light
@@ -192,6 +194,7 @@ fn main() {
                 pulse_runway_lights_system,
                 sun_light_tracking_system,
                 configure_ship_materials_system,
+                configure_celestial_model_materials_system,
                 update_relativistic_gauges_system,
                 canopy_visor_ui_system,
                 target_rolling_button_system,
@@ -375,21 +378,53 @@ fn fullscreen_toggle_system(
 }
 
 fn setup_camera(mut commands: Commands) {
-    // 3D Flight Camera with HDR, Bloom, FXAA Anti-Aliasing, and deep-space astronomical far plane (500km)
+    let initial_tf =
+        Transform::from_xyz(0.0, 3.5, 14.0).looking_at(Vec3::new(0.0, 0.0, -10.0), Vec3::Y);
+    let projection = Projection::Perspective(PerspectiveProjection {
+        near: 0.1,
+        far: 1.0e16,
+        fov: std::f32::consts::PI / 4.0,
+        ..default()
+    });
+
+    // Camera 0 (Layer 0 — Celestial Universe): renders planets, moons, rings, stars & CMB into the shared
+    // HDR color + reversed-Z depth buffer using un-eclipsed world sunlight (`SunDirectionalLight`).
+    // Skips tonemapping/upscaling so Camera 1 composites the ship and runs Bloom + ACES + FXAA once.
     commands.spawn((
         Camera3d::default(),
+        bevy::render::view::RenderLayers::layer(0),
         Camera {
+            order: 0,
             hdr: true,
+            output_mode: bevy::render::camera::CameraOutputMode::Skip,
+            ..default()
+        },
+        Msaa::Off,
+        projection.clone(),
+        Tonemapping::None,
+        SpaceCamera::default(),
+        initial_tf,
+    ));
+
+    // Camera 1 (Layer 1 — Player Ship): renders only the shuttle on top of Camera 0's shared HDR buffer
+    // and loaded depth buffer using eclipse-occluded ship sunlight (`ShipSunDirectionalLight`), then runs
+    // Bloom, ACES Tonemapping, FXAA, and UI cleanly in a single pass with zero extra VRAM.
+    commands.spawn((
+        Camera3d {
+            depth_load_op: bevy::core_pipeline::core_3d::Camera3dDepthLoadOp::Load,
+            ..default()
+        },
+        bevy::render::view::RenderLayers::layer(1),
+        IsDefaultUiCamera,
+        Camera {
+            order: 1,
+            hdr: true,
+            clear_color: ClearColorConfig::None,
             ..default()
         },
         Msaa::Off,
         Fxaa::default(),
-        Projection::Perspective(PerspectiveProjection {
-            near: 0.1,
-            far: 1.0e16,
-            fov: std::f32::consts::PI / 4.0,
-            ..default()
-        }),
+        projection,
         Tonemapping::AcesFitted,
         Bloom {
             intensity: 0.22,
@@ -400,8 +435,8 @@ fn setup_camera(mut commands: Commands) {
             },
             ..default()
         },
-        SpaceCamera::default(),
-        Transform::from_xyz(0.0, 3.5, 14.0).looking_at(Vec3::new(0.0, 0.0, -10.0), Vec3::Y),
+        ShipOverlayCamera,
+        initial_tf,
     ));
 }
 

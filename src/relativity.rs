@@ -511,9 +511,11 @@ pub fn penrose_apparent_angular_radius(
     }
 }
 
-/// Calculates the relativistic Doppler shift factor D = nu' / nu (legacy f32 helper).
+/// Calculates the relativistic Doppler shift factor D = nu' / nu (legacy f32 helper kept for unit tests;
+/// runtime code uses the exact cancellation-free f64 `relativistic_doppler_factor_from_rapidity`).
 /// D > 1.0 indicates blueshift (higher frequency, shorter wavelength).
 /// D < 1.0 indicates redshift (lower frequency, longer wavelength).
+#[cfg(test)]
 pub fn relativistic_doppler_factor(dir_to_source: Vec3, beta_vec: Vec3, gamma: f32) -> f32 {
     let beta_sq = beta_vec.length_squared();
     if beta_sq < 1e-8 {

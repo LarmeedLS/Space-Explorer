@@ -1,5 +1,6 @@
 use bevy::math::DVec3;
 use bevy::prelude::*;
+use bevy::render::view::RenderLayers;
 use crate::coords::UniversalPosition;
 use crate::flight::{EngineBayLight, EngineSlat, Shuttle, SimulationPause};
 use crate::relativity::RelativisticState;
@@ -16,8 +17,14 @@ pub struct PulsingBeacon {
     pub frequency: f32,
 }
 
+/// World-space directional sunlight (Layer 0: planets, moons, rings, stations).
 #[derive(Component)]
 pub struct SunDirectionalLight;
+
+/// Ship-only directional sunlight (Layer 1: shuttle hull & cockpit).
+/// Eclipsed smoothly to 0 lux in planetary umbra without turning off sunlight on the Moon/planets.
+#[derive(Component)]
+pub struct ShipSunDirectionalLight;
 
 /// Marker component for the dynamic Relativistic Cosmic Searchlight directional light,
 /// which shines intense blueshifted starlight onto the shuttle as velocity approaches c.
@@ -47,6 +54,10 @@ pub struct ShipSceneRoot;
 #[derive(Component)]
 pub struct ShipFloodlight;
 
+/// Marker component for the ventral (belly-mounted) wide landing floodlight pointing straight down (-Y)
+#[derive(Component)]
+pub struct ShipBellyFloodlight;
+
 /// Marker component for the visible emissive LED lamp strip meshes on the shuttle bow
 #[derive(Component)]
 pub struct ShipFloodlightLed;
@@ -64,6 +75,13 @@ pub enum FlashlightMode {
     Flood,
     /// Adaptive planetary orbital searchlight (up to 8,000 km range, 36° cone) lighting dark hemispheres
     HighBeam,
+}
+
+/// Maximum effective illumination distance (meters) for High Beam searchlight given a body's radius.
+/// Scales with object size (10× radius up to 750,000 km for gas giants), with an 8,000 km minimum
+/// floor so very small objects (e.g. Phobos, Deimos, Methone) are still illuminated from afar.
+pub fn high_beam_max_reach_m(body_radius_m: f64) -> f64 {
+    (body_radius_m.max(0.0) * 10.0).clamp(8_000_000.0, 750_000_000.0)
 }
 
 impl FlashlightMode {
@@ -92,23 +110,42 @@ impl FlashlightMode {
     }
 
     /// Returns `(intensity_lumens, range_m, inner_angle_rad, outer_angle_rad)` per bow lamp.
-    /// In `HighBeam` mode, output dynamically adapts to `target_surface_alt_m` (1 km .. 2,500 km)
-    /// so it vividly illuminates a wide swath of a dark moon/planet from orbit (~2,500 lux) without
-    /// washing out at lower altitudes.
-    pub fn spotlight_params(&self, target_surface_alt_m: f64) -> (f32, f32, f32, f32) {
+    /// In `HighBeam` mode, both reach and surface brightness scale with `target_body_radius_m`
+    /// (brighter and longer-reaching for large planets like Planet Nine / Jupiter, while keeping
+    /// an 8,000 km minimum reach floor so tiny moons and asteroids can still be lit from afar).
+    pub fn spotlight_params(&self, target_surface_alt_m: f64, target_body_radius_m: f64) -> (f32, f32, f32, f32) {
         match self {
             FlashlightMode::Off => (0.0, 1.0, 0.2, 0.4),
-            FlashlightMode::Flood => (
-                6.0e9,
-                15_000.0,
-                26.0_f32.to_radians(),
-                50.0_f32.to_radians(),
-            ),
+            FlashlightMode::Flood => {
+                // Gentle, wide close-range landing floodlight (0 m .. 15 km altitude).
+                // Always softer than HighBeam (~1,200 lux) and scales smoothly with surface altitude
+                // (min 30 m) so dark landing terrain (e.g. Haumea) stays clearly visible without flare.
+                let d_eff = target_surface_alt_m.clamp(30.0, 15_000.0) as f32;
+                let intensity = 600.0 * 4.0 * std::f32::consts::PI * d_eff * d_eff;
+                let range = (d_eff * 3.0).clamp(15_000.0, 45_000.0);
+                (
+                    intensity,
+                    range,
+                    30.0_f32.to_radians(),
+                    58.0_f32.to_radians(),
+                )
+            }
             FlashlightMode::HighBeam => {
-                let d_eff = (target_surface_alt_m.clamp(1_000.0, 2_500_000.0)) as f32;
-                // Two lamps together deliver ~2,500 lux at distance d_eff (I = 1250 * 4 * pi * d^2 per lamp)
-                let intensity = 1_250.0 * 4.0 * std::f32::consts::PI * d_eff * d_eff;
-                let range = (d_eff * 3.0).clamp(30_000.0, 8_000_000.0);
+                let max_reach = high_beam_max_reach_m(target_body_radius_m);
+                // Smooth down to 40 m so HighBeam never flares blindingly on low approach or touchdown
+                let d_eff = target_surface_alt_m.clamp(40.0, max_reach) as f32;
+                // Scale surface illuminance smoothly upward with object radius so massive dark
+                // hemispheres (Planet Nine, Neptune, Saturn, Jupiter) light up vividly past their curved limbs.
+                let size_boost = (target_body_radius_m / 1_000_000.0)
+                    .max(1.0)
+                    .powf(0.35)
+                    .clamp(1.0, 4.5) as f32;
+                // Two bow lamps together deliver ~(2,500 * size_boost) lux at distance d_eff
+                let lux_per_lamp = 1_250.0 * size_boost;
+                let intensity = lux_per_lamp * 4.0 * std::f32::consts::PI * d_eff * d_eff;
+                // Extend spotlight range past the curved planetary limb (d_eff + 2 * R)
+                let range = ((d_eff as f64) * 3.0 + target_body_radius_m.max(0.0) * 2.0)
+                    .clamp(30_000.0, 2_500_000_000.0) as f32;
                 (
                     intensity,
                     range,
@@ -159,26 +196,99 @@ pub fn ship_flashlight_input_system(
     }
 }
 
-/// Synchronizes bow SpotLights, visible LED strip emissive glow, and local bow hull PointLights
+/// Synchronizes bow SpotLights, ventral landing floodlight, visible LED strip emissive glow,
+/// and local bow hull PointLights.
 pub fn ship_flashlight_update_system(
     state: Res<ShipFlashlightState>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
-    mut lights_query: Query<&mut SpotLight, With<ShipFloodlight>>,
+    shuttle_query: Query<(&UniversalPosition, &Transform), (With<Shuttle>, Without<ShipFloodlight>, Without<ShipBellyFloodlight>)>,
+    body_upos_query: Query<&UniversalPosition, Without<Shuttle>>,
+    mut lights_query: Query<(&mut SpotLight, Option<&mut Transform>), (With<ShipFloodlight>, Without<ShipBellyFloodlight>, Without<Shuttle>)>,
+    mut belly_query: Query<&mut SpotLight, (With<ShipBellyFloodlight>, Without<ShipFloodlight>)>,
     mut glow_query: Query<&mut PointLight, With<ShipFloodlightGlow>>,
     led_query: Query<&MeshMaterial3d<StandardMaterial>, With<ShipFloodlightLed>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
-    let surface_alt = nav
+    let (surface_alt, body_radius, focus_entity) = nav
         .as_ref()
-        .and_then(|n| n.closest_altitude_m.or(n.altitude_m))
-        .unwrap_or(50_000.0);
+        .map(|n| {
+            // Prefer the locked target when pointing near it and within searchlight reach
+            if let Some(t_alt) = n.altitude_m {
+                let target_reach = high_beam_max_reach_m(n.target_radius_m);
+                if n.target_entity.is_some()
+                    && n.is_in_front
+                    && n.bearing_deg.abs() <= 40.0
+                    && t_alt <= target_reach * 2.0
+                {
+                    return (t_alt, n.target_radius_m, n.target_entity);
+                }
+            }
+            if let Some(c_alt) = n.closest_altitude_m {
+                (c_alt, n.closest_body_radius_m, n.closest_body_entity)
+            } else if let Some(t_alt) = n.altitude_m {
+                (t_alt, n.target_radius_m, n.target_entity)
+            } else {
+                (50_000.0, 1_000_000.0, None)
+            }
+        })
+        .unwrap_or((50_000.0, 1_000_000.0, None));
 
-    let (intensity, range, inner_angle, outer_angle) = state.mode.spotlight_params(surface_alt);
-    for mut spot in lights_query.iter_mut() {
+    // Pitch bow spotlights slightly further downward in Flood mode (-15 deg) for terrain ahead,
+    // and straight forward (-3 deg) in HighBeam mode for orbital targeting.
+    let bow_pitch_rad = match state.mode {
+        FlashlightMode::Flood => -15.0_f32.to_radians(),
+        _ => -3.0_f32.to_radians(),
+    };
+    let bow_rot = Quat::from_rotation_x(bow_pitch_rad);
+
+    // Compensate forward slant distance when the ship levels out parallel to a dark planet's ground
+    // (e.g. landing on Haumea's dark equator where the forward beam strikes terrain ahead at slant
+    // distance alt / cos_down rather than straight down at alt).
+    let mut bow_slant_alt = surface_alt;
+    if let (Ok((shuttle_upos, shuttle_tf)), Some(body_ent)) = (shuttle_query.get_single(), focus_entity) {
+        if let Ok(body_upos) = body_upos_query.get(body_ent) {
+            let to_body = (body_upos.0 - shuttle_upos.0).normalize_or_zero().as_vec3();
+            if to_body.length_squared() > 0.5 {
+                let beam_world_dir = (shuttle_tf.rotation * bow_rot * Vec3::NEG_Z).normalize();
+                let cos_down = beam_world_dir.dot(to_body).clamp(0.30, 1.0) as f64;
+                bow_slant_alt = surface_alt / cos_down;
+            }
+        }
+    }
+
+    let (intensity, range, inner_angle, outer_angle) =
+        state.mode.spotlight_params(bow_slant_alt, body_radius);
+    for (mut spot, tf_opt) in lights_query.iter_mut() {
         spot.intensity = intensity;
         spot.range = range;
         spot.inner_angle = inner_angle;
         spot.outer_angle = outer_angle;
+        if let Some(mut tf) = tf_opt {
+            tf.rotation = bow_rot;
+        }
+    }
+
+    // Ventral belly landing floodlight (pointing straight down -Y at dot(N,L)=1.0):
+    // Keeps the exact landing zone beneath the ship clearly lit on pitch-black worlds (like Haumea)
+    // from 20 km all the way down to 0 m touchdown without poking underground.
+    let (belly_intensity, belly_range) = match state.mode {
+        FlashlightMode::Off => (0.0, 1.0),
+        FlashlightMode::Flood => {
+            let d = surface_alt.clamp(22.0, 20_000.0) as f32;
+            (1_400.0 * 4.0 * std::f32::consts::PI * d * d, (d * 3.5).clamp(15_000.0, 70_000.0))
+        }
+        FlashlightMode::HighBeam => {
+            if surface_alt < 25_000.0 {
+                let d = surface_alt.clamp(25.0, 25_000.0) as f32;
+                (1_800.0 * 4.0 * std::f32::consts::PI * d * d, (d * 3.5).clamp(15_000.0, 85_000.0))
+            } else {
+                (0.0, 1.0)
+            }
+        }
+    };
+    for mut belly in belly_query.iter_mut() {
+        belly.intensity = belly_intensity;
+        belly.range = belly_range;
     }
 
     let glow_intensity = state.mode.hull_glow_intensity();
@@ -215,12 +325,15 @@ pub fn spawn_world(
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
     mut sun_materials: ResMut<Assets<crate::celestial::SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<crate::celestial::SolarCoronaMaterial>>,
+    mut atmosphere_materials: ResMut<Assets<crate::celestial::AtmosphereShellMaterial>>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
 ) {
-    // 1. Dynamic Sun Directional Light (aligned directly to Sol)
+    // 1a. Dynamic World Sun Directional Light (Layer 0: illuminates planets, moons, rings, stations;
+    // never darkened when the player's ship ducks into a planet's shadow)
     commands.spawn((
         SunDirectionalLight,
+        RenderLayers::layer(0),
         DirectionalLight {
             illuminance: 4_500.0,
             color: Color::srgb(1.0, 1.0, 1.0),
@@ -230,9 +343,24 @@ pub fn spawn_world(
         Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // 1b. Dynamic Cosmic Searchlight Directional Light (Relativistic Starfield Beaming)
+    // 1b. Dynamic Ship Sun Directional Light (Layer 1: illuminates only the player's ship;
+    // smoothly eclipsed to 0 lux in planetary umbra so the hull goes dark while the Moon stays sunlit)
+    commands.spawn((
+        ShipSunDirectionalLight,
+        RenderLayers::layer(1),
+        DirectionalLight {
+            illuminance: 4_500.0,
+            color: Color::srgb(1.0, 1.0, 1.0),
+            shadows_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    // 1c. Dynamic Cosmic Searchlight Directional Light (Relativistic Starfield Beaming on both universe & ship)
     commands.spawn((
         CosmicSearchlightDirectionalLight,
+        RenderLayers::from_layers(&[0, 1]),
         DirectionalLight {
             illuminance: 0.0,
             color: Color::srgb(0.35, 0.65, 1.0),
@@ -261,6 +389,7 @@ pub fn spawn_world(
         &mut materials,
         &mut sun_materials,
         &mut corona_materials,
+        &mut atmosphere_materials,
         &asset_server,
         loading_tracker.as_deref_mut(),
     );
@@ -325,12 +454,12 @@ pub const FLOODLIGHT_LED_ROTATIONS_DEG: [[f32; 3]; 2] = [
 // 4. LED Emissive Color & HDR Brightness (drives visible LED glow & bloom):
 pub const FLOODLIGHT_LED_COLOR: LinearRgba = LinearRgba::rgb(0.92, 0.96, 1.0);
 pub const FLOODLIGHT_LED_OFF_BRIGHTNESS: f32 = 0.1;
-pub const FLOODLIGHT_LED_FLOOD_BRIGHTNESS: f32 = 12.0;      // Crisp visible LED glow in Flood mode
-pub const FLOODLIGHT_LED_HIGH_BEAM_BRIGHTNESS: f32 = 38.0;  // Intense HDR bloom emitter in High Beam
+pub const FLOODLIGHT_LED_FLOOD_BRIGHTNESS: f32 = 6.0;       // Subtle, crisp LED glow in Flood mode
+pub const FLOODLIGHT_LED_HIGH_BEAM_BRIGHTNESS: f32 = 28.0;  // Strong HDR bloom emitter in High Beam
 
 // 5. Local bow hull reflection PointLight intensity (illuminates nearby hull around each LED):
-pub const FLOODLIGHT_HULL_GLOW_FLOOD_INTENSITY: f32 = 45_000.0;
-pub const FLOODLIGHT_HULL_GLOW_HIGH_BEAM_INTENSITY: f32 = 140_000.0;
+pub const FLOODLIGHT_HULL_GLOW_FLOOD_INTENSITY: f32 = 28_000.0;
+pub const FLOODLIGHT_HULL_GLOW_HIGH_BEAM_INTENSITY: f32 = 120_000.0;
 pub const FLOODLIGHT_HULL_GLOW_RANGE: f32 = 40.0;
 
 fn spawn_shuttle(
@@ -404,15 +533,17 @@ fn spawn_shuttle(
         for &[x, y, z] in &LEFT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
+                RenderLayers::layer(1),
                 Mesh3d(slat_mesh.clone()),
                 MeshMaterial3d(engine_slat_material.clone()),
                 Transform::from_xyz(x, y, z),
             ));
         }
 
-        // Left Engine Bay Lighting (Ambient plasma illumination on hull)
+        // Left Engine Bay Lighting (Ambient plasma illumination on hull & nearby landing surface)
         parent.spawn((
             EngineBayLight { base_intensity: 28_000.0 },
+            RenderLayers::from_layers(&[0, 1]),
             PointLight {
                 color: Color::srgb(1.0, 0.55, 0.15),
                 intensity: 4_200.0,
@@ -427,15 +558,17 @@ fn spawn_shuttle(
         for &[x, y, z] in &RIGHT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
+                RenderLayers::layer(1),
                 Mesh3d(slat_mesh.clone()),
                 MeshMaterial3d(engine_slat_material.clone()),
                 Transform::from_xyz(x, y, z),
             ));
         }
 
-        // Right Engine Bay Lighting (Ambient plasma illumination on hull)
+        // Right Engine Bay Lighting (Ambient plasma illumination on hull & nearby landing surface)
         parent.spawn((
             EngineBayLight { base_intensity: 28_000.0 },
+            RenderLayers::from_layers(&[0, 1]),
             PointLight {
                 color: Color::srgb(1.0, 0.55, 0.15),
                 intensity: 4_200.0,
@@ -474,29 +607,32 @@ fn spawn_shuttle(
             // Visible LED emitter strip mesh
             parent.spawn((
                 ShipFloodlightLed,
+                RenderLayers::layer(1),
                 Mesh3d(floodlight_led_mesh.clone()),
                 MeshMaterial3d(floodlight_led_material.clone()),
                 Transform::from_xyz(x, y, z).with_rotation(led_rot),
             ));
 
-            // Forward SpotLight beam
+            // Forward SpotLight beam (Layer 0 ONLY: illuminates planets/moons without blasting ship nose bloom!)
             parent.spawn((
                 ShipFloodlight,
+                RenderLayers::layer(0),
                 SpotLight {
                     color: Color::srgb(0.92, 0.96, 1.0),
                     intensity: 0.0, // Off by default
                     range: 15_000.0,
-                    inner_angle: 26.0_f32.to_radians(),
-                    outer_angle: 50.0_f32.to_radians(),
+                    inner_angle: 30.0_f32.to_radians(),
+                    outer_angle: 58.0_f32.to_radians(),
                     shadows_enabled: false,
                     ..default()
                 },
                 Transform::from_xyz(x, y, z - 0.6).with_rotation(floodlight_rot),
             ));
 
-            // Subtle local bow hull reflection PointLight right in front of the LED lens
+            // Subtle local bow hull reflection PointLight right in front of the LED lens (Layer 1: ship hull)
             parent.spawn((
                 ShipFloodlightGlow,
+                RenderLayers::layer(1),
                 PointLight {
                     color: Color::srgb(0.92, 0.96, 1.0),
                     intensity: 0.0, // Off by default
@@ -507,6 +643,25 @@ fn spawn_shuttle(
                 Transform::from_xyz(x, y + 0.5, z - 1.5),
             ));
         }
+
+        // 5. VENTRAL BELLY LANDING FLOODLIGHT (Layer 0 ONLY, pointing straight down -Y):
+        // Mounted at y = -9.0 (above the -13.95 m skids) so the landing surface directly beneath the ship
+        // stays illuminated down to 0 m touchdown on pitch-black worlds like Haumea.
+        parent.spawn((
+            ShipBellyFloodlight,
+            RenderLayers::layer(0),
+            SpotLight {
+                color: Color::srgb(0.92, 0.96, 1.0),
+                intensity: 0.0, // Off by default
+                range: 15_000.0,
+                inner_angle: 45.0_f32.to_radians(),
+                outer_angle: 72.0_f32.to_radians(),
+                shadows_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, -9.0, 0.0)
+                .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+        ));
     });
 }
 
@@ -883,8 +1038,18 @@ pub fn sun_light_tracking_system(
     occluders_query: Query<(&UniversalPosition, &crate::celestial::CelestialBody), (With<crate::celestial::KeplerOrbit>, Without<Shuttle>)>,
     visor: Res<crate::celestial::CanopyVisorState>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
-    mut light_query: Query<(&mut Transform, &mut DirectionalLight), (With<SunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>)>,
-    mut searchlight_query: Query<(&mut Transform, &mut DirectionalLight), (With<CosmicSearchlightDirectionalLight>, Without<SunDirectionalLight>)>,
+    mut light_query: Query<
+        (&mut Transform, &mut DirectionalLight),
+        (With<SunDirectionalLight>, Without<ShipSunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>),
+    >,
+    mut ship_light_query: Query<
+        (&mut Transform, &mut DirectionalLight),
+        (With<ShipSunDirectionalLight>, Without<SunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>),
+    >,
+    mut searchlight_query: Query<
+        (&mut Transform, &mut DirectionalLight),
+        (With<CosmicSearchlightDirectionalLight>, Without<SunDirectionalLight>, Without<ShipSunDirectionalLight>),
+    >,
     ambient_light: Option<ResMut<AmbientLight>>,
 ) {
     let Ok(sol_upos) = sol_query.get_single() else {
@@ -999,7 +1164,18 @@ pub fn sun_light_tracking_system(
             }
         }
 
-        light.illuminance = 4_500.0 * visor_dim * beaming * proximity_factor * occlusion_factor;
+        let world_illuminance = 4_500.0 * visor_dim * beaming * proximity_factor;
+        // Layer 0 (Solar System planets, moons, rings): stays illuminated by Sol even when the player's
+        // shuttle flies behind Earth or another planet.
+        light.illuminance = world_illuminance;
+
+        // Layer 1 (Player Ship): smoothly eclipsed to 0 lux in planetary umbra so the hull & cockpit
+        // lose sunlight and reflections behind Earth without turning off sunlight on the Moon/planets.
+        if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
+            *ship_tf = *light_tf;
+            ship_light.color = light.color;
+            ship_light.illuminance = world_illuminance * occlusion_factor;
+        }
 
         // 4. Relativistic Cosmic Searchlight Directional Light & Ambient Illumination:
         // In the resting celestial frame, background starlight is subtle, isotropic, and neutral-white.
@@ -1151,7 +1327,9 @@ pub fn configure_ship_materials_system(
                         mat.emissive = LinearRgba::BLACK;
                     }
                 }
-                commands.entity(mesh_entity).insert(ShipMaterialConfigured);
+                commands
+                    .entity(mesh_entity)
+                    .insert((ShipMaterialConfigured, RenderLayers::layer(1)));
             }
         }
     }
@@ -1284,8 +1462,14 @@ mod tests {
             UniversalPosition(DVec3::new(20_000_000.0, 0.0, 0.0)),
         )).id();
 
-        let light_ent = app.world_mut().spawn((
+        let world_light_ent = app.world_mut().spawn((
             SunDirectionalLight,
+            DirectionalLight::default(),
+            Transform::default(),
+        )).id();
+
+        let ship_light_ent = app.world_mut().spawn((
+            ShipSunDirectionalLight,
             DirectionalLight::default(),
             Transform::default(),
         )).id();
@@ -1293,16 +1477,18 @@ mod tests {
         app.add_systems(Update, sun_light_tracking_system);
         app.update();
 
-        // Shuttle is in full umbra: sunlight illuminance MUST be 0.0
-        let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
-        assert_eq!(light.illuminance, 0.0, "Sunlight illuminance must be 0 in complete planetary umbra");
+        // Shuttle is in full umbra: ship sunlight MUST be 0.0, while world sunlight stays lit so the Moon & planets stay visible!
+        let ship_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        let world_light = app.world().get::<DirectionalLight>(world_light_ent).unwrap();
+        assert_eq!(ship_light.illuminance, 0.0, "Ship sunlight illuminance must be 0 in complete planetary umbra");
+        assert!(world_light.illuminance > 0.0, "World sunlight must remain illuminated for distant moons/planets when ship is behind Earth");
 
         // Move shuttle well out of Earth's shadow (Y = 50_000_000.0)
         app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 = DVec3::new(20_000_000.0, 50_000_000.0, 0.0);
         app.update();
 
-        let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
-        assert!(light.illuminance > 0.0, "Sunlight illuminance must be positive when line of sight to Sol is clear");
+        let ship_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        assert!(ship_light.illuminance > 0.0, "Ship sunlight illuminance must be positive when line of sight to Sol is clear");
     }
 
     #[test]
@@ -1432,18 +1618,18 @@ mod tests {
         assert_eq!(app.world().get::<PointLight>(glow_ent).unwrap().intensity, 0.0);
         assert_eq!(app.world().resource::<Assets<StandardMaterial>>().get(&led_mat).unwrap().emissive, expected_off_emissive);
 
-        // 2. Press B -> Landing Flood (15 km, wide cone, glowing LEDs + hull reflection)
+        // 2. Press B -> Adaptive Wide Landing Flood (up to 15 km descent, gentler than HighBeam)
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyB);
         app.update();
         assert_eq!(app.world().resource::<ShipFlashlightState>().mode, FlashlightMode::Flood);
         let flood_spot = app.world().get::<SpotLight>(lamp_ent).unwrap();
-        assert!(flood_spot.intensity > 1e9, "Flood mode must emit strong landing lumens");
-        assert_eq!(flood_spot.range, 15_000.0);
+        assert!(flood_spot.intensity > 1e11, "Flood mode must emit clean landing lumens");
+        assert!(flood_spot.range >= 15_000.0 && flood_spot.range <= 45_000.0, "Flood mode range must stay close-range");
         assert!(app.world().get::<PointLight>(glow_ent).unwrap().intensity > 10_000.0);
         let flood_led_r = app.world().resource::<Assets<StandardMaterial>>().get(&led_mat).unwrap().emissive.red;
         assert!(flood_led_r > 5.0, "Flood LED emissive must be brightly lit");
 
-        // 3. Press B again -> Adaptive Orbital High Beam (illuminates dark side from 500 km orbit!)
+        // 3. Press B again -> Adaptive Orbital High Beam (always strictly brighter than Flood!)
         let flood_intensity = flood_spot.intensity;
         let flood_angle = flood_spot.outer_angle;
         {
@@ -1454,7 +1640,14 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<ShipFlashlightState>().mode, FlashlightMode::HighBeam);
         let high_spot = app.world().get::<SpotLight>(lamp_ent).unwrap();
-        assert!(high_spot.intensity > flood_intensity * 1000.0, "Orbital high beam must scale up for 500 km dark-side illumination");
+        assert!(high_spot.intensity > flood_intensity * 100.0, "Orbital high beam must scale well above Flood at 500 km");
+        // Verify Flood is ALSO strictly softer than HighBeam at close approach (500 m & 100 m)
+        let (flood_500, _, _, _) = FlashlightMode::Flood.spotlight_params(500.0, 816_000.0);
+        let (high_500, _, _, _) = FlashlightMode::HighBeam.spotlight_params(500.0, 816_000.0);
+        assert!(flood_500 < high_500, "Flood must always stay softer than HighBeam at 500 m: {} vs {}", flood_500, high_500);
+        let (flood_100, _, _, _) = FlashlightMode::Flood.spotlight_params(100.0, 816_000.0);
+        let (high_100, _, _, _) = FlashlightMode::HighBeam.spotlight_params(100.0, 816_000.0);
+        assert!(flood_100 < high_100, "Flood must always stay softer than HighBeam at 100 m: {} vs {}", flood_100, high_100);
         assert!(high_spot.outer_angle < flood_angle, "High beam cone must be tighter than landing flood");
         assert!(high_spot.range >= 1_500_000.0, "Orbital high beam range must reach well beyond 500 km");
         let high_led_r = app.world().resource::<Assets<StandardMaterial>>().get(&led_mat).unwrap().emissive.red;
@@ -1485,6 +1678,35 @@ mod tests {
             FlashlightMode::Off,
             "Pressing B while paused must not change beam mode"
         );
+    }
+
+    #[test]
+    fn test_high_beam_scales_with_object_size_and_keeps_small_object_floor() {
+        let phobos_r = 11_267.0;        // ~11 km small moon
+        let earth_r = 6_371_000.0;      // ~6,371 km terrestrial planet
+        let planet9_r = 19_113_000.0;   // ~19,113 km ice giant
+        let jupiter_r = 69_911_000.0;   // ~69,911 km gas giant
+
+        // 1. Small object floor: even tiny Phobos gets an 8,000 km reach floor so it lights up from afar
+        let (phobos_int, phobos_range, _, _) = FlashlightMode::HighBeam.spotlight_params(6_000_000.0, phobos_r);
+        assert!(phobos_range >= 18_000_000.0, "Tiny objects must still have far searchlight range: {}", phobos_range);
+        assert!(phobos_int > 1e17, "Tiny object at 6,000 km must still receive strong lumens: {}", phobos_int);
+
+        // 2. Bigger objects are brighter at the exact same surface altitude
+        let (small_int, small_range, _, _) = FlashlightMode::HighBeam.spotlight_params(1_000_000.0, phobos_r);
+        let (earth_int, earth_range, _, _) = FlashlightMode::HighBeam.spotlight_params(1_000_000.0, earth_r);
+        let (p9_int, p9_range, _, _) = FlashlightMode::HighBeam.spotlight_params(1_000_000.0, planet9_r);
+        let (jup_int, jup_range, _, _) = FlashlightMode::HighBeam.spotlight_params(1_000_000.0, jupiter_r);
+        assert!(earth_int > small_int * 1.5, "Earth must be brighter than small moon at same altitude");
+        assert!(p9_int > earth_int * 1.3, "Planet Nine must be brighter than Earth at same altitude");
+        assert!(jup_int > p9_int * 1.4, "Jupiter must be brighter than Planet Nine at same altitude");
+        assert!(jup_range > p9_range && p9_range > earth_range && earth_range > small_range);
+
+        // 3. Large distant worlds (Planet Nine at 120,000 km, Jupiter at 500,000 km) stay within reach and finite in f32
+        let (p9_far_int, p9_far_range, _, _) = FlashlightMode::HighBeam.spotlight_params(120_000_000.0, planet9_r);
+        let (jup_far_int, jup_far_range, _, _) = FlashlightMode::HighBeam.spotlight_params(500_000_000.0, jupiter_r);
+        assert!(p9_far_range > 350_000_000.0 && p9_far_int.is_finite());
+        assert!(jup_far_range > 1_500_000_000.0 && jup_far_int.is_finite());
     }
 
     #[test]

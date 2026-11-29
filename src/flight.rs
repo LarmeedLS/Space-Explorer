@@ -1838,14 +1838,45 @@ pub fn shuttle_input_system(
                 }
             } else {
                 // Manual holding 'X' and PreBraking: brake relative to closest celestial body!
-                // This ensures landing and maneuvering near a moon or planet works even if targeting a distant star/planet.
+                // When within low approach altitude (< 0.5 R) of a rotating body (e.g. fast-spinning Haumea
+                // at ~517 m/s equatorial speed), smoothly match the co-rotating surface velocity right beneath
+                // the ship so you can hover still over the ground and touch down effortlessly.
                 let mut closest_dist = f64::MAX;
                 let mut closest_v = DVec3::ZERO;
-                for (_, b_upos, _, b_vel_opt, _, _, _) in celestial_query.iter() {
-                    let d = (upos.0 - b_upos.0).length();
+                for (_, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt) in celestial_query.iter() {
+                    let rel = upos.0 - b_upos.0;
+                    let d = rel.length();
                     if d < closest_dist {
                         closest_dist = d;
-                        closest_v = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                        let body_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                        let mut ref_surface_v = body_vel;
+                        if b_body.physical_radius > 0.0 && d > 0.001 {
+                            if let (Some(rot), Some(b_tf)) = (b_rot_opt, b_tf_opt) {
+                                let radial = rel / d;
+                                let effective_r = if let Some(ellipsoid) = b_ellipsoid_opt {
+                                    let local_dir = b_tf.rotation.as_dquat().inverse() * radial;
+                                    ellipsoid.surface_radius_in_local_dir(local_dir)
+                                } else {
+                                    b_body.physical_radius
+                                };
+                                let alt = (d - effective_r).max(0.0);
+                                let full_corot_alt = (effective_r * 0.15).max(5_000.0);
+                                let outer_blend_alt = (effective_r * 0.50).max(20_000.0);
+                                if alt < outer_blend_alt {
+                                    let blend = if alt <= full_corot_alt {
+                                        1.0
+                                    } else {
+                                        1.0 - ((alt - full_corot_alt) / (outer_blend_alt - full_corot_alt))
+                                            .clamp(0.0, 1.0)
+                                    };
+                                    let polar_axis = (b_tf.rotation * Vec3::Y).as_dvec3().normalize();
+                                    let tangential_v =
+                                        polar_axis.cross(radial * d) * (rot.speed_rad_per_sec as f64);
+                                    ref_surface_v = body_vel + tangential_v * blend;
+                                }
+                            }
+                        }
+                        closest_v = ref_surface_v;
                     }
                 }
                 closest_v
@@ -1901,36 +1932,50 @@ pub fn shuttle_input_system(
                     };
 
                     if let (Some(rot), Some(b_tf)) = (b_rot_opt, b_tf_opt) {
-                        // Body-fixed local normal guarantees zero rotational drift between visual mesh and shuttle
+                        // Body-fixed local radial direction locks exact position with zero rotational drift,
+                        // while the true geometric surface normal aligns the shuttle belly parallel to sloped terrain!
                         let body_rot = b_tf.rotation.as_dquat();
-                        let world_normal = (body_rot * shuttle.landed_local_normal).normalize();
+                        let world_radial = (body_rot * shuttle.landed_local_normal).normalize();
+                        let local_geom_normal = b_ellipsoid_opt
+                            .map(|e| e.surface_normal_in_local_dir(shuttle.landed_local_normal))
+                            .unwrap_or(shuttle.landed_local_normal);
+                        let world_surface_normal = (body_rot * local_geom_normal).normalize();
 
-                        upos.0 = b_upos.0 + world_normal * effective_r;
+                        upos.0 = b_upos.0 + world_radial * effective_r;
 
                         let polar_axis = (b_tf.rotation * Vec3::Y).as_dvec3().normalize();
                         let dtheta = rot.speed_rad_per_sec as f64 * dt_coordinate;
                         let rot_quat = Quat::from_axis_angle(polar_axis.as_vec3(), dtheta as f32);
                         transform.rotation = rot_quat * transform.rotation;
-                        transform.rotation = align_shuttle_to_surface(transform.rotation, world_normal.as_vec3());
+                        transform.rotation =
+                            align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
 
-                        let tangential_v = polar_axis.cross(world_normal * effective_r) * rot.speed_rad_per_sec as f64;
+                        let tangential_v = polar_axis.cross(world_radial * effective_r) * rot.speed_rad_per_sec as f64;
                         let surface_vel = b_vel + tangential_v;
                         rel_state.velocity = surface_vel;
                         rel_state.rapidity = crate::relativity::rapidity_from_velocity(surface_vel, config.c);
                         rel_state.update_from_rapidity(config.c);
                     } else {
                         let body_rot = b_tf_opt.map(|tf| tf.rotation.as_dquat()).unwrap_or(DQuat::IDENTITY);
-                        let world_normal = if shuttle.landed_local_normal.length_squared() > 0.5 {
-                            (body_rot * shuttle.landed_local_normal).normalize()
+                        let local_radial = if shuttle.landed_local_normal.length_squared() > 0.5 {
+                            shuttle.landed_local_normal.normalize()
                         } else {
                             let rel = upos.0 - b_upos.0;
-                            if rel.length_squared() > 1e-6 { rel.normalize() } else { DVec3::Y }
+                            let world_r = if rel.length_squared() > 1e-6 { rel.normalize() } else { DVec3::Y };
+                            (body_rot.inverse() * world_r).normalize()
                         };
-                        upos.0 = b_upos.0 + world_normal * effective_r;
+                        let world_radial = (body_rot * local_radial).normalize();
+                        let local_geom_normal = b_ellipsoid_opt
+                            .map(|e| e.surface_normal_in_local_dir(local_radial))
+                            .unwrap_or(local_radial);
+                        let world_surface_normal = (body_rot * local_geom_normal).normalize();
+
+                        upos.0 = b_upos.0 + world_radial * effective_r;
                         rel_state.velocity = b_vel;
                         rel_state.rapidity = crate::relativity::rapidity_from_velocity(b_vel, config.c);
                         rel_state.update_from_rapidity(config.c);
-                        transform.rotation = align_shuttle_to_surface(transform.rotation, world_normal.as_vec3());
+                        transform.rotation =
+                            align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                     }
 
                     shuttle.current_grav_accel = 0.0;
@@ -1966,6 +2011,13 @@ pub fn shuttle_input_system(
 
             // Check if on or inside the surface (with a small contact skin of 2.0 m)
             if dist <= effective_surface_r + 2.0 {
+                let body_rot = b_tf_opt.map(|tf| tf.rotation.as_dquat()).unwrap_or(DQuat::IDENTITY);
+                let local_radial = (body_rot.inverse() * normal).normalize();
+                let local_geom_normal = b_ellipsoid_opt
+                    .map(|e| e.surface_normal_in_local_dir(local_radial))
+                    .unwrap_or(local_radial);
+                let world_surface_normal = (body_rot * local_geom_normal).normalize();
+
                 let body_vel = body_vel_opt.map(|b| b.0).unwrap_or(DVec3::ZERO);
                 let surface_vel = if let (Some(rot), Some(b_tf)) = (b_rot_opt, b_tf_opt) {
                     let polar_axis = (b_tf.rotation * Vec3::Y).as_dvec3().normalize();
@@ -1974,29 +2026,35 @@ pub fn shuttle_input_system(
                 } else {
                     body_vel
                 };
+                // Ground-relative velocity projected onto the TRUE geometric surface normal (not radial center vector!)
+                // so matching the rotating ground on sloped ellipsoids like Haumea lands cleanly instead of bouncing.
                 let v_rel = rel_state.velocity - surface_vel;
-                let v_normal = v_rel.dot(normal);
-                let v_tangent = v_rel - normal * v_normal;
+                let v_normal = v_rel.dot(world_surface_normal);
+                let v_tangent = v_rel - world_surface_normal * v_normal;
+
+                // Only upward/forward/lateral maneuver thrust inhibits touchdown; downward descent (Ctrl) lands cleanly.
+                let takeoff_or_move_thrust =
+                    forward_input.abs() > 0.01 || strafe_input.abs() > 0.01 || vertical_input > 0.01;
 
                 // If actively climbing away from the surface (e.g. lifting off with Space or W at 165 Hz),
                 // do NOT slam the shuttle back down to effective_surface_r — allow smooth immediate liftoff!
-                if dist >= effective_surface_r && (v_normal > 0.05 || (user_active_thrust && v_normal > 0.0)) {
+                if dist >= effective_surface_r && (v_normal > 0.05 || (takeoff_or_move_thrust && v_normal > 0.0)) {
                     shuttle.landed_body = None;
                     continue;
                 }
 
                 // Clamp shuttle position to surface if penetrating or landing/resting
-                if dist < effective_surface_r || !user_active_thrust {
+                if dist < effective_surface_r || !takeoff_or_move_thrust {
                     upos.0 = body_upos.0 + normal * effective_surface_r;
                 }
 
                 if v_normal < 0.0 {
                     let impact_speed = -v_normal;
                     if impact_speed > 75.0 {
-                        // High-speed collision bounce (e = 0.45 restitution, 0.85 surface friction)
+                        // High-speed collision bounce along true surface normal (e = 0.45 restitution, 0.85 friction)
                         let new_v_normal = impact_speed * 0.45;
                         let new_v_tangent = v_tangent * 0.85;
-                        let new_v_rel = new_v_tangent + normal * new_v_normal;
+                        let new_v_rel = new_v_tangent + world_surface_normal * new_v_normal;
                         let new_v_shuttle = surface_vel + new_v_rel;
                         rel_state.rapidity = crate::relativity::rapidity_from_velocity(new_v_shuttle, config.c);
                         rel_state.update_from_rapidity(config.c);
@@ -2004,34 +2062,34 @@ pub fn shuttle_input_system(
                         if shuttle.autopilot_mode != AutopilotMode::Off {
                             shuttle.autopilot_phase = AutopilotPhase::PreBraking;
                         }
-                    } else if user_active_thrust {
-                        // Active user thrust (forward/reverse/lateral): cancel normal penetration but preserve forward/tangential thrust
+                    } else if takeoff_or_move_thrust {
+                        // Active takeoff/lateral thrust: cancel normal penetration but preserve tangential velocity
                         let new_v_shuttle = surface_vel + v_tangent;
                         rel_state.rapidity = crate::relativity::rapidity_from_velocity(new_v_shuttle, config.c);
                         rel_state.update_from_rapidity(config.c);
                         shuttle.landed_body = None;
                     } else {
-                        // Gentle touchdown (< 75 m/s): lock to surface
+                        // Gentle touchdown (< 75 m/s perpendicular to the rotating ground): lock to surface
                         if shuttle.landed_body.is_none() {
-                            let body_rot = b_tf_opt.map(|tf| tf.rotation.as_dquat()).unwrap_or(DQuat::IDENTITY);
                             shuttle.landed_body = Some(body_ent);
-                            shuttle.landed_local_normal = (body_rot.inverse() * normal).normalize();
-                            transform.rotation = align_shuttle_to_surface(transform.rotation, normal.as_vec3());
+                            shuttle.landed_local_normal = local_radial;
+                            transform.rotation =
+                                align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                             shuttle.angular_velocity = Vec3::ZERO;
                         }
                         rel_state.velocity = surface_vel;
                         rel_state.rapidity = crate::relativity::rapidity_from_velocity(surface_vel, config.c);
                         rel_state.update_from_rapidity(config.c);
                     }
-                } else if user_active_thrust {
+                } else if takeoff_or_move_thrust {
                     shuttle.landed_body = None;
                 } else {
-                    // Resting on surface without thrust
+                    // Resting on surface without takeoff thrust
                     if shuttle.landed_body.is_none() {
-                        let body_rot = b_tf_opt.map(|tf| tf.rotation.as_dquat()).unwrap_or(DQuat::IDENTITY);
                         shuttle.landed_body = Some(body_ent);
-                        shuttle.landed_local_normal = (body_rot.inverse() * normal).normalize();
-                        transform.rotation = align_shuttle_to_surface(transform.rotation, normal.as_vec3());
+                        shuttle.landed_local_normal = local_radial;
+                        transform.rotation =
+                            align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                         shuttle.angular_velocity = Vec3::ZERO;
                     }
                     rel_state.velocity = surface_vel;
@@ -3849,7 +3907,7 @@ mod tests {
             crate::celestial::AxialRotation {
                 speed_rad_per_sec: 0.05,
             },
-            haumea_ellipsoid,
+            haumea_ellipsoid.clone(),
             Transform::from_rotation(Quat::IDENTITY),
         )).id();
 
@@ -3924,7 +3982,7 @@ mod tests {
                 mass_kg: 4.0e21,
             },
             crate::celestial::BodyVelocity(DVec3::ZERO),
-            haumea_ellipsoid,
+            haumea_ellipsoid.clone(),
             Transform::from_rotation(Quat::IDENTITY),
         )).id();
 
@@ -4022,7 +4080,7 @@ mod tests {
             crate::celestial::AxialRotation {
                 speed_rad_per_sec: 4.456e-4, // Fast 3.9h spin
             },
-            haumea_ellipsoid,
+            haumea_ellipsoid.clone(),
             Transform::from_rotation(Quat::IDENTITY),
         )).id();
 
@@ -4702,6 +4760,94 @@ mod tests {
             "Alt+Tab must NOT reset camera orbit angles: yaw={}, pitch={}",
             cam_after.target_look_yaw,
             cam_after.target_look_pitch
+        );
+    }
+
+    #[test]
+    fn test_haumea_corotating_ground_brake_and_sloped_touchdown() {
+        let mut app = App::new();
+        let c = 299_792_458.0;
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+        app.insert_resource(SimulationPause(false));
+        app.insert_resource(crate::navigation::NavigationComputer::default());
+        app.insert_resource(crate::celestial::CanopyVisorState::default());
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.add_event::<bevy::input::mouse::MouseMotion>();
+        app.add_event::<bevy::input::mouse::MouseWheel>();
+        app.init_resource::<Time>();
+        app.world_mut().spawn((Window::default(), bevy::window::PrimaryWindow));
+        app.world_mut().spawn((SpaceCamera::default(), Camera::default(), Transform::default(), GlobalTransform::default()));
+
+        let haumea_ellipsoid = crate::celestial::EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+        let omega = 4.456e-4_f32; // Haumea rapid 3.9155 h spin (~517 m/s at +X equator tip)
+        let body_vel = DVec3::new(0.0, 0.0, 4_500.0);
+        let haumea_ent = app.world_mut().spawn((
+            UniversalPosition(DVec3::ZERO),
+            crate::celestial::CelestialBody { physical_radius: 816_000.0, mass_kg: 4.006e21 },
+            crate::celestial::BodyVelocity(body_vel),
+            crate::celestial::AxialRotation { speed_rad_per_sec: omega },
+            haumea_ellipsoid.clone(),
+            Transform::IDENTITY,
+        )).id();
+
+        // 1. Hold X at 10 km altitude over Haumea's +X equator tip -> must brake to co-rotating surface velocity (~517 m/s), NOT center!
+        let pos_hover = DVec3::new(1_161_000.0 + 10_000.0, 0.0, 0.0);
+        let expected_ground_v = body_vel + DVec3::Y.cross(pos_hover) * (omega as f64);
+        let rap_init = crate::relativity::rapidity_from_velocity(body_vel, c);
+        let shuttle_ent = app.world_mut().spawn((
+            Shuttle::default(),
+            RelativisticState { rapidity: rap_init, velocity: body_vel, ..default() },
+            UniversalPosition(pos_hover),
+            Transform::IDENTITY,
+        )).id();
+
+        app.add_systems(Update, shuttle_input_system);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        for _ in 0..80 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(50));
+            app.update();
+        }
+        let vel_after_x = app.world().get::<RelativisticState>(shuttle_ent).unwrap().velocity;
+        let err_to_ground = (vel_after_x - expected_ground_v).length();
+        assert!(
+            err_to_ground < 15.0,
+            "Holding X near Haumea's surface must brake to co-rotating ground velocity (err={:.2} m/s)",
+            err_to_ground
+        );
+
+        // 2. Touch down on Haumea's sloped 45 deg flank while matching rotating ground (>400 m/s wrt center, -5 m/s into slope)
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyX);
+        let dt_step = 0.016_f64;
+        // Advance Haumea's orbital position & axial rotation in sync with the frame (as in-game systems do)
+        let haumea_pos_next = body_vel * dt_step;
+        let haumea_rot_next = Quat::from_rotation_y((omega as f64 * dt_step) as f32);
+        let flank_dir = DVec3::new(1.0, 0.0, 1.0).normalize();
+        let flank_r = haumea_ellipsoid.surface_radius_in_local_dir(flank_dir);
+        let surf_n = haumea_ellipsoid.surface_normal_in_local_dir(flank_dir);
+        let flank_pos = flank_dir * (flank_r + 0.5);
+        let flank_ground_v = body_vel + DVec3::Y.cross(flank_dir * flank_r) * (omega as f64);
+        // Gentle -5 m/s perpendicular into the sloped ground, plus 40 m/s tangential slide along the slope
+        let tangent_dir = DVec3::Y.cross(surf_n).normalize();
+        let approach_v = flank_ground_v - surf_n * 5.0 + tangent_dir * 40.0;
+        {
+            app.world_mut().get_mut::<UniversalPosition>(haumea_ent).unwrap().0 = haumea_pos_next;
+            app.world_mut().get_mut::<Transform>(haumea_ent).unwrap().rotation = haumea_rot_next;
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = flank_pos;
+            let mut rel = app.world_mut().get_mut::<RelativisticState>(shuttle_ent).unwrap();
+            rel.rapidity = crate::relativity::rapidity_from_velocity(approach_v, c);
+            rel.update_from_rapidity(c);
+        }
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+
+        let shuttle = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        assert_eq!(
+            shuttle.landed_body,
+            Some(haumea_ent),
+            "Gentle ground-relative touchdown on fast-rotating Haumea's sloped flank must land cleanly!"
         );
     }
 }

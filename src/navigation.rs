@@ -58,6 +58,8 @@ pub struct NavigationComputer {
     pub closest_altitude_m: Option<f64>,
     /// Distance to the center of the closest celestial body
     pub closest_distance_m: f64,
+    /// Physical radius of the closest celestial body in meters
+    pub closest_body_radius_m: f64,
     /// Pending target cycling offset requested by interactive UI rolling buttons (+1 = next, -1 = prev)
     pub cycle_target_offset: i32,
 }
@@ -97,6 +99,7 @@ impl Default for NavigationComputer {
             closest_body_name: None,
             closest_altitude_m: None,
             closest_distance_m: 0.0,
+            closest_body_radius_m: 0.0,
         }
     }
 }
@@ -509,6 +512,7 @@ pub fn navigation_targeting_system(
     let mut closest_name = None;
     let mut closest_dist = f64::MAX;
     let mut closest_alt = None;
+    let mut closest_radius = 0.0;
 
     for (ent, target, pos, _, _, ellipsoid_opt, tf_opt, _) in targets.iter() {
         if target.radius_m > 0.0 {
@@ -518,6 +522,7 @@ pub fn navigation_targeting_system(
                 closest_dist = d;
                 closest_ent = Some(*ent);
                 closest_name = Some(target.name.to_string());
+                closest_radius = target.radius_m;
                 let effective_r = if let (Some(ellipsoid), Some(tf)) = (ellipsoid_opt, tf_opt) {
                     let to_shuttle = if d > 0.001 { rel / d } else { DVec3::Y };
                     let local_dir = tf.rotation.as_dquat().inverse() * to_shuttle;
@@ -538,6 +543,7 @@ pub fn navigation_targeting_system(
     nav.closest_body_name = closest_name;
     nav.closest_altitude_m = closest_alt;
     nav.closest_distance_m = closest_dist;
+    nav.closest_body_radius_m = closest_radius;
 }
 
 /// Computes screen-space projections for both the apparent aberrated targeting reticle

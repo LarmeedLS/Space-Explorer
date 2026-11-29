@@ -180,6 +180,8 @@ pub fn planet_radar_color(name: &str) -> [u8; 4] {
         "Venus" => [235, 210, 160, 255],     // Pale amber
         "Earth" | "Terra" => [75, 160, 240, 255], // Azure blue
         "Mars" | "Ares" => [225, 90, 70, 255],    // Rust red
+        "Phobos" => [185, 165, 150, 255],         // Dusty regolith grey-brown
+        "Deimos" => [175, 160, 148, 255],         // Pale carbonaceous dust
         "Ceres" => [175, 175, 175, 255],     // Stone grey
         "Jupiter" | "Chronos" => [225, 190, 150, 255], // Cream / banded beige
         "Saturn" => [230, 200, 130, 255],    // Pale gold

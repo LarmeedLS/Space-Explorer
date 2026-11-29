@@ -68,24 +68,284 @@ pub struct CelestialBody {
     pub mass_kg: f64,
 }
 
-/// Non-spherical shape descriptor for triaxial ellipsoids (e.g. Methone, Haumea, Phobos, Deimos).
-/// Stores semi-axes (a, b, c) in meters along the body's local (X, Y, Z) coordinate frame:
-/// - X: Equatorial semi-major axis (e.g. pointing towards primary if tidally locked)
-/// - Y: Polar semi-axis (along rotation axis)
-/// - Z: Equatorial semi-minor axis (along orbit direction)
-#[derive(Component, Clone, Copy, Debug, Reflect)]
-pub struct EllipsoidRadii(pub DVec3);
+/// Precomputed spherical radial surface map (256x128) built directly from an irregular 3D glTF mesh
+/// (e.g., NASA's cratered Phobos & Deimos models). Provides exact O(1) bilinear-interpolated surface
+/// radius queries in local body coordinates so landing skids touch real crater floors & ridges flush.
+#[derive(Clone, Debug)]
+pub struct IrregularSurfaceGrid {
+    width: usize,
+    height: usize,
+    radii_m: Vec<f32>,
+}
+
+impl IrregularSurfaceGrid {
+    const GRID_W: usize = 512;
+    const GRID_H: usize = 256;
+
+    #[inline]
+    fn cell_dir(ix: usize, iy: usize, w: usize, h: usize) -> DVec3 {
+        let lon = (ix as f64 / w as f64) * std::f64::consts::TAU - std::f64::consts::PI;
+        let lat = (iy as f64 / (h - 1) as f64) * std::f64::consts::PI - std::f64::consts::FRAC_PI_2;
+        let cos_lat = lat.cos();
+        DVec3::new(cos_lat * lon.cos(), lat.sin(), cos_lat * lon.sin())
+    }
+
+    /// Möller–Trumbore ray-triangle intersection for a ray starting at the origin (0,0,0) along unit `dir`.
+    #[inline]
+    fn ray_origin_triangle_t(dir: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
+        let e1 = b - a;
+        let e2 = c - a;
+        let p = dir.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = -a; // origin (0,0,0) - a
+        let u = tvec.dot(p) * inv_det;
+        let eps = 1e-4;
+        if u < -eps || u > 1.0 + eps {
+            return None;
+        }
+        let q = tvec.cross(e1);
+        let v = dir.dot(q) * inv_det;
+        if v < -eps || u + v > 1.0 + eps {
+            return None;
+        }
+        let t = e2.dot(q) * inv_det;
+        if t > 0.0 {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    /// Builds a 256x128 exact radial heightmap from a Bevy `Mesh` whose vertices are scaled by `unit_scale_m`
+    /// (e.g., `1000.0` for NASA 1:1000 glTF models where 1 mesh unit = 1 km).
+    pub fn from_mesh(mesh: &Mesh, unit_scale_m: f64) -> Option<Self> {
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION)? {
+            bevy::render::mesh::VertexAttributeValues::Float32x3(v) => v,
+            _ => return None,
+        };
+        if positions.len() < 3 {
+            return None;
+        }
+
+        let w = Self::GRID_W;
+        let h = Self::GRID_H;
+        let mut radii_m = vec![0.0_f32; w * h];
+
+        let mut rasterize_tri = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]| {
+            let a = DVec3::new(p0[0] as f64, p0[1] as f64, p0[2] as f64) * unit_scale_m;
+            let b = DVec3::new(p1[0] as f64, p1[1] as f64, p1[2] as f64) * unit_scale_m;
+            let c = DVec3::new(p2[0] as f64, p2[1] as f64, p2[2] as f64) * unit_scale_m;
+
+            let mut lats = [0.0_f64; 3];
+            let mut lons = [0.0_f64; 3];
+            for (k, v) in [a, b, c].iter().enumerate() {
+                let r = v.length();
+                if r < 1e-6 {
+                    return;
+                }
+                lats[k] = (v.y / r).clamp(-1.0, 1.0).asin();
+                lons[k] = v.z.atan2(v.x);
+            }
+
+            let lat_min = lats[0].min(lats[1]).min(lats[2]);
+            let lat_max = lats[0].max(lats[1]).max(lats[2]);
+            let near_pole = lat_min < -1.35 || lat_max > 1.35;
+
+            let iy_min = ((((lat_min + std::f64::consts::FRAC_PI_2) / std::f64::consts::PI)
+                * (h - 1) as f64)
+                .floor() as isize
+                - 1)
+                .clamp(0, (h - 1) as isize) as usize;
+            let iy_max = ((((lat_max + std::f64::consts::FRAC_PI_2) / std::f64::consts::PI)
+                * (h - 1) as f64)
+                .ceil() as isize
+                + 1)
+                .clamp(0, (h - 1) as isize) as usize;
+
+            if near_pole {
+                for iy in iy_min..=iy_max {
+                    for ix in 0..w {
+                        let dir = Self::cell_dir(ix, iy, w, h);
+                        if let Some(t) = Self::ray_origin_triangle_t(dir, a, b, c) {
+                            let idx = iy * w + ix;
+                            if (t as f32) > radii_m[idx] {
+                                radii_m[idx] = t as f32;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut lon_min = lons[0].min(lons[1]).min(lons[2]);
+                let mut lon_max = lons[0].max(lons[1]).max(lons[2]);
+                if lon_max - lon_min > std::f64::consts::PI {
+                    // Triangle crosses the +-PI longitude seam: shift negative longitudes by +TAU
+                    let shifted = [
+                        if lons[0] < 0.0 { lons[0] + std::f64::consts::TAU } else { lons[0] },
+                        if lons[1] < 0.0 { lons[1] + std::f64::consts::TAU } else { lons[1] },
+                        if lons[2] < 0.0 { lons[2] + std::f64::consts::TAU } else { lons[2] },
+                    ];
+                    lon_min = shifted[0].min(shifted[1]).min(shifted[2]);
+                    lon_max = shifted[0].max(shifted[1]).max(shifted[2]);
+                }
+
+                let ix_start = ((((lon_min + std::f64::consts::PI) / std::f64::consts::TAU) * w as f64)
+                    .floor() as isize)
+                    - 1;
+                let ix_end = ((((lon_max + std::f64::consts::PI) / std::f64::consts::TAU) * w as f64)
+                    .ceil() as isize)
+                    + 1;
+
+                for iy in iy_min..=iy_max {
+                    for ix_raw in ix_start..=ix_end {
+                        let ix = ix_raw.rem_euclid(w as isize) as usize;
+                        let dir = Self::cell_dir(ix, iy, w, h);
+                        if let Some(t) = Self::ray_origin_triangle_t(dir, a, b, c) {
+                            let idx = iy * w + ix;
+                            if (t as f32) > radii_m[idx] {
+                                radii_m[idx] = t as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match mesh.indices() {
+            Some(bevy::render::mesh::Indices::U16(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    rasterize_tri(
+                        positions[tri[0] as usize],
+                        positions[tri[1] as usize],
+                        positions[tri[2] as usize],
+                    );
+                }
+            }
+            Some(bevy::render::mesh::Indices::U32(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    rasterize_tri(
+                        positions[tri[0] as usize],
+                        positions[tri[1] as usize],
+                        positions[tri[2] as usize],
+                    );
+                }
+            }
+            None => {
+                for tri in positions.chunks_exact(3) {
+                    rasterize_tri(tri[0], tri[1], tri[2]);
+                }
+            }
+        }
+
+        // Fill any sub-pixel seam holes using 4-neighbor averaging
+        for _ in 0..6 {
+            let mut missing = 0usize;
+            let prev = radii_m.clone();
+            for iy in 0..h {
+                for ix in 0..w {
+                    let idx = iy * w + ix;
+                    if prev[idx] <= 0.0 {
+                        let mut sum = 0.0_f32;
+                        let mut cnt = 0.0_f32;
+                        let left = prev[iy * w + ((ix + w - 1) % w)];
+                        let right = prev[iy * w + ((ix + 1) % w)];
+                        if left > 0.0 { sum += left; cnt += 1.0; }
+                        if right > 0.0 { sum += right; cnt += 1.0; }
+                        if iy > 0 {
+                            let down = prev[(iy - 1) * w + ix];
+                            if down > 0.0 { sum += down; cnt += 1.0; }
+                        }
+                        if iy + 1 < h {
+                            let up = prev[(iy + 1) * w + ix];
+                            if up > 0.0 { sum += up; cnt += 1.0; }
+                        }
+                        if cnt > 0.0 {
+                            radii_m[idx] = sum / cnt;
+                        } else {
+                            missing += 1;
+                        }
+                    }
+                }
+            }
+            if missing == 0 {
+                break;
+            }
+        }
+
+        if radii_m.iter().any(|&r| r > 0.0) {
+            Some(Self { width: w, height: h, radii_m })
+        } else {
+            None
+        }
+    }
+
+    /// Bilinearly samples the exact rock surface radius (in meters) along local unit direction `local_dir`.
+    pub fn sample(&self, local_dir: DVec3) -> f64 {
+        let len_sq = local_dir.length_squared();
+        if len_sq < 1e-12 {
+            return self.radii_m[0] as f64;
+        }
+        let u = local_dir / len_sq.sqrt();
+        let lat = u.y.clamp(-1.0, 1.0).asin();
+        let lon = u.z.atan2(u.x);
+
+        let fx = (((lon + std::f64::consts::PI) / std::f64::consts::TAU) * self.width as f64)
+            .rem_euclid(self.width as f64);
+        let fy = (((lat + std::f64::consts::FRAC_PI_2) / std::f64::consts::PI)
+            * (self.height - 1) as f64)
+            .clamp(0.0, (self.height - 1) as f64);
+
+        let x0 = (fx.floor() as usize) % self.width;
+        let x1 = (x0 + 1) % self.width;
+        let y0 = (fy.floor() as usize).min(self.height - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+
+        let r00 = self.radii_m[y0 * self.width + x0] as f64;
+        let r10 = self.radii_m[y0 * self.width + x1] as f64;
+        let r01 = self.radii_m[y1 * self.width + x0] as f64;
+        let r11 = self.radii_m[y1 * self.width + x1] as f64;
+
+        let r0 = r00 * (1.0 - tx) + r10 * tx;
+        let r1 = r01 * (1.0 - tx) + r11 * tx;
+        r0 * (1.0 - ty) + r1 * ty
+    }
+}
+
+/// Non-spherical shape descriptor for triaxial ellipsoids and irregular 3D moons
+/// (e.g. Methone, Haumea, Phobos, Deimos).
+/// Stores semi-axes (a, b, c) in meters along the body's local (X, Y, Z) coordinate frame, plus an
+/// optional exact `IrregularSurfaceGrid` sampled from a loaded 3D glTF mesh for flush crater/ridge landings.
+#[derive(Component, Clone, Debug)]
+pub struct EllipsoidRadii {
+    pub radii: DVec3,
+    pub surface_grid: Option<std::sync::Arc<IrregularSurfaceGrid>>,
+}
 
 impl EllipsoidRadii {
     pub fn new(a: f64, b: f64, c: f64) -> Self {
-        Self(DVec3::new(a, b, c))
+        Self {
+            radii: DVec3::new(a, b, c),
+            surface_grid: None,
+        }
     }
 
-    /// Computes the distance from center to surface in local normalized direction u
+    /// Computes the distance from center to surface in local normalized direction u.
+    /// Uses the exact irregular 3D mesh heightmap when present, falling back to the analytic triaxial ellipsoid.
     pub fn surface_radius_in_local_dir(&self, local_dir: DVec3) -> f64 {
-        let inv_a = 1.0 / self.0.x;
-        let inv_b = 1.0 / self.0.y;
-        let inv_c = 1.0 / self.0.z;
+        if let Some(ref grid) = self.surface_grid {
+            let r = grid.sample(local_dir);
+            if r > 0.0 {
+                return r;
+            }
+        }
+        let inv_a = 1.0 / self.radii.x;
+        let inv_b = 1.0 / self.radii.y;
+        let inv_c = 1.0 / self.radii.z;
         let term_x = local_dir.x * inv_a;
         let term_y = local_dir.y * inv_b;
         let term_z = local_dir.z * inv_c;
@@ -93,17 +353,114 @@ impl EllipsoidRadii {
         if denom_sq > 1e-12 {
             1.0 / denom_sq.sqrt()
         } else {
-            self.0.x
+            self.radii.x
         }
+    }
+
+    /// Computes the true geometric outward unit surface normal at local radial direction `local_dir`.
+    /// - For irregular 3D glTF moons (`IrregularSurfaceGrid`, e.g. Phobos & Deimos), computes the real
+    ///   rock slope tangent-plane normal across the ship's ~85 m footprint so the belly sits parallel to
+    ///   hillsides and crater walls rather than pointing at the moon's center.
+    /// - For analytic triaxial ellipsoids (e.g. Haumea, Methone), computes the exact gradient normal
+    ///   `normalize(u.x / a^2, u.y / b^2, u.z / c^2)` so the ship sits parallel to sloped ellipsoid terrain.
+    pub fn surface_normal_in_local_dir(&self, local_dir: DVec3) -> DVec3 {
+        let len_sq = local_dir.length_squared();
+        if len_sq < 1e-12 {
+            return DVec3::Y;
+        }
+        let u = local_dir / len_sq.sqrt();
+
+        if let Some(ref grid) = self.surface_grid {
+            let ref_axis = if u.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+            let t1 = ref_axis.cross(u).normalize();
+            let t2 = u.cross(t1).normalize();
+            // Sample across ~half the shuttle's 167m length on Phobos/Deimos (~80m baseline)
+            let mean_r = self.surface_radius_in_local_dir(u).max(1_000.0);
+            let delta = (80.0 / mean_r).clamp(0.002, 0.025);
+
+            let u1p = (u + t1 * delta).normalize();
+            let u1m = (u - t1 * delta).normalize();
+            let u2p = (u + t2 * delta).normalize();
+            let u2m = (u - t2 * delta).normalize();
+
+            let p1p = u1p * grid.sample(u1p);
+            let p1m = u1m * grid.sample(u1m);
+            let p2p = u2p * grid.sample(u2p);
+            let p2m = u2m * grid.sample(u2m);
+
+            let mut n = (p1p - p1m).cross(p2p - p2m).normalize_or_zero();
+            if n.length_squared() > 0.5 {
+                if n.dot(u) < 0.0 {
+                    n = -n;
+                }
+                return n;
+            }
+            return u;
+        }
+
+        // Exact analytic outward normal of ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 at P = r * u:
+        // grad(F) is proportional to (u.x / a^2, u.y / b^2, u.z / c^2).
+        let n = DVec3::new(
+            u.x / (self.radii.x * self.radii.x),
+            u.y / (self.radii.y * self.radii.y),
+            u.z / (self.radii.z * self.radii.z),
+        );
+        if n.length_squared() > 1e-24 {
+            n.normalize()
+        } else {
+            u
+        }
+    }
+
+    /// Computes any extra clearance (meters) along `local_surf_normal` required so the shuttle's
+    /// ~85 m hull half-length does not clip into concave crater bowls on irregular 3D moons.
+    pub fn footprint_clearance_margin(&self, local_dir: DVec3, local_surf_normal: DVec3) -> f64 {
+        let Some(ref grid) = self.surface_grid else {
+            return 0.0;
+        };
+        let len_sq = local_dir.length_squared();
+        if len_sq < 1e-12 {
+            return 0.0;
+        }
+        let u = local_dir / len_sq.sqrt();
+        let r0 = grid.sample(u);
+        if r0 <= 0.0 {
+            return 0.0;
+        }
+        let p0 = u * r0;
+        let ref_axis = if u.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+        let t1 = ref_axis.cross(u).normalize();
+        let t2 = u.cross(t1).normalize();
+        let delta = (85.0 / r0.max(1_000.0)).clamp(0.002, 0.03);
+
+        let mut max_rise = 0.0_f64;
+        for &(c1, c2) in &[
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (0.0, 1.0),
+            (0.0, -1.0),
+            (0.707, 0.707),
+            (0.707, -0.707),
+            (-0.707, 0.707),
+            (-0.707, -0.707),
+        ] {
+            let ui = (u + (t1 * c1 + t2 * c2) * delta).normalize();
+            let pi = ui * grid.sample(ui);
+            let rise = (pi - p0).dot(local_surf_normal);
+            if rise > max_rise {
+                max_rise = rise;
+            }
+        }
+        max_rise.clamp(0.0, 40.0)
     }
 
     /// Scaling factors relative to volumetric mean physical_radius
     pub fn shape_scale(&self, mean_radius: f64) -> Vec3 {
         if mean_radius > 0.0 {
             Vec3::new(
-                (self.0.x / mean_radius) as f32,
-                (self.0.y / mean_radius) as f32,
-                (self.0.z / mean_radius) as f32,
+                (self.radii.x / mean_radius) as f32,
+                (self.radii.y / mean_radius) as f32,
+                (self.radii.z / mean_radius) as f32,
             )
         } else {
             Vec3::ONE
@@ -1749,11 +2106,57 @@ mod solar_materials {
             Ok(())
         }
     }
+
+    /// GPU Uniform data for sun-lit planetary Rayleigh atmosphere shells (`assets/shaders/atmosphere.wgsl`).
+    /// Strictly illuminated by Sol (plus relativistic Doppler shift) — immune to ship SpotLight glare.
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct AtmosphereUniformData {
+        /// RGB = linear atmospheric scatter color, A = peak limb opacity
+        pub color_and_alpha: Vec4,
+        /// XYZ = unit direction from planet toward Sol, W = twilight sunset scatter factor (0..1)
+        pub sun_dir_and_twilight: Vec4,
+    }
+
+    /// Custom Bevy Material for planetary Rayleigh/haze atmosphere shells
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct AtmosphereShellMaterial {
+        #[uniform(0)]
+        pub uniform_data: AtmosphereUniformData,
+    }
+
+    impl Material for AtmosphereShellMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/atmosphere.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Blend
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = false;
+            }
+            Ok(())
+        }
+    }
 }
 
 pub use solar_materials::{
-    SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial, SolarUniformData,
+    AtmosphereShellMaterial, AtmosphereUniformData, SolarCoronaMaterial, SolarCoronaUniformData,
+    SolarPhotosphereMaterial, SolarUniformData,
 };
+
+/// Marker component on planetary atmosphere shell child meshes (e.g. Earth, Venus, Mars, Titan, Uranus, Neptune)
+#[derive(Component, Clone, Copy, Debug)]
+pub struct PlanetaryAtmosphere {
+    pub twilight_strength: f32,
+}
 
 /// Marker for ring meshes around gas giants
 #[derive(Component)]
@@ -1766,6 +2169,83 @@ pub struct RelativisticOpticsBody {
     pub base_emissive: LinearRgba,
     pub is_emissive_star: bool,
     pub rest_temperature_k: f32,
+}
+
+/// Marker on the glTF `SceneRoot` child spawned under a 3D-model celestial body (e.g., Phobos, Deimos)
+#[derive(Component, Clone, Debug)]
+pub struct CelestialModelScene {
+    pub rest_temperature_k: f32,
+    pub base_color: LinearRgba,
+    /// Meters per 1.0 unit of the glTF mesh (e.g. 1000.0 for NASA 1:1000 models)
+    pub unit_scale_m: f64,
+}
+
+/// Marker added to celestial glTF mesh children once matte regolith PBR and relativistic optics are attached
+#[derive(Component)]
+pub struct CelestialModelMaterialConfigured;
+
+/// Configures materials and exact surface collision heightmaps on loaded 3D celestial models
+/// (such as NASA's Phobos & Deimos `.glb` meshes):
+/// - Replaces overly metallic glTF defaults (`metallic: 0.5`) with realistic matte carbonaceous regolith PBR
+/// - Attaches `RelativisticOpticsBody` so the 3D models receive real-time relativistic Doppler shifts & beaming
+/// - Builds a 256x128 `IrregularSurfaceGrid` from the actual mesh triangles and binds it to the parent body's
+///   `EllipsoidRadii` so ship collision & landing skids touch real crater floors and ridges flush
+pub fn configure_celestial_model_materials_system(
+    mut commands: Commands,
+    model_roots: Query<(Entity, &CelestialModelScene, Option<&Parent>)>,
+    children_query: Query<&Children>,
+    unconfigured_meshes: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>, Option<&Mesh3d>),
+        Without<CelestialModelMaterialConfigured>,
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    meshes: Option<Res<Assets<Mesh>>>,
+    mut ellipsoids: Query<&mut EllipsoidRadii>,
+) {
+    for (root, scene_cfg, parent_opt) in model_roots.iter() {
+        let mut stack = vec![root];
+        while let Some(entity) = stack.pop() {
+            if let Ok(children) = children_query.get(entity) {
+                for &child in children.iter() {
+                    stack.push(child);
+                }
+            }
+
+            if let Ok((mesh_entity, mat_handle, mesh3d_opt)) = unconfigured_meshes.get(entity) {
+                if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                    mat.base_color = Color::LinearRgba(scene_cfg.base_color);
+                    mat.metallic = 0.02;
+                    mat.perceptual_roughness = 0.94;
+                    mat.reflectance = 0.12;
+                    mat.emissive = LinearRgba::BLACK;
+                }
+                if let (Some(parent), Some(mesh3d), Some(ref mesh_assets)) =
+                    (parent_opt, mesh3d_opt, meshes.as_ref())
+                {
+                    if let (Ok(mut ellipsoid), Some(mesh)) =
+                        (ellipsoids.get_mut(parent.get()), mesh_assets.get(&mesh3d.0))
+                    {
+                        if ellipsoid.surface_grid.is_none() {
+                            if let Some(grid) =
+                                IrregularSurfaceGrid::from_mesh(mesh, scene_cfg.unit_scale_m)
+                            {
+                                ellipsoid.surface_grid = Some(std::sync::Arc::new(grid));
+                            }
+                        }
+                    }
+                }
+                commands.entity(mesh_entity).insert((
+                    CelestialModelMaterialConfigured,
+                    RelativisticOpticsBody {
+                        base_color: scene_cfg.base_color,
+                        base_emissive: LinearRgba::BLACK,
+                        is_emissive_star: false,
+                        rest_temperature_k: scene_cfg.rest_temperature_k,
+                    },
+                ));
+            }
+        }
+    }
 }
 
 /// Creates an equirectangular UV sphere mesh properly oriented so that:
@@ -1806,6 +2286,7 @@ pub fn spawn_demo_celestial_system(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
+    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
     // Equirectangular UV sphere geometry oriented with +Y as North Pole and XZ as Equator
@@ -1946,19 +2427,19 @@ pub fn spawn_demo_celestial_system(
                 .with_scale(Vec3::splat(terra_radius as f32)),
         ))
         .with_children(|parent| {
-            // Delicate atmospheric limb haze shell (Rayleigh scattering halo)
-            let atmo_mat = materials.add(StandardMaterial {
-                base_color: Color::srgba(0.35, 0.70, 1.0, 0.08),
-                emissive: LinearRgba::BLACK,
-                alpha_mode: AlphaMode::Blend,
-                unlit: false,
-                ..default()
+            // Delicate sun-lit Rayleigh atmospheric limb halo (immune to ship bow SpotLight glare)
+            let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+                uniform_data: AtmosphereUniformData {
+                    color_and_alpha: Vec4::new(0.28, 0.62, 1.0, 0.42),
+                    sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.85),
+                },
             });
             parent.spawn((
+                PlanetaryAtmosphere { twilight_strength: 0.85 },
                 Mesh3d(sphere_mesh.clone()),
                 MeshMaterial3d(atmo_mat),
                 RelativisticOpticsBody {
-                    base_color: LinearRgba::new(0.35, 0.70, 1.0, 0.08),
+                    base_color: LinearRgba::new(0.28, 0.62, 1.0, 0.42),
                     base_emissive: LinearRgba::BLACK,
                     is_emissive_star: false,
                     rest_temperature_k: 288.0,
@@ -2204,9 +2685,18 @@ pub fn spawn_celestial_system(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
+    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
-    spawn_demo_celestial_system(commands, meshes, materials, sun_materials, corona_materials, asset_server);
+    spawn_demo_celestial_system(
+        commands,
+        meshes,
+        materials,
+        sun_materials,
+        corona_materials,
+        atmosphere_materials,
+        asset_server,
+    );
 }
 
 /// Returns the starting spawn coordinates, orientation, and orbital velocity for the player's shuttle in 1:1 Solar System mode:
@@ -2260,6 +2750,7 @@ pub fn spawn_realistic_solar_system(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
+    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
 ) {
@@ -2562,18 +3053,18 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(177.3_f32.to_radians()))
             .with_scale(Vec3::splat(venus_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.95, 0.85, 0.55, 0.12),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.95, 0.84, 0.55, 0.38),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.35),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.35 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.95, 0.85, 0.55, 0.12),
+                base_color: LinearRgba::new(0.95, 0.84, 0.55, 0.38),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 737.0,
@@ -2635,18 +3126,18 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(23.44_f32.to_radians()))
             .with_scale(Vec3::splat(earth_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.35, 0.70, 1.0, 0.10),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.28, 0.62, 1.0, 0.42),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.85),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.85 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.35, 0.70, 1.0, 0.10),
+                base_color: LinearRgba::new(0.28, 0.62, 1.0, 0.42),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 288.0,
@@ -2736,7 +3227,7 @@ pub fn spawn_realistic_solar_system(
         2.50,
     );
     let (mars_pos, mars_vel) = mars_orbit.evaluate_state_at_time(0.0);
-    commands.spawn((
+    let mars_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(mars_pos),
         BodyVelocity(mars_vel),
@@ -2769,27 +3260,161 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(25.19_f32.to_radians()))
             .with_scale(Vec3::splat(mars_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.85, 0.55, 0.35, 0.08),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.88, 0.55, 0.36, 0.30),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.55),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.55 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.85, 0.55, 0.35, 0.08),
+                base_color: LinearRgba::new(0.88, 0.55, 0.36, 0.30),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 210.0,
             },
             Transform::from_scale(Vec3::splat(1.02)),
         ));
+    }).id();
+
+    // 5a. PHOBOS (Mars I - Inner Captured Irregular Moon, real NASA 1:1000 3D glTF model)
+    // NASA GLB bounds: X [-12.317, 12.054] km, Y [-9.982, 10.539] km, Z [-14.236, 12.802] km (1 unit = 1,000 m)
+    let phobos_radius = 11_267.0;
+    let phobos_axes = DVec3::new(12_186.0, 10_260.0, 13_519.0);
+    let phobos_radii = EllipsoidRadii::new(phobos_axes.x, phobos_axes.y, phobos_axes.z);
+    let phobos_init_scale = phobos_radii.shape_scale(phobos_radius) * (phobos_radius as f32);
+    let phobos_semi_major = 9_376_000.0; // 9,376 km from Mars center (~5,986 km altitude)
+    let phobos_orbit = KeplerOrbit::eccentric(
+        Some(mars_entity),
+        phobos_semi_major,
+        0.0151,
+        0.01908, // 1.093 deg to Mars equator
+        0.85,
+        2.62,
+        27_553.84, // 7h 39m 12s (faster than Mars rotation!)
+        0.80,
+    );
+    let (phobos_rel_pos, phobos_rel_vel) = phobos_orbit.evaluate_state_at_time(0.0);
+    let phobos_pos = mars_pos + phobos_rel_pos;
+    let phobos_vel = mars_vel + phobos_rel_vel;
+    let phobos_scene: Handle<Scene> = asset_server.load("models/phobos.glb#Scene0");
+    if let Some(ref mut tracker) = loading_tracker {
+        tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
+            label: "Phobos 3D Model (models/phobos.glb)".to_string(),
+            id: phobos_scene.id().untyped(),
+        });
+    }
+    commands.spawn((
+        UniverseEntity,
+        UniversalPosition(phobos_pos),
+        BodyVelocity(phobos_vel),
+        CelestialBody {
+            physical_radius: phobos_radius,
+            mass_kg: 1.0659e16,
+        },
+        phobos_radii,
+        phobos_orbit,
+        SatelliteOrbit,
+        AxialRotation {
+            speed_rad_per_sec: 2.2803e-4, // Tidally locked (7h 39m 12s)
+        },
+        NavTarget {
+            name: "Phobos",
+            classification: "Martian Inner Moon (Irregular)",
+            radius_m: phobos_radius,
+        },
+        Transform::from_xyz(phobos_pos.x as f32, phobos_pos.y as f32, phobos_pos.z as f32)
+            .with_rotation(Quat::IDENTITY)
+            .with_scale(phobos_init_scale),
+        Visibility::default(),
+    )).with_children(|parent| {
+        // Parent scales by (rx, ry, rz) * penrose_ratio; child inverse-normalizes to exact 1,000 m/unit (1 km/unit)
+        // so NASA's irregular 3D cratered mesh renders at true 1:1 scale without ellipsoid distortion.
+        parent.spawn((
+            CelestialModelScene {
+                rest_temperature_k: 233.0,
+                base_color: LinearRgba::WHITE,
+                unit_scale_m: 1_000.0,
+            },
+            SceneRoot(phobos_scene),
+            Transform::from_scale(Vec3::new(
+                (1_000.0 / phobos_axes.x) as f32,
+                (1_000.0 / phobos_axes.y) as f32,
+                (1_000.0 / phobos_axes.z) as f32,
+            )),
+        ));
     });
 
-    // 5b. CERES (Dwarf Planet of the Asteroid Belt)
+    // 5b. DEIMOS (Mars II - Outer Captured Irregular Moon, real NASA 1:1000 3D glTF model)
+    // NASA GLB bounds: X [-7.232, 7.781] km, Y [-6.288, 5.582] km, Z [-5.431, 5.074] km (1 unit = 1,000 m)
+    let deimos_radius = 6_200.0;
+    let deimos_axes = DVec3::new(7_506.0, 5_935.0, 5_253.0);
+    let deimos_radii = EllipsoidRadii::new(deimos_axes.x, deimos_axes.y, deimos_axes.z);
+    let deimos_init_scale = deimos_radii.shape_scale(deimos_radius) * (deimos_radius as f32);
+    let deimos_semi_major = 23_463_200.0; // 23,463.2 km from Mars center
+    let deimos_orbit = KeplerOrbit::eccentric(
+        Some(mars_entity),
+        deimos_semi_major,
+        0.00033,
+        0.01623, // 0.93 deg to Mars equator
+        1.38,
+        4.55,
+        109_123.2, // 30h 18m 43s
+        3.60,
+    );
+    let (deimos_rel_pos, deimos_rel_vel) = deimos_orbit.evaluate_state_at_time(0.0);
+    let deimos_pos = mars_pos + deimos_rel_pos;
+    let deimos_vel = mars_vel + deimos_rel_vel;
+    let deimos_scene: Handle<Scene> = asset_server.load("models/deimos.glb#Scene0");
+    if let Some(ref mut tracker) = loading_tracker {
+        tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
+            label: "Deimos 3D Model (models/deimos.glb)".to_string(),
+            id: deimos_scene.id().untyped(),
+        });
+    }
+    commands.spawn((
+        UniverseEntity,
+        UniversalPosition(deimos_pos),
+        BodyVelocity(deimos_vel),
+        CelestialBody {
+            physical_radius: deimos_radius,
+            mass_kg: 1.4762e15,
+        },
+        deimos_radii,
+        deimos_orbit,
+        SatelliteOrbit,
+        AxialRotation {
+            speed_rad_per_sec: 5.7579e-5, // Tidally locked (30h 18m 43s)
+        },
+        NavTarget {
+            name: "Deimos",
+            classification: "Martian Outer Moon (Irregular)",
+            radius_m: deimos_radius,
+        },
+        Transform::from_xyz(deimos_pos.x as f32, deimos_pos.y as f32, deimos_pos.z as f32)
+            .with_rotation(Quat::IDENTITY)
+            .with_scale(deimos_init_scale),
+        Visibility::default(),
+    )).with_children(|parent| {
+        parent.spawn((
+            CelestialModelScene {
+                rest_temperature_k: 233.0,
+                base_color: LinearRgba::WHITE,
+                unit_scale_m: 1_000.0,
+            },
+            SceneRoot(deimos_scene),
+            Transform::from_scale(Vec3::new(
+                (1_000.0 / deimos_axes.x) as f32,
+                (1_000.0 / deimos_axes.y) as f32,
+                (1_000.0 / deimos_axes.z) as f32,
+            )),
+        ));
+    });
+
+    // 5c. CERES (Dwarf Planet of the Asteroid Belt)
     let ceres_radius = 473_000.0;
     let ceres_semi_major = 413_970_000_000.0; // 2.7675 AU
     let ceres_mat = materials.add(StandardMaterial {
@@ -3555,18 +4180,18 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::IDENTITY)
             .with_scale(Vec3::splat(titan_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.95, 0.65, 0.20, 0.16),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.95, 0.65, 0.22, 0.48),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.50),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.50 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.95, 0.65, 0.20, 0.16),
+                base_color: LinearRgba::new(0.95, 0.65, 0.22, 0.48),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 94.0,
@@ -3687,18 +4312,18 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(97.77_f32.to_radians()))
             .with_scale(Vec3::splat(uranus_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.50, 0.85, 0.95, 0.12),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.50, 0.85, 0.95, 0.36),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.15 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.50, 0.85, 0.95, 0.12),
+                base_color: LinearRgba::new(0.50, 0.85, 0.95, 0.36),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 76.0,
@@ -4047,18 +4672,18 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(28.32_f32.to_radians()))
             .with_scale(Vec3::splat(neptune_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(0.15, 0.35, 0.95, 0.15),
-            emissive: LinearRgba::BLACK,
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            ..default()
+        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+            uniform_data: AtmosphereUniformData {
+                color_and_alpha: Vec4::new(0.20, 0.45, 1.0, 0.40),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+            },
         });
         parent.spawn((
+            PlanetaryAtmosphere { twilight_strength: 0.15 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.15, 0.35, 0.95, 0.15),
+                base_color: LinearRgba::new(0.20, 0.45, 1.0, 0.40),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 72.0,
@@ -4777,6 +5402,7 @@ pub fn universe_switch_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_materials: ResMut<Assets<SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<SolarCoronaMaterial>>,
+    mut atmosphere_materials: ResMut<Assets<AtmosphereShellMaterial>>,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -4846,6 +5472,7 @@ pub fn universe_switch_system(
                 &mut materials,
                 &mut sun_materials,
                 &mut corona_materials,
+                &mut atmosphere_materials,
                 &asset_server,
             );
             crate::world::spawn_demo_props(&mut commands, &mut meshes, &mut materials);
@@ -4868,6 +5495,7 @@ pub fn universe_switch_system(
                 &mut materials,
                 &mut sun_materials,
                 &mut corona_materials,
+                &mut atmosphere_materials,
                 &asset_server,
                 None,
             );
@@ -5080,13 +5708,39 @@ pub fn celestial_optics_system(
         ),
         With<SolarCorona>,
     >,
-    parent_upos_query: Query<&UniversalPosition>,
+    atmo_query: Query<(
+        &MeshMaterial3d<AtmosphereShellMaterial>,
+        &PlanetaryAtmosphere,
+        &RelativisticOpticsBody,
+        Option<&UniversalPosition>,
+        Option<&Parent>,
+    )>,
+    parent_upos_query: Query<(Option<&UniversalPosition>, Option<&Parent>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_materials: Option<ResMut<Assets<SolarPhotosphereMaterial>>>,
     mut corona_materials: Option<ResMut<Assets<SolarCoronaMaterial>>>,
+    mut atmosphere_materials: Option<ResMut<Assets<AtmosphereShellMaterial>>>,
 ) {
     let Ok((rel_state, shuttle_upos)) = shuttle_query.get_single() else {
         return;
+    };
+
+    let resolve_ancestor_upos = |start_parent: Option<&Parent>| -> DVec3 {
+        let mut cursor = start_parent.map(|p| p.get());
+        for _ in 0..8 {
+            let Some(ent) = cursor else {
+                break;
+            };
+            if let Ok((u_opt, next_p)) = parent_upos_query.get(ent) {
+                if let Some(u) = u_opt {
+                    return u.0;
+                }
+                cursor = next_p.map(|p| p.get());
+            } else {
+                break;
+            }
+        }
+        DVec3::ZERO
     };
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
@@ -5186,10 +5840,8 @@ pub fn celestial_optics_system(
 
             let body_pos = if let Some(u) = upos_opt {
                 u.0
-            } else if let Some(parent) = parent_opt {
-                parent_upos_query.get(parent.get()).map(|u| u.0).unwrap_or(DVec3::ZERO)
             } else {
-                DVec3::ZERO
+                resolve_ancestor_upos(parent_opt)
             };
             let rest_rel = body_pos - shuttle_upos.0;
             let dist_m = rest_rel.length().max(1.0);
@@ -5215,6 +5867,65 @@ pub fn celestial_optics_system(
                 hdr_color: Vec4::new(r, g, b, corona_strength),
                 corona_scale: SOLAR_CORONA_SCALE,
                 ..default()
+            };
+        }
+    }
+
+    // 3. Update Sun-Lit Planetary Atmosphere Shells (`assets/shaders/atmosphere.wgsl`)
+    if let Some(ref mut atmo_mats) = atmosphere_materials {
+        let visor_tint = match visor.mode {
+            CanopyVisorMode::Clear => 1.0_f32,
+            CanopyVisorMode::Polarized => 0.85_f32,
+            CanopyVisorMode::SolarFilter => 0.50_f32,
+        };
+        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt) in atmo_query.iter() {
+            let Some(mat) = atmo_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            let body_pos = if let Some(u) = upos_opt {
+                u.0
+            } else {
+                resolve_ancestor_upos(parent_opt)
+            };
+            // Direction FROM planet TOWARDS Sol (universal origin DVec3::ZERO)
+            let to_sol_rest = (-body_pos).normalize_or_zero();
+            let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
+                Vec3::Z
+            } else if optics.aberration_enabled && rel_state.rapidity.length_squared() > 1e-10 {
+                crate::relativity::aberrate_direction_from_rapidity(-body_pos, rel_state.rapidity)
+                    .normalize_or_zero()
+                    .as_vec3()
+            } else {
+                to_sol_rest.as_vec3()
+            };
+
+            let mut col = LinearRgba::new(
+                body_optics.base_color.red * visor_tint,
+                body_optics.base_color.green * visor_tint,
+                body_optics.base_color.blue * visor_tint,
+                body_optics.base_color.alpha,
+            );
+            let mut twilight = atmo_cfg.twilight_strength;
+
+            if has_doppler {
+                let rest_dir = (body_pos - shuttle_upos.0).normalize_or_zero();
+                if rest_dir.length_squared() > 1e-12 {
+                    let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                        rest_dir,
+                        rel_state.rapidity,
+                    ) as f32;
+                    let (spectral_tint, _, _) =
+                        crate::relativity::blackbody_reflected_sunlight_shift(doppler);
+                    col.red *= spectral_tint.red;
+                    col.green *= spectral_tint.green;
+                    col.blue *= spectral_tint.blue;
+                    twilight *= spectral_tint.red.clamp(0.0, 1.0);
+                }
+            }
+
+            mat.uniform_data = AtmosphereUniformData {
+                color_and_alpha: Vec4::new(col.red, col.green, col.blue, col.alpha),
+                sun_dir_and_twilight: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, twilight),
             };
         }
     }
@@ -5305,10 +6016,8 @@ pub fn celestial_optics_system(
             // universal coordinate from the parent entity if UniversalPosition is not directly attached.
             let body_pos = if let Some(upos) = upos_opt {
                 upos.0
-            } else if let Some(parent) = parent_opt {
-                parent_upos_query.get(parent.get()).map(|u| u.0).unwrap_or(DVec3::ZERO)
             } else {
-                DVec3::ZERO
+                resolve_ancestor_upos(parent_opt)
             };
             let rest_rel = body_pos - shuttle_upos.0;
             let rest_dir = rest_rel.normalize_or_zero();
@@ -6716,5 +7425,100 @@ mod tests {
             radial_scale_err_m,
             len_sq
         );
+    }
+
+    #[test]
+    fn test_martian_moons_phobos_deimos_assets_and_model_materials() {
+        // 1. Both NASA 3D GLB models must exist in assets/models/
+        assert!(std::path::Path::new("assets/models/phobos.glb").exists(), "assets/models/phobos.glb must exist");
+        assert!(std::path::Path::new("assets/models/deimos.glb").exists(), "assets/models/deimos.glb must exist");
+
+        // 2. Orbital hierarchy & 1:1 scale math (parent ellipsoid scale * child inverse-scale = 1000.0 m/km)
+        let mars_r = 3_389_500.0_f64;
+        let phobos_a = 9_376_000.0_f64;
+        let deimos_a = 23_463_200.0_f64;
+        assert!(phobos_a > mars_r * 2.0 && deimos_a > phobos_a * 2.0);
+
+        let phobos_r = 11_267.0_f64;
+        let phobos_radii = EllipsoidRadii::new(12_186.0, 10_260.0, 13_519.0);
+        let parent_scale = phobos_radii.shape_scale(phobos_r) * (phobos_r as f32);
+        let child_scale = Vec3::new(
+            (1_000.0 / phobos_radii.radii.x) as f32,
+            (1_000.0 / phobos_radii.radii.y) as f32,
+            (1_000.0 / phobos_radii.radii.z) as f32,
+        );
+        let combined = parent_scale * child_scale;
+        assert!((combined.x - 1_000.0).abs() < 1e-2);
+        assert!((combined.y - 1_000.0).abs() < 1e-2);
+        assert!((combined.z - 1_000.0).abs() < 1e-2);
+
+        // 3. configure_celestial_model_materials_system replaces metallic glTF defaults with matte regolith,
+        //    attaches RelativisticOpticsBody, and builds an exact IrregularSurfaceGrid from the 3D mesh!
+        let mut app = App::new();
+        app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<Mesh>>();
+        let mat_handle = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            metallic: 0.5,
+            perceptual_roughness: 0.9,
+            ..default()
+        });
+        // Build a synthetic cratered sphere mesh (radius 10 km, with a 2 km deep crater around +X)
+        let mut crater_mesh = Sphere::new(10.0).mesh().uv(64, 32);
+        if let Some(bevy::render::mesh::VertexAttributeValues::Float32x3(ref mut verts)) =
+            crater_mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+        {
+            for v in verts.iter_mut() {
+                let p = Vec3::from_array(*v);
+                if p.normalize().x > 0.85 {
+                    let indented = p.normalize() * 8.0; // 8 km crater floor vs 10 km body!
+                    *v = indented.to_array();
+                }
+            }
+        }
+        let mesh_handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(crater_mesh);
+        let child_mesh = app
+            .world_mut()
+            .spawn((Mesh3d(mesh_handle), MeshMaterial3d(mat_handle.clone())))
+            .id();
+        let scene_ent = app
+            .world_mut()
+            .spawn(CelestialModelScene {
+                rest_temperature_k: 233.0,
+                base_color: LinearRgba::WHITE,
+                unit_scale_m: 1_000.0,
+            })
+            .add_child(child_mesh)
+            .id();
+        let parent_body = app
+            .world_mut()
+            .spawn(EllipsoidRadii::new(12_186.0, 10_260.0, 13_519.0))
+            .add_child(scene_ent)
+            .id();
+        app.add_systems(Update, configure_celestial_model_materials_system);
+        app.update();
+
+        let mat = app.world().resource::<Assets<StandardMaterial>>().get(&mat_handle).unwrap();
+        assert!((mat.metallic - 0.02).abs() < 1e-5);
+        assert!((mat.perceptual_roughness - 0.94).abs() < 1e-5);
+        assert!(app.world().get::<CelestialModelMaterialConfigured>(child_mesh).is_some());
+        let optics = app.world().get::<RelativisticOpticsBody>(child_mesh).expect("RelativisticOpticsBody attached");
+        assert!((optics.rest_temperature_k - 233.0).abs() < 1e-3);
+
+        // Verify exact crater surface sampling (~8,000 m at +X crater floor, ~10,000 m at -X rim, NOT 12,186 m bbox!)
+        let ellip = app.world().get::<EllipsoidRadii>(parent_body).unwrap();
+        assert!(ellip.surface_grid.is_some(), "Exact IrregularSurfaceGrid must be attached to parent EllipsoidRadii");
+        let r_crater = ellip.surface_radius_in_local_dir(DVec3::X);
+        let r_far = ellip.surface_radius_in_local_dir(-DVec3::X);
+        assert!((r_crater - 8_000.0).abs() < 150.0, "Crater floor radius should be ~8,000 m, got {}", r_crater);
+        assert!((r_far - 10_000.0).abs() < 150.0, "Normal surface radius should be ~10,000 m, got {}", r_far);
+
+        // 4. Verify true geometric surface normal vs radial direction on Haumea (triaxial ellipsoid)
+        let haumea = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+        let diag_45 = DVec3::new(1.0, 1.0, 0.0).normalize();
+        let n_haumea = haumea.surface_normal_in_local_dir(diag_45);
+        // At 45 deg radial on Haumea (a=1161 km, b=513 km), true surface normal tilts sharply toward +Y (~79 deg, n.y > 0.96)
+        assert!(n_haumea.y > 0.96 && n_haumea.x > 0.15, "Haumea 45 deg surface normal must follow true ellipsoid slope, got {:?}", n_haumea);
+        // At exact axis tips, normal equals radial axis
+        assert!((haumea.surface_normal_in_local_dir(DVec3::X) - DVec3::X).length() < 1e-9);
     }
 }
