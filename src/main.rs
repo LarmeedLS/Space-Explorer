@@ -27,11 +27,11 @@ use camera::{
 };
 use celestial::{
     axial_rotation_system, canopy_visor_input_system, celestial_optics_system,
-    configure_celestial_model_materials_system, gpu_texture_quality_init_system,
-    planet_distance_texture_streaming_system, planet_orbit_system, satellite_orbit_system,
-    texture_quality_input_system, texture_quality_scaling_system, universe_switch_system,
-    CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache, TextureQualityConfig,
-    UniverseConfig,
+    configure_celestial_model_materials_system, earth_optics_system,
+    gpu_texture_quality_init_system, planet_distance_texture_streaming_system, planet_orbit_system,
+    satellite_orbit_system, texture_quality_input_system, texture_quality_scaling_system,
+    universe_switch_system, CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache,
+    TextureQualityConfig, UniverseConfig,
 };
 use coords::floating_origin_system;
 use flight::{
@@ -99,6 +99,9 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::AtmosphereShellMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthSurfaceMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial>::default())
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light
@@ -158,10 +161,13 @@ fn main() {
             (
                 update_loading_screen_system,
                 auto_fullscreen_startup_system,
-                gpu_texture_quality_init_system,
-                texture_quality_scaling_system,
-                texture_quality_input_system,
-                planet_distance_texture_streaming_system,
+                (
+                    gpu_texture_quality_init_system,
+                    texture_quality_scaling_system,
+                    texture_quality_input_system,
+                    planet_distance_texture_streaming_system,
+                )
+                    .chain(),
                 fullscreen_toggle_system,
                 vsync_toggle_system,
                 fps_tracking_system,
@@ -230,6 +236,7 @@ fn main() {
                 cmb_dipole_system,
                 real_cmb_system,
                 celestial_optics_system,
+                earth_optics_system,
                 update_target_screen_position_system,
                 update_navigation_reticle_system,
                 crosshair_hover_system,

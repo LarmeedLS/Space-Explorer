@@ -326,6 +326,9 @@ pub fn spawn_world(
     mut sun_materials: ResMut<Assets<crate::celestial::SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<crate::celestial::SolarCoronaMaterial>>,
     mut atmosphere_materials: ResMut<Assets<crate::celestial::AtmosphereShellMaterial>>,
+    mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
+    mut earth_clouds_materials: ResMut<Assets<crate::celestial::EarthCloudsMaterial>>,
+    mut earth_atmo_materials: ResMut<Assets<crate::celestial::EarthAtmosphereMaterial>>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
 ) {
@@ -390,6 +393,9 @@ pub fn spawn_world(
         &mut sun_materials,
         &mut corona_materials,
         &mut atmosphere_materials,
+        &mut earth_surface_materials,
+        &mut earth_clouds_materials,
+        &mut earth_atmo_materials,
         &asset_server,
         loading_tracker.as_deref_mut(),
     );

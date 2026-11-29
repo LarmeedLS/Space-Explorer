@@ -406,7 +406,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Runway\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I]           Cycle HUD (Full/Minimal/Hide) / Hide UI\n  [U / F10]               Switch Universe (Demo ↔ 1:1 Solar System)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.005×-5×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Runway\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I]           Cycle HUD (Full/Minimal/Hide) / Hide UI\n  [U / F10]               Switch Universe (Demo ↔ 1:1 Solar System)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.005×-5×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -2434,19 +2434,29 @@ pub fn update_settings_overlay_system(
         format!("{} [TIME-WARP] (F6/F7/F8)", format_time_scale(config.time_scale))
     };
 
-    let (gpu_str, tex_str) = if let Some(tex_cfg) = texture_quality {
+    let (gpu_str, tex_str) = if let Some(ref tex_cfg) = texture_quality {
         let gpu_type = if tex_cfg.is_discrete_gpu {
             "dGPU"
         } else {
             "iGPU"
         };
+        let vram_tag = match tex_cfg.detected_vram_gb {
+            Some(gb) => format!(" | {:.1}G VRAM", gb),
+            None => String::new(),
+        };
+        let hw_k = (tex_cfg.hardware_max_texture_dimension / 1024).max(1);
         (
-            format!("{} [{}]", tex_cfg.gpu_name, gpu_type),
+            format!("{} [{}{} | Max {}K]", tex_cfg.gpu_name, gpu_type, vram_tag, hw_k),
             format!("{}px [{}]", tex_cfg.max_texture_dimension, tex_cfg.quality_label),
         )
     } else {
         ("PROBING ADAPTER...".to_string(), "8192px [DEFAULT]".to_string())
     };
+
+    let near_k = texture_quality
+        .as_ref()
+        .map(|cfg| (cfg.max_texture_dimension / 1024).max(2))
+        .unwrap_or(8);
 
     let streaming_str = if let Some(st) = texture_streaming {
         let ram_info = if let Some(ref rc) = ram_cache {
@@ -2459,7 +2469,7 @@ pub fn update_settings_overlay_system(
             String::new()
         };
         if st.enabled {
-            format!("DYNAMIC PROXIMITY LOD [NEAR 8K ↔ DISTANT 2K]{} (Shift+F12)", ram_info)
+            format!("DYNAMIC PROXIMITY LOD [NEAR {}K ↔ DISTANT 2K]{} (Shift+F12)", near_k, ram_info)
         } else {
             format!("OFF [STATIC ALL-RESIDENT]{} (Shift+F12)", ram_info)
         }

@@ -726,10 +726,12 @@ pub struct CanopyVisorState {
 }
 
 /// Planet texture paths relative to assets folder
-pub const PLANET_TEXTURE_PATHS: [&str; 41] = [
+pub const PLANET_TEXTURE_PATHS: [&str; 43] = [
     "textures/planets/sun.jpg",
     "textures/planets/earth_day.jpg",
     "textures/planets/earth_night.jpg",
+    "textures/planets/earth_clouds.jpg",
+    "textures/planets/earth_surface.jpg",
     "textures/planets/moon.jpg",
     "textures/planets/mars.jpg",
     "textures/planets/jupiter.jpg",
@@ -811,14 +813,17 @@ impl Default for DynamicTextureStreamingConfig {
 }
 
 /// Dynamic GPU-driven texture quality and resolution cap configuration.
-/// Detects GPU hardware at startup:
-/// - Discrete GPUs (NVIDIA GeForce, AMD Radeon): runs full 8K native skins (8192px cap).
-/// - Integrated GPUs (Intel UHD, AMD APU): downscales to 4K (4096px cap) to prevent VRAM pressure.
-/// - Switchable at runtime via hotkey [F12] (8K Ultra ↔ 4K High ↔ 2K Low).
+/// Probes GPU adapter, hardware `max_texture_dimension_2d`, and VRAM at startup BEFORE textures hit the GPU:
+/// - High-VRAM Discrete GPUs (>=8GB VRAM, >=16384px limit): unlocks 16K Extreme skins (16384px cap).
+/// - Standard Discrete GPUs (4-6GB VRAM or 8192px limit): runs 8K Ultra skins (8192px cap).
+/// - Low-VRAM (<4GB) or Integrated GPUs: automatically downscales to 4K (4096px) or 2K (2048px) safely.
+/// - Switchable at runtime via hotkey [F12] (never exceeding hardware `max_texture_dimension_2d`).
 #[derive(Resource, Debug, Clone)]
 pub struct TextureQualityConfig {
     pub gpu_name: String,
     pub is_discrete_gpu: bool,
+    pub hardware_max_texture_dimension: u32,
+    pub detected_vram_gb: Option<f32>,
     pub max_texture_dimension: u32,
     pub quality_label: &'static str,
     pub detected: bool,
@@ -829,6 +834,8 @@ impl Default for TextureQualityConfig {
         Self {
             gpu_name: "Detecting Hardware...".to_string(),
             is_discrete_gpu: true,
+            hardware_max_texture_dimension: 8192,
+            detected_vram_gb: None,
             max_texture_dimension: 8192,
             quality_label: "8K Ultra (Native Resolution)",
             detected: false,
@@ -839,6 +846,10 @@ impl Default for TextureQualityConfig {
 impl TextureQualityConfig {
     pub fn cycle_quality(&mut self) -> &'static str {
         match self.max_texture_dimension {
+            16384 => {
+                self.max_texture_dimension = 8192;
+                self.quality_label = "8K Ultra (Native Resolution)";
+            }
             8192 => {
                 self.max_texture_dimension = 4096;
                 self.quality_label = "4K High (~600MB VRAM Profile)";
@@ -848,11 +859,117 @@ impl TextureQualityConfig {
                 self.quality_label = "2K Performance (~350MB VRAM Profile)";
             }
             _ => {
-                self.max_texture_dimension = 8192;
-                self.quality_label = "8K Ultra (Native Resolution)";
+                if self.hardware_max_texture_dimension >= 16384 {
+                    self.max_texture_dimension = 16384;
+                    self.quality_label = "16K Extreme (Ultra-HD Terrain & City Lights)";
+                } else {
+                    self.max_texture_dimension = 8192;
+                    self.quality_label = "8K Ultra (Native Resolution)";
+                }
             }
         }
         self.quality_label
+    }
+}
+
+/// Detects dedicated GPU VRAM in GiB where exposed by the OS/driver (zero extra crate dependencies).
+/// - Linux NVIDIA discrete: queries `nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits`.
+/// - Linux AMD/Intel DRM: reads `/sys/class/drm/card*/device/mem_info_vram_total`.
+/// - Other platforms/drivers: returns `None` so `choose_initial_texture_cap` applies safe heuristics.
+pub fn detect_gpu_vram_gb(adapter_name: &str, is_discrete: bool) -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        let lower = adapter_name.to_ascii_lowercase();
+        if is_discrete && lower.contains("nvidia") {
+            if let Ok(output) = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+                .output()
+            {
+                if output.status.success() {
+                    if let Ok(text) = String::from_utf8(output.stdout) {
+                        let max_mib = text
+                            .lines()
+                            .filter_map(|line| line.trim().parse::<f32>().ok())
+                            .fold(0.0_f32, f32::max);
+                        if max_mib > 0.0 {
+                            return Some(max_mib / 1024.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            let mut best_bytes: u64 = 0;
+            for entry in entries.flatten() {
+                let p = entry.path().join("device/mem_info_vram_total");
+                if let Ok(raw) = std::fs::read_to_string(p) {
+                    if let Ok(bytes) = raw.trim().parse::<u64>() {
+                        if bytes > best_bytes {
+                            best_bytes = bytes;
+                        }
+                    }
+                }
+            }
+            if best_bytes > 0 {
+                let gb = (best_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                // Avoid reporting an iGPU's 512 MB carve-out as a discrete GPU's VRAM on hybrid laptops
+                if !is_discrete || gb >= 1.5 {
+                    return Some(gb);
+                }
+            }
+        }
+    }
+    let _ = (adapter_name, is_discrete);
+    None
+}
+
+/// Returns true if a discrete GPU model name is a known <=4GB VRAM card that should not auto-enable 16K.
+fn is_low_vram_discrete_name(gpu_name: &str) -> bool {
+    let lower = gpu_name.to_ascii_lowercase();
+    for needle in [
+        "gt 1030", "gtx 1050", "gtx 1650", "gtx 950", "gtx 960", "mx1", "mx2", "mx3", "mx4",
+        "mx5", "rtx 2050", "rx 550", "rx 560", "rx 6400", "rx 6500", "arc a3",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Selects the safest maximum initial texture resolution given GPU capabilities, VRAM, and system RAM.
+/// Guarantees the returned dimension NEVER exceeds `hw_max_dim` (preventing wgpu texture limit panics).
+pub fn choose_initial_texture_cap(
+    is_discrete: bool,
+    hw_max_dim: u32,
+    vram_gb: Option<f32>,
+    ram_gb: f32,
+    gpu_name: &str,
+) -> (u32, &'static str) {
+    let safe_hw = hw_max_dim.max(2048);
+
+    if !is_discrete {
+        if ram_gb < 10.0 || vram_gb.is_some_and(|v| v < 1.5) {
+            return (2048_u32.min(safe_hw), "2K Performance (Low-Memory Integrated GPU)");
+        }
+        return (4096_u32.min(safe_hw), "4K Optimized (Integrated GPU / Power-Saver Detected)");
+    }
+
+    if let Some(vram) = vram_gb {
+        if vram >= 7.5 && safe_hw >= 16384 && ram_gb >= 14.0 {
+            (16384, "16K Extreme (Discrete GPU >=8GB VRAM)")
+        } else if vram >= 3.8 && safe_hw >= 8192 {
+            (8192, "8K Ultra (Discrete GPU Detected)")
+        } else {
+            (4096_u32.min(safe_hw), "4K High (<4GB VRAM Safe Profile)")
+        }
+    } else if safe_hw >= 16384 && ram_gb >= 15.0 && !is_low_vram_discrete_name(gpu_name) {
+        (16384, "16K Extreme (High-Tier Discrete GPU)")
+    } else if safe_hw >= 8192 {
+        (8192, "8K Ultra (Discrete GPU Detected)")
+    } else {
+        (4096_u32.min(safe_hw), "4K High (Hardware Texture Limit)")
     }
 }
 
@@ -1332,11 +1449,14 @@ pub fn generate_planet_mipmaps_and_sampler(image: &mut Image, is_ring: bool) -> 
     true
 }
 
-/// Queries the rendering backend for the primary GPU adapter information.
-/// If a discrete GPU (NVIDIA/AMD) is detected, preserves 8192 (full 8K).
-/// If an integrated or low-VRAM GPU is detected, automatically adjusts `max_texture_dimension` to 4096.
+/// Queries the rendering backend for the primary GPU adapter, hardware `max_texture_dimension_2d`,
+/// and dedicated VRAM BEFORE planet textures are uploaded to the GPU:
+/// - High-VRAM Discrete GPUs (>=8GB VRAM, >=16384px limit): unlocks 16K Extreme (`16384px`).
+/// - Standard Discrete GPUs (4-6GB VRAM or 8192px limit): runs 8K Ultra (`8192px`).
+/// - Low-VRAM (<4GB) or Integrated GPUs: safely caps to 4K (`4096px`) or 2K (`2048px`).
 pub fn gpu_texture_quality_init_system(
     adapter_info: Option<Res<RenderAdapterInfo>>,
+    render_device: Option<Res<bevy::render::renderer::RenderDevice>>,
     mut config: ResMut<TextureQualityConfig>,
     ram_cache: Res<PlanetTextureRamCache>,
     mut images: ResMut<Assets<Image>>,
@@ -1350,23 +1470,38 @@ pub fn gpu_texture_quality_init_system(
         let name = adapter.0.name.clone();
         let device_type_str = format!("{:?}", adapter.0.device_type);
         let is_discrete = device_type_str == "DiscreteGpu";
-        let max_dim = if is_discrete { 8192 } else { 4096 };
-        let label = if is_discrete {
-            "8K Ultra (Discrete GPU Detected)"
-        } else {
-            "4K Optimized (Integrated GPU / Power-Saver Detected)"
-        };
+        let hw_max_dim = render_device
+            .as_ref()
+            .map(|rd| rd.limits().max_texture_dimension_2d)
+            .unwrap_or(8192);
+        let vram_gb = detect_gpu_vram_gb(&name, is_discrete);
+        let (max_dim, label) = choose_initial_texture_cap(
+            is_discrete,
+            hw_max_dim,
+            vram_gb,
+            ram_cache.total_ram_gb,
+            &name,
+        );
 
         config.gpu_name = name;
         config.is_discrete_gpu = is_discrete;
+        config.hardware_max_texture_dimension = hw_max_dim;
+        config.detected_vram_gb = vram_gb;
         config.max_texture_dimension = max_dim;
         config.quality_label = label;
         config.detected = true;
 
+        let vram_desc = match vram_gb {
+            Some(v) => format!("{:.1} GiB", v),
+            None => "Unknown (using safe heuristic)".to_string(),
+        };
+
         info!(
-            "[TextureQuality] Adapter: '{}' ({}) -> Texture Dimension Cap: {}px ({}) | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
+            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
             config.gpu_name,
             device_type_str,
+            config.hardware_max_texture_dimension,
+            vram_desc,
             config.max_texture_dimension,
             config.quality_label,
             ram_cache.total_ram_gb,
@@ -1377,15 +1512,22 @@ pub fn gpu_texture_quality_init_system(
             }
         );
 
-        // Only downscale if an integrated GPU was detected and a texture exceeds 4096px
-        if !is_discrete {
-            for (id, image) in images.iter_mut() {
-                if !is_planet_texture_asset(&asset_server, id) {
-                    continue;
-                }
-                let w = image.texture_descriptor.size.width;
-                let h = image.texture_descriptor.size.height;
-                if w > config.max_texture_dimension || h > config.max_texture_dimension {
+        // Downscale any already-loaded planet textures that exceed the detected hardware/VRAM cap
+        for (id, image) in images.iter_mut() {
+            if !is_planet_texture_asset(&asset_server, id) {
+                continue;
+            }
+            let w = image.texture_descriptor.size.width;
+            let h = image.texture_descriptor.size.height;
+            if w > config.max_texture_dimension || h > config.max_texture_dimension {
+                let is_bc7 = matches!(
+                    image.texture_descriptor.format,
+                    bevy::render::render_resource::TextureFormat::Bc7RgbaUnorm
+                    | bevy::render::render_resource::TextureFormat::Bc7RgbaUnormSrgb
+                );
+                if is_bc7 {
+                    demote_image_to_cap(image, config.max_texture_dimension);
+                } else {
                     while image.texture_descriptor.size.width > config.max_texture_dimension
                         || image.texture_descriptor.size.height > config.max_texture_dimension
                     {
@@ -1396,13 +1538,24 @@ pub fn gpu_texture_quality_init_system(
                     let path_str = asset_server.get_path(id).map(|p| p.path().to_string_lossy().to_string()).unwrap_or_default();
                     let is_ring = path_str.contains("ring");
                     generate_planet_mipmaps_and_sampler(image, is_ring);
-                    info!(
-                        "[TextureQuality] Post-probe downscaled asset {:?} to {}x{} (Mips: {})",
-                        id, image.texture_descriptor.size.width, image.texture_descriptor.size.height, image.texture_descriptor.mip_level_count
-                    );
                 }
+                info!(
+                    "[TextureQuality] Post-probe downscaled asset {:?} to {}x{} (Mips: {})",
+                    id, image.texture_descriptor.size.width, image.texture_descriptor.size.height, image.texture_descriptor.mip_level_count
+                );
             }
         }
+    }
+}
+
+/// Returns auxiliary texture stems that share proximity streaming LOD with a primary planet map.
+/// Terra's 16K night city lights, 16K terrain normal/ocean map, and 8K cloud deck stream in lockstep
+/// with `earth_day`, reclaiming ~400 MB VRAM when leaving Terra and restoring cleanly on approach.
+fn auxiliary_texture_stems_for(primary_path: &str) -> &'static [&'static str] {
+    if primary_path.contains("earth_day") {
+        &["earth_night", "earth_clouds", "earth_surface"]
+    } else {
+        &[]
     }
 }
 
@@ -1448,6 +1601,16 @@ pub fn texture_quality_scaling_system(
                 .map(|p| path_str.ends_with(p.as_ref()))
                 .unwrap_or(false);
 
+            let is_terra_aux = path_str.contains("earth_night")
+                || path_str.contains("earth_clouds")
+                || path_str.contains("earth_surface");
+            let terra_reload_pending = is_terra_aux
+                && streaming
+                    .reload_pending
+                    .as_ref()
+                    .map(|p| p.contains("earth_day"))
+                    .unwrap_or(false);
+
             if was_pending {
                 streaming.reload_pending = None;
                 streaming.pending_timer = 0.0;
@@ -1473,6 +1636,15 @@ pub fn texture_quality_scaling_system(
                     address_mode_v: ImageAddressMode::ClampToEdge,
                     ..default()
                 });
+
+                // Never exceed the GPU's hardware max texture dimension even in CPU RAM cache,
+                // so 8K-max GPUs neither upload nor waste RAM storing 16K base mip levels.
+                if !is_ring
+                    && (image.texture_descriptor.size.width > config.hardware_max_texture_dimension
+                        || image.texture_descriptor.size.height > config.hardware_max_texture_dimension)
+                {
+                    demote_image_to_cap(image, config.hardware_max_texture_dimension);
+                }
 
                 if ram_cache.enabled {
                     ram_cache.cached_pyramids.insert(
@@ -1501,13 +1673,15 @@ pub fn texture_quality_scaling_system(
                 }
 
                 // Enforce quality profile cap and streaming initial distance LOD for BC7 textures
-                let is_high_res = if !streaming.enabled || is_ring || path_str.contains("sun") || was_pending {
+                let is_high_res = if !streaming.enabled || is_ring || path_str.contains("sun") || was_pending || terra_reload_pending {
                     true
                 } else {
                     let mut found = false;
                     let mut high = false;
                     for streamable in streamable_query.iter() {
-                        if path_str.ends_with(streamable.texture_path.as_ref()) {
+                        let matches_body = path_str.ends_with(streamable.texture_path.as_ref())
+                            || (is_terra_aux && streamable.texture_path.contains("earth_day"));
+                        if matches_body {
                             found = true;
                             if streamable.current_tier == PlanetLodTier::HighRes {
                                 high = true;
@@ -1540,8 +1714,10 @@ pub fn texture_quality_scaling_system(
                     if is_high_res {
                         if scaled {
                             "HIGH-RES (capped to profile)"
+                        } else if image.texture_descriptor.size.width >= 16384 {
+                            "HIGH-RES 16K EXTREME NATIVE"
                         } else {
-                            "HIGH-RES 8K NATIVE"
+                            "HIGH-RES NATIVE"
                         }
                     } else {
                         "DYNAMIC DISTANCE 2K LOD (~2.8MB VRAM)"
@@ -1785,7 +1961,8 @@ pub fn planet_distance_texture_streaming_system(
         match (streamable.current_tier, desired_tier) {
             (PlanetLodTier::LowRes, PlanetLodTier::HighRes) => {
                 // Needs promotion!
-                // Fast-Path: If full pyramid is resident in CPU RAM cache, promote immediately in ~2ms (zero disk I/O, zero JPEG decode, zero MipsGen)
+                let aux_stems = auxiliary_texture_stems_for(streamable.texture_path.as_ref());
+                // Fast-Path: If full pyramid is resident in CPU RAM cache, promote immediately in ~2ms (zero disk I/O, zero decode, zero MipsGen)
                 if ram_cache.enabled {
                     if let Some((cached_data, w, h, mips)) = ram_cache.cached_pyramids.get(streamable.texture_path.as_ref()) {
                         let target_id = images.iter().find_map(|(id, _)| {
@@ -1807,16 +1984,44 @@ pub fn planet_distance_texture_streaming_system(
                                 if image.texture_descriptor.size.width > quality_config.max_texture_dimension {
                                     demote_image_to_cap(image, quality_config.max_texture_dimension);
                                 }
+                                // Restore any auxiliary high-res maps (e.g. Terra's 16K night/surface + 8K clouds) in lockstep
+                                for aux_stem in aux_stems {
+                                    let aux_path = resolve_planet_texture_path(aux_stem);
+                                    if let Some((aux_data, aw, ah, amips)) = ram_cache.cached_pyramids.get(aux_path.as_ref()) {
+                                        let aux_id = images.iter().find_map(|(aid, _)| {
+                                            let p = asset_server.get_path(aid)?;
+                                            if p.path().to_string_lossy().ends_with(aux_path.as_ref()) {
+                                                Some(aid)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(aid) = aux_id {
+                                            if let Some(aux_img) = images.get_mut(aid) {
+                                                aux_img.data.clone_from(aux_data);
+                                                aux_img.texture_descriptor.size.width = *aw;
+                                                aux_img.texture_descriptor.size.height = *ah;
+                                                aux_img.texture_descriptor.mip_level_count = *amips;
+                                                if aux_img.texture_descriptor.size.width > quality_config.max_texture_dimension {
+                                                    demote_image_to_cap(aux_img, quality_config.max_texture_dimension);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        asset_server.reload(aux_path.as_ref());
+                                    }
+                                }
                                 streamable.current_tier = PlanetLodTier::HighRes;
                                 let elapsed_ms = t_promo.elapsed().as_secs_f64() * 1000.0;
                                 info!(
-                                    "[TextureStreaming] Instant RAM promotion for '{}' (Proximity: {:.1}M km) in {:.2} ms (Bypassed SSD & JPEG decode) -> Restored 8K",
+                                    "[TextureStreaming] Instant RAM promotion for '{}' (Proximity: {:.1}M km) in {:.2} ms (Bypassed SSD decode) -> Restored up to {}px",
                                     nav_target.name,
                                     dist / 1e9,
-                                    elapsed_ms
+                                    elapsed_ms,
+                                    quality_config.max_texture_dimension
                                 );
                                 if let Some(ref mut tracker) = fps_tracker {
-                                    tracker.record_texture_op(format!("RAM 8K restore for '{}' (CPU: {:.2}ms)", nav_target.name, elapsed_ms));
+                                    tracker.record_texture_op(format!("RAM restore for '{}' (CPU: {:.2}ms)", nav_target.name, elapsed_ms));
                                 }
                                 break;
                             }
@@ -1829,13 +2034,18 @@ pub fn planet_distance_texture_streaming_system(
                     streaming.reload_pending = Some(streamable.texture_path.clone());
                     streaming.pending_timer = 0.0;
                     asset_server.reload(streamable.texture_path.as_ref());
+                    for aux_stem in aux_stems {
+                        let aux_path = resolve_planet_texture_path(aux_stem);
+                        asset_server.reload(aux_path.as_ref());
+                    }
                     info!(
-                        "[TextureStreaming] High-res promotion triggered for '{}' (Proximity: {:.1}M km) -> Background reload 8K",
+                        "[TextureStreaming] High-res promotion triggered for '{}' (Proximity: {:.1}M km) -> Background reload up to {}px",
                         nav_target.name,
-                        dist / 1e9
+                        dist / 1e9,
+                        quality_config.max_texture_dimension
                     );
                     if let Some(ref mut tracker) = fps_tracker {
-                        tracker.record_texture_op(format!("Reload 8K triggered for '{}'", nav_target.name));
+                        tracker.record_texture_op(format!("Reload triggered for '{}'", nav_target.name));
                     }
                     // Handle at most one streaming event per tick to prevent CPU/PCIe congestion
                     break;
@@ -1844,6 +2054,7 @@ pub fn planet_distance_texture_streaming_system(
             (PlanetLodTier::HighRes, PlanetLodTier::LowRes) => {
                 // Needs demotion!
                 let demote_start = std::time::Instant::now();
+                let aux_stems = auxiliary_texture_stems_for(streamable.texture_path.as_ref());
                 // Find exact target asset ID using immutable iter() to avoid dirtying other textures in Assets<Image>
                 let target_id = images.iter().find_map(|(id, _)| {
                     let path = asset_server.get_path(id)?;
@@ -1862,11 +2073,29 @@ pub fn planet_distance_texture_streaming_system(
                     }
                 }
 
+                // Also demote auxiliary multi-layer maps (e.g. Terra's 16K night/surface + 8K clouds) to reclaim VRAM
+                for aux_stem in aux_stems {
+                    let aux_path = resolve_planet_texture_path(aux_stem);
+                    let aux_id = images.iter().find_map(|(aid, _)| {
+                        let p = asset_server.get_path(aid)?;
+                        if p.path().to_string_lossy().ends_with(aux_path.as_ref()) {
+                            Some(aid)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(aid) = aux_id {
+                        if let Some(aux_img) = images.get_mut(aid) {
+                            demote_image_to_2k(aux_img);
+                        }
+                    }
+                }
+
                 if demoted {
                     streamable.current_tier = PlanetLodTier::LowRes;
                     let total_ms = demote_start.elapsed().as_secs_f64() * 1000.0;
                     info!(
-                        "[TextureStreaming] Demoted '{}' to 2K LOD (Dist: {:.1}M km) in {:.2} ms (Fast-Path Slicing) -> Reclaimed ~168MB VRAM",
+                        "[TextureStreaming] Demoted '{}' to 2K LOD (Dist: {:.1}M km) in {:.2} ms (Fast-Path Slicing)",
                         nav_target.name,
                         dist / 1e9,
                         total_ms
@@ -2145,12 +2374,183 @@ mod solar_materials {
             Ok(())
         }
     }
+
+    /// GPU Uniform data for realistic Earth surface (`assets/shaders/earth_surface.wgsl`):
+    /// Day albedo, night city lights, topographic mountain normal relief, ocean sun-glint,
+    /// parallax cloud shadows, relativistic Doppler optics, and ship bow/belly spotlights.
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct EarthSurfaceUniformData {
+        pub sun_dir_and_intensity: Vec4,
+        pub doppler_tint_and_cloud_offset: Vec4,
+        pub thermal_and_night_scale: Vec4,
+        pub bow_spot_pos_inv_range_sq: Vec4,
+        pub bow_spot_dir_cos_outer: Vec4,
+        pub bow_spot_power_cos_inner: Vec4,
+        pub belly_spot_pos_inv_range_sq: Vec4,
+        pub belly_spot_dir_cos_outer: Vec4,
+        pub belly_spot_power_cos_inner: Vec4,
+        pub planet_center_and_radius: Vec4,
+    }
+
+    /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct EarthSurfaceMaterial {
+        #[uniform(0)]
+        pub uniform_data: EarthSurfaceUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub day_texture: Handle<Image>,
+        #[texture(3)]
+        #[sampler(4)]
+        pub night_texture: Handle<Image>,
+        #[texture(5)]
+        #[sampler(6)]
+        pub surface_texture: Handle<Image>,
+        #[texture(7)]
+        #[sampler(8)]
+        pub clouds_texture: Handle<Image>,
+    }
+
+    impl Material for EarthSurfaceMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/earth_surface.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Opaque
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
+            Ok(())
+        }
+    }
+
+    /// GPU Uniform data for Earth's independent drifting 3D cloud deck (`assets/shaders/earth_clouds.wgsl`)
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct EarthCloudsUniformData {
+        pub sun_dir_and_intensity: Vec4,
+        pub doppler_tint_and_cloud_offset: Vec4,
+        pub thermal_and_night_scale: Vec4,
+    }
+
+    /// Custom Bevy Material for Earth's drifting tropospheric cloud layer
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct EarthCloudsMaterial {
+        #[uniform(0)]
+        pub uniform_data: EarthCloudsUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub clouds_texture: Handle<Image>,
+        #[texture(3)]
+        #[sampler(4)]
+        pub night_texture: Handle<Image>,
+    }
+
+    impl Material for EarthCloudsMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/earth_clouds.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Blend
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// GPU Uniform data for Earth's volumetric Rayleigh + Mie atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct EarthAtmosphereUniformData {
+        pub planet_center_and_radius: Vec4,
+        pub sun_dir_and_atmo_radius: Vec4,
+        pub doppler_tint_and_intensity: Vec4,
+    }
+
+    /// Custom Bevy Material for Earth's volumetric Rayleigh + Mie scattering atmosphere (space + surface sky)
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct EarthAtmosphereMaterial {
+        #[uniform(0)]
+        pub uniform_data: EarthAtmosphereUniformData,
+    }
+
+    impl Material for EarthAtmosphereMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/earth_atmosphere.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Add
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            // Double-sided: shader uses @builtin(front_facing) to render front faces from space
+            // and back faces from inside the atmosphere dome with exact Z-depth occlusion!
+            descriptor.primitive.cull_mode = None;
+            if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+                if let Some(target) = target {
+                    target.blend = Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                    });
+                }
+            }
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = false;
+                ds.depth_compare = CompareFunction::GreaterEqual;
+            }
+            Ok(())
+        }
+    }
 }
 
 pub use solar_materials::{
-    AtmosphereShellMaterial, AtmosphereUniformData, SolarCoronaMaterial, SolarCoronaUniformData,
-    SolarPhotosphereMaterial, SolarUniformData,
+    AtmosphereShellMaterial, AtmosphereUniformData, EarthAtmosphereMaterial,
+    EarthAtmosphereUniformData, EarthCloudsMaterial, EarthCloudsUniformData, EarthSurfaceMaterial,
+    EarthSurfaceUniformData, SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial,
+    SolarUniformData,
 };
+
+/// Marker component on Earth's surface entity (uses `EarthSurfaceMaterial`)
+#[derive(Component)]
+pub struct EarthSurfaceBody;
+
+/// Marker component on Earth's drifting cloud deck child mesh (uses `EarthCloudsMaterial`)
+#[derive(Component)]
+pub struct EarthCloudLayer;
+
+/// Marker component on Earth's volumetric Rayleigh+Mie atmosphere shell (uses `EarthAtmosphereMaterial`)
+#[derive(Component)]
+pub struct EarthVolumetricAtmosphere;
 
 /// Marker component on planetary atmosphere shell child meshes (e.g. Earth, Venus, Mars, Titan, Uranus, Neptune)
 #[derive(Component, Clone, Copy, Debug)]
@@ -2279,6 +2679,25 @@ fn generate_planet_sphere_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     meshes.add(mesh)
 }
 
+/// Helper loading a planetary texture with horizontal Repeat wrapping (seamless longitudinal UV scroll for clouds)
+fn load_repeating_planet_texture(asset_server: &Res<AssetServer>, path: &str) -> Handle<Image> {
+    asset_server.load_with_settings(
+        path.to_string(),
+        |settings: &mut bevy::image::ImageLoaderSettings| {
+            settings.sampler = bevy::image::ImageSampler::Descriptor(
+                bevy::image::ImageSamplerDescriptor {
+                    address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                    address_mode_v: bevy::image::ImageAddressMode::ClampToEdge,
+                    mag_filter: bevy::image::ImageFilterMode::Linear,
+                    min_filter: bevy::image::ImageFilterMode::Linear,
+                    mipmap_filter: bevy::image::ImageFilterMode::Linear,
+                    ..default()
+                },
+            );
+        },
+    )
+}
+
 /// Spawns the Demo Solar System sector: Sol, Terra, Luna, Ares, Chronos (Ringed Gas Giant), Titan
 pub fn spawn_demo_celestial_system(
     commands: &mut Commands,
@@ -2286,7 +2705,10 @@ pub fn spawn_demo_celestial_system(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
-    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
+    _atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
+    earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
+    earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
+    earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
     // Equirectangular UV sphere geometry oriented with +Y as North Pole and XZ as Equator
@@ -2295,6 +2717,9 @@ pub fn spawn_demo_celestial_system(
     // Load authentic high-resolution celestial surface textures
     let sun_path = resolve_planet_texture_path("sun");
     let earth_path = resolve_planet_texture_path("earth_day");
+    let earth_night_path = resolve_planet_texture_path("earth_night");
+    let earth_clouds_path = resolve_planet_texture_path("earth_clouds");
+    let earth_surface_path = resolve_planet_texture_path("earth_surface");
     let moon_path = resolve_planet_texture_path("moon");
     let mars_path = resolve_planet_texture_path("mars");
     let saturn_path = resolve_planet_texture_path("saturn");
@@ -2302,6 +2727,9 @@ pub fn spawn_demo_celestial_system(
 
     let sun_texture = asset_server.load::<Image>(sun_path.as_ref());
     let earth_texture = asset_server.load(earth_path.as_ref());
+    let earth_night_texture = asset_server.load(earth_night_path.as_ref());
+    let earth_clouds_texture = load_repeating_planet_texture(asset_server, earth_clouds_path.as_ref());
+    let earth_surface_texture = asset_server.load(earth_surface_path.as_ref());
     let moon_texture = asset_server.load(moon_path.as_ref());
     let mars_texture = asset_server.load(mars_path.as_ref());
     let saturn_texture = asset_server.load(saturn_path.as_ref());
@@ -2373,22 +2801,42 @@ pub fn spawn_demo_celestial_system(
         })
         .id();
 
-    // 2. TERRA (Earth-like Habitable Planet)
+    // 2. TERRA (Earth-like Habitable Planet — Day/Night City Lights, Clouds & Volumetric Atmosphere)
     let terra_radius = 1_100.0;
-    let terra_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(earth_texture),
-        perceptual_roughness: 0.50,
-        metallic: 0.05,
-        reflectance: 0.2,
-        cull_mode: None,
-        ..default()
+    let terra_mat = earth_surface_materials.add(EarthSurfaceMaterial {
+        uniform_data: EarthSurfaceUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            ..default()
+        },
+        day_texture: earth_texture,
+        night_texture: earth_night_texture.clone(),
+        surface_texture: earth_surface_texture,
+        clouds_texture: earth_clouds_texture.clone(),
+    });
+    let terra_clouds_mat = earth_clouds_materials.add(EarthCloudsMaterial {
+        uniform_data: EarthCloudsUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        },
+        clouds_texture: earth_clouds_texture,
+        night_texture: earth_night_texture,
+    });
+    let terra_atmo_mat = earth_atmo_materials.add(EarthAtmosphereMaterial {
+        uniform_data: EarthAtmosphereUniformData {
+            planet_center_and_radius: Vec4::new(0.0, 0.0, 0.0, terra_radius as f32),
+            sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, (terra_radius * 1.022) as f32),
+            doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
+        },
     });
 
     let terra_pos = DVec3::new(28_000.0, 400.0, 25_000.0);
     let terra_entity = commands
         .spawn((
             UniverseEntity,
+            EarthSurfaceBody,
             UniversalPosition(terra_pos),
             BodyVelocity(DVec3::ZERO),
             CelestialBody {
@@ -2418,7 +2866,7 @@ pub fn spawn_demo_celestial_system(
             MeshMaterial3d(terra_mat),
             RelativisticOpticsBody {
                 base_color: LinearRgba::new(1.0, 1.0, 1.0, 1.0),
-                base_emissive: LinearRgba::rgb(0.01, 0.02, 0.04),
+                base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 288.0,
             },
@@ -2427,24 +2875,17 @@ pub fn spawn_demo_celestial_system(
                 .with_scale(Vec3::splat(terra_radius as f32)),
         ))
         .with_children(|parent| {
-            // Delicate sun-lit Rayleigh atmospheric limb halo (immune to ship bow SpotLight glare)
-            let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
-                uniform_data: AtmosphereUniformData {
-                    color_and_alpha: Vec4::new(0.28, 0.62, 1.0, 0.42),
-                    sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.85),
-                },
-            });
             parent.spawn((
-                PlanetaryAtmosphere { twilight_strength: 0.85 },
+                EarthCloudLayer,
                 Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(atmo_mat),
-                RelativisticOpticsBody {
-                    base_color: LinearRgba::new(0.28, 0.62, 1.0, 0.42),
-                    base_emissive: LinearRgba::BLACK,
-                    is_emissive_star: false,
-                    rest_temperature_k: 288.0,
-                },
-                Transform::from_scale(Vec3::splat(1.025)),
+                MeshMaterial3d(terra_clouds_mat),
+                Transform::from_scale(Vec3::splat(1.003)),
+            ));
+            parent.spawn((
+                EarthVolumetricAtmosphere,
+                Mesh3d(sphere_mesh.clone()),
+                MeshMaterial3d(terra_atmo_mat),
+                Transform::from_scale(Vec3::splat(1.022)),
             ));
         })
         .id();
@@ -2686,6 +3127,9 @@ pub fn spawn_celestial_system(
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
     atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
+    earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
+    earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
+    earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
     asset_server: &Res<AssetServer>,
 ) {
     spawn_demo_celestial_system(
@@ -2695,6 +3139,9 @@ pub fn spawn_celestial_system(
         sun_materials,
         corona_materials,
         atmosphere_materials,
+        earth_surface_materials,
+        earth_clouds_materials,
+        earth_atmo_materials,
         asset_server,
     );
 }
@@ -2751,6 +3198,9 @@ pub fn spawn_realistic_solar_system(
     sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
     corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
     atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
+    earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
+    earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
+    earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
 ) {
@@ -2758,6 +3208,9 @@ pub fn spawn_realistic_solar_system(
 
     let sun_path = resolve_planet_texture_path("sun");
     let earth_path = resolve_planet_texture_path("earth_day");
+    let earth_night_path = resolve_planet_texture_path("earth_night");
+    let earth_clouds_path = resolve_planet_texture_path("earth_clouds");
+    let earth_surface_path = resolve_planet_texture_path("earth_surface");
     let moon_path = resolve_planet_texture_path("moon");
     let mars_path = resolve_planet_texture_path("mars");
     let jupiter_path = resolve_planet_texture_path("jupiter");
@@ -2799,6 +3252,9 @@ pub fn spawn_realistic_solar_system(
 
     let sun_texture = asset_server.load::<Image>(sun_path.as_ref());
     let earth_texture = asset_server.load(earth_path.as_ref());
+    let earth_night_texture = asset_server.load(earth_night_path.as_ref());
+    let earth_clouds_texture = load_repeating_planet_texture(asset_server, earth_clouds_path.as_ref());
+    let earth_surface_texture = asset_server.load(earth_surface_path.as_ref());
     let moon_texture = asset_server.load(moon_path.as_ref());
     let mars_texture = asset_server.load(mars_path.as_ref());
     let jupiter_texture = asset_server.load(jupiter_path.as_ref());
@@ -2840,8 +3296,20 @@ pub fn spawn_realistic_solar_system(
 
     if let Some(ref mut tracker) = loading_tracker {
         tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
-            label: "Terra (Earth) High-Res Surface Map".to_string(),
+            label: "Terra Day Surface Map".to_string(),
             id: earth_texture.id().untyped(),
+        });
+        tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
+            label: "Terra Night City Lights".to_string(),
+            id: earth_night_texture.id().untyped(),
+        });
+        tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
+            label: "Terra Global Cloud Deck".to_string(),
+            id: earth_clouds_texture.id().untyped(),
+        });
+        tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
+            label: "Terra Topography & Ocean Mask".to_string(),
+            id: earth_surface_texture.id().untyped(),
         });
         tracker.tracked_assets.push(crate::ui::TrackedLoadingAsset {
             label: "Luna (Moon) Near-Side Surface Map".to_string(),
@@ -3073,17 +3541,36 @@ pub fn spawn_realistic_solar_system(
         ));
     });
 
-    // 4. EARTH (Home World)
+    // 4. EARTH (Home World — Multi-Layer Day/Night City Lights, Ocean Glint, Topography, Clouds & Volumetric Rayleigh Atmosphere)
     let earth_radius = 6_371_000.0;
     let earth_semi_major = ASTRONOMICAL_UNIT;
-    let earth_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(earth_texture),
-        perceptual_roughness: 0.50,
-        metallic: 0.05,
-        reflectance: 0.2,
-        cull_mode: None, // Visible from both outside and inside
-        ..default()
+    let earth_mat = earth_surface_materials.add(EarthSurfaceMaterial {
+        uniform_data: EarthSurfaceUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            ..default()
+        },
+        day_texture: earth_texture,
+        night_texture: earth_night_texture.clone(),
+        surface_texture: earth_surface_texture,
+        clouds_texture: earth_clouds_texture.clone(),
+    });
+    let earth_clouds_mat = earth_clouds_materials.add(EarthCloudsMaterial {
+        uniform_data: EarthCloudsUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        },
+        clouds_texture: earth_clouds_texture,
+        night_texture: earth_night_texture,
+    });
+    let earth_atmo_mat = earth_atmo_materials.add(EarthAtmosphereMaterial {
+        uniform_data: EarthAtmosphereUniformData {
+            planet_center_and_radius: Vec4::new(0.0, 0.0, 0.0, earth_radius as f32),
+            sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, (earth_radius * 1.022) as f32),
+            doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
+        },
     });
     let earth_orbit = KeplerOrbit::circular(
         Some(sol_entity),
@@ -3095,6 +3582,7 @@ pub fn spawn_realistic_solar_system(
     let (earth_pos, earth_vel) = earth_orbit.evaluate_state_at_time(0.0);
     let earth_entity = commands.spawn((
         UniverseEntity,
+        EarthSurfaceBody,
         UniversalPosition(earth_pos),
         BodyVelocity(earth_vel),
         CelestialBody {
@@ -3106,7 +3594,7 @@ pub fn spawn_realistic_solar_system(
             speed_rad_per_sec: 7.2921e-5, // 23h 56m 4s (86,164.1 s) sidereal day
         },
         NavTarget {
-            name: "Earth",
+            name: "Terra",
             classification: "Habitable Ocean Terrestrial",
             radius_m: earth_radius,
         },
@@ -3118,7 +3606,7 @@ pub fn spawn_realistic_solar_system(
         MeshMaterial3d(earth_mat),
         RelativisticOpticsBody {
             base_color: LinearRgba::new(1.0, 1.0, 1.0, 1.0),
-            base_emissive: LinearRgba::rgb(0.01, 0.02, 0.04),
+            base_emissive: LinearRgba::BLACK,
             is_emissive_star: false,
             rest_temperature_k: 288.0,
         },
@@ -3126,23 +3614,19 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::from_rotation_z(23.44_f32.to_radians()))
             .with_scale(Vec3::splat(earth_radius as f32)),
     )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
-            uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.28, 0.62, 1.0, 0.42),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.85),
-            },
-        });
+        // Independent drifting tropospheric cloud deck (~14 km altitude above Earth's surface)
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.85 },
+            EarthCloudLayer,
             Mesh3d(sphere_mesh.clone()),
-            MeshMaterial3d(atmo_mat),
-            RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.28, 0.62, 1.0, 0.42),
-                base_emissive: LinearRgba::BLACK,
-                is_emissive_star: false,
-                rest_temperature_k: 288.0,
-            },
-            Transform::from_scale(Vec3::splat(1.018)),
+            MeshMaterial3d(earth_clouds_mat),
+            Transform::from_scale(Vec3::splat(1.0022)),
+        ));
+        // Volumetric Rayleigh + Mie atmosphere (~140 km Kármán line, works from orbit & surface sky!)
+        parent.spawn((
+            EarthVolumetricAtmosphere,
+            Mesh3d(sphere_mesh.clone()),
+            MeshMaterial3d(earth_atmo_mat),
+            Transform::from_scale(Vec3::splat(1.022)),
         ));
     }).id();
 
@@ -5403,6 +5887,9 @@ pub fn universe_switch_system(
     mut sun_materials: ResMut<Assets<SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<SolarCoronaMaterial>>,
     mut atmosphere_materials: ResMut<Assets<AtmosphereShellMaterial>>,
+    mut earth_surface_materials: ResMut<Assets<EarthSurfaceMaterial>>,
+    mut earth_clouds_materials: ResMut<Assets<EarthCloudsMaterial>>,
+    mut earth_atmo_materials: ResMut<Assets<EarthAtmosphereMaterial>>,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -5473,6 +5960,9 @@ pub fn universe_switch_system(
                 &mut sun_materials,
                 &mut corona_materials,
                 &mut atmosphere_materials,
+                &mut earth_surface_materials,
+                &mut earth_clouds_materials,
+                &mut earth_atmo_materials,
                 &asset_server,
             );
             crate::world::spawn_demo_props(&mut commands, &mut meshes, &mut materials);
@@ -5496,6 +5986,9 @@ pub fn universe_switch_system(
                 &mut sun_materials,
                 &mut corona_materials,
                 &mut atmosphere_materials,
+                &mut earth_surface_materials,
+                &mut earth_clouds_materials,
+                &mut earth_atmo_materials,
                 &asset_server,
                 None,
             );
@@ -6128,6 +6621,236 @@ pub fn celestial_optics_system(
     }
 }
 
+/// Synchronizes Earth's multi-layer GPU shaders (`EarthSurfaceMaterial`, `EarthCloudsMaterial`,
+/// and `EarthAtmosphereMaterial`) every frame after `floating_origin_system`:
+/// - Aligns day/night solar terminator & Rayleigh sunset ring to Sol's true/aberrated direction
+/// - Drives slow, continuous tropospheric cloud longitude drift synchronized with simulation time
+/// - Feeds frame-exact ship bow & belly spotlights into Earth's surface shader (never the atmosphere)
+/// - Integrates relativistic Doppler shift, 288 K blueshifted thermal emission & canopy visor transmittance
+pub fn earth_optics_system(
+    shuttle_query: Query<
+        (&crate::relativity::RelativisticState, &UniversalPosition, &Transform),
+        With<crate::flight::Shuttle>,
+    >,
+    optics: Res<crate::relativity::RelativisticOpticsConfig>,
+    visor: Res<CanopyVisorState>,
+    earth_query: Query<
+        (
+            &UniversalPosition,
+            &Transform,
+            &MeshMaterial3d<EarthSurfaceMaterial>,
+            &RelativisticOpticsBody,
+        ),
+        (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
+    >,
+    clouds_query: Query<(&MeshMaterial3d<EarthCloudsMaterial>, &Parent), With<EarthCloudLayer>>,
+    atmo_query: Query<
+        (&MeshMaterial3d<EarthAtmosphereMaterial>, &Parent),
+        With<EarthVolumetricAtmosphere>,
+    >,
+    bow_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipFloodlight>>,
+    belly_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipBellyFloodlight>>,
+    mut surface_mats: Option<ResMut<Assets<EarthSurfaceMaterial>>>,
+    mut cloud_mats: Option<ResMut<Assets<EarthCloudsMaterial>>>,
+    mut atmo_mats: Option<ResMut<Assets<EarthAtmosphereMaterial>>>,
+) {
+    let Ok((rel_state, shuttle_upos, shuttle_tf)) = shuttle_query.get_single() else {
+        return;
+    };
+    let Ok((earth_upos, earth_tf, surf_mat_handle, body_optics)) = earth_query.get_single() else {
+        return;
+    };
+
+    let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
+    let visor_tint = match visor.mode {
+        CanopyVisorMode::Clear => 1.0_f32,
+        CanopyVisorMode::Polarized => 0.85_f32,
+        CanopyVisorMode::SolarFilter => 0.45_f32,
+    };
+
+    // Direction FROM Earth TOWARDS Sol (universal origin DVec3::ZERO)
+    let to_sol_rest = (-earth_upos.0).normalize_or_zero();
+    let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
+        Vec3::NEG_X
+    } else if optics.aberration_enabled && rel_state.rapidity.length_squared() > 1e-10 {
+        crate::relativity::aberrate_direction_from_rapidity(-earth_upos.0, rel_state.rapidity)
+            .normalize_or_zero()
+            .as_vec3()
+    } else {
+        to_sol_rest.as_vec3()
+    };
+
+    // Relativistic Doppler spectral shift & 288 K infrared thermal blueshift
+    let mut doppler_rgb = Vec3::splat(visor_tint);
+    let mut thermal_rgb = Vec3::ZERO;
+    if has_doppler {
+        let rest_dir = (earth_upos.0 - shuttle_upos.0).normalize_or_zero();
+        if rest_dir.length_squared() > 1e-12 {
+            let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                rest_dir,
+                rel_state.rapidity,
+            ) as f32;
+            let (spectral_tint, _, _) =
+                crate::relativity::blackbody_reflected_sunlight_shift(doppler);
+            doppler_rgb = Vec3::new(
+                spectral_tint.red * visor_tint,
+                spectral_tint.green * visor_tint,
+                spectral_tint.blue * visor_tint,
+            );
+            let thermal = crate::relativity::planet_blueshifted_thermal_emission(
+                body_optics.rest_temperature_k,
+                doppler,
+            );
+            thermal_rgb = Vec3::new(thermal.red, thermal.green, thermal.blue);
+        }
+    }
+
+    // Gentle longitudinal cloud drift (~1 full revolution every ~7 Earth days, pauses cleanly with simulation)
+    let cloud_offset = ((rel_state.coordinate_time * 1.65e-6).rem_euclid(1.0)) as f32;
+
+    // Combine the shuttle's 2 bow spotlights into one frame-exact uniform (Shuttle sits at floating origin 0,0,0)
+    let mut bow_pos = Vec3::ZERO;
+    let mut bow_dir = Vec3::NEG_Z;
+    let mut bow_power = Vec3::ZERO;
+    let mut bow_inv_range_sq = 0.0_f32;
+    let mut bow_cos_outer = 0.8_f32;
+    let mut bow_cos_inner = 0.9_f32;
+    let mut bow_count = 0.0_f32;
+    for (local_tf, spot) in bow_spot_query.iter() {
+        if spot.intensity > 0.0 && spot.range > 0.0 {
+            bow_pos += shuttle_tf.rotation * local_tf.translation;
+            bow_dir = (shuttle_tf.rotation * local_tf.rotation * Vec3::NEG_Z).normalize();
+            let col = spot.color.to_linear();
+            let candela = spot.intensity / (4.0 * std::f32::consts::PI);
+            bow_power += Vec3::new(col.red, col.green, col.blue) * candela;
+            bow_inv_range_sq = 1.0 / (spot.range * spot.range);
+            bow_cos_outer = spot.outer_angle.cos();
+            bow_cos_inner = spot.inner_angle.cos();
+            bow_count += 1.0;
+        }
+    }
+    if bow_count > 0.0 {
+        bow_pos /= bow_count;
+    }
+
+    let mut belly_pos = Vec3::ZERO;
+    let mut belly_dir = Vec3::NEG_Y;
+    let mut belly_power = Vec3::ZERO;
+    let mut belly_inv_range_sq = 0.0_f32;
+    let mut belly_cos_outer = 0.3_f32;
+    let mut belly_cos_inner = 0.7_f32;
+    for (local_tf, spot) in belly_spot_query.iter() {
+        if spot.intensity > 0.0 && spot.range > 0.0 {
+            belly_pos = shuttle_tf.rotation * local_tf.translation;
+            belly_dir = (shuttle_tf.rotation * local_tf.rotation * Vec3::NEG_Z).normalize();
+            let col = spot.color.to_linear();
+            let candela = spot.intensity / (4.0 * std::f32::consts::PI);
+            belly_power = Vec3::new(col.red, col.green, col.blue) * candela;
+            belly_inv_range_sq = 1.0 / (spot.range * spot.range);
+            belly_cos_outer = spot.outer_angle.cos();
+            belly_cos_inner = spot.inner_angle.cos();
+        }
+    }
+
+    let earth_center = earth_tf.translation;
+    let earth_render_r = earth_tf.scale.x.max(1.0);
+
+    // 1. Update Earth Surface Shader
+    if let Some(ref mut mats) = surface_mats {
+        if let Some(mat) = mats.get_mut(&surf_mat_handle.0) {
+            mat.uniform_data = EarthSurfaceUniformData {
+                sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, 1.0),
+                doppler_tint_and_cloud_offset: Vec4::new(
+                    doppler_rgb.x,
+                    doppler_rgb.y,
+                    doppler_rgb.z,
+                    cloud_offset,
+                ),
+                thermal_and_night_scale: Vec4::new(
+                    thermal_rgb.x,
+                    thermal_rgb.y,
+                    thermal_rgb.z,
+                    visor_tint,
+                ),
+                bow_spot_pos_inv_range_sq: Vec4::new(bow_pos.x, bow_pos.y, bow_pos.z, bow_inv_range_sq),
+                bow_spot_dir_cos_outer: Vec4::new(bow_dir.x, bow_dir.y, bow_dir.z, bow_cos_outer),
+                bow_spot_power_cos_inner: Vec4::new(bow_power.x, bow_power.y, bow_power.z, bow_cos_inner),
+                belly_spot_pos_inv_range_sq: Vec4::new(
+                    belly_pos.x,
+                    belly_pos.y,
+                    belly_pos.z,
+                    belly_inv_range_sq,
+                ),
+                belly_spot_dir_cos_outer: Vec4::new(
+                    belly_dir.x,
+                    belly_dir.y,
+                    belly_dir.z,
+                    belly_cos_outer,
+                ),
+                belly_spot_power_cos_inner: Vec4::new(
+                    belly_power.x,
+                    belly_power.y,
+                    belly_power.z,
+                    belly_cos_inner,
+                ),
+                planet_center_and_radius: Vec4::new(
+                    earth_center.x,
+                    earth_center.y,
+                    earth_center.z,
+                    earth_render_r,
+                ),
+            };
+        }
+    }
+
+    // 2. Update Earth Clouds Shader
+    if let Some(ref mut mats) = cloud_mats {
+        for (mat_handle, _parent) in clouds_query.iter() {
+            if let Some(mat) = mats.get_mut(&mat_handle.0) {
+                mat.uniform_data = EarthCloudsUniformData {
+                    sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, 1.0),
+                    doppler_tint_and_cloud_offset: Vec4::new(
+                        doppler_rgb.x,
+                        doppler_rgb.y,
+                        doppler_rgb.z,
+                        cloud_offset,
+                    ),
+                    thermal_and_night_scale: Vec4::new(
+                        thermal_rgb.x,
+                        thermal_rgb.y,
+                        thermal_rgb.z,
+                        visor_tint,
+                    ),
+                };
+            }
+        }
+    }
+
+    // 3. Update Earth Volumetric Rayleigh + Mie Atmosphere Shader
+    if let Some(ref mut mats) = atmo_mats {
+        let r_atmo = earth_render_r * 1.022;
+        for (mat_handle, _parent) in atmo_query.iter() {
+            if let Some(mat) = mats.get_mut(&mat_handle.0) {
+                mat.uniform_data = EarthAtmosphereUniformData {
+                    planet_center_and_radius: Vec4::new(
+                        earth_center.x,
+                        earth_center.y,
+                        earth_center.z,
+                        earth_render_r,
+                    ),
+                    sun_dir_and_atmo_radius: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, r_atmo),
+                    doppler_tint_and_intensity: Vec4::new(
+                        doppler_rgb.x,
+                        doppler_rgb.y,
+                        doppler_rgb.z,
+                        1.0,
+                    ),
+                };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6455,10 +7178,38 @@ mod tests {
         assert_eq!(config.max_texture_dimension, 2048);
         assert!(l2.contains("2K Performance"));
 
-        // Cycle 2K -> 8K
+        // Cycle 2K -> 8K (when hardware_max_texture_dimension == 8192, must NEVER exceed 8K!)
         let l3 = config.cycle_quality();
         assert_eq!(config.max_texture_dimension, 8192);
         assert!(l3.contains("8K Ultra"));
+
+        // On 16K-capable hardware: cycles 16K -> 8K -> 4K -> 2K -> 16K
+        config.hardware_max_texture_dimension = 16384;
+        config.max_texture_dimension = 2048;
+        let l4 = config.cycle_quality();
+        assert_eq!(config.max_texture_dimension, 16384);
+        assert!(l4.contains("16K Extreme"));
+        config.cycle_quality();
+        assert_eq!(config.max_texture_dimension, 8192);
+
+        // Verify hardware & VRAM safety gating in choose_initial_texture_cap:
+        // 1. 8GB discrete GPU with 16K HW limit + 16GB+ RAM -> 16K Extreme
+        let (cap_hi, _) = choose_initial_texture_cap(true, 16384, Some(8.0), 32.0, "NVIDIA GeForce RTX 5070");
+        assert_eq!(cap_hi, 16384);
+        // 2. 4GB discrete GPU with 16K HW limit -> stays at 8K (does not blow VRAM on 16K)
+        let (cap_4gb, _) = choose_initial_texture_cap(true, 16384, Some(4.0), 16.0, "NVIDIA GeForce GTX 1650");
+        assert_eq!(cap_4gb, 8192);
+        // 3. <4GB discrete GPU (3GB) -> 4K Safe Profile
+        let (cap_3gb, _) = choose_initial_texture_cap(true, 16384, Some(3.0), 16.0, "NVIDIA GeForce GTX 1060 3GB");
+        assert_eq!(cap_3gb, 4096);
+        // 4. 8K-max GPU even with 16GB VRAM -> strictly capped to 8192 (never panics wgpu)
+        let (cap_hw8k, _) = choose_initial_texture_cap(true, 8192, Some(16.0), 32.0, "Older 8K GPU");
+        assert_eq!(cap_hw8k, 8192);
+        // 5. Integrated GPU with 16GB RAM -> 4K Optimized; with 8GB RAM -> 2K Performance
+        let (cap_igpu16, _) = choose_initial_texture_cap(false, 16384, Some(2.0), 16.0, "AMD Radeon Graphics");
+        assert_eq!(cap_igpu16, 4096);
+        let (cap_igpu8, _) = choose_initial_texture_cap(false, 16384, Some(0.5), 8.0, "Intel UHD Graphics");
+        assert_eq!(cap_igpu8, 2048);
     }
 
     #[test]
@@ -7520,5 +8271,106 @@ mod tests {
         assert!(n_haumea.y > 0.96 && n_haumea.x > 0.15, "Haumea 45 deg surface normal must follow true ellipsoid slope, got {:?}", n_haumea);
         // At exact axis tips, normal equals radial axis
         assert!((haumea.surface_normal_in_local_dir(DVec3::X) - DVec3::X).length() < 1e-9);
+    }
+
+    #[test]
+    fn test_earth_optics_system_day_night_atmosphere_and_floodlight() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+        app.insert_resource(CanopyVisorState::default());
+        app.init_resource::<Assets<EarthSurfaceMaterial>>();
+        app.init_resource::<Assets<EarthCloudsMaterial>>();
+        app.init_resource::<Assets<EarthAtmosphereMaterial>>();
+
+        let surf_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthSurfaceMaterial>>()
+            .add(EarthSurfaceMaterial {
+                uniform_data: EarthSurfaceUniformData::default(),
+                day_texture: Handle::default(),
+                night_texture: Handle::default(),
+                surface_texture: Handle::default(),
+                clouds_texture: Handle::default(),
+            });
+        let cloud_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthCloudsMaterial>>()
+            .add(EarthCloudsMaterial {
+                uniform_data: EarthCloudsUniformData::default(),
+                clouds_texture: Handle::default(),
+                night_texture: Handle::default(),
+            });
+        let atmo_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthAtmosphereMaterial>>()
+            .add(EarthAtmosphereMaterial {
+                uniform_data: EarthAtmosphereUniformData::default(),
+            });
+
+        // Earth at +1 AU along +X (so direction from Earth toward Sol is -X)
+        let earth_r = 6_371_000.0_f32;
+        let earth_ent = app
+            .world_mut()
+            .spawn((
+                EarthSurfaceBody,
+                UniversalPosition(DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0)),
+                MeshMaterial3d(surf_handle.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::WHITE,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 288.0,
+                },
+                Transform::from_xyz(0.0, 0.0, -9_000_000.0).with_scale(Vec3::splat(earth_r)),
+            ))
+            .id();
+        let cloud_ent = app
+            .world_mut()
+            .spawn((EarthCloudLayer, MeshMaterial3d(cloud_handle.clone())))
+            .id();
+        let atmo_ent = app
+            .world_mut()
+            .spawn((EarthVolumetricAtmosphere, MeshMaterial3d(atmo_handle.clone())))
+            .id();
+        app.world_mut().entity_mut(earth_ent).add_children(&[cloud_ent, atmo_ent]);
+
+        // Shuttle in orbit with coordinate_time = 100,000 s and active bow SpotLight
+        app.world_mut().spawn((
+            crate::flight::Shuttle::default(),
+            crate::relativity::RelativisticState {
+                coordinate_time: 100_000.0,
+                ..default()
+            },
+            UniversalPosition(DVec3::new(ASTRONOMICAL_UNIT, 0.0, 9_000_000.0)),
+            Transform::IDENTITY,
+        ));
+        app.world_mut().spawn((
+            crate::world::ShipFloodlight,
+            SpotLight {
+                intensity: 1.0e14,
+                range: 5_000_000.0,
+                inner_angle: 0.3,
+                outer_angle: 0.6,
+                ..default()
+            },
+            Transform::from_xyz(0.0, 0.0, -84.0),
+        ));
+
+        app.add_systems(Update, earth_optics_system);
+        app.update();
+
+        let surf = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
+        // Sol is at origin -> direction from Earth (+X) toward Sol is (-1, 0, 0)
+        assert!(surf.uniform_data.sun_dir_and_intensity.x < -0.99);
+        assert!(surf.uniform_data.doppler_tint_and_cloud_offset.w > 0.1, "Cloud drift offset must advance with time");
+        assert!(surf.uniform_data.bow_spot_power_cos_inner.x > 0.0, "Active bow spotlight must feed Earth surface shader");
+
+        let atmo = app.world().resource::<Assets<EarthAtmosphereMaterial>>().get(&atmo_handle).unwrap();
+        assert!((atmo.uniform_data.planet_center_and_radius.w - earth_r).abs() < 1.0);
+        assert!((atmo.uniform_data.sun_dir_and_atmo_radius.w - earth_r * 1.022).abs() < 10.0);
+        assert!(atmo.uniform_data.sun_dir_and_atmo_radius.x < -0.99);
+
+        let clouds = app.world().resource::<Assets<EarthCloudsMaterial>>().get(&cloud_handle).unwrap();
+        assert_eq!(clouds.uniform_data.doppler_tint_and_cloud_offset.w, surf.uniform_data.doppler_tint_and_cloud_offset.w);
     }
 }

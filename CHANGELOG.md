@@ -3,6 +3,34 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.6.32] - 2026-11-29
+
+### Features
+- **Multi-Layer Realistic Terra (16K Surface & City Lights)**:
+  - Renamed **Earth** to **Terra** across the simulation for consistent Latin naming alongside **Sol** and **Luna**.
+  - Added a custom 3-layer Terra rendering stack:
+    - **Surface Shader (`earth_surface.wgsl`)**: Day albedo, live solar-terminator **16K** NASA Black Marble night city lights, ocean specular sun-glint, **16K** Sobel topographic mountain relief, 3D parallax cloud drop-shadows, ship floodlight illumination, and relativistic Doppler + 288 K thermal blueshift.
+    - **Drifting Cloud Deck (`earth_clouds.wgsl`)**: Independent 8K cloud layer with seamless horizontal wrapping, sunset warmth, and subtle city under-glow visible from both orbit and the ground.
+    - **Volumetric Atmosphere (`earth_atmosphere.wgsl`)**: 6-sample Rayleigh + Mie scattering shell that transitions smoothly between orbital limb glow and a full surface sky dome (blue daytime sky, warm sunsets, and starry night).
+- **Pre-Upload GPU Hardware & VRAM Auto-Gating (`16K / 8K / 4K / 2K`)**:
+  - Probes the GPU driver's `max_texture_dimension_2d` limit and dedicated VRAM before planet textures are uploaded, unlocking **16K Extreme** on capable `≥ 8 GB` discrete GPUs while safely downscaling in CPU memory to 8K / 4K / 2K on mid-range, `< 4 GB` VRAM, or integrated GPUs.
+  - Added lockstep proximity LOD streaming for Terra's auxiliary maps (`earth_night`, `earth_surface`, `earth_clouds`), hardware-safe `[F12]` profile cycling, and VRAM / max-texture diagnostics in the `[F9]` menu.
+- **Martian Moons (Phobos & Deimos)**: Added authentic NASA 3D `.glb` models for **Phobos** and **Deimos** in Mars orbit with high-resolution `512 × 256` irregular surface collision grids for accurate terrain landing.
+- **Size-Adaptive Bow Floodlights & Belly Landing Light**:
+  - Upgraded **Orbital High Beam** (`B`) to scale dynamically with target body radius while preserving a minimum illumination floor for small asteroids and moons.
+  - Tuned close-range **Landing Flood** intensity and added a ventral belly floodlight for low-altitude night approaches without excessive nose LED bloom.
+- **Sun-Only Planetary Atmosphere Shaders (`atmosphere.wgsl`)**: Upgraded atmospheres on Venus, Mars, Titan, Uranus, and Neptune to sun-only Rayleigh limb scattering immune to artificial spotlight glare.
+
+### Bug Fixes
+- **Planetary Eclipse & Dual-Sun Ship Lighting**: Replaced global directional-light dimming with a synced 2-camera shared-HDR/depth pipeline (`SpaceCamera` + `ShipOverlayCamera`), so flying into a planet's shadow eclipses sunlight on the spacecraft without darkening Luna or other bodies and without double-lighting the ship.
+- **Irregular & Fast-Spinning Surface Landing (Phobos, Deimos, Haumea)**:
+  - Aligned the ship's belly and clearance footprint to the true geometric surface normal rather than the body center, eliminating mesh clipping on irregular moons and ellipsoids like Phobos and Haumea.
+  - Changed emergency retro-braking (`X`) and landing touchdown speed checks to measure velocity relative to the co-rotating local ground, making landings smooth on fast-spinning bodies like Haumea.
+  - Fixed stretched ellipsoid UV sagitta compensation so Haumea's Landing Flood beam illuminates the surface cleanly down to touchdown.
+- **Sol Appearance & Minimal HUD Polish**:
+  - Fixed Sol's photosphere blinking at extreme interstellar distances and calibrated near-Sol color and corona brightness.
+  - Fixed the relativistic aberration cone aperture angle calculation, moved target altitude into the top-center target pill, and docked the Orbital Radar Map (`N`) cleanly in Minimal HUD mode (`I`).
+
 ## [v0.6.31] - 2026-11-28
 
 ### Features
