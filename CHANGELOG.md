@@ -3,6 +3,30 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.6.33] - 2026-12-01
+
+### Features
+- **Real-Time J2000 Ephemeris & IAU Planetary Orientation (`ephemeris.rs`)**:
+  - Initializes all planets, moons, Lunar phase, axial tilts, and prime-meridian rotations (including accurate real-world timezones, seasons, and solar terminator on Terra) offline directly from the system UTC clock using analytical NASA JPL J2000.0 & IAU equations.
+- **Predictive, Time-Scale-Invariant Autopilot (`H` Hyperdrive & `L` Lorentz)**:
+  - Added a universal predictive orbital-intercept solver that evaluates moving targets along arbitrary `KeplerOrbit` parent chains after pre-braking to full stop, computing orbital lead, adaptive proper acceleration, peak Lorentz factor `γ`, and ship/universe ETAs (`Δτ` / `Δt`).
+  - Synchronized proper-time stepping (`SimulationStepState`) with automatic boundary throttling so Hyperdrive and Lorentz trajectories remain 100% consistent across every time scale (`0.005×`–`5.0×`) and extreme Lorentz factors (`γ > 28,000`).
+  - Enabled smooth single-shot orbit insertions across all scales — from `100 km` rendezvous at **Station Alpha** to moons (**Luna, Europa, Titan, Io**), **Sol**, and **`685 AU` flights to Planet Nine and Mercury**.
+- **Autopilot Banners, Occlusion Warnings & Crosshair UX**:
+  - Added a dedicated Autopilot HUD banner in **Full HUD** (live phase, predicted `Peak γ`, `Δτ` / `Δt`) and a compact docked banner directly beneath the top-center target pill in **Minimal HUD** (`I`).
+  - Automatically turns the Full HUD top-center target panel border warning orange when a target is occluded (matching Minimal HUD), displays the centered occlusion warning pill in Minimal HUD without duplicating it in Full HUD, and hides redundant crosshair hover text when pointing directly at the already-locked target while keeping the target square visible.
+
+### Bug Fixes
+- **Terra Surface Texture, Twilight & Observer-Independent Planetary Shadows**:
+  - Forced `earth_surface.ktx2` to linear `Unorm` GPU format and switched `earth_surface.wgsl` to an analytical spherical tangent frame, fixing darkened sunlit continents and low-altitude UV derivative artifacts.
+  - Recalibrated Terra's sunset twilight ramp and 16K night city-light threshold so dusk and city lights align accurately with real-world local solar time.
+  - Removed spacecraft-velocity aberration from planetary and lunar sun directions (`earth_optics_system`, `celestial_optics_system`, and Layer 0 `SunDirectionalLight`), ensuring planetary shadows and Terra's night-light terminator no longer shift when accelerating or braking while preserving aberrated sunlight on the ship hull.
+- **Ultra-Relativistic Autopilot Stability & Single-Shot Precision**:
+  - Eliminated violent top-to-bottom nose oscillation and misses at extreme Lorentz factors (`γ = 12,000–28,500`, e.g., Planet Nine and Mercury) by replacing `γ`-amplified steering gains and live velocity feedback with a `γ`-invariant linear cross-track trim and constant launch-velocity feedforward.
+  - Fixed high-`γ` Hyperdrive overshoot/collisions on moons (e.g., Europa) using exact continuous stopping distance `(c/4)·atan(sinh(θ))` with high-`γ` step capping, fixed a 1-frame Lorentz midcourse `Flipping` skip bug, and capped large-body/Sol warp-drop step floors to prevent short second hops.
+  - Fixed Station Alpha multi-hop approach jumps via orbital timestamp synchronization, pre-braking before flight-plan calculation, and discrete-matched sublight stopping at `100 km`.
+- **Streamlined Real-Scale Solar System**: Removed the legacy compressed Demo Universe mode so the simulation runs exclusively in the true 1:1 Solar System.
+
 ## [v0.6.32] - 2026-11-29
 
 ### Features
