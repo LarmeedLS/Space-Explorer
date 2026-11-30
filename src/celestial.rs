@@ -1572,6 +1572,22 @@ pub fn gpu_texture_quality_init_system(
     }
 }
 
+/// Forces non-color data textures (such as `earth_surface.ktx2`, which packs linear normal XY + ocean mask)
+/// to use linear `Unorm` GPU formats instead of `UnormSrgb`.
+/// Without this, Bevy 0.15's default `is_srgb: true` KTX2 transcoding decodes flat normal `(0.5, 0.5)` as
+/// `(0.21, 0.21)`, tilting every flat continent by 56° toward the North-West and darkening sunlit land.
+fn ensure_linear_data_texture_format(path_str: &str, image: &mut Image) {
+    if !path_str.contains("earth_surface") {
+        return;
+    }
+    use bevy::render::render_resource::TextureFormat;
+    image.texture_descriptor.format = match image.texture_descriptor.format {
+        TextureFormat::Bc7RgbaUnormSrgb => TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Rgba8UnormSrgb => TextureFormat::Rgba8Unorm,
+        other => other,
+    };
+}
+
 /// Returns auxiliary texture stems that share proximity streaming LOD with a primary planet map.
 /// Terra's 16K night city lights, 16K terrain normal/ocean map, and 8K cloud deck stream in lockstep
 /// with `earth_day`, reclaiming ~400 MB VRAM when leaving Terra and restoring cleanly on approach.
@@ -1611,6 +1627,7 @@ pub fn texture_quality_scaling_system(
             .unwrap_or_default();
 
         if let Some(image) = images.get_mut(image_id) {
+            ensure_linear_data_texture_format(&path_str, image);
             let is_bc7 = matches!(
                 image.texture_descriptor.format,
                 bevy::render::render_resource::TextureFormat::Bc7RgbaUnorm
@@ -2414,6 +2431,9 @@ mod solar_materials {
         pub belly_spot_dir_cos_outer: Vec4,
         pub belly_spot_power_cos_inner: Vec4,
         pub planet_center_and_radius: Vec4,
+        /// XYZ = unit world-space North Pole axis of Terra (exact analytical spherical tangent frame,
+        /// eliminating low-altitude f32 `dpdx(uv)` quantization lines on continents), W = reserved.
+        pub planet_north_and_pad: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -2722,6 +2742,27 @@ fn load_repeating_planet_texture(asset_server: &Res<AssetServer>, path: &str) ->
     )
 }
 
+/// Helper loading a linear non-color data map (such as `earth_surface.ktx2` packed normals + ocean mask)
+/// with `is_srgb = false` so hardware sRGB decoding never distorts flat normal `(0.5, 0.5)` into `(0.21, 0.21)`.
+fn load_linear_planet_texture(asset_server: &Res<AssetServer>, path: &str) -> Handle<Image> {
+    asset_server.load_with_settings(
+        path.to_string(),
+        |settings: &mut bevy::image::ImageLoaderSettings| {
+            settings.is_srgb = false;
+            settings.sampler = bevy::image::ImageSampler::Descriptor(
+                bevy::image::ImageSamplerDescriptor {
+                    address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                    address_mode_v: bevy::image::ImageAddressMode::ClampToEdge,
+                    mag_filter: bevy::image::ImageFilterMode::Linear,
+                    min_filter: bevy::image::ImageFilterMode::Linear,
+                    mipmap_filter: bevy::image::ImageFilterMode::Linear,
+                    ..default()
+                },
+            );
+        },
+    )
+}
+
 /// Spawns the Demo Solar System sector: Sol, Terra, Luna, Ares, Chronos (Ringed Gas Giant), Titan
 pub fn spawn_demo_celestial_system(
     commands: &mut Commands,
@@ -2753,7 +2794,7 @@ pub fn spawn_demo_celestial_system(
     let earth_texture = asset_server.load(earth_path.as_ref());
     let earth_night_texture = asset_server.load(earth_night_path.as_ref());
     let earth_clouds_texture = load_repeating_planet_texture(asset_server, earth_clouds_path.as_ref());
-    let earth_surface_texture = asset_server.load(earth_surface_path.as_ref());
+    let earth_surface_texture = load_linear_planet_texture(asset_server, earth_surface_path.as_ref());
     let moon_texture = asset_server.load(moon_path.as_ref());
     let mars_texture = asset_server.load(mars_path.as_ref());
     let saturn_texture = asset_server.load(saturn_path.as_ref());
@@ -3293,7 +3334,7 @@ pub fn spawn_realistic_solar_system(
     let earth_texture = asset_server.load(earth_path.as_ref());
     let earth_night_texture = asset_server.load(earth_night_path.as_ref());
     let earth_clouds_texture = load_repeating_planet_texture(asset_server, earth_clouds_path.as_ref());
-    let earth_surface_texture = asset_server.load(earth_surface_path.as_ref());
+    let earth_surface_texture = load_linear_planet_texture(asset_server, earth_surface_path.as_ref());
     let moon_texture = asset_server.load(moon_path.as_ref());
     let mars_texture = asset_server.load(mars_path.as_ref());
     let jupiter_texture = asset_server.load(jupiter_path.as_ref());
@@ -6759,6 +6800,12 @@ pub fn earth_optics_system(
 
     let earth_center = earth_tf.translation;
     let earth_render_r = earth_tf.scale.x.max(1.0);
+    let earth_north = (earth_tf.rotation * Vec3::Y).normalize_or_zero();
+    let earth_north = if earth_north.length_squared() > 1e-6 {
+        earth_north
+    } else {
+        Vec3::Y
+    };
 
     // 1. Update Earth Surface Shader
     if let Some(ref mut mats) = surface_mats {
@@ -6803,6 +6850,12 @@ pub fn earth_optics_system(
                     earth_center.y,
                     earth_center.z,
                     earth_render_r,
+                ),
+                planet_north_and_pad: Vec4::new(
+                    earth_north.x,
+                    earth_north.y,
+                    earth_north.z,
+                    0.0,
                 ),
             };
         }
@@ -8369,6 +8422,7 @@ mod tests {
         let surf = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
         // Sol is at origin -> direction from Earth (+X) toward Sol is (-1, 0, 0)
         assert!(surf.uniform_data.sun_dir_and_intensity.x < -0.99);
+        assert!(surf.uniform_data.planet_north_and_pad.y > 0.99, "Planet north axis must be populated for analytical tangent frame");
         assert!(surf.uniform_data.doppler_tint_and_cloud_offset.w > 0.1, "Cloud drift offset must advance with time");
         assert!(surf.uniform_data.bow_spot_power_cos_inner.x > 0.0, "Active bow spotlight must feed Earth surface shader");
 
@@ -8379,5 +8433,22 @@ mod tests {
 
         let clouds = app.world().resource::<Assets<EarthCloudsMaterial>>().get(&cloud_handle).unwrap();
         assert_eq!(clouds.uniform_data.doppler_tint_and_cloud_offset.w, surf.uniform_data.doppler_tint_and_cloud_offset.w);
+
+        // Verify linear data format guard strips sRGB from earth_surface.ktx2 without affecting earth_day.ktx2
+        let mut surf_img = Image::default();
+        surf_img.texture_descriptor.format = bevy::render::render_resource::TextureFormat::Bc7RgbaUnormSrgb;
+        ensure_linear_data_texture_format("textures/planets/earth_surface.ktx2", &mut surf_img);
+        assert_eq!(
+            surf_img.texture_descriptor.format,
+            bevy::render::render_resource::TextureFormat::Bc7RgbaUnorm
+        );
+
+        let mut day_img = Image::default();
+        day_img.texture_descriptor.format = bevy::render::render_resource::TextureFormat::Bc7RgbaUnormSrgb;
+        ensure_linear_data_texture_format("textures/planets/earth_day.ktx2", &mut day_img);
+        assert_eq!(
+            day_img.texture_descriptor.format,
+            bevy::render::render_resource::TextureFormat::Bc7RgbaUnormSrgb
+        );
     }
 }

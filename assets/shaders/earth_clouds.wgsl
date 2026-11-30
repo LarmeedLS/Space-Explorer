@@ -29,7 +29,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let doppler_tint = clouds.doppler_tint_and_cloud_offset.rgb;
     let cloud_offset = clouds.doppler_tint_and_cloud_offset.a;
 
-    let cloud_uv = vec2<f32>(fract(in.uv.x + cloud_offset), in.uv.y);
+    // clouds_sampler uses Repeat on U, so skip fract() to avoid 1px mip discontinuity across U=0/1
+    let cloud_uv = vec2<f32>(in.uv.x + cloud_offset, in.uv.y);
     let density = textureSample(clouds_tex, clouds_sampler, cloud_uv).r;
     if density < 0.015 {
         discard;
