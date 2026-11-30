@@ -406,7 +406,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Runway\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I]           Cycle HUD (Full/Minimal/Hide) / Hide UI\n  [U / F10]               Switch Universe (Demo ↔ 1:1 Solar System)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.005×-5×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I]           Cycle HUD (Full/Minimal/Hide) / Hide UI\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.005×-5×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -1229,11 +1229,7 @@ pub fn update_ui_system(
                 "AUTOPILOT: LOCKED REVERSE CRUISE [Ctrl+S/R-Click] (Tap to cancel)"
             }
         } else if shuttle.boost_active && (shuttle.thruster_forward != 0.0 || shuttle.thruster_strafe.abs() > 0.0 || shuttle.thruster_vertical.abs() > 0.0) {
-            if config.is_demo_mode {
-                "AFTERBURNER [BOOST]"
-            } else {
-                "RELATIVISTIC IMPULSE DRIVE"
-            }
+            "RELATIVISTIC IMPULSE DRIVE"
         } else if shuttle.thruster_forward > 0.0 {
             "MAIN BURN [Z / L-Click]"
         } else if shuttle.thruster_forward < 0.0 {
@@ -1466,7 +1462,7 @@ pub fn update_ui_system(
         let c_str = if (config.c - REAL_C).abs() < 1.0 {
             "299,792,458 m/s [REAL c]".to_string()
         } else {
-            format!("{} m/s [DEMO c]", format_number_with_commas_2(config.c))
+            format!("{} m/s [CUSTOM c]", format_number_with_commas_2(config.c))
         };
 
         let view_str = match camera.mode {
@@ -2405,14 +2401,15 @@ pub fn update_settings_overlay_system(
     };
 
     let universe_str = match universe_config.active_mode {
-        crate::celestial::UniverseMode::DemoSector => format!("{} [c = 5,000 m/s] (Key U / F10 to switch)", universe_config.active_mode.label()),
-        crate::celestial::UniverseMode::RealisticSolarSystem => format!("{} [c = 299,792 km/s] (Key U / F10 to switch)", universe_config.active_mode.label()),
+        crate::celestial::UniverseMode::RealisticSolarSystem => {
+            format!("{} [More Star Systems Planned]", universe_config.active_mode.label())
+        }
     };
 
-    let c_str = if config.is_demo_mode {
-        format!("{} m/s [DEMO (Key 1/2)]", format_number_with_commas_2(config.c))
-    } else {
+    let c_str = if (config.c - crate::relativity::REAL_C).abs() < 1.0 {
         format!("{} m/s [REAL VACUUM c]", format_number_with_commas_2(config.c))
+    } else {
+        format!("{} m/s [CUSTOM c (Keys 1/2/O/P)]", format_number_with_commas_2(config.c))
     };
 
     let vsync_str = match window.present_mode {
@@ -2577,8 +2574,9 @@ pub fn update_settings_overlay_system(
 
     for mut btn_text in button_text_query.iter_mut() {
         **btn_text = match universe_config.active_mode {
-            crate::celestial::UniverseMode::DemoSector => "► SWITCH TO 1:1 SOLAR SYSTEM [U / F10]".to_string(),
-            crate::celestial::UniverseMode::RealisticSolarSystem => "► SWITCH TO DEMO SECTOR [U / F10]".to_string(),
+            crate::celestial::UniverseMode::RealisticSolarSystem => {
+                "► ACTIVE SECTOR: 1:1 SOLAR SYSTEM".to_string()
+            }
         };
     }
 }

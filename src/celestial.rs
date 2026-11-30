@@ -10,31 +10,29 @@ use bevy::render::renderer::RenderAdapterInfo;
 use crate::coords::UniversalPosition;
 use crate::flight::Shuttle;
 use crate::navigation::NavigationComputer;
-use crate::relativity::{RelativisticConfig, RelativisticState, DEMO_C, REAL_C};
+use crate::relativity::{RelativisticConfig, RelativisticState, REAL_C};
 use std::f64::consts::PI;
 
 /// Exact physical 1 Astronomical Unit (mean Earth-Sun distance in meters)
 pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
 
-/// Available simulated universe sectors
+/// Available simulated astrophysical star systems / sectors.
+/// Extensible for future deep-space maps (e.g. Galactic Center Sagittarius A*, Binary Neutron Star).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 pub enum UniverseMode {
     #[default]
-    DemoSector,
     RealisticSolarSystem,
 }
 
 impl UniverseMode {
     pub fn next(&self) -> Self {
         match self {
-            UniverseMode::DemoSector => UniverseMode::RealisticSolarSystem,
-            UniverseMode::RealisticSolarSystem => UniverseMode::DemoSector,
+            UniverseMode::RealisticSolarSystem => UniverseMode::RealisticSolarSystem,
         }
     }
 
     pub fn label(&self) -> &'static str {
         match self {
-            UniverseMode::DemoSector => "DEMO SECTOR (Scaled Sol & Planets)",
             UniverseMode::RealisticSolarSystem => "1:1 REAL SOLAR SYSTEM (Astronomical Scale)",
         }
     }
@@ -1075,19 +1073,14 @@ impl Default for PlanetTextureRamCache {
     }
 }
 
-/// Calculates the physical radius-dependent promotion and demotion physical distances (in meters)
-/// based on the active universe mode and celestial body physical radius.
-/// Objects promote when approaching within 300x physical radius (or 25x in demo mode),
-/// and demote when receding past 600x physical radius (or 45x in demo mode).
+/// Calculates the physical radius-dependent promotion and demotion distances (in meters)
+/// based on the active universe sector and celestial body physical radius.
+/// Objects promote when approaching within 300x physical radius and demote past 600x physical radius.
 pub fn calculate_streaming_distances(radius_m: f64, mode: UniverseMode) -> (f64, f64) {
     match mode {
         UniverseMode::RealisticSolarSystem => {
             let r = radius_m.max(1_000.0);
             (r * 300.0, r * 600.0)
-        }
-        UniverseMode::DemoSector => {
-            let r = radius_m.max(10.0);
-            (r * 25.0, r * 45.0)
         }
     }
 }
@@ -2763,454 +2756,6 @@ fn load_linear_planet_texture(asset_server: &Res<AssetServer>, path: &str) -> Ha
     )
 }
 
-/// Spawns the Demo Solar System sector: Sol, Terra, Luna, Ares, Chronos (Ringed Gas Giant), Titan
-pub fn spawn_demo_celestial_system(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
-    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
-    _atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
-    earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
-    earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
-    earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
-    asset_server: &Res<AssetServer>,
-) {
-    // Equirectangular UV sphere geometry oriented with +Y as North Pole and XZ as Equator
-    let sphere_mesh = generate_planet_sphere_mesh(meshes);
-
-    // Load authentic high-resolution celestial surface textures
-    let sun_path = resolve_planet_texture_path("sun");
-    let earth_path = resolve_planet_texture_path("earth_day");
-    let earth_night_path = resolve_planet_texture_path("earth_night");
-    let earth_clouds_path = resolve_planet_texture_path("earth_clouds");
-    let earth_surface_path = resolve_planet_texture_path("earth_surface");
-    let moon_path = resolve_planet_texture_path("moon");
-    let mars_path = resolve_planet_texture_path("mars");
-    let saturn_path = resolve_planet_texture_path("saturn");
-    let ring_path = resolve_planet_texture_path("saturn_ring_alpha");
-
-    let sun_texture = asset_server.load::<Image>(sun_path.as_ref());
-    let earth_texture = asset_server.load(earth_path.as_ref());
-    let earth_night_texture = asset_server.load(earth_night_path.as_ref());
-    let earth_clouds_texture = load_repeating_planet_texture(asset_server, earth_clouds_path.as_ref());
-    let earth_surface_texture = load_linear_planet_texture(asset_server, earth_surface_path.as_ref());
-    let moon_texture = asset_server.load(moon_path.as_ref());
-    let mars_texture = asset_server.load(mars_path.as_ref());
-    let saturn_texture = asset_server.load(saturn_path.as_ref());
-    let ring_texture = asset_server.load(ring_path.as_ref());
-
-    // 1. SOL (The Primary Star)
-    let sol_radius = 4_500.0;
-    let sol_clear_hdr = sol_visor_base_hdr(CanopyVisorMode::Clear);
-    let sol_mat = sun_materials.add(SolarPhotosphereMaterial {
-        uniform_data: SolarUniformData {
-            hdr_color: Vec4::new(sol_clear_hdr.red, sol_clear_hdr.green, sol_clear_hdr.blue, 0.0),
-            apparent_radius_rad: 0.1,
-            ..default()
-        },
-        photosphere_texture: sun_texture.clone(),
-    });
-
-    let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
-    let sol_corona_mat = corona_materials.add(SolarCoronaMaterial {
-        uniform_data: SolarCoronaUniformData {
-            hdr_color: Vec4::new(corona_clear_hdr.red, corona_clear_hdr.green, corona_clear_hdr.blue, 1.0),
-            corona_scale: SOLAR_CORONA_SCALE,
-            ..default()
-        },
-    });
-
-    let sol_entity = commands
-        .spawn((
-            UniverseEntity,
-            PrimaryStar,
-            UniversalPosition(DVec3::ZERO),
-            BodyVelocity(DVec3::ZERO),
-            CelestialBody {
-                physical_radius: sol_radius,
-                mass_kg: 2.50e20,
-            },
-            NavTarget {
-                name: "Sol",
-                classification: "G2V White Main-Sequence Star",
-                radius_m: sol_radius,
-            },
-            AxialRotation {
-                speed_rad_per_sec: 0.02,
-            },
-            Mesh3d(sphere_mesh.clone()),
-            MeshMaterial3d(sol_mat),
-            RelativisticOpticsBody {
-                base_color: sol_clear_hdr,
-                base_emissive: LinearRgba::BLACK,
-                is_emissive_star: true,
-                rest_temperature_k: 5778.0,
-            },
-            Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::splat(sol_radius as f32)),
-        ))
-        .with_children(|parent| {
-            // Smooth Radial Exponential Solar Corona Halo
-            parent.spawn((
-                SolarCorona,
-                Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(sol_corona_mat),
-                RelativisticOpticsBody {
-                    base_color: corona_clear_hdr,
-                    base_emissive: LinearRgba::BLACK,
-                    is_emissive_star: true,
-                    rest_temperature_k: 5778.0,
-                },
-                Transform::from_scale(Vec3::splat(SOLAR_CORONA_SCALE)),
-            ));
-        })
-        .id();
-
-    // 2. TERRA (Earth-like Habitable Planet — Day/Night City Lights, Clouds & Volumetric Atmosphere)
-    let terra_radius = 1_100.0;
-    let terra_mat = earth_surface_materials.add(EarthSurfaceMaterial {
-        uniform_data: EarthSurfaceUniformData {
-            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
-            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
-            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
-            ..default()
-        },
-        day_texture: earth_texture,
-        night_texture: earth_night_texture.clone(),
-        surface_texture: earth_surface_texture,
-        clouds_texture: earth_clouds_texture.clone(),
-    });
-    let terra_clouds_mat = earth_clouds_materials.add(EarthCloudsMaterial {
-        uniform_data: EarthCloudsUniformData {
-            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
-            doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
-            thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
-        },
-        clouds_texture: earth_clouds_texture,
-        night_texture: earth_night_texture,
-    });
-    let terra_atmo_mat = earth_atmo_materials.add(EarthAtmosphereMaterial {
-        uniform_data: EarthAtmosphereUniformData {
-            planet_center_and_radius: Vec4::new(0.0, 0.0, 0.0, terra_radius as f32),
-            sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, (terra_radius * 1.022) as f32),
-            doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
-        },
-    });
-
-    let terra_pos = DVec3::new(28_000.0, 400.0, 25_000.0);
-    let terra_entity = commands
-        .spawn((
-            UniverseEntity,
-            EarthSurfaceBody,
-            UniversalPosition(terra_pos),
-            BodyVelocity(DVec3::ZERO),
-            CelestialBody {
-                physical_radius: terra_radius,
-                mass_kg: 1.04e19,
-            },
-            KeplerOrbit::circular(
-                Some(sol_entity),
-                38_000.0,
-                0.035, // ~2 deg orbital tilt
-                360.0, // 6 minutes orbital year for dynamic flight
-                0.75,
-            ),
-            AxialRotation {
-                speed_rad_per_sec: 0.12, // Visible axial rotation (1 revolution in ~52s)
-            },
-            NavTarget {
-                name: "Terra",
-                classification: "Terrestrial Ocean Planet",
-                radius_m: terra_radius,
-            },
-            BodyTextureStreamable {
-                texture_path: earth_path,
-                current_tier: PlanetLodTier::HighRes,
-            },
-            Mesh3d(sphere_mesh.clone()),
-            MeshMaterial3d(terra_mat),
-            RelativisticOpticsBody {
-                base_color: LinearRgba::new(1.0, 1.0, 1.0, 1.0),
-                base_emissive: LinearRgba::BLACK,
-                is_emissive_star: false,
-                rest_temperature_k: 288.0,
-            },
-            Transform::from_xyz(terra_pos.x as f32, terra_pos.y as f32, terra_pos.z as f32)
-                .with_rotation(Quat::from_rotation_z(23.44_f32.to_radians()))
-                .with_scale(Vec3::splat(terra_radius as f32)),
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                EarthCloudLayer,
-                Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(terra_clouds_mat),
-                Transform::from_scale(Vec3::splat(1.003)),
-            ));
-            parent.spawn((
-                EarthVolumetricAtmosphere,
-                Mesh3d(sphere_mesh.clone()),
-                MeshMaterial3d(terra_atmo_mat),
-                Transform::from_scale(Vec3::splat(1.022)),
-            ));
-        })
-        .id();
-
-    // 3. LUNA (Earth's Moon)
-    let luna_radius = 280.0;
-    let luna_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(moon_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.0,
-        ..default()
-    });
-
-    let luna_pos = terra_pos + DVec3::new(3_800.0, 200.0, 500.0);
-    commands.spawn((
-        UniverseEntity,
-        UniversalPosition(luna_pos),
-        BodyVelocity(DVec3::ZERO),
-        CelestialBody {
-            physical_radius: luna_radius,
-            mass_kg: 1.25e17,
-        },
-        KeplerOrbit::circular(
-            Some(terra_entity),
-            4_200.0,
-            0.089, // 5.1 deg lunar inclination
-            65.0, // orbits Terra in ~65s
-            1.20,
-        ),
-        SatelliteOrbit,
-        AxialRotation {
-            speed_rad_per_sec: -0.09666, // Synchronous / tidally locked rotation
-        },
-        NavTarget {
-            name: "Luna",
-            classification: "Tidally Locked Moon",
-            radius_m: luna_radius,
-        },
-        BodyTextureStreamable {
-            texture_path: moon_path,
-            current_tier: PlanetLodTier::HighRes,
-        },
-        Mesh3d(sphere_mesh.clone()),
-        MeshMaterial3d(luna_mat),
-        RelativisticOpticsBody {
-            base_color: LinearRgba::new(0.95, 0.95, 0.95, 1.0),
-            base_emissive: LinearRgba::BLACK,
-            is_emissive_star: false,
-            rest_temperature_k: 250.0,
-        },
-        Transform::from_xyz(luna_pos.x as f32, luna_pos.y as f32, luna_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(6.68_f32.to_radians()) * Quat::from_rotation_y(-1.20_f32))
-            .with_scale(Vec3::splat(luna_radius as f32)),
-    ));
-
-    // 4. ARES (The Red Planet / Mars analogue)
-    let ares_radius = 620.0;
-    let ares_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(mars_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.05,
-        ..default()
-    });
-
-    let ares_pos = DVec3::new(-45_000.0, -1_200.0, -25_000.0);
-    commands.spawn((
-        UniverseEntity,
-        UniversalPosition(ares_pos),
-        BodyVelocity(DVec3::ZERO),
-        CelestialBody {
-            physical_radius: ares_radius,
-            mass_kg: 2.50e18,
-        },
-        KeplerOrbit::circular(
-            Some(sol_entity),
-            62_000.0,
-            0.032,
-            680.0,
-            3.14,
-        ),
-        AxialRotation {
-            speed_rad_per_sec: 0.11, // Martian axial rotation
-        },
-        NavTarget {
-            name: "Ares",
-            classification: "Desert Planet",
-            radius_m: ares_radius,
-        },
-        BodyTextureStreamable {
-            texture_path: mars_path.clone(),
-            current_tier: PlanetLodTier::LowRes,
-        },
-        Mesh3d(sphere_mesh.clone()),
-        MeshMaterial3d(ares_mat),
-        RelativisticOpticsBody {
-            base_color: LinearRgba::new(1.0, 1.0, 1.0, 1.0),
-            base_emissive: LinearRgba::BLACK,
-            is_emissive_star: false,
-            rest_temperature_k: 210.0,
-        },
-        Transform::from_xyz(ares_pos.x as f32, ares_pos.y as f32, ares_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(25.19_f32.to_radians()))
-            .with_scale(Vec3::splat(ares_radius as f32)),
-    ));
-
-    // 5. CHRONOS (Majestic Ringed Gas Giant)
-    let chronos_radius = 3_200.0;
-    let chronos_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(saturn_texture),
-        perceptual_roughness: 0.55,
-        metallic: 0.05,
-        ..default()
-    });
-
-    let chronos_pos = DVec3::new(85_000.0, 3_500.0, -70_000.0);
-    let ring_mesh = generate_planetary_ring_mesh(meshes, 1.35, 2.70, 128);
-    let ring_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(ring_texture),
-        perceptual_roughness: 0.5,
-        metallic: 0.05,
-        alpha_mode: AlphaMode::Blend,
-        cull_mode: None, // Visible from above and below
-        ..default()
-    });
-
-    let chronos_entity = commands
-        .spawn((
-            UniverseEntity,
-            UniversalPosition(chronos_pos),
-            BodyVelocity(DVec3::ZERO),
-            CelestialBody {
-                physical_radius: chronos_radius,
-                mass_kg: 8.50e19,
-            },
-            KeplerOrbit::circular(
-                Some(sol_entity),
-                115_000.0,
-                0.044,
-                1400.0,
-                4.80,
-            ),
-            AxialRotation {
-                speed_rad_per_sec: 0.18, // Fast gas giant rotation
-            },
-            NavTarget {
-                name: "Chronos",
-                classification: "Ringed Gas Giant",
-                radius_m: chronos_radius,
-            },
-            BodyTextureStreamable {
-                texture_path: saturn_path.clone(),
-                current_tier: PlanetLodTier::LowRes,
-            },
-            Mesh3d(sphere_mesh.clone()),
-            MeshMaterial3d(chronos_mat),
-            RelativisticOpticsBody {
-                base_color: LinearRgba::new(1.0, 1.0, 1.0, 1.0),
-                base_emissive: LinearRgba::BLACK,
-                is_emissive_star: false,
-                rest_temperature_k: 134.0,
-            },
-            Transform::from_xyz(chronos_pos.x as f32, chronos_pos.y as f32, chronos_pos.z as f32)
-                .with_rotation(Quat::from_rotation_z(26.73_f32.to_radians()))
-                .with_scale(Vec3::splat(chronos_radius as f32)),
-        ))
-        .with_children(|parent| {
-            // Planetary ring in the equatorial plane (inherits 26.7 deg axial tilt from parent Chronos)
-            parent.spawn((
-                PlanetaryRing,
-                Mesh3d(ring_mesh),
-                MeshMaterial3d(ring_mat),
-                RelativisticOpticsBody {
-                    base_color: LinearRgba::new(1.0, 1.0, 1.0, 0.85),
-                    base_emissive: LinearRgba::BLACK,
-                    is_emissive_star: false,
-                    rest_temperature_k: 110.0,
-                },
-                Transform::IDENTITY,
-            ));
-        })
-        .id();
-
-    // 6. TITAN (Moon of Chronos outside the rings)
-    let titan_radius = 420.0;
-    let titan_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.92, 0.60, 0.25), // Dense orange nitrogen haze
-        perceptual_roughness: 0.75,
-        ..default()
-    });
-
-    let titan_pos = chronos_pos + DVec3::new(11_000.0, 1_500.0, 2_000.0);
-    commands.spawn((
-        UniverseEntity,
-        UniversalPosition(titan_pos),
-        BodyVelocity(DVec3::ZERO),
-        CelestialBody {
-            physical_radius: titan_radius,
-            mass_kg: 3.50e17,
-        },
-        KeplerOrbit::circular(
-            Some(chronos_entity),
-            12_500.0,
-            0.05,
-            120.0,
-            2.10,
-        ),
-        SatelliteOrbit,
-        AxialRotation {
-            speed_rad_per_sec: 0.05,
-        },
-        NavTarget {
-            name: "Titan",
-            classification: "Dense Atmosphere Moon",
-            radius_m: titan_radius,
-        },
-        Mesh3d(sphere_mesh),
-        MeshMaterial3d(titan_mat),
-        RelativisticOpticsBody {
-            base_color: LinearRgba::new(0.92, 0.60, 0.25, 1.0),
-            base_emissive: LinearRgba::BLACK,
-            is_emissive_star: false,
-            rest_temperature_k: 94.0,
-        },
-        Transform::from_xyz(titan_pos.x as f32, titan_pos.y as f32, titan_pos.z as f32)
-            .with_scale(Vec3::splat(titan_radius as f32)),
-    ));
-}
-
-/// Spawns the Solar System sector (alias to spawn_demo_celestial_system for backwards compatibility)
-#[allow(dead_code)]
-pub fn spawn_celestial_system(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
-    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
-    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
-    earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
-    earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
-    earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
-    asset_server: &Res<AssetServer>,
-) {
-    spawn_demo_celestial_system(
-        commands,
-        meshes,
-        materials,
-        sun_materials,
-        corona_materials,
-        atmosphere_materials,
-        earth_surface_materials,
-        earth_clouds_materials,
-        earth_atmo_materials,
-        asset_server,
-    );
-}
-
 /// Returns the starting spawn coordinates, orientation, and orbital velocity for the player's shuttle
 /// in 1:1 Solar System mode at a specific J2000 ephemeris epoch (`j2000_days`):
 /// - In circular orbit around Terra at 3,500 km altitude (orbital radius 9,871 km).
@@ -3691,6 +3236,17 @@ pub fn spawn_realistic_solar_system(
             Transform::from_scale(Vec3::splat(1.022)),
         ));
     }).id();
+
+    // 4a. STATION ALPHA (Legacy Hub Easter Egg orbiting Terra at 1,200 km altitude, 51.6° inclination)
+    crate::world::spawn_terra_orbital_hub(
+        commands,
+        meshes,
+        materials,
+        earth_entity,
+        earth_pos,
+        earth_vel,
+        j2000_days,
+    );
 
     // 4b. MOON (LUNA — Real Lunar Phase + Nodal/Apsidal Precession + Prograde Tidal Lock)
     let luna_radius = 1_737_400.0;
@@ -5968,31 +5524,6 @@ pub fn universe_switch_system(
     shuttle.angular_velocity = Vec3::ZERO;
 
     match target_mode {
-        UniverseMode::DemoSector => {
-            rel_config.c = DEMO_C;
-            rel_config.is_demo_mode = true;
-            upos.0 = crate::world::DEMO_SPAWN_POSITION;
-            transform.rotation = Quat::IDENTITY;
-            rel_state.rapidity = DVec3::ZERO;
-            rel_state.update_from_rapidity(rel_config.c);
-            rel_state.proper_time = 0.0;
-            rel_state.coordinate_time = 0.0;
-
-            // Spawn Demo Sector
-            spawn_demo_celestial_system(
-                &mut commands,
-                &mut meshes,
-                &mut materials,
-                &mut sun_materials,
-                &mut corona_materials,
-                &mut atmosphere_materials,
-                &mut earth_mats.surface,
-                &mut earth_mats.clouds,
-                &mut earth_mats.atmosphere,
-                &asset_server,
-            );
-            crate::world::spawn_demo_props(&mut commands, &mut meshes, &mut materials);
-        }
         UniverseMode::RealisticSolarSystem => {
             // Re-sync to current real-world UTC clock so Solar System matches right now
             epoch.refresh_now();
@@ -6003,7 +5534,6 @@ pub fn universe_switch_system(
                 j2000_days
             );
             rel_config.c = REAL_C;
-            rel_config.is_demo_mode = false;
             let (spawn_pos, spawn_rot, spawn_vel) = realistic_earth_orbital_spawn_at_epoch(j2000_days);
             upos.0 = spawn_pos;
             transform.rotation = spawn_rot;
@@ -7123,16 +6653,10 @@ mod tests {
 
     #[test]
     fn test_universe_mode_cycling_and_earth_spawn_geometry() {
-        let u0 = UniverseMode::DemoSector;
+        let u0 = UniverseMode::RealisticSolarSystem;
         assert_eq!(u0, UniverseMode::default());
-        assert_eq!(u0.label(), "DEMO SECTOR (Scaled Sol & Planets)");
-
-        let u1 = u0.next();
-        assert_eq!(u1, UniverseMode::RealisticSolarSystem);
-        assert_eq!(u1.label(), "1:1 REAL SOLAR SYSTEM (Astronomical Scale)");
-
-        let u2 = u1.next();
-        assert_eq!(u2, UniverseMode::DemoSector);
+        assert_eq!(u0.label(), "1:1 REAL SOLAR SYSTEM (Astronomical Scale)");
+        assert_eq!(u0.next(), UniverseMode::RealisticSolarSystem);
 
         // Verify realistic Terra spawn vantage point at a deterministic real-world epoch
         let j2000_days = crate::ephemeris::RealTimeEpoch::from_unix_secs(
@@ -7450,11 +6974,6 @@ mod tests {
         let (bd_p, bd_d) = calculate_streaming_distances(100_000_000.0, UniverseMode::RealisticSolarSystem);
         assert_eq!(bd_p, 30_000_000_000.0); // 30M km
         assert_eq!(bd_d, 60_000_000_000.0); // 60M km
-
-        // Test Demo Sector: Terra R = 1,200 m
-        let (demo_p, demo_d) = calculate_streaming_distances(1_200.0, UniverseMode::DemoSector);
-        assert_eq!(demo_p, 30_000.0); // 30 km
-        assert_eq!(demo_d, 54_000.0); // 54 km
     }
 
     #[test]

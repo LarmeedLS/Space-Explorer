@@ -11,8 +11,6 @@ pub struct RelativisticConfig {
     pub c: f64,
     /// Simulation time multiplier (default 1.0)
     pub time_scale: f64,
-    /// Whether demonstration mode is active
-    pub is_demo_mode: bool,
 }
 
 impl Default for RelativisticConfig {
@@ -20,7 +18,6 @@ impl Default for RelativisticConfig {
         Self {
             c: REAL_C,
             time_scale: 1.0,
-            is_demo_mode: false,
         }
     }
 }
@@ -217,14 +214,12 @@ pub fn relativistic_config_system(
     // Key '1' (or '&' on AZERTY): Switch to Real Speed of Light
     if keyboard.just_pressed(KeyCode::Digit1) {
         config.c = REAL_C;
-        config.is_demo_mode = false;
         config_changed = true;
     }
 
-    // Key '2' (or 'é' on AZERTY): Switch to Demonstration Speed of Light
+    // Key '2' (or 'é' on AZERTY): Switch to Scaled Demonstration Speed of Light (5,000 m/s)
     if keyboard.just_pressed(KeyCode::Digit2) {
         config.c = DEMO_C;
-        config.is_demo_mode = true;
         config_changed = true;
     }
 

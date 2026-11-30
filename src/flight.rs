@@ -342,15 +342,14 @@ pub fn align_shuttle_to_surface(current_rot: Quat, surface_normal: Vec3) -> Quat
 
 /// Computes the optimal orbital arrival distance for a celestial target based on its physical size.
 /// For the Sun: ~5.5 ls (outside solar corona)
-/// For Gas Giants (Jupiter, Saturn): ~3.2 ls (user-requested 3.0 - 3.5 ls)
+/// For Gas Giants (Jupiter, Saturn): ~3.2 ls
 /// For Ice Giants (Uranus, Neptune): ~1.5 ls
-/// For Major Terrestrial (Earth, Venus): ~0.6 ls
+/// For Major Terrestrial (Terra, Venus): ~0.6 ls
 /// For Small Terrestrial (Mars, Mercury): ~0.2 ls
-/// For Moons and Minor Bodies (Luna): ~0.1 ls (user-requested 0.1 ls for close approaches)
-pub fn target_arrival_distance(body_radius: f64, c: f64, is_demo: bool) -> f64 {
-    if is_demo {
-        (body_radius * 2.0).max(150.0)
-    } else if body_radius > 500_000_000.0 {
+/// For Moons and Minor Bodies (Luna): ~0.1 ls
+/// For Artificial Stations / Probes (< 1 km radius, e.g. Station Alpha, ISS): ~400 m standoff
+pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
+    if body_radius > 500_000_000.0 {
         // Sol (Sun, radius ~696,340 km): ~5.5 light-seconds (~1.65 million km)
         body_radius * 2.4
     } else if body_radius > 40_000_000.0 {
@@ -360,14 +359,17 @@ pub fn target_arrival_distance(body_radius: f64, c: f64, is_demo: bool) -> f64 {
         // Ice Giants (Uranus, Neptune): 1.5 light-seconds (~450,000 km)
         1.5 * c
     } else if body_radius > 5_000_000.0 {
-        // Major Terrestrial (Earth, Venus): 0.6 light-seconds (~180,000 km)
+        // Major Terrestrial (Terra, Venus): 0.6 light-seconds (~180,000 km)
         0.6 * c
     } else if body_radius > 2_000_000.0 {
         // Small Terrestrial (Mars, Mercury): 0.2 light-seconds (~60,000 km)
         0.2 * c
-    } else {
-        // Moons & Minor Bodies (Luna): 0.1 light-seconds (~30,000 km)
+    } else if body_radius >= 1_000.0 {
+        // Moons & Minor Bodies (Luna, Phobos, Deimos, Dwarf Planets): 0.1 light-seconds (~30,000 km)
         0.1 * c
+    } else {
+        // Orbital Stations & Probes (Station Alpha, future ISS/Hubble/JWST): close proximity standoff
+        (body_radius * 5.0).max(400.0)
     }
 }
 
@@ -756,8 +758,8 @@ pub fn shuttle_input_system(
                 if let Ok((target_upos, target_body, _, _)) = target_query.get(target_ent) {
                     let dist = (target_upos.0 - upos.0).length();
                     let body_radius = target_body.map(|b| b.physical_radius).unwrap_or(100.0);
-                    let target_arr_dist = target_arrival_distance(body_radius, config.c, config.is_demo_mode);
-                    let arrival_margin = if config.is_demo_mode { 50.0 } else { 0.25 * config.c };
+                    let target_arr_dist = target_arrival_distance(body_radius, config.c);
+                    let arrival_margin = if body_radius < 1_000.0 { 200.0 } else { 0.25 * config.c };
                     if dist <= target_arr_dist + arrival_margin {
                         already_arrived = true;
                     }
@@ -803,8 +805,8 @@ pub fn shuttle_input_system(
                 if let Ok((target_upos, target_body, _, _)) = target_query.get(target_ent) {
                     let dist = (target_upos.0 - upos.0).length();
                     let body_radius = target_body.map(|b| b.physical_radius).unwrap_or(100.0);
-                    let target_arr_dist = target_arrival_distance(body_radius, config.c, config.is_demo_mode);
-                    let arrival_margin = if config.is_demo_mode { 50.0 } else { 0.25 * config.c };
+                    let target_arr_dist = target_arrival_distance(body_radius, config.c);
+                    let arrival_margin = if body_radius < 1_000.0 { 200.0 } else { 0.25 * config.c };
                     if dist <= target_arr_dist + arrival_margin {
                         already_arrived = true;
                     }
@@ -868,21 +870,15 @@ pub fn shuttle_input_system(
             shuttle.tracking_brake_to_zero = false;
             shuttle.active_track_speed_deg = TARGET_ALIGN_SPEED_DEG;
             shuttle.landed_body = None;
-            if config.is_demo_mode {
-                upos.0 = crate::world::DEMO_SPAWN_POSITION;
-                transform.rotation = Quat::IDENTITY;
-                rel_state.rapidity = DVec3::ZERO;
-            } else {
-                let j2000_days = epoch
-                    .as_ref()
-                    .map(|e| e.j2000_days_at_t0)
-                    .unwrap_or_else(|| crate::ephemeris::RealTimeEpoch::now().j2000_days_at_t0);
-                let (spawn_pos, spawn_rot, spawn_vel) =
-                    crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
-                upos.0 = spawn_pos;
-                transform.rotation = spawn_rot;
-                rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, config.c);
-            }
+            let j2000_days = epoch
+                .as_ref()
+                .map(|e| e.j2000_days_at_t0)
+                .unwrap_or_else(|| crate::ephemeris::RealTimeEpoch::now().j2000_days_at_t0);
+            let (spawn_pos, spawn_rot, spawn_vel) =
+                crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
+            upos.0 = spawn_pos;
+            transform.rotation = spawn_rot;
+            rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, config.c);
             rel_state.update_from_rapidity(config.c);
             rel_state.proper_time = 0.0;
             rel_state.coordinate_time = 0.0;
@@ -902,7 +898,7 @@ pub fn shuttle_input_system(
                     let target_dir = if dist > 0.001 { to_target / dist } else { DVec3::NEG_Z };
 
                     let body_radius = target_body.map(|b| b.physical_radius).unwrap_or(100.0);
-                    let target_arrival_dist = target_arrival_distance(body_radius, config.c, config.is_demo_mode);
+                    let target_arrival_dist = target_arrival_distance(body_radius, config.c);
                     let remaining_dist = (dist - target_arrival_dist).max(0.0);
 
                     let periodic_log = {
@@ -985,7 +981,7 @@ pub fn shuttle_input_system(
                                     shuttle.align_to_target = true;
 
                                     // Tight lead buffer (1.5 frames) guarantees ship drops out of warp right at target_arrival_dist
-                                    let lead_buffer = if config.is_demo_mode { 20.0 } else { config.c * dt_frame * 1.5 };
+                                    let lead_buffer = config.c * dt_frame * 1.5;
 
                                     // Overshoot detection: target has passed behind the ship at high speed,
                                     // or ship reached the target arrival zone and distance is opening up.
@@ -1027,7 +1023,7 @@ pub fn shuttle_input_system(
 
                                     // Smoothly decelerate relative to target body:
                                     if nav.relative_speed < 15.0 || (current_rapidity < 1e-4 && current_speed < 15.0) {
-                                        let arrival_tolerance = if config.is_demo_mode { 80.0 } else { 0.2 * config.c };
+                                        let arrival_tolerance = 0.2 * config.c;
                                         if remaining_dist <= arrival_tolerance {
                                             shuttle.autopilot_phase = AutopilotPhase::Arrived;
                                         } else {
@@ -1069,11 +1065,7 @@ pub fn shuttle_input_system(
                         }
                         AutopilotMode::Lorentz => {
                             // LORENTZ: Realistic Relativistic Brachistochrone trajectory with closed-loop retro-burn.
-                            let proper_accel = if config.is_demo_mode {
-                                600.0 // Full boost acceleration in Demo mode
-                            } else {
-                                25_000_000.0 // Full relativistic drive acceleration in Solar mode
-                            };
+                            let proper_accel = 25_000_000.0; // Full relativistic drive acceleration in Solar mode
 
                             let rel_speed = nav.relative_speed;
                             // Use exact rel_state.gamma to eliminate floating-point beta saturation (prevents gamma capping at 2236)
@@ -1097,17 +1089,13 @@ pub fn shuttle_input_system(
                             // absorbing steering cosine variance over interstellar distances.
                             // If velocity burns off ahead of schedule, the closed-loop controller cuts thrust
                             // and coasts in free fall until remaining distance catches up!
-                            let lead_margin = if config.is_demo_mode {
-                                30.0
-                            } else {
-                                (d_stop * 0.02).max(0.15 * config.c)
-                            };
+                            let lead_margin = (d_stop * 0.02).max(0.15 * config.c);
 
                             match shuttle.autopilot_phase {
                                 AutopilotPhase::PreBraking => {}
                                 AutopilotPhase::Aligning => {
                                     shuttle.align_to_target = true;
-                                    let approach_window = if config.is_demo_mode { 200.0 } else { 3.0 * config.c };
+                                    let approach_window = 3.0 * config.c;
                                     if remaining_dist <= approach_window && nav.relative_speed < 10_000.0 {
                                         // Already in close approach window at sublight speed: transition directly to TerminalApproach
                                         initiate_target_alignment(&mut shuttle, &transform);
@@ -1118,7 +1106,7 @@ pub fn shuttle_input_system(
                                 }
                                 AutopilotPhase::Accelerating => {
                                     shuttle.align_to_target = true;
-                                    let arrival_tolerance = if config.is_demo_mode { 50.0 } else { 0.15 * config.c };
+                                    let arrival_tolerance = 0.15 * config.c;
                                     let is_overshot = (cos_angle < -0.2 && nav.relative_speed >= 250.0)
                                         || (remaining_dist <= target_arrival_dist * 2.0 && nav.radial_velocity > 100.0);
 
@@ -1172,7 +1160,7 @@ pub fn shuttle_input_system(
 
                                     if need_burn {
                                         if angle_to_retro_deg < 25.0 {
-                                            if config.is_demo_mode || nav.relative_speed > 25.0 {
+                                            if nav.relative_speed > 25.0 {
                                                 ap_forward_input = 1.0;
                                                 ap_boost = true;
                                                 ap_braking = false;
@@ -1221,7 +1209,7 @@ pub fn shuttle_input_system(
                                         }
                                     }
 
-                                    let approach_window = if config.is_demo_mode { 200.0 } else { 3.0 * config.c };
+                                    let approach_window = 3.0 * config.c;
                                     if remaining_dist <= approach_window && nav.relative_speed < 10_000.0 {
                                         initiate_target_alignment(&mut shuttle, &transform);
                                         shuttle.autopilot_phase = AutopilotPhase::TerminalApproach;
@@ -1243,7 +1231,7 @@ pub fn shuttle_input_system(
                                 }
                                 AutopilotPhase::TerminalApproach => {
                                     shuttle.align_to_target = true;
-                                    let arrival_tolerance = if config.is_demo_mode { 50.0 } else { 0.15 * config.c };
+                                    let arrival_tolerance = 0.15 * config.c;
 
                                     if remaining_dist <= arrival_tolerance {
                                         ap_forward_input = 0.0;
@@ -1254,11 +1242,7 @@ pub fn shuttle_input_system(
                                             shuttle.autopilot_phase = AutopilotPhase::Arrived;
                                         }
                                     } else if angle_to_target_deg < 25.0 {
-                                        let target_v = if config.is_demo_mode {
-                                            ((remaining_dist * 2.0).sqrt() * 5.0).clamp(10.0, 200.0)
-                                        } else {
-                                            ((remaining_dist * 200_000.0).sqrt()).clamp(50.0, 0.05 * config.c)
-                                        };
+                                        let target_v = ((remaining_dist * 200_000.0).sqrt()).clamp(50.0, 0.05 * config.c);
 
                                         let current_v = nav.relative_speed;
                                         if current_v < target_v * 0.85 {
@@ -1712,40 +1696,36 @@ pub fn shuttle_input_system(
         shuttle.prev_rotation = transform.rotation;
 
         // --- PROPER ACCELERATION SCALING ---
-        let proper_accel = if config.is_demo_mode {
-            if shuttle.boost_active { 600.0 } else { 120.0 }
+        let proper_accel = if shuttle.boost_active {
+            25_000_000.0
         } else {
-            if shuttle.boost_active {
-                25_000_000.0
-            } else {
-                // Check closest celestial body altitude for fine landing RCS throttle
-                let mut min_surface_alt = f64::MAX;
-                for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt) in celestial_query.iter() {
-                    if b_body.physical_radius > 0.0 {
-                        let rel = upos.0 - b_upos.0;
-                        let d = rel.length();
-                        let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
-                            let normal = if d > 0.001 { rel / d } else { DVec3::Y };
-                            let local_dir = b_tf.rotation.as_dquat().inverse() * normal;
-                            ellipsoid.surface_radius_in_local_dir(local_dir)
-                        } else {
-                            b_body.physical_radius
-                        };
-                        let alt = d - effective_r;
-                        if alt < min_surface_alt {
-                            min_surface_alt = alt;
-                        }
+            // Check closest celestial body altitude for fine landing RCS throttle
+            let mut min_surface_alt = f64::MAX;
+            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt) in celestial_query.iter() {
+                if b_body.physical_radius > 0.0 {
+                    let rel = upos.0 - b_upos.0;
+                    let d = rel.length();
+                    let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
+                        let normal = if d > 0.001 { rel / d } else { DVec3::Y };
+                        let local_dir = b_tf.rotation.as_dquat().inverse() * normal;
+                        ellipsoid.surface_radius_in_local_dir(local_dir)
+                    } else {
+                        b_body.physical_radius
+                    };
+                    let alt = d - effective_r;
+                    if alt < min_surface_alt {
+                        min_surface_alt = alt;
                     }
                 }
+            }
 
-                // If within 200 km of a planetary surface, scale smoothly down to fine landing thrust (30 m/s² ~ 3 Gs)
-                // so manual touchdown maneuvers under 1-2 m/s are effortless and precise.
-                if min_surface_alt < 200_000.0 {
-                    let t = (min_surface_alt.max(0.0) / 200_000.0).clamp(0.0, 1.0);
-                    30.0 + (2_000.0 - 30.0) * t
-                } else {
-                    2_000.0
-                }
+            // If within 200 km of a planetary surface, scale smoothly down to fine landing thrust (30 m/s² ~ 3 Gs)
+            // so manual touchdown maneuvers under 1-2 m/s are effortless and precise.
+            if min_surface_alt < 200_000.0 {
+                let t = (min_surface_alt.max(0.0) / 200_000.0).clamp(0.0, 1.0);
+                30.0 + (2_000.0 - 30.0) * t
+            } else {
+                2_000.0
             }
         };
 
@@ -2470,16 +2450,20 @@ mod tests {
         let r_sun = 696_340_000.0;
 
         // Luna target arrival distance must be 0.1 ls
-        let d_luna = target_arrival_distance(r_luna, c, false);
+        let d_luna = target_arrival_distance(r_luna, c);
         assert!((d_luna - 0.10 * c).abs() < 1e-3);
 
         // Jupiter target arrival distance must be 3.2 ls (in 3.0 - 3.5 ls range)
-        let d_jup = target_arrival_distance(r_jupiter, c, false);
+        let d_jup = target_arrival_distance(r_jupiter, c);
         assert!((d_jup - 3.20 * c).abs() < 1e-3);
 
         // Sun target arrival distance must be ~5.5 ls
-        let d_sun = target_arrival_distance(r_sun, c, false);
+        let d_sun = target_arrival_distance(r_sun, c);
         assert!((d_sun - r_sun * 2.4).abs() < 1e-3);
+
+        // Artificial orbital station (Station Alpha, R=80m) must park at close 400m standoff
+        let d_hub = target_arrival_distance(80.0, c);
+        assert!((d_hub - 400.0).abs() < 1e-3);
     }
 
     #[test]
@@ -2676,7 +2660,6 @@ mod tests {
         app.insert_resource(RelativisticConfig {
             c: crate::relativity::REAL_C,
             time_scale: 1.0,
-            is_demo_mode: false,
         });
         app.insert_resource(ButtonInput::<KeyCode>::default());
         app.insert_resource(ButtonInput::<MouseButton>::default());
@@ -2748,7 +2731,7 @@ mod tests {
     fn test_collision_rebound_and_orbital_velocity_inheritance() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -2820,7 +2803,7 @@ mod tests {
     fn test_stable_surface_touchdown_and_relative_retro_braking() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -2898,7 +2881,7 @@ mod tests {
     fn test_shift_x_universal_braking_and_surface_landed_lock() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -3007,7 +2990,7 @@ mod tests {
     fn test_occlusion_inhibits_autopilots() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer {
@@ -3072,7 +3055,7 @@ mod tests {
     fn test_prebraking_relative_to_closest_body() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3175,7 +3158,7 @@ mod tests {
     fn test_hyperdrive_overshoot_recovery() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3243,12 +3226,12 @@ mod tests {
     fn test_lorentz_arrival_orientation_forward() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
         let uranus_radius = 25_362_000.0;
-        let uranus_arr_dist = target_arrival_distance(uranus_radius, c, false); // 1.5 ls = 449,688,687 m
+        let uranus_arr_dist = target_arrival_distance(uranus_radius, c); // 1.5 ls = 449,688,687 m
         let uranus_pos = DVec3::new(0.0, 0.0, uranus_arr_dist);
         let uranus_ent = app.world_mut().spawn((
             UniversalPosition(uranus_pos),
@@ -3335,7 +3318,7 @@ mod tests {
     fn test_lorentz_overshoot_recovery() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3404,7 +3387,7 @@ mod tests {
     fn test_landed_forward_thrust_unlocked() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -3468,7 +3451,7 @@ mod tests {
     fn test_interplanetary_launch_no_false_overshoot() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3534,7 +3517,7 @@ mod tests {
     fn test_lorentz_sun_arrival_terminal_approach() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3618,7 +3601,7 @@ mod tests {
     fn test_lorentz_mercury_orbital_approach() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3704,7 +3687,7 @@ mod tests {
     fn test_shift_no_engine_glare_when_idle() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -3741,7 +3724,7 @@ mod tests {
     fn test_hyperdrive_cruise_glide_no_spam_braking() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -3815,7 +3798,7 @@ mod tests {
     fn test_lorentz_retro_coasting_and_closed_loop_burn() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
 
@@ -4146,10 +4129,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(SimulationPause(false));
-        let config = crate::relativity::RelativisticConfig {
-            is_demo_mode: false,
-            ..default()
-        };
+        let config = crate::relativity::RelativisticConfig::default();
         let _c = config.c;
         app.insert_resource(config);
 
@@ -4262,7 +4242,7 @@ mod tests {
     fn test_landed_surface_lock_maintained_during_simulation_pause() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(true)); // Paused!
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -4321,7 +4301,7 @@ mod tests {
     fn test_pause_unpause_zero_orbital_jump() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -4518,7 +4498,7 @@ mod tests {
         for key in [KeyCode::Space, KeyCode::KeyW] {
             let mut app = App::new();
             let c = 299_792_458.0;
-            app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+            app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
             app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
             app.insert_resource(SimulationPause(false));
             app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -4583,7 +4563,7 @@ mod tests {
     fn test_time_scale_and_pause_transitions_zero_lunar_altitude_jump() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());
@@ -4773,7 +4753,7 @@ mod tests {
     fn test_haumea_corotating_ground_brake_and_sloped_touchdown() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
         app.insert_resource(SimulationPause(false));
         app.insert_resource(crate::navigation::NavigationComputer::default());

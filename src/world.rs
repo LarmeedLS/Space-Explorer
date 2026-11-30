@@ -31,10 +31,6 @@ pub struct ShipSunDirectionalLight;
 #[derive(Component)]
 pub struct CosmicSearchlightDirectionalLight;
 
-/// Default spawn coordinates for Universe 1 (Scaled Demo Sector)
-/// Shuttle spawns 90 km out along the +Z axis facing Sol at (0, 0, 0).
-pub const DEMO_SPAWN_POSITION: DVec3 = DVec3::new(0.0, 0.0, 90_000.0);
-
 /// Marker component for the physical 3D shuttle cockpit canopy glass
 #[derive(Component)]
 pub struct CockpitCanopyGlass;
@@ -418,18 +414,6 @@ pub fn spawn_world(
     );
 }
 
-/// Spawns flight obstacle course and local landmarks for the Demo Sector
-pub fn spawn_demo_props(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-) {
-    spawn_slalom_course(commands, meshes, materials);
-    spawn_spatial_beacons(commands, meshes, materials);
-    spawn_space_station(commands, meshes, materials);
-    spawn_asteroids(commands, meshes, materials);
-}
-
 // ==============================================================================
 // SHIP ENGINE RECTANGLES CONFIGURATION (Federal Corvette - 8 Thruster Slats)
 // ==============================================================================
@@ -689,11 +673,108 @@ fn spawn_shuttle(
     });
 }
 
-fn spawn_slalom_course(
+/// Spawns **Station Alpha** and the entire Legacy Demo Sector neighborhood (15 neon rainbow slalom gates
+/// with chasing runway strobes, 3D pulsing orange grid beacons, and 20 tumbling asteroids) preserved as an
+/// Easter Egg in a real circular Keplerian orbit around Terra (1,200 km altitude, 51.6° inclination).
+pub fn spawn_terra_orbital_hub(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    earth_entity: Entity,
+    earth_pos: DVec3,
+    earth_vel: DVec3,
+    j2000_days: f64,
 ) {
+    let station_metal = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.78, 0.84),
+        metallic: 0.9,
+        perceptual_roughness: 0.2,
+        ..default()
+    });
+
+    let solar_panel_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.05, 0.12, 0.35),
+        metallic: 0.95,
+        perceptual_roughness: 0.1,
+        emissive: LinearRgba::rgb(0.02, 0.06, 0.18),
+        ..default()
+    });
+
+    let beacon_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        emissive: LinearRgba::rgb(0.4, 3.5, 5.0),
+        unlit: true,
+        ..default()
+    });
+
+    // Circular 1,200 km altitude LEO orbit around Terra (orbital radius = 7,571 km)
+    // Exact Keplerian period: T = 2π * sqrt(a³ / (G * M_earth)) ≈ 6,555.8 s (~109.3 min)
+    let earth_radius = 6_371_000.0;
+    let hub_semi_major = earth_radius + 1_200_000.0;
+    let hub_period_secs = 6_555.8;
+    let hub_inc_rad = 51.6_f64.to_radians();
+    let hub_mean_anom = crate::ephemeris::propagate_j2000_mean_anomaly_rad(42.0, hub_period_secs, j2000_days);
+
+    let hub_orbit = crate::celestial::KeplerOrbit::circular(
+        Some(earth_entity),
+        hub_semi_major,
+        hub_inc_rad,
+        hub_period_secs,
+        hub_mean_anom,
+    );
+    let (rel_pos, rel_vel) = hub_orbit.evaluate_state_at_time(0.0);
+    let station_upos = earth_pos + rel_pos;
+    let station_vel = earth_vel + rel_vel;
+
+    // Non-rotating orbital anchor carrying the entire Legacy Demo Sector park in Terra orbit
+    let hub_anchor = commands
+        .spawn((
+            crate::celestial::UniverseEntity,
+            UniversalPosition(station_upos),
+            crate::celestial::BodyVelocity(station_vel),
+            crate::celestial::CelestialBody {
+                physical_radius: 80.0,
+                mass_kg: 4.5e5, // ~450 tonnes (negligible gravity, clean proximity/collision radius)
+            },
+            hub_orbit,
+            crate::celestial::SatelliteOrbit,
+            crate::celestial::NavTarget {
+                name: "Station Alpha",
+                classification: "Legacy Orbital Hub & Slalom Park (Easter Egg)",
+                radius_m: 80.0,
+            },
+            Transform::from_xyz(station_upos.x as f32, station_upos.y as f32, station_upos.z as f32),
+            Visibility::default(),
+        ))
+        .id();
+
+    // Shared meshes for Station Alpha & preserved Demo Sector Easter Egg props
+    let hub_cyl_mesh = meshes.add(Cylinder::new(12.0, 35.0));
+    let hub_ring_mesh = meshes.add(Torus {
+        minor_radius: 2.8,
+        major_radius: 40.0,
+    });
+    let solar_array_mesh = meshes.add(Cuboid::new(50.0, 0.3, 12.0));
+    let hub_beacon_mesh = meshes.add(Sphere::new(1.5));
+
+    let gate_ring_mesh = meshes.add(Torus {
+        minor_radius: 0.85,
+        major_radius: 12.0,
+    });
+    let runway_beacon_mesh = meshes.add(Sphere::new(0.45));
+    let grid_beacon_mesh = meshes.add(Sphere::new(1.2));
+    let asteroid_mesh = meshes.add(Sphere::new(1.0));
+    let asteroid_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.35, 0.32, 0.3),
+        perceptual_roughness: 0.9,
+        metallic: 0.15,
+        ..default()
+    });
+
+    // Original Demo Sector offset of the runway origin relative to Station Alpha:
+    // Station Alpha used to sit at DEMO_SPAWN + (160, 40, -220), so the old spawn origin sits at (-160, -40, +220)
+    let origin_offset = Vec3::new(-160.0, -40.0, 220.0);
+
     let neon_colors = [
         Color::srgb(0.1, 0.85, 1.0), // High-vis Neon Cyan
         Color::srgb(0.3, 0.65, 1.0), // Electric Azure
@@ -701,7 +782,6 @@ fn spawn_slalom_course(
         Color::srgb(0.2, 1.0, 0.65), // Mint Green
         Color::srgb(1.0, 0.75, 0.2), // Runway Amber
     ];
-
     let neon_emissive = [
         LinearRgba::rgb(0.2, 3.2, 4.5),
         LinearRgba::rgb(0.4, 2.2, 4.8),
@@ -710,273 +790,209 @@ fn spawn_slalom_course(
         LinearRgba::rgb(4.2, 2.5, 0.4),
     ];
 
-    let ring_mesh = meshes.add(Torus {
-        minor_radius: 0.85,
-        major_radius: 12.0,
-    });
-
-    let runway_beacon_mesh = meshes.add(Sphere::new(0.45));
-
-    // 15 glowing navigational gates forming an arc course in universal coordinates
-    for i in 0..15 {
-        let t = i as f64;
-        let z = DEMO_SPAWN_POSITION.z - 60.0 - t * 90.0;
-        let x = (t * 0.4).sin() * 50.0;
-        let y = (t * 0.3).cos() * 25.0;
-
-        let (gate_color, gate_emissive) = if i == 0 {
-            // ALPHA GATE: High-visibility Runway Threshold Gateway (Emerald & Gold)
-            (
-                Color::srgb(0.2, 0.95, 0.45),
-                LinearRgba::rgb(0.6, 6.0, 2.2), // Bright green runway threshold bloom
-            )
-        } else {
-            (
-                neon_colors[i % neon_colors.len()],
-                neon_emissive[i % neon_emissive.len()],
-            )
-        };
-
-        let mat = materials.add(StandardMaterial {
-            base_color: gate_color,
-            emissive: gate_emissive,
-            metallic: 0.85,
-            perceptual_roughness: 0.15,
-            ..default()
-        });
-
-        let mut gate = commands.spawn((
-            crate::celestial::UniverseEntity,
-            UniversalPosition(DVec3::new(x, y, z)),
-            Mesh3d(ring_mesh.clone()),
-            MeshMaterial3d(mat),
-            crate::celestial::RelativisticOpticsBody {
-                base_color: LinearRgba::from(gate_color),
-                base_emissive: gate_emissive,
-                is_emissive_star: false,
-                rest_temperature_k: 290.0,
-            },
-            Transform::from_xyz(x as f32, y as f32, z as f32)
-                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-        ));
-
-        // Add airport-like runway approach and edge lights studded around the perimeter
-        gate.with_children(|parent| {
-            let light_count = if i == 0 { 12 } else { 8 };
-            for j in 0..light_count {
-                let frac = j as f32 / light_count as f32;
-                let angle = frac * std::f32::consts::TAU;
-                let lx = angle.cos() * 12.0;
-                let ly = angle.sin() * 12.0;
-
-                let (base_emissive, freq) = if i == 0 {
-                    // Airport runway threshold: alternating bright green beacons and white strobe flashers
-                    if j % 2 == 0 {
-                        (LinearRgba::rgb(0.4, 8.0, 2.0), 3.5)
-                    } else {
-                        (LinearRgba::rgb(6.0, 6.0, 7.5), 7.0) // Chasing white runway strobe
-                    }
-                } else {
-                    (gate_emissive * 1.5, 3.0)
-                };
-
-                let beacon_mat = materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    emissive: base_emissive,
-                    unlit: true,
-                    ..default()
-                });
-
-                parent.spawn((
-                    RunwayLight {
-                        base_emissive,
-                        phase: frac * std::f32::consts::TAU,
-                        frequency: freq,
-                    },
-                    Mesh3d(runway_beacon_mesh.clone()),
-                    MeshMaterial3d(beacon_mat),
-                    Transform::from_xyz(lx, ly, 0.0),
-                ));
-            }
-        });
-
-        if i == 0 {
-            gate.insert(crate::celestial::NavTarget {
-                name: "Alpha Gate (Slalom)",
-                classification: "Course Waypoint",
-                radius_m: 25.0,
-            });
-        }
-    }
-}
-
-fn spawn_spatial_beacons(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-) {
-    let beacon_mesh = meshes.add(Sphere::new(1.2));
-
-    let coords_x: [f64; 5] = [-300.0, -150.0, 0.0, 150.0, 300.0];
-    let coords_z: [f64; 5] = [-400.0, -200.0, 0.0, 200.0, 400.0];
-
-    // Spawn 3D grid reference markers with universal positions
-    for &x in &coords_x {
-        for &z in &coords_z {
-            if (x == 0.0 && z == 0.0) || (x.abs() < 50.0 && z < -50.0 && z > -1400.0) {
-                continue;
-            }
-
-            let beacon_mat = materials.add(StandardMaterial {
-                base_color: Color::BLACK,
-                emissive: LinearRgba::rgb(2.5, 0.4, 0.1),
-                unlit: true,
-                ..default()
-            });
-
-            let upos_z = DEMO_SPAWN_POSITION.z + z;
-            commands.spawn((
-                crate::celestial::UniverseEntity,
-                UniversalPosition(DVec3::new(x, -50.0, upos_z)),
-                PulsingBeacon {
-                    base_emissive: LinearRgba::rgb(2.5, 0.4, 0.1),
-                    frequency: 2.5,
-                },
-                Mesh3d(beacon_mesh.clone()),
-                MeshMaterial3d(beacon_mat),
-                Transform::from_xyz(x as f32, -50.0, upos_z as f32),
-            ));
-        }
-    }
-}
-
-fn spawn_space_station(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-) {
-    let station_metal = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.7, 0.72, 0.78),
-        metallic: 0.9,
-        perceptual_roughness: 0.2,
-        ..default()
-    });
-
-    let solar_panel_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.05, 0.1, 0.3),
-        metallic: 0.95,
-        perceptual_roughness: 0.1,
-        emissive: LinearRgba::rgb(0.02, 0.05, 0.15),
-        ..default()
-    });
-
-    let station_upos = DEMO_SPAWN_POSITION + DVec3::new(160.0, 40.0, -220.0);
-
-    let hub_entity = commands
-        .spawn((
-            crate::celestial::UniverseEntity,
-            UniversalPosition(station_upos),
-            crate::celestial::NavTarget {
-                name: "Station Alpha",
-                classification: "Orbital Habitat",
-                radius_m: 80.0,
-            },
+    commands.entity(hub_anchor).with_children(|park| {
+        // 1. STATION ALPHA ROTATING HABITAT CORE
+        park.spawn((
             RotatingLandmark {
                 rotation_axis: Vec3::Y,
                 speed: 0.12,
             },
-            crate::celestial::RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.7, 0.72, 0.78, 1.0),
-                base_emissive: LinearRgba::rgb(0.0, 0.0, 0.0),
-                is_emissive_star: false,
-                rest_temperature_k: 290.0,
-            },
-            Transform::from_xyz(station_upos.x as f32, station_upos.y as f32, station_upos.z as f32),
+            Transform::IDENTITY,
             Visibility::default(),
         ))
-        .id();
+        .with_children(|station| {
+            // Central Station Hub
+            station.spawn((
+                Mesh3d(hub_cyl_mesh),
+                MeshMaterial3d(station_metal.clone()),
+                crate::celestial::RelativisticOpticsBody {
+                    base_color: LinearRgba::new(0.75, 0.78, 0.84, 1.0),
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 290.0,
+                },
+                Transform::IDENTITY,
+            ));
 
-    commands.entity(hub_entity).with_children(|parent| {
-        // Central Station Hub
-        parent.spawn((
-            Mesh3d(meshes.add(Cylinder::new(12.0, 35.0))),
-            MeshMaterial3d(station_metal.clone()),
-            Transform::IDENTITY,
-        ));
+            // Rotating Ring Habitat
+            station.spawn((
+                Mesh3d(hub_ring_mesh),
+                MeshMaterial3d(station_metal),
+                crate::celestial::RelativisticOpticsBody {
+                    base_color: LinearRgba::new(0.75, 0.78, 0.84, 1.0),
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 290.0,
+                },
+                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            ));
 
-        // Rotating Ring Habitat
-        parent.spawn((
-            Mesh3d(meshes.add(Torus {
-                minor_radius: 2.8,
-                major_radius: 40.0,
-            })),
-            MeshMaterial3d(station_metal.clone()),
-            Transform::from_xyz(0.0, 0.0, 0.0).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-        ));
+            // Large Solar Array Left & Right
+            for x_wing in [-45.0_f32, 45.0_f32] {
+                station.spawn((
+                    Mesh3d(solar_array_mesh.clone()),
+                    MeshMaterial3d(solar_panel_mat.clone()),
+                    crate::celestial::RelativisticOpticsBody {
+                        base_color: LinearRgba::new(0.05, 0.12, 0.35, 1.0),
+                        base_emissive: LinearRgba::rgb(0.02, 0.06, 0.18),
+                        is_emissive_star: false,
+                        rest_temperature_k: 290.0,
+                    },
+                    Transform::from_xyz(x_wing, 0.0, 0.0),
+                ));
+            }
 
-        // Large Solar Array Left
-        parent.spawn((
-            Mesh3d(meshes.add(Cuboid::new(50.0, 0.3, 12.0))),
-            MeshMaterial3d(solar_panel_mat.clone()),
-            Transform::from_xyz(-45.0, 0.0, 0.0),
-        ));
+            // Top & Bottom Navigation Beacons (visible even on Terra's night side)
+            for y_tip in [19.0_f32, -19.0_f32] {
+                station.spawn((
+                    PulsingBeacon {
+                        base_emissive: LinearRgba::rgb(0.4, 3.5, 5.0),
+                        frequency: 2.2,
+                    },
+                    Mesh3d(hub_beacon_mesh.clone()),
+                    MeshMaterial3d(beacon_mat.clone()),
+                    Transform::from_xyz(0.0, y_tip, 0.0),
+                ));
+            }
+        });
 
-        // Large Solar Array Right
-        parent.spawn((
-            Mesh3d(meshes.add(Cuboid::new(50.0, 0.3, 12.0))),
-            MeshMaterial3d(solar_panel_mat),
-            Transform::from_xyz(45.0, 0.0, 0.0),
-        ));
+        // 2. 15 GLOWING RAINBOW SLALOM GATES WITH CHASING RUNWAY STROBES
+        for i in 0..15 {
+            let t = i as f32;
+            let pos = origin_offset
+                + Vec3::new(
+                    (t * 0.4).sin() * 50.0,
+                    (t * 0.3).cos() * 25.0,
+                    -60.0 - t * 90.0,
+                );
+
+            let (gate_color, gate_emissive) = if i == 0 {
+                // ALPHA GATE: High-visibility Emerald & Gold Runway Threshold Gateway
+                (Color::srgb(0.2, 0.95, 0.45), LinearRgba::rgb(0.6, 6.0, 2.2))
+            } else {
+                (
+                    neon_colors[i % neon_colors.len()],
+                    neon_emissive[i % neon_emissive.len()],
+                )
+            };
+
+            let mat = materials.add(StandardMaterial {
+                base_color: gate_color,
+                emissive: gate_emissive,
+                metallic: 0.85,
+                perceptual_roughness: 0.15,
+                ..default()
+            });
+
+            park.spawn((
+                Mesh3d(gate_ring_mesh.clone()),
+                MeshMaterial3d(mat),
+                crate::celestial::RelativisticOpticsBody {
+                    base_color: LinearRgba::from(gate_color),
+                    base_emissive: gate_emissive,
+                    is_emissive_star: false,
+                    rest_temperature_k: 290.0,
+                },
+                Transform::from_translation(pos)
+                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            ))
+            .with_children(|gate| {
+                let light_count = if i == 0 { 12 } else { 8 };
+                for j in 0..light_count {
+                    let frac = j as f32 / light_count as f32;
+                    let angle = frac * std::f32::consts::TAU;
+                    let lx = angle.cos() * 12.0;
+                    let ly = angle.sin() * 12.0;
+
+                    let (base_emissive, freq) = if i == 0 {
+                        if j % 2 == 0 {
+                            (LinearRgba::rgb(0.4, 8.0, 2.0), 3.5)
+                        } else {
+                            (LinearRgba::rgb(6.0, 6.0, 7.5), 7.0)
+                        }
+                    } else {
+                        (gate_emissive * 1.5, 3.0)
+                    };
+
+                    let light_mat = materials.add(StandardMaterial {
+                        base_color: Color::WHITE,
+                        emissive: base_emissive,
+                        unlit: true,
+                        ..default()
+                    });
+
+                    gate.spawn((
+                        RunwayLight {
+                            base_emissive,
+                            phase: frac * std::f32::consts::TAU,
+                            frequency: freq,
+                        },
+                        Mesh3d(runway_beacon_mesh.clone()),
+                        MeshMaterial3d(light_mat),
+                        Transform::from_xyz(lx, ly, 0.0),
+                    ));
+                }
+            });
+        }
+
+        // 3. PULSING ORANGE 3D SPATIAL GRID REFERENCE BEACONS
+        let coords_x: [f32; 5] = [-300.0, -150.0, 0.0, 150.0, 300.0];
+        let coords_z: [f32; 5] = [-400.0, -200.0, 0.0, 200.0, 400.0];
+        for &x in &coords_x {
+            for &z in &coords_z {
+                if (x == 0.0 && z == 0.0) || (x.abs() < 50.0 && z < -50.0 && z > -1400.0) {
+                    continue;
+                }
+                let grid_mat = materials.add(StandardMaterial {
+                    base_color: Color::BLACK,
+                    emissive: LinearRgba::rgb(2.5, 0.4, 0.1),
+                    unlit: true,
+                    ..default()
+                });
+                park.spawn((
+                    PulsingBeacon {
+                        base_emissive: LinearRgba::rgb(2.5, 0.4, 0.1),
+                        frequency: 2.5,
+                    },
+                    Mesh3d(grid_beacon_mesh.clone()),
+                    MeshMaterial3d(grid_mat),
+                    Transform::from_translation(origin_offset + Vec3::new(x, -50.0, z)),
+                ));
+            }
+        }
+
+        // 4. 20 TUMBLING SMALL ASTEROIDS AROUND STATION ALPHA
+        for i in 0..20 {
+            let angle = (i as f32) * 0.35;
+            let radius = 120.0 + ((i as f32) * 17.0) % 180.0;
+            let x = angle.cos() * radius - 80.0;
+            let z = angle.sin() * radius - 300.0;
+            let y = (((i as f32) * 31.0) % 90.0) - 45.0;
+            let scale = 3.0 + (((i as f32) * 7.0) % 12.0);
+
+            park.spawn((
+                RotatingLandmark {
+                    rotation_axis: Vec3::new(
+                        (i as f32 * 0.3).sin(),
+                        (i as f32 * 0.5).cos(),
+                        (i as f32 * 0.7).sin(),
+                    )
+                    .normalize(),
+                    speed: 0.05 + (i as f32 % 5.0) * 0.04,
+                },
+                crate::celestial::RelativisticOpticsBody {
+                    base_color: LinearRgba::new(0.35, 0.32, 0.3, 1.0),
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 180.0,
+                },
+                Mesh3d(asteroid_mesh.clone()),
+                MeshMaterial3d(asteroid_mat.clone()),
+                Transform::from_translation(origin_offset + Vec3::new(x, y, z))
+                    .with_scale(Vec3::new(scale * 1.1, scale * 0.8, scale * 1.3)),
+            ));
+        }
     });
-}
-
-fn spawn_asteroids(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-) {
-    let asteroid_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.35, 0.32, 0.3),
-        perceptual_roughness: 0.9,
-        metallic: 0.15,
-        ..default()
-    });
-
-    let asteroid_mesh = meshes.add(Sphere::new(1.0));
-
-    // Scatter 20 asteroid clusters with universal coordinates
-    for i in 0..20 {
-        let angle = (i as f64) * 0.35;
-        let radius = 120.0 + (i as f64 * 17.0) % 180.0;
-        let x = angle.cos() * radius - 80.0;
-        let z = angle.sin() * radius - 300.0 + DEMO_SPAWN_POSITION.z;
-        let y = ((i as f64 * 31.0) % 90.0) - 45.0;
-
-        let scale = 3.0 + ((i as f32 * 7.0) % 12.0);
-
-        commands.spawn((
-            crate::celestial::UniverseEntity,
-            UniversalPosition(DVec3::new(x, y, z)),
-            RotatingLandmark {
-                rotation_axis: Vec3::new(
-                    (i as f32 * 0.3).sin(),
-                    (i as f32 * 0.5).cos(),
-                    (i as f32 * 0.7).sin(),
-                ).normalize(),
-                speed: 0.05 + (i as f32 % 5.0) * 0.04,
-            },
-            crate::celestial::RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.35, 0.32, 0.3, 1.0),
-                base_emissive: LinearRgba::rgb(0.0, 0.0, 0.0),
-                is_emissive_star: false,
-                rest_temperature_k: 180.0,
-            },
-            Mesh3d(asteroid_mesh.clone()),
-            MeshMaterial3d(asteroid_mat.clone()),
-            Transform::from_xyz(x as f32, y as f32, z as f32)
-                .with_scale(Vec3::new(scale * 1.1, scale * 0.8, scale * 1.3)),
-        ));
-    }
 }
 
 pub fn rotate_landmarks_system(
@@ -1367,7 +1383,7 @@ mod tests {
     fn test_sun_light_aberration_and_doppler_tracking() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig {
             aberration_enabled: true,
             doppler_enabled: true,
@@ -1519,7 +1535,7 @@ mod tests {
     fn test_cosmic_searchlight_illumination_at_relativistic_speed() {
         let mut app = App::new();
         let c = 299_792_458.0;
-        app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0, is_demo_mode: false });
+        app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0 });
         app.insert_resource(crate::relativity::RelativisticOpticsConfig {
             aberration_enabled: true,
             doppler_enabled: true,
