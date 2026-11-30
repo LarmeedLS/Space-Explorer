@@ -23,6 +23,10 @@ pub struct NavTelemetryText;
 #[derive(Component)]
 pub struct NavTargetLockNameText;
 
+/// UI Marker for the Full HUD Top-Center Targeting & Navigation Computer panel container
+#[derive(Component)]
+pub struct FullNavTargetPanel;
+
 /// Button component to cycle to previous navigation target
 #[derive(Component)]
 pub struct TargetPrevButton;
@@ -861,6 +865,7 @@ pub fn setup_ui(
                 top_bar
                     .spawn((
                         FullHudElement,
+                        FullNavTargetPanel,
                         Node {
                             flex_direction: FlexDirection::Column,
                             padding: UiRect::all(Val::Px(10.0)),
@@ -2527,7 +2532,26 @@ pub fn update_autopilot_banner_system(
             Without<MinimalAutopilotBannerRoot>,
         ),
     >,
+    mut full_nav_panel_query: Query<
+        &mut BorderColor,
+        (
+            With<FullNavTargetPanel>,
+            Without<AutopilotBannerRoot>,
+            Without<MinimalAutopilotBannerRoot>,
+        ),
+    >,
 ) {
+    // Automatically tint the Full HUD top-center Targeting & Navigation panel border warning orange
+    // whenever the locked target is occluded (matching the Minimal HUD middle panel behavior).
+    let nav_panel_border = if nav.target_entity.is_some() && nav.is_occluded {
+        BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.90))
+    } else {
+        BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
+    };
+    for mut border in full_nav_panel_query.iter_mut() {
+        *border = nav_panel_border;
+    }
+
     let Ok(shuttle) = shuttle_query.get_single() else {
         return;
     };
@@ -4208,6 +4232,13 @@ mod tests {
                 TextColor(Color::WHITE),
             ))
             .id();
+        let full_nav_panel_ent = app
+            .world_mut()
+            .spawn((
+                FullNavTargetPanel,
+                BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45)),
+            ))
+            .id();
 
         app.add_systems(Update, update_autopilot_banner_system);
 
@@ -4226,6 +4257,7 @@ mod tests {
                 target_entity: None,
                 predicted_intercept_pos: DVec3::ZERO,
                 predicted_intercept_vel: DVec3::new(24_100.0, 0.0, 0.0),
+                launch_vel: DVec3::ZERO,
                 intercept_drift_m: 150_000.0,
                 planned_accel: 25_000_000.0,
                 planned_peak_gamma: 12.5,
@@ -4290,10 +4322,25 @@ mod tests {
             "AUTOPILOT BLOCKED BY [JUPITER]"
         );
 
-        // 6. Full HUD occlusion alert -> both banners stay hidden (left panel already shows warning)
+        // 6. Full HUD occlusion alert -> middle banners stay hidden (left panel shows warning),
+        // while the Full HUD top-center targeting panel border automatically turns warning orange!
         app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Full;
+        app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().target_entity = Some(Entity::from_raw(99));
         app.update();
         assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
+        assert_eq!(
+            app.world().get::<BorderColor>(full_nav_panel_ent).unwrap().0,
+            Color::srgba(1.0, 0.45, 0.1, 0.90),
+            "Full HUD top-center targeting panel border must automatically turn warning orange when occluded"
+        );
+
+        // Once clear of occlusion, Full HUD top-center targeting panel border returns to normal cyan-green
+        app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().is_occluded = false;
+        app.update();
+        assert_eq!(
+            app.world().get::<BorderColor>(full_nav_panel_ent).unwrap().0,
+            Color::srgba(0.2, 0.8, 0.6, 0.45)
+        );
     }
 }

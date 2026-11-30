@@ -105,10 +105,16 @@ pub fn shuttle_time_system(
                     // Exact cancellation-free continuous-time exponential stopping distance + protective cushion
                     let theta_now = rel_state.rapidity.length();
                     let s_brake_cont = (config.c / 4.0) * theta_now.sinh().atan();
-                    let safety_pad = if arrival_dist < 10_000.0 { 40.0 } else { (arrival_dist * 0.15).max(15_000_000.0) };
-                    let dist_to_trigger = (rem_dist - (s_brake_cont + safety_pad)).max(arrival_dist * 0.15);
-                    let max_step_dist = (dist_to_trigger * 0.22).max(50.0);
-                    let max_d_tau = (max_step_dist / coord_speed).max(1e-8);
+                    let safety_pad = if arrival_dist <= 150_000.0 {
+                        5_000.0
+                    } else {
+                        (arrival_dist * 0.08).clamp(15_000_000.0, 40_000_000.0)
+                    };
+                    let step_frac = if arrival_dist <= 150_000.0 { 0.10 } else { 0.22 };
+                    let dist_to_trigger = (rem_dist - (s_brake_cont + safety_pad))
+                        .max((arrival_dist * 0.10).min(25_000_000.0));
+                    let max_step_dist = (dist_to_trigger * step_frac).max(50.0);
+                    let max_d_tau = (max_step_dist / coord_speed).max(1e-12);
                     if d_tau > max_d_tau {
                         d_tau = max_d_tau;
                         throttled = true;
@@ -117,10 +123,10 @@ pub fn shuttle_time_system(
                 (AutopilotMode::Hyperdrive, AutopilotPhase::EmergencyBraking) => {
                     // Cap high-gamma braking steps so γ_old * c * d_tau <= 1,500 km per frame (0.005 ls),
                     // keeping discrete Riemann braking tight to the exact continuous integral at any γ
-                    // (eliminates high-γ overshoot / moon collision even at γ = 200+ or 5x fast-forward).
-                    let dist_cap_tau = ((rem_dist.max(arrival_dist * 0.15) * 0.22) / coord_speed).max(1e-8);
+                    // (eliminates high-γ overshoot / moon collision even at γ = 28,500+ or 5x fast-forward).
+                    let dist_cap_tau = ((rem_dist.max(arrival_dist * 0.15) * 0.22) / coord_speed).max(1e-12);
                     let gamma_cap_tau = if gamma > 1.5 {
-                        (0.005 / gamma).max(1e-8)
+                        (0.005 / gamma).max(1e-12)
                     } else {
                         0.02
                     };
@@ -312,6 +318,9 @@ pub struct AutopilotFlightPlan {
     pub target_entity: Option<Entity>,
     pub predicted_intercept_pos: DVec3,
     pub predicted_intercept_vel: DVec3,
+    /// Ship's stationary launch velocity captured once at pre-calculation (used for oscillation-free
+    /// feedforward drift cancellation on local orbital hops without live velocity feedback).
+    pub launch_vel: DVec3,
     /// How far the target moves along its orbit between launch and arrival (meters)
     pub intercept_drift_m: f64,
     /// Pre-calculated proper acceleration tailored to target size and distance (m/s²)
@@ -337,6 +346,7 @@ impl Default for AutopilotFlightPlan {
             target_entity: None,
             predicted_intercept_pos: DVec3::ZERO,
             predicted_intercept_vel: DVec3::ZERO,
+            launch_vel: DVec3::ZERO,
             intercept_drift_m: 0.0,
             planned_accel: 25_000_000.0,
             planned_peak_gamma: 1.0,
@@ -522,7 +532,7 @@ pub fn align_shuttle_to_surface(current_rot: Quat, surface_normal: Vec3) -> Quat
 /// For Major Terrestrial (Terra, Venus): ~0.6 ls
 /// For Small Terrestrial (Mars, Mercury): ~0.2 ls
 /// For Moons and Minor Bodies (Luna): ~0.1 ls
-/// For Artificial Stations / Probes (< 1 km radius, e.g. Station Alpha, ISS): ~400 m standoff
+/// For Artificial Stations / Probes (< 1 km radius, e.g. Station Alpha, ISS): 100 km standoff
 pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
     if body_radius > 500_000_000.0 {
         // Sol (Sun, radius ~696,340 km): ~5.5 light-seconds (~1.65 million km)
@@ -543,8 +553,8 @@ pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
         // Moons & Minor Bodies (Luna, Phobos, Deimos, Dwarf Planets): 0.1 light-seconds (~30,000 km)
         0.1 * c
     } else {
-        // Orbital Stations & Probes (Station Alpha, future ISS/Hubble/JWST): close proximity standoff
-        (body_radius * 5.0).max(400.0)
+        // Orbital Stations & Probes (Station Alpha, future ISS/Hubble/JWST): 100 km clean standoff
+        100_000.0
     }
 }
 
@@ -571,16 +581,13 @@ pub fn calculate_exponential_brake_stopping_distance(c: f64, theta: f64, k: f64,
     distance
 }
 
-/// Selects an adaptive proper acceleration (m/s²) based on target physical radius and trip distance.
-/// - Tiny orbital stations / probes (`radius < 1 km`, e.g. Station Alpha, future ISS/Hubble/JWST)
-///   at close range receive gentle precision acceleration so rendezvous takes ~15–25 s without overshoot.
-/// - Short lunar hops (< 2 ls) scale smoothly down for comfortable, controllable flight profiles.
-/// - Interplanetary & interstellar flights use the full 25,000,000 m/s² relativistic drive.
-pub fn select_autopilot_proper_accel(dist_m: f64, body_radius_m: f64, c: f64) -> f64 {
-    if body_radius_m < 1_000.0 && dist_m < 0.25 * c {
-        (dist_m / 80.0).clamp(60.0, 40_000.0)
-    } else if dist_m < 2.0 * c {
-        (dist_m / 25.0).clamp(500.0, 25_000_000.0)
+/// Selects an adaptive proper acceleration (m/s²) based on trip distance so both short orbital/lunar
+/// hops and interplanetary/interstellar trips feel fast, responsive, and stop cleanly in one shot.
+/// - Short orbital / lunar hops (< 2 ls): scales briskly (`dist / 20`, 100 km/s² – 25 Mm/s², ~6–8 s transit).
+/// - Interplanetary & interstellar flights (>= 2 ls): full 25,000,000 m/s² relativistic drive.
+pub fn select_autopilot_proper_accel(dist_m: f64, _body_radius_m: f64, c: f64) -> f64 {
+    if dist_m < 2.0 * c {
+        (dist_m / 20.0).clamp(100_000.0, 25_000_000.0)
     } else {
         25_000_000.0
     }
@@ -817,6 +824,7 @@ where
         target_entity: target_ent,
         predicted_intercept_pos: predicted_pos,
         predicted_intercept_vel: predicted_vel,
+        launch_vel: ship_vel,
         intercept_drift_m,
         planned_accel,
         planned_peak_gamma: theta_peak.cosh(),
@@ -931,10 +939,11 @@ where
         };
     }
 
-    // Accelerating / Cruising: dynamic live orbital intercept + relativistic cross-track velocity cancellation
+    // Accelerating / Cruising: dynamic live orbital intercept + γ-invariant linear cross-track trim
     let accel = plan.planned_accel.max(50.0);
     let closing_speed = rel_vel_live.dot(live_dir).max(0.0);
     let max_t_go = plan.planned_coord_duration_s.max(1.0);
+    let light_time_min = remaining_dist / c.max(1.0);
 
     let t_go_coord = if mode == AutopilotMode::Hyperdrive {
         let t_kin = (((closing_speed * closing_speed + 2.0 * accel * remaining_dist).sqrt()
@@ -944,20 +953,56 @@ where
             * ship_gamma.max(1.0);
         let t_rel = remaining_dist / closing_speed.max(1.0);
         if closing_speed > 0.25 * c {
-            t_rel.min(max_t_go)
+            t_rel.max(light_time_min).min(max_t_go)
         } else {
-            t_kin.min(t_rel).min(max_t_go)
+            t_kin.min(t_rel).max(light_time_min).min(max_t_go)
         }
     } else {
-        // Lorentz Accelerating (1st half): live coordinate time-to-go smoothly shrinks to 0 at midpoint/arrival
+        // Lorentz Accelerating (1st half): cap effective kinematic speed at c so distant 685 AU
+        // targets never underestimate coordinate flight time before reaching relativistic speed.
         let v_eff = closing_speed
-            .max((accel * remaining_dist).sqrt() * 0.5)
+            .max((accel * remaining_dist).sqrt().min(c) * 0.5)
             .max(100.0);
         let t_kin = remaining_dist / v_eff;
-        t_kin.min(max_t_go)
+        t_kin.max(light_time_min).min(max_t_go)
     };
 
     let (p_int, v_int) = predict_target(t_now + t_go_coord);
+
+    // Regime A: Close-range sublight local orbital hop (e.g. Station Alpha around Terra, γ ≈ 1).
+    // Uses constant feedforward `plan.launch_vel` (NEVER live `ship_vel * ship_gamma`!) so shared
+    // host-planet orbital motion (37 km/s) cancels to 0 m with zero closed-loop oscillation.
+    let local_sublight_hop = is_small_station || (ship_gamma < 1.15 && remaining_dist < 0.5 * c);
+    if local_sublight_hop {
+        let t_go_tau_eff = (t_go_coord / ship_gamma.max(1.0)).min(plan.planned_proper_duration_s.max(0.5));
+        let v_launch_perp = plan.launch_vel - live_dir * plan.launch_vel.dot(live_dir);
+        let eff_int = p_int - v_launch_perp * t_go_tau_eff;
+        let to_int = eff_int - ship_pos;
+        let los = if to_int.length_squared() > 1.0 {
+            to_int.normalize()
+        } else {
+            live_dir
+        };
+
+        let v_rel_int = ship_vel - v_int;
+        let v_perp = v_rel_int - los * v_rel_int.dot(los);
+        let v_perp_len = v_perp.length();
+        if v_perp_len > 1.0 {
+            let v_ref = v_rel_int
+                .length()
+                .max((accel * remaining_dist).sqrt().min(c) * 0.5)
+                .max(500.0);
+            let bias = (2.2 * (v_perp_len / v_ref)).min(0.35);
+            return (los - (v_perp / v_perp_len) * bias).normalize();
+        }
+        return los;
+    }
+
+    // Regime B: Relativistic / interplanetary / interstellar cruise (up to γ = 30,000+ and beyond).
+    // In the inertial universal frame, aligning `ship_vel` with `p_int - ship_pos` hits the moving
+    // target dead-center at `t_now + t_go_coord`. Using the dimensionless, γ-invariant cross-track
+    // angle `sin(α) = |v_perp| / v_ref` keeps the nose rock-steady with exponential critically damped
+    // decay (impossible to bang-bang oscillate at any γ or time_scale).
     let to_int = p_int - ship_pos;
     let los = if to_int.length_squared() > 1.0 {
         to_int.normalize()
@@ -965,18 +1010,16 @@ where
         live_dir
     };
 
-    // Relativistic proportional navigation: cancel sideways velocity v_perp relative to the target's orbit!
-    let v_rel_int = ship_vel - v_int;
-    let v_perp = v_rel_int - los * v_rel_int.dot(los);
+    let v_perp = ship_vel - los * ship_vel.dot(los);
     let v_perp_len = v_perp.length();
-    if v_perp_len > 1.0 {
-        let t_go_tau = (t_go_coord / ship_gamma.max(1.0)).max(0.5);
-        let u_perp = ship_gamma.max(1.0) * v_perp_len;
-        let v_scale = (accel * t_go_tau)
-            .min(c * ship_gamma.max(1.0))
-            .max(v_rel_int.length())
+    if v_perp_len > 1e-3 {
+        let v_ref = ship_vel
+            .length()
+            .max((accel * remaining_dist).sqrt().min(c) * 0.5)
             .max(500.0);
-        let bias = ((2.8 * u_perp) / v_scale).min(0.45); // Up to ~24° lateral correction -> 0 cross-track miss
+        let cross_ratio = v_perp_len / v_ref;
+        let max_bias = if ship_gamma > 1.5 { 0.08 } else { 0.25 };
+        let bias = (3.0 * cross_ratio).min(max_bias);
         return (los - (v_perp / v_perp_len) * bias).normalize();
     }
 
@@ -1364,12 +1407,15 @@ pub fn shuttle_input_system(
                 // If already at or inside target arrival distance, do nothing
                 let mut already_arrived = false;
                 let mut body_radius = 100.0;
-                if let Ok((target_upos, target_body, _, _)) = target_query.get(target_ent) {
-                    let dist = (target_upos.0 - upos.0).length();
+                let mut target_dist = f64::MAX;
+                let mut target_vel_init = DVec3::ZERO;
+                if let Ok((target_upos, target_body, target_vel_opt, _)) = target_query.get(target_ent) {
+                    target_dist = (target_upos.0 - upos.0).length();
                     body_radius = target_body.map(|b| b.physical_radius).unwrap_or(100.0);
+                    target_vel_init = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
                     let target_arr_dist = target_arrival_distance(body_radius, config.c);
-                    let arrival_margin = if body_radius < 1_000.0 { 200.0 } else { 0.25 * config.c };
-                    if dist <= target_arr_dist + arrival_margin {
+                    let arrival_margin = if body_radius < 1_000.0 { 35_000.0 } else { 0.25 * config.c };
+                    if target_dist <= target_arr_dist + arrival_margin {
                         already_arrived = true;
                     }
                 }
@@ -1382,38 +1428,62 @@ pub fn shuttle_input_system(
                     shuttle.align_to_target = false;
                     shuttle.braking_active = false;
                 } else {
-                    let t_now = rel_state.coordinate_time;
-                    let lookup = |ent: Entity| {
-                        celestial_query
-                            .get(ent)
-                            .ok()
-                            .map(|(_, p, _, v, _, _, _, orb)| {
-                                (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
-                            })
+                    // Come to a full stop (PreBraking) BEFORE pre-calculating the flight plan so the
+                    // trajectory & ETA are computed once from exact stationary launch coordinates.
+                    let ref_vel = if body_radius < 1_000.0 && target_dist < 0.25 * config.c {
+                        target_vel_init
+                    } else {
+                        let mut closest_dist = f64::MAX;
+                        let mut closest_vel = DVec3::ZERO;
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
+                            let d = (upos.0 - b_upos.0).length();
+                            if d < closest_dist {
+                                closest_dist = d;
+                                closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                            }
+                        }
+                        closest_vel
                     };
-                    let plan = compute_autopilot_flight_plan(
-                        AutopilotMode::Hyperdrive,
-                        upos.0,
-                        rel_state.velocity,
-                        Some(target_ent),
-                        body_radius,
-                        config.c,
-                        t_now,
-                        |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
-                    );
-                    info!(
-                        "[HYPERDRIVE] Flight plan pre-calculated for '{}' | Drift: {} | Accel: {:.0} m/s² | Peak γ: {:.2} | Est Δτ: {:.1}s / Δt: {:.1}s",
-                        nav.target_name,
-                        crate::navigation::format_nav_distance(plan.intercept_drift_m),
-                        plan.planned_accel,
-                        plan.planned_peak_gamma,
-                        plan.planned_proper_duration_s,
-                        plan.planned_coord_duration_s
-                    );
-                    shuttle.flight_plan = plan;
+                    let needs_prebrake = (rel_state.velocity - ref_vel).length() > 15.0;
+
                     shuttle.autopilot_mode = AutopilotMode::Hyperdrive;
-                    shuttle.autopilot_phase = AutopilotPhase::Calculating;
-                    shuttle.braking_active = false;
+                    if needs_prebrake {
+                        shuttle.flight_plan.valid = false;
+                        shuttle.autopilot_phase = AutopilotPhase::PreBraking;
+                        shuttle.braking_active = true;
+                    } else {
+                        let t_now = rel_state.coordinate_time;
+                        let lookup = |ent: Entity| {
+                            celestial_query
+                                .get(ent)
+                                .ok()
+                                .map(|(_, p, _, v, _, _, _, orb)| {
+                                    (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
+                                })
+                        };
+                        let plan = compute_autopilot_flight_plan(
+                            AutopilotMode::Hyperdrive,
+                            upos.0,
+                            rel_state.velocity,
+                            Some(target_ent),
+                            body_radius,
+                            config.c,
+                            t_now,
+                            |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
+                        );
+                        info!(
+                            "[HYPERDRIVE] Flight plan pre-calculated for '{}' | Drift: {} | Accel: {:.0} m/s² | Peak γ: {:.2} | Est Δτ: {:.1}s / Δt: {:.1}s",
+                            nav.target_name,
+                            crate::navigation::format_nav_distance(plan.intercept_drift_m),
+                            plan.planned_accel,
+                            plan.planned_peak_gamma,
+                            plan.planned_proper_duration_s,
+                            plan.planned_coord_duration_s
+                        );
+                        shuttle.flight_plan = plan;
+                        shuttle.autopilot_phase = AutopilotPhase::Calculating;
+                        shuttle.braking_active = false;
+                    }
                     initiate_target_alignment(&mut shuttle, &transform);
                 }
             }
@@ -1437,12 +1507,15 @@ pub fn shuttle_input_system(
                 // If already at or inside target arrival distance, do nothing
                 let mut already_arrived = false;
                 let mut body_radius = 100.0;
-                if let Ok((target_upos, target_body, _, _)) = target_query.get(target_ent) {
-                    let dist = (target_upos.0 - upos.0).length();
+                let mut target_dist = f64::MAX;
+                let mut target_vel_init = DVec3::ZERO;
+                if let Ok((target_upos, target_body, target_vel_opt, _)) = target_query.get(target_ent) {
+                    target_dist = (target_upos.0 - upos.0).length();
                     body_radius = target_body.map(|b| b.physical_radius).unwrap_or(100.0);
+                    target_vel_init = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
                     let target_arr_dist = target_arrival_distance(body_radius, config.c);
-                    let arrival_margin = if body_radius < 1_000.0 { 200.0 } else { 0.25 * config.c };
-                    if dist <= target_arr_dist + arrival_margin {
+                    let arrival_margin = if body_radius < 1_000.0 { 35_000.0 } else { 0.25 * config.c };
+                    if target_dist <= target_arr_dist + arrival_margin {
                         already_arrived = true;
                     }
                 }
@@ -1455,38 +1528,62 @@ pub fn shuttle_input_system(
                     shuttle.align_to_target = false;
                     shuttle.braking_active = false;
                 } else {
-                    let t_now = rel_state.coordinate_time;
-                    let lookup = |ent: Entity| {
-                        celestial_query
-                            .get(ent)
-                            .ok()
-                            .map(|(_, p, _, v, _, _, _, orb)| {
-                                (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
-                            })
+                    // Come to a full stop (PreBraking) BEFORE pre-calculating the flight plan so the
+                    // trajectory & ETA are computed once from exact stationary launch coordinates.
+                    let ref_vel = if body_radius < 1_000.0 && target_dist < 0.25 * config.c {
+                        target_vel_init
+                    } else {
+                        let mut closest_dist = f64::MAX;
+                        let mut closest_vel = DVec3::ZERO;
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
+                            let d = (upos.0 - b_upos.0).length();
+                            if d < closest_dist {
+                                closest_dist = d;
+                                closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                            }
+                        }
+                        closest_vel
                     };
-                    let plan = compute_autopilot_flight_plan(
-                        AutopilotMode::Lorentz,
-                        upos.0,
-                        rel_state.velocity,
-                        Some(target_ent),
-                        body_radius,
-                        config.c,
-                        t_now,
-                        |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
-                    );
-                    info!(
-                        "[LORENTZ] Flight plan pre-calculated for '{}' | Drift: {} | Accel: {:.0} m/s² | Peak γ: {:.2} | Est Δτ: {:.1}s / Δt: {:.1}s",
-                        nav.target_name,
-                        crate::navigation::format_nav_distance(plan.intercept_drift_m),
-                        plan.planned_accel,
-                        plan.planned_peak_gamma,
-                        plan.planned_proper_duration_s,
-                        plan.planned_coord_duration_s
-                    );
-                    shuttle.flight_plan = plan;
+                    let needs_prebrake = (rel_state.velocity - ref_vel).length() > 15.0;
+
                     shuttle.autopilot_mode = AutopilotMode::Lorentz;
-                    shuttle.autopilot_phase = AutopilotPhase::Calculating;
-                    shuttle.braking_active = false;
+                    if needs_prebrake {
+                        shuttle.flight_plan.valid = false;
+                        shuttle.autopilot_phase = AutopilotPhase::PreBraking;
+                        shuttle.braking_active = true;
+                    } else {
+                        let t_now = rel_state.coordinate_time;
+                        let lookup = |ent: Entity| {
+                            celestial_query
+                                .get(ent)
+                                .ok()
+                                .map(|(_, p, _, v, _, _, _, orb)| {
+                                    (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
+                                })
+                        };
+                        let plan = compute_autopilot_flight_plan(
+                            AutopilotMode::Lorentz,
+                            upos.0,
+                            rel_state.velocity,
+                            Some(target_ent),
+                            body_radius,
+                            config.c,
+                            t_now,
+                            |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
+                        );
+                        info!(
+                            "[LORENTZ] Flight plan pre-calculated for '{}' | Drift: {} | Accel: {:.0} m/s² | Peak γ: {:.2} | Est Δτ: {:.1}s / Δt: {:.1}s",
+                            nav.target_name,
+                            crate::navigation::format_nav_distance(plan.intercept_drift_m),
+                            plan.planned_accel,
+                            plan.planned_peak_gamma,
+                            plan.planned_proper_duration_s,
+                            plan.planned_coord_duration_s
+                        );
+                        shuttle.flight_plan = plan;
+                        shuttle.autopilot_phase = AutopilotPhase::Calculating;
+                        shuttle.braking_active = false;
+                    }
                     initiate_target_alignment(&mut shuttle, &transform);
                 }
             }
@@ -1656,44 +1753,7 @@ pub fn shuttle_input_system(
                             || nav.relative_speed > 100_000.0
                             || remaining_dist <= target_arrival_dist * 4.0);
 
-                    // Phase 0: Pre-Calculation Flight Computer Lock (wall-clock timer independent of time_scale)
-                    if shuttle.autopilot_phase == AutopilotPhase::Calculating {
-                        ap_forward_input = 0.0;
-                        ap_boost = false;
-                        ap_braking = false;
-                        shuttle.align_to_target = true;
-                        shuttle.flight_plan.calc_display_timer =
-                            (shuttle.flight_plan.calc_display_timer - dt_real_wall).max(0.0);
-
-                        if shuttle.flight_plan.calc_display_timer <= 0.0 {
-                            let ref_vel = if close_station_hop {
-                                target_vel_now
-                            } else {
-                                let mut closest_dist = f64::MAX;
-                                let mut closest_vel = DVec3::ZERO;
-                                for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
-                                    let d = (upos.0 - b_upos.0).length();
-                                    if d < closest_dist {
-                                        closest_dist = d;
-                                        closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-                                    }
-                                }
-                                closest_vel
-                            };
-                            let rel_speed_to_ref = (rel_state.velocity - ref_vel).length();
-                            let needs_prebrake = rel_speed_to_ref > 15.0;
-                            if needs_prebrake {
-                                shuttle.autopilot_phase = AutopilotPhase::PreBraking;
-                                shuttle.braking_active = true;
-                            } else {
-                                shuttle.autopilot_phase = AutopilotPhase::Aligning;
-                                shuttle.braking_active = false;
-                            }
-                            initiate_target_alignment(&mut shuttle, &transform);
-                        }
-                    }
-
-                    // Common Pre-Flight Braking: ensure complete stop relative to closest body (or station for close hops)
+                    // Phase 0: Pre-Flight Braking (runs FIRST when moving > 15 m/s so flight plan is calculated at full stop!)
                     if shuttle.autopilot_phase == AutopilotPhase::PreBraking {
                         ap_forward_input = 0.0;
                         ap_boost = false;
@@ -1727,10 +1787,10 @@ pub fn shuttle_input_system(
                             shuttle.braking_active = false;
                             shuttle.brake_to_universal = false;
                             shuttle.landed_body = None;
-                            // Refresh flight plan from exact stopped coordinates & velocity
-                            let mut refreshed = compute_autopilot_flight_plan(
+                            // Compute the exact flight plan ONCE from the stationary launch point!
+                            let plan = compute_autopilot_flight_plan(
                                 shuttle.autopilot_mode,
-                                upos.0,
+                                ship_pos_sync,
                                 rel_state.velocity,
                                 Some(target_ent),
                                 body_radius,
@@ -1738,9 +1798,37 @@ pub fn shuttle_input_system(
                                 t_now,
                                 |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
                             );
-                            refreshed.calc_display_timer = 0.0;
-                            shuttle.flight_plan = refreshed;
+                            let mode_tag = if shuttle.autopilot_mode == AutopilotMode::Hyperdrive {
+                                "HYPERDRIVE"
+                            } else {
+                                "LORENTZ"
+                            };
+                            info!(
+                                "[{}] Flight plan pre-calculated for '{}' | Drift: {} | Accel: {:.0} m/s² | Peak γ: {:.2} | Est Δτ: {:.1}s / Δt: {:.1}s",
+                                mode_tag,
+                                nav.target_name,
+                                crate::navigation::format_nav_distance(plan.intercept_drift_m),
+                                plan.planned_accel,
+                                plan.planned_peak_gamma,
+                                plan.planned_proper_duration_s,
+                                plan.planned_coord_duration_s
+                            );
+                            shuttle.flight_plan = plan;
+                            shuttle.autopilot_phase = AutopilotPhase::Calculating;
+                        }
+                    } else if shuttle.autopilot_phase == AutopilotPhase::Calculating {
+                        // Phase 1: Pre-Calculation Flight Computer Lock (wall-clock timer independent of time_scale)
+                        ap_forward_input = 0.0;
+                        ap_boost = false;
+                        ap_braking = false;
+                        shuttle.align_to_target = true;
+                        shuttle.flight_plan.calc_display_timer =
+                            (shuttle.flight_plan.calc_display_timer - dt_real_wall).max(0.0);
+
+                        if shuttle.flight_plan.calc_display_timer <= 0.0 {
                             shuttle.autopilot_phase = AutopilotPhase::Aligning;
+                            shuttle.braking_active = false;
+                            initiate_target_alignment(&mut shuttle, &transform);
                         }
                     }
 
@@ -1756,28 +1844,37 @@ pub fn shuttle_input_system(
                             } else {
                                 crate::relativity::rapidity_from_velocity(nav.relative_velocity, config.c).length()
                             };
+                            // Evaluate s_brake using the actual EmergencyBraking step size so sublight stops
+                            // (e.g. Station Alpha at 100 km) match discrete braking to < 5 km in ONE single shot,
+                            // while high-γ warps (γ >= 1.2) take the upper bound with exact continuous integral.
+                            let brake_step_dt = if rel_state.gamma > 1.5 {
+                                (0.005 / rel_state.gamma).max(1e-8)
+                            } else {
+                                (dt_frame * config.time_scale).min(0.02)
+                            };
                             let s_brake_discrete = calculate_exponential_brake_stopping_distance(
                                 config.c,
                                 rel_rapidity,
                                 4.0,
-                                d_tau,
+                                brake_step_dt,
                             );
                             let s_brake_exact = (config.c / 4.0) * rel_rapidity.sinh().atan();
-                            let s_brake = s_brake_discrete.max(s_brake_exact);
+                            let s_brake = if rel_state.gamma >= 1.2 {
+                                s_brake_discrete.max(s_brake_exact)
+                            } else {
+                                s_brake_discrete
+                            };
 
                             match shuttle.autopilot_phase {
                                 AutopilotPhase::Calculating | AutopilotPhase::PreBraking => {}
                                 AutopilotPhase::Aligning => {
                                     shuttle.align_to_target = true;
                                     let arrival_tolerance = if is_small_station {
-                                        250.0
+                                        50_000.0
                                     } else {
-                                        (target_arrival_dist * 0.65).clamp(22_000_000.0, 0.25 * config.c)
+                                        (target_arrival_dist * 0.35).clamp(25_000_000.0, 0.35 * config.c)
                                     };
-                                    if is_small_station && remaining_dist <= 40_000.0 && nav.relative_speed < 2_500.0 {
-                                        initiate_target_alignment(&mut shuttle, &transform);
-                                        shuttle.autopilot_phase = AutopilotPhase::TerminalApproach;
-                                    } else if remaining_dist <= arrival_tolerance && nav.relative_speed < 15.0 {
+                                    if remaining_dist <= arrival_tolerance && nav.relative_speed < 15.0 {
                                         shuttle.autopilot_phase = AutopilotPhase::EmergencyBraking;
                                     } else if angle_to_steer_deg < 1.0 && !shuttle.tracking_braking {
                                         shuttle.autopilot_phase = AutopilotPhase::Accelerating;
@@ -1789,14 +1886,15 @@ pub fn shuttle_input_system(
                                     // Exact relativistic 1-step lead buffer + protective orbital cushion:
                                     // guarantees zero surface collisions even at γ = 200+ or after texture hitches.
                                     let safety_margin = if is_small_station {
-                                        40.0
+                                        5_000.0
                                     } else {
-                                        (target_arrival_dist * 0.15).max(15_000_000.0)
+                                        (target_arrival_dist * 0.08).clamp(15_000_000.0, 40_000_000.0)
                                     };
+                                    let step_mult = if is_small_station { 1.1 } else { 2.0 };
                                     let lead_buffer = rel_state.gamma
-                                        * nav.relative_speed.max(if is_small_station { 100.0 } else { config.c * 0.01 })
+                                        * nav.relative_speed.max(if is_small_station { 1_000.0 } else { config.c * 0.01 })
                                         * d_tau
-                                        * 2.0
+                                        * step_mult
                                         + safety_margin;
 
                                     // True velocity-vector overshoot detection (works even if nose keeps tracking target!)
@@ -1838,22 +1936,31 @@ pub fn shuttle_input_system(
                                     ap_braking = true; // Engage exact 'X' dampers (k = 4.0)
                                     shuttle.brake_to_universal = false; // Brake relative to target body!
 
-                                    // Smoothly decelerate relative to target body AND finish dead-center alignment:
+                                    // One-shot full stop at target arrival distance (100 km for stations, 0.1–3.2 ls for bodies)
                                     if nav.relative_speed < 15.0 || (current_rapidity < 1e-4 && current_speed < 15.0) {
                                         let arrival_tolerance = if is_small_station {
-                                            250.0
+                                            50_000.0
                                         } else {
-                                            (target_arrival_dist * 0.65).clamp(22_000_000.0, 0.25 * config.c)
+                                            (target_arrival_dist * 0.35).clamp(25_000_000.0, 0.35 * config.c)
                                         };
                                         if remaining_dist <= arrival_tolerance {
                                             if angle_to_target_deg < 1.0 && !shuttle.tracking_braking {
                                                 shuttle.autopilot_phase = AutopilotPhase::Arrived;
                                             }
-                                        } else if is_small_station && remaining_dist <= 40_000.0 {
-                                            initiate_target_alignment(&mut shuttle, &transform);
-                                            shuttle.autopilot_phase = AutopilotPhase::TerminalApproach;
                                         } else {
-                                            // Overshot or deflected: re-orient to target and re-engage Hyperdrive!
+                                            // Overshot or deflected: refresh flight plan from current range & re-align!
+                                            let mut refreshed = compute_autopilot_flight_plan(
+                                                shuttle.autopilot_mode,
+                                                ship_pos_sync,
+                                                rel_state.velocity,
+                                                Some(target_ent),
+                                                body_radius,
+                                                config.c,
+                                                t_now,
+                                                |t_fut| predict_entity_world_state(target_ent, t_now, t_fut, &lookup),
+                                            );
+                                            refreshed.calc_display_timer = 0.0;
+                                            shuttle.flight_plan = refreshed;
                                             initiate_target_alignment(&mut shuttle, &transform);
                                             shuttle.autopilot_phase = AutopilotPhase::Aligning;
                                         }
@@ -1962,13 +2069,13 @@ pub fn shuttle_input_system(
                             // Exact relativistic 1-step lead buffer with UNCAPPED rel_gamma and exact d_tau!
                             let frame_lead = rel_gamma * rel_speed * d_tau * 1.25;
                             let lead_margin = if is_small_station {
-                                (d_stop * 0.03).max(60.0)
+                                (d_stop * 0.02).max(5_000.0)
                             } else {
                                 (d_stop * 0.015).max((target_arrival_dist * 0.15).clamp(4_500_000.0, 0.08 * config.c))
                             };
-                            let approach_window = if is_small_station { 40_000.0 } else { 3.0 * config.c };
+                            let approach_window = if is_small_station { 250_000.0 } else { 3.0 * config.c };
                             let arrival_tolerance = if is_small_station {
-                                180.0
+                                35_000.0
                             } else {
                                 (target_arrival_dist * 0.22).clamp(6_000_000.0, 0.12 * config.c)
                             };
@@ -2614,8 +2721,8 @@ pub fn shuttle_input_system(
             shuttle.flight_plan.planned_accel
         } else if in_autonomous_flight && shuttle.autopilot_phase == AutopilotPhase::TerminalApproach {
             // Smooth adaptive terminal glide acceleration (gentle for <1 km stations, brisk for 25,000 km moon approaches)
-            if shuttle.flight_plan.valid && shuttle.flight_plan.planned_arrival_dist_m < 10_000.0 {
-                (nav.distance_m * 0.08).clamp(40.0, 2_000.0)
+            if shuttle.flight_plan.valid && shuttle.flight_plan.planned_arrival_dist_m <= 150_000.0 {
+                (nav.distance_m * 0.08).clamp(500.0, 50_000.0)
             } else {
                 (nav.distance_m * 0.08).clamp(2_000.0, 1_500_000.0)
             }
@@ -2727,16 +2834,22 @@ pub fn shuttle_input_system(
             let brake_factor = (-decay_k * d_tau).exp();
             shuttle.angular_velocity *= brake_factor as f32;
 
+            let is_close_station_prebrake = shuttle.autopilot_phase == AutopilotPhase::PreBraking
+                && nav.distance_m < 0.25 * config.c
+                && nav.target_entity.map_or(false, |te| {
+                    target_query
+                        .get(te)
+                        .ok()
+                        .and_then(|(_, b, _, _)| b)
+                        .map_or(false, |b| b.physical_radius < 1_000.0)
+                });
             let ref_vel = if shuttle.brake_to_universal {
                 // Shift + X: Brake relative to the Sun (Universal Rest Frame)
                 DVec3::ZERO
             } else if shuttle.autopilot_phase == AutopilotPhase::EmergencyBraking
                 || shuttle.autopilot_phase == AutopilotPhase::TerminalApproach
                 || shuttle.autopilot_phase == AutopilotPhase::Decelerating
-                || (shuttle.autopilot_phase == AutopilotPhase::PreBraking
-                    && shuttle.flight_plan.valid
-                    && shuttle.flight_plan.planned_arrival_dist_m < 10_000.0
-                    && nav.distance_m < 0.25 * config.c)
+                || is_close_station_prebrake
             {
                 // Destination arrival braking: decelerate relative to the locked target
                 if let Some(target_ent) = nav.target_entity {
@@ -3392,9 +3505,9 @@ mod tests {
         let d_sun = target_arrival_distance(r_sun, c);
         assert!((d_sun - r_sun * 2.4).abs() < 1e-3);
 
-        // Artificial orbital station (Station Alpha, R=80m) must park at close 400m standoff
+        // Artificial orbital station (Station Alpha, R=80m) parks cleanly at 100 km standoff
         let d_hub = target_arrival_distance(80.0, c);
-        assert!((d_hub - 400.0).abs() < 1e-3);
+        assert!((d_hub - 100_000.0).abs() < 1e-3);
     }
 
     #[test]
@@ -4060,10 +4173,11 @@ mod tests {
 
         app.add_systems(Update, shuttle_input_system);
 
-        // Advance until PreBraking completes and transitions to Aligning
+        // Advance until PreBraking completes -> enters Calculating -> transitions to Aligning
+        let mut saw_calculating = false;
         let mut transitioned_to_aligning = false;
         let mut min_rel_to_planet = f64::MAX;
-        for _ in 0..100 {
+        for _ in 0..180 {
             app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
             app.update();
 
@@ -4075,13 +4189,18 @@ mod tests {
             if rel_speed < min_rel_to_planet {
                 min_rel_to_planet = rel_speed;
             }
+            if s.autopilot_phase == AutopilotPhase::Calculating {
+                saw_calculating = true;
+                assert!(s.flight_plan.valid, "Flight plan must be valid when entering Calculating after PreBraking");
+            }
             if s.autopilot_phase == AutopilotPhase::Aligning {
                 transitioned_to_aligning = true;
                 break;
             }
         }
 
-        assert!(transitioned_to_aligning, "PreBraking must transition to Aligning once relative speed < 5 m/s");
+        assert!(saw_calculating, "PreBraking must run Calculating after coming to a full stop");
+        assert!(transitioned_to_aligning, "Calculating must transition to Aligning once pre-calculation finishes");
         assert!(min_rel_to_planet < 5.0, "PreBraking must damp relative to closest body velocity ({:?}), got min: {}", v_planet, min_rel_to_planet);
     }
 
@@ -5886,13 +6005,13 @@ mod tests {
     fn test_station_alpha_small_target_close_approach() {
         let c = crate::relativity::REAL_C;
         let station_r = 80.0;
-        assert_eq!(target_arrival_distance(station_r, c), 400.0);
+        assert_eq!(target_arrival_distance(station_r, c), 100_000.0);
 
-        let accel_close = select_autopilot_proper_accel(1_200_000.0, station_r, c);
+        let accel_mid = select_autopilot_proper_accel(41_000_000.0, station_r, c);
         assert!(
-            accel_close >= 60.0 && accel_close <= 40_000.0,
-            "Station Alpha close-approach acceleration must be gentle (got {:.1} m/s²)",
-            accel_close
+            accel_mid >= 1_000_000.0 && accel_mid <= 25_000_000.0,
+            "Station Alpha 41,000 km jump must accelerate briskly (got {:.1} m/s²)",
+            accel_mid
         );
         let accel_far = select_autopilot_proper_accel(1.5e11, station_r, c);
         assert_eq!(accel_far, 25_000_000.0);
@@ -5983,26 +6102,36 @@ mod tests {
                     kb.clear_just_released(key);
                 }
 
-                // Must immediately enter Calculating phase with a valid predictive flight plan
+                // Since shuttle starts at 0 m/s while Mars orbits at 24 km/s, must enter PreBraking FIRST,
+                // then run Calculating with a valid flight plan once stopped!
                 {
                     let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
                     assert_eq!(s.autopilot_mode, mode);
-                    assert_eq!(s.autopilot_phase, AutopilotPhase::Calculating);
-                    assert!(s.flight_plan.valid, "Flight plan must be valid immediately after launch key");
+                    assert_eq!(s.autopilot_phase, AutopilotPhase::PreBraking);
                 }
 
                 // Simulate full flight until arrival (generous frame budget for 0.25x slow-mo)
                 let mut arrived = false;
+                let mut saw_calculating_with_plan = false;
                 let max_frames = if time_scale < 0.5 { 14_000 } else { 4_000 };
                 for _ in 0..max_frames {
                     app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
                     app.update();
                     let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                    if s.autopilot_phase == AutopilotPhase::Calculating && s.flight_plan.valid {
+                        saw_calculating_with_plan = true;
+                    }
                     if s.autopilot_mode == AutopilotMode::Off {
                         arrived = true;
                         break;
                     }
                 }
+                assert!(
+                    saw_calculating_with_plan,
+                    "{:?} at time_scale={}x must run Calculating with valid flight plan after PreBraking!",
+                    mode,
+                    time_scale,
+                );
 
                 let ship_pos = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
                 let ship_vel = app.world().get::<RelativisticState>(shuttle_ent).unwrap().velocity;
@@ -6147,12 +6276,23 @@ mod tests {
                 kb.clear_just_released(key);
             }
 
-            // Simulate full flight until arrival
+            // Simulate full flight until arrival and verify NO multi-hop jumping!
             let mut arrived = false;
+            let mut emergency_brake_entries = 0u32;
+            let mut entered_terminal = false;
+            let mut prev_phase = AutopilotPhase::Calculating;
             for _ in 0..8_000 {
                 app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
                 app.update();
-                if app.world().get::<Shuttle>(shuttle_ent).unwrap().autopilot_mode == AutopilotMode::Off {
+                let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                if s.autopilot_phase == AutopilotPhase::EmergencyBraking && prev_phase != AutopilotPhase::EmergencyBraking {
+                    emergency_brake_entries += 1;
+                }
+                if s.autopilot_phase == AutopilotPhase::TerminalApproach {
+                    entered_terminal = true;
+                }
+                prev_phase = s.autopilot_phase;
+                if s.autopilot_mode == AutopilotMode::Off {
                     arrived = true;
                     break;
                 }
@@ -6177,11 +6317,25 @@ mod tests {
                 app.world().get::<Shuttle>(shuttle_ent).unwrap().autopilot_phase,
             );
             assert!(
-                final_dist <= 750.0 && final_dist > 80.0,
-                "Station Alpha {:?} at {}x missed 400 m parking zone! final_dist={:.1} m",
+                emergency_brake_entries <= 1,
+                "Station Alpha {:?} at {}x performed {} multi-hop warp jumps instead of a single smooth approach!",
                 mode,
                 time_scale,
-                final_dist,
+                emergency_brake_entries,
+            );
+            if mode == AutopilotMode::Hyperdrive {
+                assert!(
+                    !entered_terminal,
+                    "Hyperdrive to Station Alpha at {}x must do a single clean stop at ~100 km (no TerminalApproach crawl!)",
+                    time_scale
+                );
+            }
+            assert!(
+                final_dist >= 80_000.0 && final_dist <= 165_000.0,
+                "Station Alpha {:?} at {}x missed ~100 km parking zone! final_dist={:.1} km",
+                mode,
+                time_scale,
+                final_dist / 1_000.0,
             );
             assert!(
                 final_rel_speed < 25.0,
@@ -6538,6 +6692,357 @@ mod tests {
                 reposition_count, 0,
                 "5 AU Lorentz to Titan overshot and required {} repositioning burns!",
                 reposition_count
+            );
+        }
+    }
+
+    #[test]
+    fn test_planet_nine_extreme_gamma_zero_oscillation_and_single_shot_arrival() {
+        let c = 299_792_458.0_f64;
+
+        // 1. 685 AU Hyperdrive to inclined Planet Nine (γ > 20,000), launching with Terra's 29.8 km/s velocity:
+        //    Must keep a rock-steady nose (ZERO top-to-bottom bang-bang oscillation) and arrive in ONE shot!
+        {
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default());
+            app.insert_resource(ButtonInput::<KeyCode>::default());
+            app.insert_resource(ButtonInput::<MouseButton>::default());
+            app.add_event::<MouseMotion>();
+            app.add_event::<MouseWheel>();
+            app.insert_resource(RelativisticConfig { c, time_scale: 1.0, ..default() });
+            app.insert_resource(SimulationPause(false));
+            app.insert_resource(SimulationStepState::default());
+            app.insert_resource(crate::navigation::NavigationComputer::default());
+            app.world_mut().spawn(Window::default());
+
+            // Inclined Planet Nine at 685 AU (~20° inclination out of ecliptic)
+            let p9_dist = 685.0 * 1.495978707e11;
+            let p9_orbit = crate::celestial::KeplerOrbit::circular(
+                None,
+                p9_dist,
+                20.0_f64.to_radians(),
+                10_000.0 * 365.25 * 86_400.0,
+                0.35,
+            );
+            let (p9_pos0, p9_vel0) = p9_orbit.evaluate_state_at_time(0.0);
+            let p9_radius = 19_000_000.0;
+            let p9_ent = app.world_mut().spawn((
+                UniversalPosition(p9_pos0),
+                crate::celestial::CelestialBody { physical_radius: p9_radius, mass_kg: 3.7e25 },
+                crate::celestial::BodyVelocity(p9_vel0),
+                p9_orbit,
+                crate::celestial::NavTarget { name: "Planet Nine", classification: "Planet", radius_m: p9_radius },
+                Transform::IDENTITY,
+            )).id();
+
+            // Shuttle starts near Terra (1 AU) with Terra's 29.8 km/s ecliptic velocity (perpendicular to inclined P9!)
+            let terra_vel = DVec3::new(0.0, 0.0, 29_780.0);
+            let mut rel0 = RelativisticState::default();
+            rel0.rapidity = crate::relativity::rapidity_from_velocity(terra_vel, c);
+            rel0.update_from_rapidity(c);
+            let shuttle_ent = app.world_mut().spawn((
+                Shuttle::default(),
+                rel0,
+                UniversalPosition(DVec3::new(1.495978707e11, 0.0, 0.0)),
+                Transform::IDENTITY,
+            )).id();
+            app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().pending_target_entity = Some(p9_ent);
+
+            app.add_systems(
+                Update,
+                (
+                    shuttle_time_system,
+                    crate::celestial::planet_orbit_system,
+                    crate::celestial::satellite_orbit_system,
+                    shuttle_input_system,
+                    crate::navigation::navigation_targeting_system,
+                ).chain(),
+            );
+
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyH);
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            {
+                let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                kb.release(KeyCode::KeyH);
+                kb.clear_just_pressed(KeyCode::KeyH);
+                kb.clear_just_released(KeyCode::KeyH);
+            }
+
+            let mut max_gamma = 1.0_f64;
+            let mut max_cruise_frame_turn_deg = 0.0_f64;
+            let mut max_cruise_off_target_deg = 0.0_f64;
+            let mut prev_cruise_fwd: Option<DVec3> = None;
+            let mut prev_phase = AutopilotPhase::Idle;
+            let mut brake_entries = 0u32;
+            let mut arrived = false;
+
+            for _ in 0..12_000 {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+                app.update();
+                let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                let rel = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+                let tf = app.world().get::<Transform>(shuttle_ent).unwrap();
+                let sp = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
+                let pp = app.world().get::<UniversalPosition>(p9_ent).unwrap().0;
+
+                max_gamma = max_gamma.max(rel.gamma);
+                if prev_phase != AutopilotPhase::EmergencyBraking
+                    && s.autopilot_phase == AutopilotPhase::EmergencyBraking
+                {
+                    brake_entries += 1;
+                }
+                prev_phase = s.autopilot_phase;
+
+                if matches!(s.autopilot_phase, AutopilotPhase::Accelerating | AutopilotPhase::Cruising)
+                    && rel.gamma > 2.0
+                {
+                    let fwd = tf.forward().as_dvec3().normalize();
+                    if let Some(pf) = prev_cruise_fwd {
+                        let step_deg = pf.dot(fwd).clamp(-1.0, 1.0).acos().to_degrees();
+                        max_cruise_frame_turn_deg = max_cruise_frame_turn_deg.max(step_deg);
+                    }
+                    prev_cruise_fwd = Some(fwd);
+                    let to_p9 = (pp - sp).normalize();
+                    let off_deg = fwd.dot(to_p9).clamp(-1.0, 1.0).acos().to_degrees();
+                    max_cruise_off_target_deg = max_cruise_off_target_deg.max(off_deg);
+                } else {
+                    prev_cruise_fwd = None;
+                }
+
+                if s.autopilot_mode == AutopilotMode::Off {
+                    arrived = true;
+                    break;
+                }
+            }
+
+            assert!(arrived, "685 AU Hyperdrive to Planet Nine failed to arrive!");
+            assert!(
+                max_gamma > 20_000.0,
+                "Expected extreme γ > 20,000 cruise to Planet Nine, got {:.1}",
+                max_gamma
+            );
+            assert!(
+                max_cruise_frame_turn_deg < 0.25,
+                "Nose oscillated during high-γ Planet Nine cruise! max frame turn = {:.3}°",
+                max_cruise_frame_turn_deg
+            );
+            assert!(
+                max_cruise_off_target_deg < 1.0,
+                "Nose deviated off Planet Nine during high-γ cruise! max off-axis = {:.3}°",
+                max_cruise_off_target_deg
+            );
+            assert_eq!(
+                brake_entries, 1,
+                "685 AU Hyperdrive to Planet Nine must arrive in ONE single shot, got {} warp drops!",
+                brake_entries
+            );
+        }
+
+        // 2. 685 AU Lorentz to fast-moving Mercury (47.4 km/s, γ > 10,000):
+        //    Must keep a rock-steady nose during relativistic climb and arrive cleanly without repositioning!
+        {
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default());
+            app.insert_resource(ButtonInput::<KeyCode>::default());
+            app.insert_resource(ButtonInput::<MouseButton>::default());
+            app.add_event::<MouseMotion>();
+            app.add_event::<MouseWheel>();
+            app.insert_resource(RelativisticConfig { c, time_scale: 1.0, ..default() });
+            app.insert_resource(SimulationPause(false));
+            app.insert_resource(SimulationStepState::default());
+            app.insert_resource(crate::navigation::NavigationComputer::default());
+            app.world_mut().spawn(Window::default());
+
+            let merc_orbit = crate::celestial::KeplerOrbit::circular(
+                None,
+                5.7909e10,
+                7.0_f64.to_radians(),
+                87.969 * 86_400.0,
+                0.5,
+            );
+            let (m_pos0, m_vel0) = merc_orbit.evaluate_state_at_time(0.0);
+            let m_radius = 2_439_700.0;
+            let merc_ent = app.world_mut().spawn((
+                UniversalPosition(m_pos0),
+                crate::celestial::CelestialBody { physical_radius: m_radius, mass_kg: 3.301e23 },
+                crate::celestial::BodyVelocity(m_vel0),
+                merc_orbit,
+                crate::celestial::NavTarget { name: "Mercury", classification: "Planet", radius_m: m_radius },
+                Transform::IDENTITY,
+            )).id();
+
+            let start_pos = DVec3::new(685.0 * 1.495978707e11, 200.0 * 1.495978707e11, 0.0);
+            let shuttle_ent = app.world_mut().spawn((
+                Shuttle::default(),
+                RelativisticState::default(),
+                UniversalPosition(start_pos),
+                Transform::IDENTITY,
+            )).id();
+            app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().pending_target_entity = Some(merc_ent);
+
+            app.add_systems(
+                Update,
+                (
+                    shuttle_time_system,
+                    crate::celestial::planet_orbit_system,
+                    crate::celestial::satellite_orbit_system,
+                    shuttle_input_system,
+                    crate::navigation::navigation_targeting_system,
+                ).chain(),
+            );
+
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyL);
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            {
+                let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                kb.release(KeyCode::KeyL);
+                kb.clear_just_pressed(KeyCode::KeyL);
+                kb.clear_just_released(KeyCode::KeyL);
+            }
+
+            let mut max_gamma = 1.0_f64;
+            let mut max_accel_frame_turn_deg = 0.0_f64;
+            let mut prev_accel_fwd: Option<DVec3> = None;
+            let mut prev_phase = AutopilotPhase::Idle;
+            let mut reposition_count = 0u32;
+            let mut arrived = false;
+
+            for _ in 0..20_000 {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+                app.update();
+                let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                let rel = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+                let tf = app.world().get::<Transform>(shuttle_ent).unwrap();
+
+                max_gamma = max_gamma.max(rel.gamma);
+                if prev_phase == AutopilotPhase::Decelerating && s.autopilot_phase == AutopilotPhase::Aligning {
+                    reposition_count += 1;
+                }
+                prev_phase = s.autopilot_phase;
+
+                if s.autopilot_phase == AutopilotPhase::Accelerating && rel.gamma > 2.0 {
+                    let fwd = tf.forward().as_dvec3().normalize();
+                    if let Some(pf) = prev_accel_fwd {
+                        let step_deg = pf.dot(fwd).clamp(-1.0, 1.0).acos().to_degrees();
+                        max_accel_frame_turn_deg = max_accel_frame_turn_deg.max(step_deg);
+                    }
+                    prev_accel_fwd = Some(fwd);
+                } else {
+                    prev_accel_fwd = None;
+                }
+
+                if s.autopilot_mode == AutopilotMode::Off {
+                    arrived = true;
+                    break;
+                }
+            }
+
+            assert!(arrived, "685 AU Lorentz to Mercury failed to arrive!");
+            assert!(
+                max_gamma > 10_000.0,
+                "Expected extreme γ > 10,000 Lorentz flight to Mercury, got {:.1}",
+                max_gamma
+            );
+            assert!(
+                max_accel_frame_turn_deg < 0.25,
+                "Nose oscillated during high-γ Lorentz climb to Mercury! max frame turn = {:.3}°",
+                max_accel_frame_turn_deg
+            );
+            assert_eq!(
+                reposition_count, 0,
+                "685 AU Lorentz to Mercury overshot and needed {} repositioning burns!",
+                reposition_count
+            );
+        }
+
+        // 3. 0.43 AU Hyperdrive from Mercury to Sol (huge arrival radius 5.57 ls):
+        //    Must arrive in ONE single warp drop without a tiny second hop!
+        {
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default());
+            app.insert_resource(ButtonInput::<KeyCode>::default());
+            app.insert_resource(ButtonInput::<MouseButton>::default());
+            app.add_event::<MouseMotion>();
+            app.add_event::<MouseWheel>();
+            app.insert_resource(RelativisticConfig { c, time_scale: 1.0, ..default() });
+            app.insert_resource(SimulationPause(false));
+            app.insert_resource(SimulationStepState::default());
+            app.insert_resource(crate::navigation::NavigationComputer::default());
+            app.world_mut().spawn(Window::default());
+
+            let sol_radius = 696_340_000.0;
+            let sol_ent = app.world_mut().spawn((
+                UniversalPosition(DVec3::ZERO),
+                crate::celestial::CelestialBody { physical_radius: sol_radius, mass_kg: 1.98847e30 },
+                crate::celestial::BodyVelocity(DVec3::ZERO),
+                crate::celestial::NavTarget { name: "Sol", classification: "Star", radius_m: sol_radius },
+                Transform::IDENTITY,
+            )).id();
+
+            let mut rel0 = RelativisticState::default();
+            rel0.rapidity = crate::relativity::rapidity_from_velocity(DVec3::new(0.0, 0.0, 42_400.0), c);
+            rel0.update_from_rapidity(c);
+            let shuttle_ent = app.world_mut().spawn((
+                Shuttle::default(),
+                rel0,
+                UniversalPosition(DVec3::new(0.43 * 1.495978707e11, 0.0, 0.0)),
+                Transform::IDENTITY,
+            )).id();
+            app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().pending_target_entity = Some(sol_ent);
+
+            app.add_systems(
+                Update,
+                (
+                    shuttle_time_system,
+                    crate::celestial::planet_orbit_system,
+                    crate::celestial::satellite_orbit_system,
+                    shuttle_input_system,
+                    crate::navigation::navigation_targeting_system,
+                ).chain(),
+            );
+
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyH);
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            {
+                let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                kb.release(KeyCode::KeyH);
+                kb.clear_just_pressed(KeyCode::KeyH);
+                kb.clear_just_released(KeyCode::KeyH);
+            }
+
+            let mut prev_phase = AutopilotPhase::Idle;
+            let mut brake_entries = 0u32;
+            let mut arrived = false;
+            for _ in 0..8_000 {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+                app.update();
+                let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                if prev_phase != AutopilotPhase::EmergencyBraking
+                    && s.autopilot_phase == AutopilotPhase::EmergencyBraking
+                {
+                    brake_entries += 1;
+                }
+                prev_phase = s.autopilot_phase;
+                if s.autopilot_mode == AutopilotMode::Off {
+                    arrived = true;
+                    break;
+                }
+            }
+
+            assert!(arrived, "0.43 AU Hyperdrive to Sol failed to arrive!");
+            assert_eq!(
+                brake_entries, 1,
+                "Hyperdrive to Sol must arrive in ONE single shot (no mini 2nd hop), got {} warp drops!",
+                brake_entries
             );
         }
     }
