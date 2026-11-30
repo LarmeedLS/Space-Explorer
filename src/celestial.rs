@@ -5956,14 +5956,12 @@ pub fn celestial_optics_system(
             } else {
                 resolve_ancestor_upos(parent_opt)
             };
-            // Direction FROM planet TOWARDS Sol (universal origin DVec3::ZERO)
+            // Direction FROM planet TOWARDS Sol (universal origin DVec3::ZERO):
+            // A planet's physical day/night terminator and shadow are Lorentz-invariant local events
+            // independent of the observer's velocity — never aberrate planet-local sun_dir by ship rapidity!
             let to_sol_rest = (-body_pos).normalize_or_zero();
             let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
                 Vec3::Z
-            } else if optics.aberration_enabled && rel_state.rapidity.length_squared() > 1e-10 {
-                crate::relativity::aberrate_direction_from_rapidity(-body_pos, rel_state.rapidity)
-                    .normalize_or_zero()
-                    .as_vec3()
             } else {
                 to_sol_rest.as_vec3()
             };
@@ -6244,14 +6242,12 @@ pub fn earth_optics_system(
         CanopyVisorMode::SolarFilter => 0.45_f32,
     };
 
-    // Direction FROM Earth TOWARDS Sol (universal origin DVec3::ZERO)
+    // Direction FROM Earth TOWARDS Sol (universal origin DVec3::ZERO):
+    // Earth's day/night terminator, twilight zone, and night city lights depend ONLY on the physical
+    // Sun–Earth geometry (Lorentz-invariant), never on the observing shuttle's speed or heading!
     let to_sol_rest = (-earth_upos.0).normalize_or_zero();
     let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
         Vec3::NEG_X
-    } else if optics.aberration_enabled && rel_state.rapidity.length_squared() > 1e-10 {
-        crate::relativity::aberrate_direction_from_rapidity(-earth_upos.0, rel_state.rapidity)
-            .normalize_or_zero()
-            .as_vec3()
     } else {
         to_sol_rest.as_vec3()
     };
@@ -7952,6 +7948,23 @@ mod tests {
 
         let clouds = app.world().resource::<Assets<EarthCloudsMaterial>>().get(&cloud_handle).unwrap();
         assert_eq!(clouds.uniform_data.doppler_tint_and_cloud_offset.w, surf.uniform_data.doppler_tint_and_cloud_offset.w);
+
+        // Relativistic observer velocity (0.95c perpendicular to Sun-Earth line) must NEVER rotate Earth's
+        // physical day/night terminator or city-light boundary (only Doppler color shifts!).
+        {
+            let mut q = app.world_mut().query_filtered::<&mut crate::relativity::RelativisticState, With<crate::flight::Shuttle>>();
+            let mut rel = q.single_mut(app.world_mut());
+            rel.rapidity = DVec3::new(0.0, 0.0, -1.83); // ~0.95c along -Z
+            rel.update_from_rapidity(crate::relativity::REAL_C);
+        }
+        app.update();
+        let surf_fast = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
+        assert!(
+            surf_fast.uniform_data.sun_dir_and_intensity.x < -0.999
+                && surf_fast.uniform_data.sun_dir_and_intensity.z.abs() < 1e-4,
+            "Earth day/night sun_dir must remain strictly observer-independent at 0.95c! got {:?}",
+            surf_fast.uniform_data.sun_dir_and_intensity
+        );
 
         // Verify linear data format guard strips sRGB from earth_surface.ktx2 without affecting earth_day.ktx2
         let mut surf_img = Image::default();

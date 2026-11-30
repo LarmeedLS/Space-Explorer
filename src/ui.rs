@@ -227,6 +227,26 @@ pub struct MinimalTargetText;
 #[derive(Component)]
 pub struct MinimalMetricsText;
 
+/// Centered Autopilot status & predictive flight-plan banner container
+#[derive(Component)]
+pub struct AutopilotBannerRoot;
+
+/// Headline text inside the centered Autopilot HUD banner
+#[derive(Component)]
+pub struct AutopilotBannerTitleText;
+
+/// Explanatory telemetry details shown inside the centered Autopilot banner (Full HUD only)
+#[derive(Component)]
+pub struct AutopilotBannerDetailText;
+
+/// Compact Autopilot / Occlusion pill docked directly beneath the Minimal Top-Center Target Pill
+#[derive(Component)]
+pub struct MinimalAutopilotBannerRoot;
+
+/// Single-line text inside the Minimal HUD docked Autopilot / Occlusion pill
+#[derive(Component)]
+pub struct MinimalAutopilotBannerText;
+
 /// Resource managing visibility of the Cockpit MFD Settings & Help Overlay (Hotkey: F9)
 #[derive(Resource, Debug, Clone, Default)]
 pub struct SettingsOverlayState {
@@ -765,7 +785,7 @@ pub fn setup_ui(
                 );
             });
 
-                // Top-Center Compact Minimal Target Lock Pill (strictly centered, immune to left/right width changes)
+                // Top-Center Compact Minimal Column (Target Lock Pill + dynamically docked Autopilot / Warning Pill below it)
                 top_bar
                     .spawn((
                         MinimalHudRoot,
@@ -774,8 +794,10 @@ pub fn setup_ui(
                             left: Val::Px(0.0),
                             right: Val::Px(0.0),
                             top: Val::Px(0.0),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::FlexStart,
+                            flex_direction: FlexDirection::Column,
+                            justify_content: JustifyContent::FlexStart,
+                            align_items: AlignItems::Center,
+                            row_gap: Val::Px(6.0),
                             display: Display::None,
                             ..default()
                         },
@@ -802,6 +824,35 @@ pub fn setup_ui(
                                         ..default()
                                     },
                                     TextColor(Color::srgb(0.4, 1.0, 0.8)),
+                                ));
+                            });
+
+                        // Docked directly underneath MinimalTargetBox (flows cleanly below regardless of line count)
+                        center_wrap
+                            .spawn((
+                                MinimalAutopilotBannerRoot,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
+                                    border: UiRect::all(Val::Px(1.5)),
+                                    max_width: Val::Px(540.0),
+                                    display: Display::None,
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.015, 0.035, 0.075, 0.88)),
+                                BorderColor(Color::srgba(0.25, 0.90, 1.0, 0.72)),
+                                BorderRadius::all(Val::Px(5.0)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    MinimalAutopilotBannerText,
+                                    Text::new(""),
+                                    TextFont {
+                                        font: font_mono.clone(),
+                                        font_size: 12.5,
+                                        ..default()
+                                    },
+                                    TextColor(Color::srgb(0.30, 0.95, 1.0)),
+                                    TextLayout::new_with_justify(JustifyText::Center),
                                 ));
                             });
                     });
@@ -1115,6 +1166,56 @@ pub fn setup_ui(
                 ));
             });
 
+            // Centered Autopilot Telemetry & Pre-Calculation Banner (Full: detailed explanation, Minimal: compact pill)
+            root.spawn((
+                AutopilotBannerRoot,
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Percent(21.0),
+                    align_self: AlignSelf::Center,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(4.0),
+                    padding: UiRect::axes(Val::Px(18.0), Val::Px(10.0)),
+                    border: UiRect::all(Val::Px(1.5)),
+                    max_width: Val::Px(680.0),
+                    display: Display::None,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.015, 0.035, 0.075, 0.88)),
+                BorderColor(Color::srgba(0.25, 0.90, 1.0, 0.70)),
+                BorderRadius::all(Val::Px(5.0)),
+            ))
+            .with_children(|banner| {
+                banner.spawn((
+                    AutopilotBannerTitleText,
+                    Text::new(""),
+                    TextFont {
+                        font: font_mono.clone(),
+                        font_size: 13.0,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.30, 0.95, 1.0)),
+                    TextLayout::new_with_justify(JustifyText::Center),
+                ));
+
+                banner.spawn((
+                    AutopilotBannerDetailText,
+                    Text::new(""),
+                    TextFont {
+                        font: font_sans.clone(),
+                        font_size: 11.5,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.84, 0.93, 1.0)),
+                    TextLayout::new_with_justify(JustifyText::Center),
+                    Node {
+                        display: Display::Flex,
+                        ..default()
+                    },
+                ));
+            });
+
             // Startup Credits Toast (displays soundtrack and ScienceClic inspiration for 12 seconds)
             root.spawn((
                 StartupCreditsToast { time_remaining: 12.0 },
@@ -1403,6 +1504,7 @@ pub fn update_ui_system(
             *color = TextColor(Color::srgb(1.0, 0.40, 0.1)); // Bright Warning Orange
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive {
             let phase_str = match shuttle.autopilot_phase {
+                crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING INTERCEPT",
                 crate::flight::AutopilotPhase::PreBraking => "PRE-STOPPING (X-BRAKE)",
                 crate::flight::AutopilotPhase::Aligning => "ALIGNING TO VECTOR",
                 crate::flight::AutopilotPhase::Accelerating => "WARP PROPULSION (BOOST)",
@@ -1416,6 +1518,7 @@ pub fn update_ui_system(
             *color = TextColor(Color::srgb(0.92, 0.45, 1.0)); // Violet
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz {
             let phase_str = match shuttle.autopilot_phase {
+                crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING INTERCEPT",
                 crate::flight::AutopilotPhase::PreBraking => "PRE-STOPPING (X-BRAKE)",
                 crate::flight::AutopilotPhase::Aligning => "ALIGNING TO TARGET",
                 crate::flight::AutopilotPhase::Accelerating => "PROPULSION ACCEL",
@@ -2118,7 +2221,7 @@ pub fn hud_display_update_system(
     flashlight_state: Option<Res<crate::world::ShipFlashlightState>>,
     mut full_hud_query: Query<&mut Node, (With<FullHudElement>, Without<MinimalHudRoot>, Without<MinimalTargetBox>, Without<StartupCreditsToast>)>,
     mut minimal_root_query: Query<&mut Node, (With<MinimalHudRoot>, Without<FullHudElement>, Without<MinimalTargetBox>, Without<StartupCreditsToast>)>,
-    mut minimal_target_box_query: Query<&mut Node, (With<MinimalTargetBox>, Without<FullHudElement>, Without<MinimalHudRoot>, Without<StartupCreditsToast>)>,
+    mut minimal_target_box_query: Query<(&mut Node, Option<&mut BorderColor>), (With<MinimalTargetBox>, Without<FullHudElement>, Without<MinimalHudRoot>, Without<StartupCreditsToast>)>,
     mut toast_query: Query<&mut Node, (With<StartupCreditsToast>, Without<FullHudElement>, Without<MinimalHudRoot>, Without<MinimalTargetBox>)>,
     mut min_kinematics_query: Query<&mut Text, (With<MinimalKinematicsText>, Without<MinimalTargetText>, Without<MinimalMetricsText>)>,
     mut min_target_query: Query<&mut Text, (With<MinimalTargetText>, Without<MinimalKinematicsText>, Without<MinimalMetricsText>)>,
@@ -2244,10 +2347,17 @@ pub fn hud_display_update_system(
     };
     let show_center_pill = has_target || near_proximity.is_some();
 
-    for mut node in minimal_target_box_query.iter_mut() {
+    for (mut node, border_opt) in minimal_target_box_query.iter_mut() {
         let target_display = if show_center_pill { Display::Flex } else { Display::None };
         if node.display != target_display {
             node.display = target_display;
+        }
+        if let Some(mut border) = border_opt {
+            *border = if has_target && nav.is_occluded {
+                BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.88))
+            } else {
+                BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
+            };
         }
     }
     if has_target {
@@ -2288,6 +2398,11 @@ pub fn hud_display_update_system(
             )
         };
 
+        if nav.is_occluded {
+            let obs_name = nav.occluded_by_name.as_deref().unwrap_or("OBSTACLE");
+            target_text.push_str(&format!("\nWARN: BLOCKED BY [{}]", obs_name.to_uppercase()));
+        }
+
         if nav.closest_body_entity != nav.target_entity {
             if let Some((prox_name, prox_alt)) = near_proximity {
                 target_text.push_str(&format!("\nPROXIMITY: {}  •  ALT: {}", prox_name, prox_alt));
@@ -2314,6 +2429,352 @@ pub fn hud_display_update_system(
             fps_tracker.smoothed_fps,
             univ_clock,
         );
+    }
+}
+
+/// Compact human-readable duration for predictive autopilot flight plans (seconds → years)
+pub fn format_autopilot_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "—".to_string();
+    }
+    if seconds < 60.0 {
+        format!("{:.1}s", seconds)
+    } else if seconds < 3600.0 {
+        let mins = (seconds / 60.0).floor();
+        let secs = seconds - mins * 60.0;
+        format!("{}m {:02.0}s", mins as u64, secs)
+    } else if seconds < 86_400.0 {
+        let hrs = (seconds / 3600.0).floor();
+        let mins = ((seconds - hrs * 3600.0) / 60.0).floor();
+        format!("{}h {:02}m", hrs as u64, mins as u64)
+    } else if seconds < 31_557_600.0 {
+        let days = seconds / 86_400.0;
+        format!("{:.1}d", days)
+    } else {
+        let years = seconds / 31_557_600.0;
+        format!("{:.2} yr", years)
+    }
+}
+
+/// Compact proper-acceleration formatting for the predictive autopilot readout
+pub fn format_autopilot_accel(accel_m_s2: f64) -> String {
+    if accel_m_s2 >= 1_000_000.0 {
+        format!("{:.1} Mm/s²", accel_m_s2 / 1_000_000.0)
+    } else if accel_m_s2 >= 1_000.0 {
+        format!("{:.1} km/s²", accel_m_s2 / 1_000.0)
+    } else {
+        format!("{:.0} m/s²", accel_m_s2)
+    }
+}
+
+/// Updates the centered Autopilot HUD Banner for Hyperdrive and Lorentz modes.
+/// - In `HudDisplayMode::Full`, displays a clear plain-English explanation of the active phase
+///   and the pre-calculated orbital intercept plan (intercept drift, peak γ/β, proper accel, Δτ/Δt).
+/// - In `HudDisplayMode::Minimal`, displays a clean single-line status pill without technical clutter.
+/// - In `HudDisplayMode::Hidden` or when autopilot is inactive, hides the banner completely.
+pub fn update_autopilot_banner_system(
+    hud_state: Res<HudDisplayState>,
+    shuttle_query: Query<&Shuttle>,
+    nav: Res<crate::navigation::NavigationComputer>,
+    step_state: Option<Res<crate::flight::SimulationStepState>>,
+    mut root_query: Query<
+        (&mut Node, &mut BorderColor),
+        (
+            With<AutopilotBannerRoot>,
+            Without<AutopilotBannerTitleText>,
+            Without<AutopilotBannerDetailText>,
+            Without<MinimalAutopilotBannerRoot>,
+            Without<MinimalAutopilotBannerText>,
+        ),
+    >,
+    mut title_query: Query<
+        (&mut Text, &mut TextColor),
+        (
+            With<AutopilotBannerTitleText>,
+            Without<AutopilotBannerRoot>,
+            Without<AutopilotBannerDetailText>,
+            Without<MinimalAutopilotBannerRoot>,
+            Without<MinimalAutopilotBannerText>,
+        ),
+    >,
+    mut detail_query: Query<
+        (&mut Node, &mut Text),
+        (
+            With<AutopilotBannerDetailText>,
+            Without<AutopilotBannerRoot>,
+            Without<AutopilotBannerTitleText>,
+            Without<MinimalAutopilotBannerRoot>,
+            Without<MinimalAutopilotBannerText>,
+        ),
+    >,
+    mut min_root_query: Query<
+        (&mut Node, &mut BorderColor),
+        (
+            With<MinimalAutopilotBannerRoot>,
+            Without<AutopilotBannerRoot>,
+            Without<AutopilotBannerTitleText>,
+            Without<AutopilotBannerDetailText>,
+            Without<MinimalAutopilotBannerText>,
+        ),
+    >,
+    mut min_text_query: Query<
+        (&mut Text, &mut TextColor),
+        (
+            With<MinimalAutopilotBannerText>,
+            Without<AutopilotBannerRoot>,
+            Without<AutopilotBannerTitleText>,
+            Without<AutopilotBannerDetailText>,
+            Without<MinimalAutopilotBannerRoot>,
+        ),
+    >,
+) {
+    let Ok(shuttle) = shuttle_query.get_single() else {
+        return;
+    };
+
+    let is_active_ap = matches!(
+        shuttle.autopilot_mode,
+        crate::flight::AutopilotMode::Hyperdrive | crate::flight::AutopilotMode::Lorentz
+    );
+    // In Full HUD, the left telemetry panel already displays the orange occlusion warning.
+    // In Minimal (simplified) HUD, show a compact pill docked directly below the top-center target pill.
+    let show_minimal_occlusion_alert = !is_active_ap
+        && shuttle.occlusion_warning_timer > 0.0
+        && hud_state.mode == HudDisplayMode::Minimal;
+
+    if show_minimal_occlusion_alert {
+        let obs_upper = nav
+            .occluded_by_name
+            .as_deref()
+            .unwrap_or("OBSTACLE")
+            .to_uppercase();
+        let warn_color = Color::srgb(1.0, 0.45, 0.12);
+        let warn_border = warn_color.with_alpha(0.85);
+        let title_str = format!("AUTOPILOT BLOCKED BY [{}]", obs_upper);
+        for (mut node, _) in root_query.iter_mut() {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+        }
+        for (mut node, mut border) in min_root_query.iter_mut() {
+            node.display = Display::Flex;
+            *border = BorderColor(warn_border);
+        }
+        for (mut text, mut color) in min_text_query.iter_mut() {
+            **text = title_str.clone();
+            *color = TextColor(warn_color);
+        }
+        return;
+    }
+
+    let visible = is_active_ap && hud_state.mode != HudDisplayMode::Hidden;
+
+    if !visible {
+        for (mut node, _) in root_query.iter_mut() {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+        }
+        for (mut node, _) in min_root_query.iter_mut() {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+        }
+        return;
+    }
+
+    let is_hyperdrive = shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive;
+    let mode_short = if is_hyperdrive { "HYPERDRIVE" } else { "LORENTZ" };
+    let disengage_key = if is_hyperdrive { "H" } else { "L" };
+    let target_upper = if nav.target_name.is_empty() {
+        "TARGET".to_string()
+    } else {
+        nav.target_name.to_uppercase()
+    };
+
+    let accent_color = match shuttle.autopilot_phase {
+        crate::flight::AutopilotPhase::Calculating => Color::srgb(0.25, 0.98, 1.0),
+        crate::flight::AutopilotPhase::Flipping
+        | crate::flight::AutopilotPhase::Decelerating
+        | crate::flight::AutopilotPhase::EmergencyBraking => Color::srgb(1.0, 0.78, 0.25),
+        _ if is_hyperdrive => Color::srgb(0.92, 0.48, 1.0),
+        _ => Color::srgb(0.28, 0.90, 1.0),
+    };
+    let border_color = accent_color.with_alpha(0.72);
+
+    if hud_state.mode == HudDisplayMode::Minimal {
+        let minimal_phase = match shuttle.autopilot_phase {
+            crate::flight::AutopilotPhase::Calculating => "CALCULATING",
+            crate::flight::AutopilotPhase::PreBraking => "STABILIZING",
+            crate::flight::AutopilotPhase::Aligning => "ALIGNING",
+            crate::flight::AutopilotPhase::Accelerating => {
+                if is_hyperdrive { "WARP BURN" } else { "ACCELERATING" }
+            }
+            crate::flight::AutopilotPhase::Cruising => "CRUISE",
+            crate::flight::AutopilotPhase::Flipping => "180° FLIP",
+            crate::flight::AutopilotPhase::Decelerating => "RETRO-BURN",
+            crate::flight::AutopilotPhase::EmergencyBraking => "WARP DROP",
+            crate::flight::AutopilotPhase::TerminalApproach => "APPROACH",
+            crate::flight::AutopilotPhase::Arrived => "ARRIVED",
+            crate::flight::AutopilotPhase::Idle => "ACTIVE",
+        };
+        let title_str = format!("{} → {}  •  {}", mode_short, target_upper, minimal_phase);
+
+        for (mut node, _) in root_query.iter_mut() {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+        }
+        for (mut node, mut border) in min_root_query.iter_mut() {
+            node.display = Display::Flex;
+            *border = BorderColor(border_color);
+        }
+        for (mut text, mut color) in min_text_query.iter_mut() {
+            **text = title_str.clone();
+            *color = TextColor(accent_color);
+        }
+        return;
+    }
+
+    // Full HUD Mode: hide the Minimal docked pill and show the informative middle-of-screen banner
+    for (mut node, _) in min_root_query.iter_mut() {
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+    }
+
+    // Full HUD Mode: informative middle-of-screen guidance & flight-plan telemetry
+    let full_phase_label = match shuttle.autopilot_phase {
+        crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING ORBITAL INTERCEPT",
+        crate::flight::AutopilotPhase::PreBraking => "PRE-LAUNCH VELOCITY CANCEL",
+        crate::flight::AutopilotPhase::Aligning => "INTERCEPT VECTOR ALIGNMENT",
+        crate::flight::AutopilotPhase::Accelerating => {
+            if is_hyperdrive {
+                "RELATIVISTIC WARP ACCELERATION"
+            } else {
+                "BRACHISTOCHRONE ACCELERATION (HALF 1)"
+            }
+        }
+        crate::flight::AutopilotPhase::Cruising => "RELATIVISTIC CRUISE",
+        crate::flight::AutopilotPhase::Flipping => "MIDCOURSE 180° TURNOVER FLIP",
+        crate::flight::AutopilotPhase::Decelerating => "BRACHISTOCHRONE RETRO-BURN (HALF 2)",
+        crate::flight::AutopilotPhase::EmergencyBraking => "WARP DROP BRAKING",
+        crate::flight::AutopilotPhase::TerminalApproach => "PRECISION ORBIT INSERTION",
+        crate::flight::AutopilotPhase::Arrived => "ORBIT INSERTION COMPLETE",
+        crate::flight::AutopilotPhase::Idle => "AUTOPILOT ACTIVE",
+    };
+
+    let title_str = format!(
+        "{} AUTOPILOT → {}  •  {}",
+        mode_short, target_upper, full_phase_label
+    );
+
+    let plan = &shuttle.flight_plan;
+    let throttled = step_state
+        .as_ref()
+        .map_or(false, |s| s.throttled_for_autopilot);
+
+    let explanation = match shuttle.autopilot_phase {
+        crate::flight::AutopilotPhase::Calculating => {
+            if plan.valid && plan.intercept_drift_m >= 1.0 {
+                let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
+                let tgt_vel_km_s = plan.predicted_intercept_vel.length() / 1_000.0;
+                format!(
+                    "Predicting moving target's future orbit (orbital speed {:.1} km/s, intercept lead +{}). Trajectory is locked independent of slow-mo / fast-forward.",
+                    tgt_vel_km_s, drift_str
+                )
+            } else {
+                "Solving relativistic acceleration curve and braking trigger ahead of launch. Trajectory is locked independent of slow-mo / fast-forward.".to_string()
+            }
+        }
+        crate::flight::AutopilotPhase::PreBraking => {
+            "Canceling local relative drift before aligning onto the predicted orbital intercept vector.".to_string()
+        }
+        crate::flight::AutopilotPhase::Aligning => {
+            if plan.valid && plan.intercept_drift_m >= 1_000.0 {
+                let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
+                format!(
+                    "Aligning nose toward predicted future position (+{} ahead of current orbit) before ignition.",
+                    drift_str
+                )
+            } else {
+                "Aligning nose onto target intercept vector before main engine ignition.".to_string()
+            }
+        }
+        crate::flight::AutopilotPhase::Accelerating => {
+            if is_hyperdrive {
+                "Accelerating into relativistic warp toward the predicted intercept while tracking exact warp-drop distance.".to_string()
+            } else {
+                "Burning toward midpoint along the brachistochrone curve — solving the exact 180° turnover point automatically.".to_string()
+            }
+        }
+        crate::flight::AutopilotPhase::Cruising => {
+            "Coasting at relativistic cruise velocity and monitoring real-time stopping distance for warp drop.".to_string()
+        }
+        crate::flight::AutopilotPhase::Flipping => {
+            "Executing midcourse 180° flip — swinging main engines forward to cancel relativistic momentum cleanly.".to_string()
+        }
+        crate::flight::AutopilotPhase::Decelerating => {
+            "Firing full relativistic retro-burn to shed velocity along the exact braking profile without overshoot.".to_string()
+        }
+        crate::flight::AutopilotPhase::EmergencyBraking => {
+            "Warp drop active — exponential kinetic damping bleeding speed for zero-overshoot orbital arrival.".to_string()
+        }
+        crate::flight::AutopilotPhase::TerminalApproach => {
+            "Fine-tuning close approach and matching target orbital velocity for safe parking.".to_string()
+        }
+        crate::flight::AutopilotPhase::Arrived => {
+            "Arrived at target orbit and matched local orbital velocity.".to_string()
+        }
+        crate::flight::AutopilotPhase::Idle => {
+            "Relativistic autopilot engaged.".to_string()
+        }
+    };
+
+    let plan_line = if plan.valid {
+        let peak_beta_pct = plan.planned_peak_rapidity.tanh() * 100.0;
+        let peak_gamma_str = if plan.planned_peak_gamma >= 10_000.0 {
+            format!("{:.2e}×", plan.planned_peak_gamma)
+        } else {
+            format!("{:.2}×", plan.planned_peak_gamma)
+        };
+        let lock_badge = if throttled {
+            "  •  [PRECISION Δτ LOCK]"
+        } else {
+            ""
+        };
+        format!(
+            "Plan: Peak γ {} ({:.2}% c) • Accel {} • Ship τ {} | Univ t {}{} • [{}] Disengage",
+            peak_gamma_str,
+            peak_beta_pct,
+            format_autopilot_accel(plan.planned_accel),
+            format_autopilot_duration(plan.planned_proper_duration_s),
+            format_autopilot_duration(plan.planned_coord_duration_s),
+            lock_badge,
+            disengage_key,
+        )
+    } else {
+        format!("Press [{}] at any time to disengage autopilot.", disengage_key)
+    };
+
+    let detail_str = format!("{}\n{}", explanation, plan_line);
+
+    for (mut node, mut border) in root_query.iter_mut() {
+        node.display = Display::Flex;
+        node.top = Val::Percent(21.0);
+        node.padding = UiRect::axes(Val::Px(18.0), Val::Px(10.0));
+        node.max_width = Val::Px(680.0);
+        *border = BorderColor(border_color);
+    }
+    for (mut text, mut color) in title_query.iter_mut() {
+        **text = title_str.clone();
+        *color = TextColor(accent_color);
+    }
+    for (mut node, mut text) in detail_query.iter_mut() {
+        if node.display != Display::Flex {
+            node.display = Display::Flex;
+        }
+        **text = detail_str.clone();
     }
 }
 
@@ -2895,9 +3356,10 @@ pub fn crosshair_hover_system(
     camera_query: Query<(&Camera, &Transform, &SpaceCamera)>,
     pause: Res<SimulationPause>,
     hud_state: Option<Res<HudDisplayState>>,
+    nav: Option<Res<crate::navigation::NavigationComputer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
-    targets_query: Query<(&crate::celestial::NavTarget, &UniversalPosition, &Transform)>,
+    targets_query: Query<(Entity, &crate::celestial::NavTarget, &UniversalPosition, &Transform)>,
     mut crosshair_query: Query<&mut Node, With<FlightCrosshairUi>>,
     mut hover_text_query: Query<&mut Text, With<CrosshairHoverText>>,
 ) {
@@ -2949,7 +3411,7 @@ pub fn crosshair_hover_system(
     let mut closest_target = None;
     let mut min_pixel_dist = f32::MAX;
 
-    for (target, target_upos, target_tf) in targets_query.iter() {
+    for (ent, target, target_upos, target_tf) in targets_query.iter() {
         let to_target = target_tf.translation - cam_pos;
         let dist_render = to_target.length();
         if dist_render < 0.1 {
@@ -2974,14 +3436,21 @@ pub fn crosshair_hover_system(
             if pixel_dist <= hover_tolerance && pixel_dist < min_pixel_dist {
                 min_pixel_dist = pixel_dist;
                 let true_dist = (target_upos.0 - shuttle_upos.0).length();
-                closest_target = Some((target.name, true_dist));
+                closest_target = Some((ent, target.name, true_dist));
             }
         }
     }
 
-    if let Some((name, dist)) = closest_target {
-        let dist_str = crate::navigation::format_nav_distance(dist);
-        **hover_text = format!(">> {} <<\n[{}]", name.to_uppercase(), dist_str);
+    let locked_entity = nav.as_ref().and_then(|n| n.target_entity);
+    if let Some((ent, name, dist)) = closest_target {
+        // Suppress duplicate crosshair label when hovering over the already-locked target
+        // (Target Lock HUD already displays its name and live telemetry).
+        if locked_entity == Some(ent) {
+            **hover_text = "".to_string();
+        } else {
+            let dist_str = crate::navigation::format_nav_distance(dist);
+            **hover_text = format!(">> {} <<\n[{}]", name.to_uppercase(), dist_str);
+        }
     } else {
         **hover_text = "".to_string();
     }
@@ -3683,5 +4152,148 @@ mod tests {
             format_timestamp_aligned(1.0 * y_sec + 9.0 * 86400.0 + 5.0 * 3600.0 + 25.0 * 60.0 + 10.42).len(),
             22
         );
+    }
+
+    #[test]
+    fn test_autopilot_banner_full_minimal_and_hidden_modes() {
+        let mut app = App::new();
+        app.insert_resource(HudDisplayState::default());
+        let mut nav = crate::navigation::NavigationComputer::default();
+        nav.target_name = "Mars".to_string();
+        app.insert_resource(nav);
+        app.insert_resource(crate::flight::SimulationStepState {
+            d_tau: 0.016,
+            dt_coordinate: 0.16,
+            throttled_for_autopilot: true,
+        });
+
+        let shuttle_ent = app.world_mut().spawn(Shuttle::default()).id();
+        let root_ent = app
+            .world_mut()
+            .spawn((
+                AutopilotBannerRoot,
+                Node { display: Display::None, ..default() },
+                BorderColor(Color::WHITE),
+            ))
+            .id();
+        let title_ent = app
+            .world_mut()
+            .spawn((
+                AutopilotBannerTitleText,
+                Text::new(""),
+                TextColor(Color::WHITE),
+            ))
+            .id();
+        let detail_ent = app
+            .world_mut()
+            .spawn((
+                AutopilotBannerDetailText,
+                Node::default(),
+                Text::new(""),
+            ))
+            .id();
+        let min_root_ent = app
+            .world_mut()
+            .spawn((
+                MinimalAutopilotBannerRoot,
+                Node { display: Display::None, ..default() },
+                BorderColor(Color::WHITE),
+            ))
+            .id();
+        let min_text_ent = app
+            .world_mut()
+            .spawn((
+                MinimalAutopilotBannerText,
+                Text::new(""),
+                TextColor(Color::WHITE),
+            ))
+            .id();
+
+        app.add_systems(Update, update_autopilot_banner_system);
+
+        // 1. Autopilot Off -> both hidden in Full HUD
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
+
+        // 2. Hyperdrive Calculating in Full HUD -> shows explanatory Full banner, hides Minimal docked pill
+        {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.autopilot_mode = crate::flight::AutopilotMode::Hyperdrive;
+            s.autopilot_phase = crate::flight::AutopilotPhase::Calculating;
+            s.flight_plan = crate::flight::AutopilotFlightPlan {
+                valid: true,
+                target_entity: None,
+                predicted_intercept_pos: DVec3::ZERO,
+                predicted_intercept_vel: DVec3::new(24_100.0, 0.0, 0.0),
+                intercept_drift_m: 150_000.0,
+                planned_accel: 25_000_000.0,
+                planned_peak_gamma: 12.5,
+                planned_peak_rapidity: 3.21,
+                planned_proper_duration_s: 38.5,
+                planned_coord_duration_s: 420.0,
+                planned_arrival_dist_m: 60_000_000.0,
+                calc_display_timer: 0.55,
+            };
+        }
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(detail_ent).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
+        let full_title = app.world().get::<Text>(title_ent).unwrap().0.clone();
+        let full_detail = app.world().get::<Text>(detail_ent).unwrap().0.clone();
+        assert!(full_title.contains("HYPERDRIVE AUTOPILOT → MARS"));
+        assert!(full_title.contains("PRE-CALCULATING"));
+        assert!(full_detail.contains("Predicting moving target's future orbit"));
+        assert!(full_detail.contains("Peak γ 12.50×"));
+        assert!(full_detail.contains("[PRECISION Δτ LOCK]"));
+
+        // 3. Minimal HUD -> shows docked single-line pill below target box, hides Full banner
+        app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Minimal;
+        {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.autopilot_mode = crate::flight::AutopilotMode::Lorentz;
+            s.autopilot_phase = crate::flight::AutopilotPhase::Flipping;
+        }
+        app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().target_name = "Jupiter".to_string();
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::Flex);
+        let min_title = app.world().get::<Text>(min_text_ent).unwrap().0.clone();
+        assert_eq!(min_title, "LORENTZ → JUPITER  •  180° FLIP");
+
+        // 4. Hidden HUD -> both completely hidden even while autopilot is running
+        app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Hidden;
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
+
+        // 5. Minimal HUD occlusion alert -> shows compact AUTOPILOT BLOCKED BY [JUPITER] docked below target pill
+        app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Minimal;
+        {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.autopilot_mode = crate::flight::AutopilotMode::Off;
+            s.autopilot_phase = crate::flight::AutopilotPhase::Idle;
+            s.occlusion_warning_timer = 3.0;
+        }
+        {
+            let mut nav_res = app.world_mut().resource_mut::<crate::navigation::NavigationComputer>();
+            nav_res.is_occluded = true;
+            nav_res.occluded_by_name = Some("Jupiter".to_string());
+            nav_res.target_name = "Europa".to_string();
+        }
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::Flex);
+        assert_eq!(
+            app.world().get::<Text>(min_text_ent).unwrap().0,
+            "AUTOPILOT BLOCKED BY [JUPITER]"
+        );
+
+        // 6. Full HUD occlusion alert -> both banners stay hidden (left panel already shows warning)
+        app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Full;
+        app.update();
+        assert_eq!(app.world().get::<Node>(root_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
     }
 }

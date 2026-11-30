@@ -139,11 +139,16 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let shadow_uv = vec2<f32>(cloud_uv.x - 0.0012, clamp(cloud_uv.y + 0.0004, 0.001, 0.999));
     let cloud_shadow_density = textureSample(clouds_tex, clouds_sampler, shadow_uv).r;
 
-    // 1. Solar Day Illumination & Twilight Terminator
+    // 1. Solar Day Illumination & Atmospheric Civil Twilight Terminator
+    // Real atmospheric refraction lifts the solar disk ~0.83° above the geometric horizon and
+    // Rayleigh sky-bounce illuminates land smoothly through civil twilight (down to -6°, ndotl ≈ -0.105).
     let ndotl_geom = dot(N_geom, sun_dir);
     let ndotl_relief = max(dot(N_surf, sun_dir), 0.0);
-    let terminator_smooth = smoothstep(-0.10, 0.16, ndotl_geom);
-    let diffuse_lit = terminator_smooth * mix(max(ndotl_geom, 0.0), ndotl_relief, 0.85);
+    let terminator_smooth = smoothstep(-0.11, 0.14, ndotl_geom);
+    let solar_grazing = max(ndotl_geom + 0.025, 0.0);
+    let twilight_sky_bounce = smoothstep(-0.11, 0.05, ndotl_geom) * smoothstep(0.24, -0.02, ndotl_geom) * 0.095;
+    let diffuse_lit = terminator_smooth * mix(solar_grazing, max(ndotl_relief, solar_grazing * 0.65), 0.80)
+        + twilight_sky_bounce;
 
     // Cloud shadow dims sunlight hitting oceans & continents beneath thick cloud banks
     // (slightly softer on water because open-sky bounce still illuminates the ocean surface)
@@ -151,7 +156,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density * smoothstep(-0.02, 0.25, ndotl_geom));
 
     // Rayleigh-filtered warm sunset/sunrise tint right along the solar terminator
-    let twilight = exp(-pow((ndotl_geom - 0.02) / 0.14, 2.0));
+    let twilight = exp(-pow((ndotl_geom + 0.01) / 0.13, 2.0));
     let sunlight_col = mix(vec3<f32>(1.0, 0.98, 0.95), vec3<f32>(1.0, 0.52, 0.24), twilight * 0.65)
         * doppler_tint * sun_scale;
 
@@ -188,8 +193,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let day_contrib = sunlight_col * (day_albedo * diffuse_lit * cloud_shadow * 1.15 + vec3<f32>(ocean_spec))
         + ocean_subsurface + ocean_sky_reflect + aerial_blue + ambient;
 
-    // 4. Night-Side City Lights (smoothly revealed past sunset, softly diffused by clouds)
-    let night_mask = smoothstep(0.06, -0.18, ndotl_geom);
+    // 4. Night-Side City Lights (emerge cleanly after sunset through civil-to-nautical twilight,
+    // staying off during late-afternoon golden hour before the Sun drops below the horizon)
+    let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
     let cloud_city_atten = mix(1.0, 0.38, cloud_here);
     let city_lum = max(night_raw.r, max(night_raw.g, night_raw.b));
     let city_color = mix(vec3<f32>(1.0, 0.64, 0.28), vec3<f32>(1.0, 0.88, 0.68), smoothstep(0.15, 0.85, city_lum));

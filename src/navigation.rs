@@ -1538,4 +1538,36 @@ mod tests {
             "Amber [TRUE] reticle must be enabled when 3D aberration separation >= 0.8 deg even if apparent mirage is off-screen"
         );
     }
+
+    #[test]
+    fn test_reticle_stays_visible_when_target_centered_on_crosshair() {
+        let mut app = App::new();
+        app.insert_resource(crate::ui::HudDisplayState::default());
+
+        let reticle_ent = app
+            .world_mut()
+            .spawn((
+                TargetReticleUi,
+                Node { display: Display::None, ..default() },
+                BorderColor(Color::WHITE),
+            ))
+            .id();
+        let label_ent = app.world_mut().spawn((TargetReticleText, Text::new(""))).id();
+        app.world_mut().spawn((TrueTargetReticleUi, Node { display: Display::None, ..default() }));
+        app.world_mut().spawn((TrueTargetReticleText, Text::new("")));
+
+        let mut nav = NavigationComputer::default();
+        nav.target_name = "Ganymede".to_string();
+        nav.distance_m = 50_000_000.0;
+        nav.is_in_front = true;
+        nav.screen_pos = Some(Vec2::new(640.0, 360.0));
+        app.insert_resource(nav);
+
+        app.add_systems(Update, update_navigation_reticle_system);
+
+        // Target square + info stay visible even when centered on screen (crosshair hover text is what hides)
+        app.update();
+        assert_eq!(app.world().get::<Node>(reticle_ent).unwrap().display, Display::Flex);
+        assert!(app.world().get::<Text>(label_ent).unwrap().0.contains("Ganymede"));
+    }
 }

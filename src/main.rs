@@ -37,7 +37,7 @@ use celestial::{
 use coords::floating_origin_system;
 use flight::{
     fps_tracking_system, pause_toggle_system, shuttle_input_system, shuttle_time_system,
-    update_engine_plumes, vsync_toggle_system, FpsTracker, SimulationPause,
+    update_engine_plumes, vsync_toggle_system, FpsTracker, SimulationPause, SimulationStepState,
 };
 use navigation::{
     navigation_targeting_system, setup_navigation_ui, update_navigation_reticle_system,
@@ -52,9 +52,9 @@ use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
     hud_display_input_system, hud_display_update_system, setup_loading_screen, setup_ui,
     settings_overlay_input_system, ship_flashlight_ui_system, target_rolling_button_system,
-    universe_switch_button_system, update_loading_screen_system, update_relativistic_gauges_system,
-    update_settings_overlay_system, update_ui_system, HudDisplayState, SettingsOverlayState,
-    StartupLoadingTracker,
+    universe_switch_button_system, update_autopilot_banner_system, update_loading_screen_system,
+    update_relativistic_gauges_system, update_settings_overlay_system, update_ui_system,
+    HudDisplayState, SettingsOverlayState, StartupLoadingTracker,
 };
 use world::{
     canopy_visor_glass_system, configure_ship_materials_system, pulse_beacons_system,
@@ -120,6 +120,8 @@ fn main() {
         .init_resource::<ephemeris::RealTimeEpoch>()
         // Simulation pause state
         .insert_resource(SimulationPause::default())
+        // Synchronized per-frame proper/coordinate step state for time_scale-independent autopilot
+        .init_resource::<SimulationStepState>()
         // Frame rate and performance tracker
         .insert_resource(FpsTracker::default())
         // Navigation and target tracking computer
@@ -222,6 +224,7 @@ fn main() {
                     navigation_targeting_system,
                     update_ui_system,
                     hud_display_update_system,
+                    update_autopilot_banner_system,
                     update_orbital_radar_system,
                 )
                     .chain(),

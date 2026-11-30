@@ -1109,9 +1109,12 @@ pub fn sun_light_tracking_system(
         let aberration_on = optics.as_ref().map(|o| o.aberration_enabled).unwrap_or(false);
         let doppler_on = optics.as_ref().map(|o| o.doppler_enabled).unwrap_or(false);
 
-        // 1. Relativistic Aberration:
-        // Sol's apparent incoming direction transforms under relativistic velocity.
-        // Sunlight and specular highlights on the shuttle match where Sol appears visually in the sky.
+        // 1. Relativistic Aberration (Ship Hull Only — Layer 1) vs Rest-Frame Planetary Sunlight (Layer 0):
+        // Whether a crater on Luna or a canyon on Mars is sunlit or in shadow is a Lorentz-invariant
+        // physical event independent of the player's speed/braking. Therefore Layer 0 (planets, moons,
+        // rings) MUST be lit along the true physical rest-frame solar vector (-sun_dir_rest), while
+        // Layer 1 (player shuttle hull) receives relativistically aberrated sunlight (-apparent_to_sol)
+        // matching Sol's apparent position in the moving ship's sky.
         let apparent_to_sol = if aberration_on {
             if let Some(rel) = rel_state_opt {
                 if rel.rapidity.length_squared() > 1e-10 {
@@ -1126,10 +1129,13 @@ pub fn sun_light_tracking_system(
             sun_dir_rest
         };
 
-        // Solar rays arrive from Sol's apparent direction towards the shuttle (-apparent_to_sol)
-        let sun_ray_dir = -apparent_to_sol.normalize().as_vec3();
-        light_tf.translation = -sun_ray_dir * 150.0;
-        *light_tf = light_tf.looking_to(sun_ray_dir, Vec3::Y);
+        // Layer 0 (Planets & Moons): strictly rest-frame solar ray direction so terminators never shift with ship speed!
+        let world_sun_ray_dir = -sun_dir_rest.as_vec3();
+        light_tf.translation = -world_sun_ray_dir * 150.0;
+        *light_tf = light_tf.looking_to(world_sun_ray_dir, Vec3::Y);
+
+        // Layer 1 (Player Ship Hull): aberrated solar ray direction matching Sol's apparent sky position
+        let ship_sun_ray_dir = -apparent_to_sol.normalize().as_vec3();
 
         let visor_dim = visor.mode.transmittance().clamp(0.15, 1.0);
 
@@ -1210,9 +1216,11 @@ pub fn sun_light_tracking_system(
         light.illuminance = world_illuminance;
 
         // Layer 1 (Player Ship): smoothly eclipsed to 0 lux in planetary umbra so the hull & cockpit
-        // lose sunlight and reflections behind Earth without turning off sunlight on the Moon/planets.
+        // lose sunlight and reflections behind Earth without turning off sunlight on the Moon/planets,
+        // and oriented along the aberrated solar ray direction matching Sol's apparent sky direction.
         if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
-            *ship_tf = *light_tf;
+            ship_tf.translation = -ship_sun_ray_dir * 150.0;
+            *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
             ship_light.color = light.color;
             ship_light.illuminance = world_illuminance * occlusion_factor;
         }
@@ -1423,18 +1431,35 @@ mod tests {
             DirectionalLight::default(),
             Transform::default(),
         )).id();
+        let ship_light_ent = app.world_mut().spawn((
+            ShipSunDirectionalLight,
+            DirectionalLight::default(),
+            Transform::default(),
+        )).id();
 
         app.add_systems(Update, sun_light_tracking_system);
         app.update();
 
         let light_tf = app.world().get::<Transform>(light_ent).unwrap();
         let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
+        let ship_light_tf = app.world().get::<Transform>(ship_light_ent).unwrap();
 
-        // Without aberration, Sol is at 90 deg (-X relative to shuttle).
-        // With aberration at beta = 0.8 along -Z, Sol is aberrated forward towards -Z!
-        let light_forward = light_tf.forward();
-        // Since sunlight shines from Sol towards shuttle, its forward vector has a +Z component from aberration
-        assert!(light_forward.z > 0.5, "Sunlight ray must shine towards +Z (illuminating front of craft) due to aberration, got {}", light_forward.z);
+        // Layer 0 (planets & moons): terminator MUST remain strictly rest-frame (+X, zero Z aberration)
+        // so lunar/Martian shadows never shift when the ship accelerates or brakes!
+        let world_forward = light_tf.forward();
+        assert!(
+            world_forward.x > 0.999 && world_forward.z.abs() < 1e-4,
+            "Layer 0 planetary sunlight must stay strictly observer-independent rest-frame (+X), got {:?}",
+            world_forward
+        );
+
+        // Layer 1 (player ship hull): receives relativistically aberrated sunlight matching Sol's apparent sky position!
+        let ship_forward = ship_light_tf.forward();
+        assert!(
+            ship_forward.z > 0.5,
+            "Layer 1 ship hull sunlight ray must shine towards +Z due to aberration at 0.8c, got {}",
+            ship_forward.z
+        );
         assert!(light.illuminance > 0.0, "Light illuminance must be positive");
     }
 
