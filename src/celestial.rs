@@ -577,37 +577,40 @@ impl KeplerOrbit {
     }
 
     /// Computes the 3D position vector relative to the central parent body at a given eccentric anomaly E.
-    /// The parent body/Sol is exactly at the focus (0, 0, 0).
+    /// Uses exact right-handed J2000 Ecliptic orbital mechanics mapped into Bevy world space:
+    /// `+X` = J2000 Vernal Equinox (♈), `+Y` = North Ecliptic Pole, `-Z` = 90° East in Ecliptic
+    /// (so prograde orbits revolve counter-clockwise when viewed from `+Y`, matching prograde axial spin).
     pub fn position_at_eccentric_anomaly(&self, e_anom: f64) -> DVec3 {
         let a = self.semi_major_axis;
         let e = self.eccentricity;
         let b = a * (1.0 - e * e).max(0.0).sqrt();
 
-        // Coordinates in the orbital plane (focus at 0, 0, 0)
+        // Coordinates in the orbital plane (focus at 0, 0, 0; +x_orb = periapsis, +y_orb = 90° prograde)
         let x_orb = a * (e_anom.cos() - e);
-        let z_orb = b * e_anom.sin();
+        let y_orb = b * e_anom.sin();
 
         // 1. Rotate in orbital plane by argument of periapsis ω
         let cos_w = self.argument_of_periapsis_rad.cos();
         let sin_w = self.argument_of_periapsis_rad.sin();
-        let x_w = x_orb * cos_w - z_orb * sin_w;
-        let z_w = x_orb * sin_w + z_orb * cos_w;
+        let x1 = x_orb * cos_w - y_orb * sin_w;
+        let y1 = x_orb * sin_w + y_orb * cos_w;
 
-        // 2. Tilt by inclination i around node line
+        // 2. Tilt by inclination i around the ascending node line (+x1)
         let cos_i = self.inclination_rad.cos();
         let sin_i = self.inclination_rad.sin();
-        let x_i = x_w * cos_i;
-        let y_i = x_w * sin_i;
-        let z_i = z_w;
+        let x2 = x1;
+        let y2 = y1 * cos_i;
+        let z2 = y1 * sin_i;
 
-        // 3. Rotate in ecliptic plane by longitude of ascending node Ω
+        // 3. Rotate in ecliptic plane by longitude of ascending node Ω around +Z_ecl
         let cos_node = self.longitude_of_ascending_node_rad.cos();
         let sin_node = self.longitude_of_ascending_node_rad.sin();
-        let x = x_i * cos_node - z_i * sin_node;
-        let y = y_i;
-        let z = x_i * sin_node + z_i * cos_node;
+        let x_ecl = x2 * cos_node - y2 * sin_node;
+        let y_ecl = x2 * sin_node + y2 * cos_node;
+        let z_ecl = z2;
 
-        DVec3::new(x, y, z)
+        // 4. Right-handed J2000 Ecliptic (X_ecl, Y_ecl, Z_ecl) -> Bevy World (X = X_ecl, Y = Z_ecl, Z = -Y_ecl)
+        DVec3::new(x_ecl, z_ecl, -y_ecl)
     }
 
     /// Computes the parent-relative position and velocity at coordinate time t (in seconds).
@@ -621,7 +624,7 @@ impl KeplerOrbit {
 
         // Analytical velocity in orbital plane:
         // dx_orb/dt = -a * sin(E) * dE/dt
-        // dz_orb/dt = b * cos(E) * dE/dt
+        // dy_orb/dt =  b * cos(E) * dE/dt
         // where dE/dt = mean_motion / (1 - e * cos(E))
         let a = self.semi_major_axis;
         let e = self.eccentricity;
@@ -631,27 +634,27 @@ impl KeplerOrbit {
         let e_dot = mean_motion / denom;
 
         let vx_orb = -a * e_anom.sin() * e_dot;
-        let vz_orb = b * e_anom.cos() * e_dot;
+        let vy_orb = b * e_anom.cos() * e_dot;
 
-        // Apply identical 3D rotations (R is linear & constant over time)
+        // Apply identical right-handed 3D J2000 Ecliptic -> Bevy rotation
         let cos_w = self.argument_of_periapsis_rad.cos();
         let sin_w = self.argument_of_periapsis_rad.sin();
-        let vx_w = vx_orb * cos_w - vz_orb * sin_w;
-        let vz_w = vx_orb * sin_w + vz_orb * cos_w;
+        let vx1 = vx_orb * cos_w - vy_orb * sin_w;
+        let vy1 = vx_orb * sin_w + vy_orb * cos_w;
 
         let cos_i = self.inclination_rad.cos();
         let sin_i = self.inclination_rad.sin();
-        let vx_i = vx_w * cos_i;
-        let vy_i = vx_w * sin_i;
-        let vz_i = vz_w;
+        let vx2 = vx1;
+        let vy2 = vy1 * cos_i;
+        let vz2 = vy1 * sin_i;
 
         let cos_node = self.longitude_of_ascending_node_rad.cos();
         let sin_node = self.longitude_of_ascending_node_rad.sin();
-        let vx = vx_i * cos_node - vz_i * sin_node;
-        let vy = vy_i;
-        let vz = vx_i * sin_node + vz_i * cos_node;
+        let vx_ecl = vx2 * cos_node - vy2 * sin_node;
+        let vy_ecl = vx2 * sin_node + vy2 * cos_node;
+        let vz_ecl = vz2;
 
-        (pos, DVec3::new(vx, vy, vz))
+        (pos, DVec3::new(vx_ecl, vz_ecl, -vy_ecl))
     }
 }
 
@@ -674,7 +677,7 @@ pub struct AxialRotation {
     pub speed_rad_per_sec: f32,
 }
 
-/// High-precision f64 axial rotation state, lazily initialized on first tick.
+/// High-precision f64 axial rotation state, initialized at spawn or lazily on first tick.
 /// Accumulates spin angle in f64 and computes a normalized quaternion every frame,
 /// completely preventing f32 quaternion norm drift (which otherwise scales planetary meshes
 /// outward by tens to hundreds of meters over minutes at 165 Hz).
@@ -682,6 +685,27 @@ pub struct AxialRotation {
 pub struct AxialRotationState {
     pub base_rotation: bevy::math::DQuat,
     pub angle_rad: f64,
+    /// When `Some`, ties planetary spin directly to `initial_angle_rad + speed * coordinate_time`
+    /// so planetary day/night zones stay synchronized with relativistic time dilation and `R` reset.
+    pub initial_angle_rad: Option<f64>,
+}
+
+impl AxialRotationState {
+    /// Constructs an epoch-synchronized axial rotation state and its corresponding initial `Quat`.
+    pub fn from_epoch(base_rotation: bevy::math::DQuat, initial_angle_rad: f64) -> (Self, Quat) {
+        let initial_rot = (base_rotation * bevy::math::DQuat::from_rotation_y(initial_angle_rad))
+            .normalize()
+            .as_quat()
+            .normalize();
+        (
+            Self {
+                base_rotation,
+                angle_rad: initial_angle_rad,
+                initial_angle_rad: Some(initial_angle_rad),
+            },
+            initial_rot,
+        )
+    }
 }
 
 /// Multi-tier optical visor and canopy attenuation filter modes.
@@ -3146,28 +3170,37 @@ pub fn spawn_celestial_system(
     );
 }
 
-/// Returns the starting spawn coordinates, orientation, and orbital velocity for the player's shuttle in 1:1 Solar System mode:
-/// - In circular orbit around Earth at 3,500 km altitude (orbital radius 9,871 km).
-/// - Earth is visible in the forward-right canopy, and Sol's radiant glow is visible in the forward-left canopy.
-/// - The shuttle possesses Earth's heliocentric velocity (~29.78 km/s around Sol) plus circular orbital velocity (~6.35 km/s around Earth).
-pub fn realistic_earth_orbital_spawn() -> (DVec3, Quat, DVec3) {
-    let earth_pos = DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0);
+/// Returns the starting spawn coordinates, orientation, and orbital velocity for the player's shuttle
+/// in 1:1 Solar System mode at a specific J2000 ephemeris epoch (`j2000_days`):
+/// - In circular orbit around Terra at 3,500 km altitude (orbital radius 9,871 km).
+/// - Placed near Terra's dawn/dusk terminator so Terra is framed in the forward-right canopy (showing
+///   both the sunlit side and live night-side city lights) and Sol's radiant glow is in the forward-left.
+/// - Possesses Terra's exact heliocentric orbital velocity at `j2000_days` plus circular orbital velocity around Terra.
+pub fn realistic_earth_orbital_spawn_at_epoch(j2000_days: f64) -> (DVec3, Quat, DVec3) {
+    let terra_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(None, j2000_days);
+    let (earth_pos, v_earth_sol) = terra_orbit.evaluate_state_at_time(0.0);
     let earth_radius = 6_371_000.0;
     let orbit_radius = earth_radius + 3_500_000.0; // 9,871 km orbital radius
 
-    // Relative offset from Earth center to shuttle:
-    // Placed in the sunward/dawn quadrant so Earth is on the right and Sol is on the left
-    let r_dir = DVec3::new(0.35, 0.18, -0.92).normalize();
+    // Build a Terra-local heliocentric frame that rotates around Sol with Terra across all seasons:
+    // sun_dir = toward Sol, up = Ecliptic North (+Y), side = up × sun_dir (tangent in ecliptic plane)
+    let sun_dir = (-earth_pos).normalize();
+    let up = DVec3::Y;
+    let side = up.cross(sun_dir).normalize();
+
+    // Relative offset from Terra center to shuttle:
+    // Placed in the sunward/terminator quadrant so Terra sits on the forward-right and Sol on the forward-left
+    let r_dir = (-0.35 * sun_dir + 0.18 * up - 0.92 * side).normalize();
     let spawn_pos = earth_pos + r_dir * orbit_radius;
 
-    // Forward direction: angled forward-left (~35° towards Sol at -X, leaving Earth at +X on right)
-    let forward = DVec3::new(-0.82, 0.04, 0.57).normalize();
+    // Forward direction: angled forward-left (~35° towards Sol, leaving Terra on the right)
+    let forward = (0.82 * sun_dir + 0.04 * up + 0.57 * side).normalize();
     let forward_f32 = forward.as_vec3();
     let right = forward_f32.cross(Vec3::Y).normalize();
-    let up = right.cross(forward_f32).normalize();
-    let spawn_rot = Quat::from_mat3(&Mat3::from_cols(right, up, -forward_f32)).normalize();
+    let up_cam = right.cross(forward_f32).normalize();
+    let spawn_rot = Quat::from_mat3(&Mat3::from_cols(right, up_cam, -forward_f32)).normalize();
 
-    // Circular orbital speed around Earth: v_circ = sqrt(G * M / r)
+    // Circular orbital speed around Terra: v_circ = sqrt(G * M / r)
     let earth_mass = 5.9722e24;
     let g = crate::relativity::GRAVITATIONAL_CONSTANT;
     let v_circ = (g * earth_mass / orbit_radius).sqrt(); // ~6,354.5 m/s
@@ -3176,11 +3209,15 @@ pub fn realistic_earth_orbital_spawn() -> (DVec3, Quat, DVec3) {
     let tangent_dir = (forward - r_dir * forward.dot(r_dir)).normalize();
     let v_orbit_earth = tangent_dir * v_circ;
 
-    // Earth's heliocentric orbital velocity around Sol at t=0 (+Z direction)
-    let v_earth_sol = DVec3::new(0.0, 0.0, 29_780.18);
     let total_velocity = v_earth_sol + v_orbit_earth;
 
     (spawn_pos, spawn_rot, total_velocity)
+}
+
+/// Convenience wrapper evaluating Terra's orbital spawn at the current real-world UTC epoch.
+pub fn realistic_earth_orbital_spawn() -> (DVec3, Quat, DVec3) {
+    let epoch = crate::ephemeris::RealTimeEpoch::now();
+    realistic_earth_orbital_spawn_at_epoch(epoch.j2000_days_at_t0)
 }
 
 /// Returns the starting spawn coordinates for the player's shuttle in 1:1 Solar System mode
@@ -3189,8 +3226,9 @@ pub fn realistic_earth_orbital_spawn_position() -> DVec3 {
     realistic_earth_orbital_spawn().0
 }
 
-/// Spawns the 1:1 Scale Authentic Solar System:
-/// Sol, Mercury, Venus, Earth (+ Moon), Mars, Jupiter, Saturn (+ Rings), Uranus, Neptune
+/// Spawns the 1:1 Scale Authentic Solar System at the specified J2000 ephemeris epoch (`j2000_days`):
+/// Sol, Mercury, Venus, Terra (+ Luna), Mars (+ Phobos/Deimos), Ceres, Jupiter, Saturn (+ Rings),
+/// Uranus, Neptune, Pluto (+ Charon), and outer dwarf planets.
 pub fn spawn_realistic_solar_system(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -3203,6 +3241,7 @@ pub fn spawn_realistic_solar_system(
     earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
+    j2000_days: f64,
 ) {
     let sphere_mesh = generate_planet_sphere_mesh(meshes);
 
@@ -3412,7 +3451,6 @@ pub fn spawn_realistic_solar_system(
 
     // 2. MERCURY
     let mercury_radius = 2_439_700.0;
-    let mercury_semi_major = 57_909_050_000.0;
     let mercury_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(mercury_texture),
@@ -3420,18 +3458,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let mercury_inc: f64 = 0.12226;
-    let mercury_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        mercury_semi_major,
-        0.20563, // Astronomical eccentricity
-        mercury_inc,
-        0.84357, // Longitude of ascending node (48.33 deg)
-        0.50832, // Argument of periapsis (29.12 deg)
-        7_600_522.0,
-        0.45,
-    );
+    let mercury_orbit = crate::ephemeris::MERCURY_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (mercury_pos, mercury_vel) = mercury_orbit.evaluate_state_at_time(0.0);
+    let (mercury_base_rot, mercury_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(281.01, 61.45, 329.5988, 6.138_510_8, j2000_days);
+    let (mercury_rot_state, mercury_init_rot) = AxialRotationState::from_epoch(mercury_base_rot, mercury_spin_rad);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(mercury_pos),
@@ -3444,6 +3475,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 1.240e-6, // 58.646 days sidereal period
         },
+        mercury_rot_state,
         NavTarget {
             name: "Mercury",
             classification: "Cratered Terrestrial",
@@ -3462,13 +3494,12 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 440.0,
         },
         Transform::from_xyz(mercury_pos.x as f32, mercury_pos.y as f32, mercury_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(0.034_f32.to_radians()))
+            .with_rotation(mercury_init_rot)
             .with_scale(Vec3::splat(mercury_radius as f32)),
     ));
 
     // 3. VENUS
     let venus_radius = 6_051_800.0;
-    let venus_semi_major = 108_208_930_000.0;
     let venus_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(venus_texture),
@@ -3476,18 +3507,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let venus_inc: f64 = 0.05924;
-    let venus_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        venus_semi_major,
-        0.00677, // Near-circular eccentricity
-        venus_inc,
-        1.3383, // Longitude of ascending node (76.68 deg)
-        0.9579, // Argument of periapsis (54.88 deg)
-        19_414_166.0,
-        1.80,
-    );
+    let venus_orbit = crate::ephemeris::VENUS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (venus_pos, venus_vel) = venus_orbit.evaluate_state_at_time(0.0);
+    let (venus_base_rot, venus_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(272.76, 67.16, 160.20, -1.481_368_8, j2000_days);
+    let (venus_rot_state, venus_init_rot) = AxialRotationState::from_epoch(venus_base_rot, venus_spin_rad);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(venus_pos),
@@ -3500,6 +3524,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: -2.992e-7, // 243.02 days retrograde period
         },
+        venus_rot_state,
         NavTarget {
             name: "Venus",
             classification: "Dense Atmosphere Terrestrial",
@@ -3518,7 +3543,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 737.0,
         },
         Transform::from_xyz(venus_pos.x as f32, venus_pos.y as f32, venus_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(177.3_f32.to_radians()))
+            .with_rotation(venus_init_rot)
             .with_scale(Vec3::splat(venus_radius as f32)),
     )).with_children(|parent| {
         let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
@@ -3541,9 +3566,8 @@ pub fn spawn_realistic_solar_system(
         ));
     });
 
-    // 4. EARTH (Home World — Multi-Layer Day/Night City Lights, Ocean Glint, Topography, Clouds & Volumetric Rayleigh Atmosphere)
+    // 4. TERRA (Home World — Multi-Layer Day/Night City Lights, Ocean Glint, Topography, Clouds & Volumetric Rayleigh Atmosphere)
     let earth_radius = 6_371_000.0;
-    let earth_semi_major = ASTRONOMICAL_UNIT;
     let earth_mat = earth_surface_materials.add(EarthSurfaceMaterial {
         uniform_data: EarthSurfaceUniformData {
             sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
@@ -3572,14 +3596,10 @@ pub fn spawn_realistic_solar_system(
             doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
         },
     });
-    let earth_orbit = KeplerOrbit::circular(
-        Some(sol_entity),
-        earth_semi_major,
-        0.0,
-        31_558_118.0,
-        0.0,
-    );
+    let earth_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (earth_pos, earth_vel) = earth_orbit.evaluate_state_at_time(0.0);
+    let (earth_base_rot, earth_spin_rad) = crate::ephemeris::terra_axial_state_at_epoch(j2000_days);
+    let (earth_rot_state, earth_init_rot) = AxialRotationState::from_epoch(earth_base_rot, earth_spin_rad);
     let earth_entity = commands.spawn((
         UniverseEntity,
         EarthSurfaceBody,
@@ -3591,8 +3611,9 @@ pub fn spawn_realistic_solar_system(
         },
         earth_orbit,
         AxialRotation {
-            speed_rad_per_sec: 7.2921e-5, // 23h 56m 4s (86,164.1 s) sidereal day
+            speed_rad_per_sec: 7.292115e-5, // 23h 56m 4.09s (86,164.09 s) sidereal day
         },
+        earth_rot_state,
         NavTarget {
             name: "Terra",
             classification: "Habitable Ocean Terrestrial",
@@ -3611,7 +3632,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 288.0,
         },
         Transform::from_xyz(earth_pos.x as f32, earth_pos.y as f32, earth_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(23.44_f32.to_radians()))
+            .with_rotation(earth_init_rot)
             .with_scale(Vec3::splat(earth_radius as f32)),
     )).with_children(|parent| {
         // Independent drifting tropospheric cloud deck (~14 km altitude above Earth's surface)
@@ -3630,9 +3651,8 @@ pub fn spawn_realistic_solar_system(
         ));
     }).id();
 
-    // 4b. MOON (LUNA)
+    // 4b. MOON (LUNA — Real Lunar Phase + Nodal/Apsidal Precession + Prograde Tidal Lock)
     let luna_radius = 1_737_400.0;
-    let luna_semi_major = 384_400_000.0;
     let luna_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(moon_texture.clone()),
@@ -3641,18 +3661,12 @@ pub fn spawn_realistic_solar_system(
         cull_mode: None, // Visible from both outside and inside
         ..default()
     });
-    let luna_inc: f64 = 0.0898;
-    let luna_mean_anomaly: f64 = 1.20;
-    let luna_orbit = KeplerOrbit::circular(
-        Some(earth_entity),
-        luna_semi_major,
-        luna_inc,
-        2_360_585.0,
-        luna_mean_anomaly,
-    );
+    let luna_orbit = crate::ephemeris::luna_orbit_at_epoch(Some(earth_entity), j2000_days);
     let (luna_rel_pos, luna_rel_vel) = luna_orbit.evaluate_state_at_time(0.0);
     let luna_pos = earth_pos + luna_rel_pos;
     let luna_vel = earth_vel + luna_rel_vel;
+    let (luna_base_rot, luna_spin_rad) = crate::ephemeris::luna_tidal_lock_state_at_epoch(luna_rel_pos);
+    let (luna_rot_state, luna_init_rot) = AxialRotationState::from_epoch(luna_base_rot, luna_spin_rad);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(luna_pos),
@@ -3664,8 +3678,9 @@ pub fn spawn_realistic_solar_system(
         luna_orbit,
         SatelliteOrbit,
         AxialRotation {
-            speed_rad_per_sec: -2.6617e-6, // Tidally locked: 2,360,585.0 s (27.32 days)
+            speed_rad_per_sec: 2.6617e-6, // Prograde tidally locked: 2,360,591.5 s (27.3217 days)
         },
+        luna_rot_state,
         NavTarget {
             name: "Luna",
             classification: "Tidally Locked Major Moon",
@@ -3684,13 +3699,12 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 250.0,
         },
         Transform::from_xyz(luna_pos.x as f32, luna_pos.y as f32, luna_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(6.68_f32.to_radians()) * Quat::from_rotation_y(-1.20_f32))
+            .with_rotation(luna_init_rot)
             .with_scale(Vec3::splat(luna_radius as f32)),
     ));
 
     // 5. MARS
     let mars_radius = 3_389_500.0;
-    let mars_semi_major = 227_939_200_000.0;
     let mars_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(mars_texture),
@@ -3699,18 +3713,11 @@ pub fn spawn_realistic_solar_system(
         cull_mode: None, // Visible from both outside and inside
         ..default()
     });
-    let mars_inc: f64 = 0.03229;
-    let mars_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        mars_semi_major,
-        0.0934, // Mars eccentricity
-        mars_inc,
-        0.86498, // Longitude of ascending node (49.56 deg)
-        5.0000,  // Argument of periapsis (286.5 deg)
-        59_355_072.0,
-        2.50,
-    );
+    let mars_orbit = crate::ephemeris::MARS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (mars_pos, mars_vel) = mars_orbit.evaluate_state_at_time(0.0);
+    let (mars_base_rot, mars_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(317.68143, 52.88650, 176.630, 350.891_982_26, j2000_days);
+    let (mars_rot_state, mars_init_rot) = AxialRotationState::from_epoch(mars_base_rot, mars_spin_rad);
     let mars_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(mars_pos),
@@ -3723,6 +3730,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 7.0882e-5, // 24h 37m 23s (88,642.7 s) sidereal sol
         },
+        mars_rot_state,
         NavTarget {
             name: "Mars",
             classification: "Desert Terrestrial Planet",
@@ -3741,7 +3749,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 210.0,
         },
         Transform::from_xyz(mars_pos.x as f32, mars_pos.y as f32, mars_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(25.19_f32.to_radians()))
+            .with_rotation(mars_init_rot)
             .with_scale(Vec3::splat(mars_radius as f32)),
     )).with_children(|parent| {
         let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
@@ -3909,7 +3917,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let ceres_inc: f64 = 0.1848; // 10.59 deg inclination to ecliptic
-    let ceres_mean_anomaly: f64 = 1.85;
+    let ceres_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(95.989, 145_324_800.0, j2000_days);
     let ceres_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         ceres_semi_major,
@@ -3957,7 +3966,6 @@ pub fn spawn_realistic_solar_system(
 
     // 6. JUPITER (King of Planets)
     let jupiter_radius = 69_911_000.0;
-    let jupiter_semi_major = 778_547_200_000.0;
     let jupiter_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(jupiter_texture),
@@ -3965,18 +3973,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let jup_inc: f64 = 0.02274;
-    let jupiter_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        jupiter_semi_major,
-        0.0485, // Jupiter eccentricity
-        jup_inc,
-        1.7534, // Longitude of ascending node (100.46 deg)
-        4.7799, // Argument of periapsis (273.87 deg)
-        374_335_776.0,
-        4.10,
-    );
+    let jupiter_orbit = crate::ephemeris::JUPITER_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (jupiter_pos, jupiter_vel) = jupiter_orbit.evaluate_state_at_time(0.0);
+    let (jup_base_rot, jup_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(268.056595, 64.495303, 284.95, 870.536, j2000_days);
+    let (jup_rot_state, jup_init_rot) = AxialRotationState::from_epoch(jup_base_rot, jup_spin_rad);
     let jupiter_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(jupiter_pos),
@@ -3989,6 +3990,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 1.7585e-4, // 9h 55m 30s (35,730 s) Jovian day
         },
+        jup_rot_state,
         NavTarget {
             name: "Jupiter",
             classification: "Gas Giant (Jovian Primary)",
@@ -4007,7 +4009,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 165.0,
         },
         Transform::from_xyz(jupiter_pos.x as f32, jupiter_pos.y as f32, jupiter_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(3.13_f32.to_radians()))
+            .with_rotation(jup_init_rot)
             .with_scale(Vec3::splat(jupiter_radius as f32)),
     )).id();
 
@@ -4242,7 +4244,6 @@ pub fn spawn_realistic_solar_system(
 
     // 7. SATURN (Ringed Giant)
     let saturn_radius = 58_232_000.0;
-    let saturn_semi_major = 1_433_449_400_000.0;
     let ring_mesh = generate_planetary_ring_mesh(meshes, 1.25, 2.35, 128);
     let ring_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -4260,18 +4261,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let sat_inc: f64 = 0.04337;
-    let saturn_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        saturn_semi_major,
-        0.0555, // Saturn eccentricity
-        sat_inc,
-        1.9838, // Longitude of ascending node (113.67 deg)
-        5.9235, // Argument of periapsis (339.39 deg)
-        929_596_608.0,
-        5.20,
-    );
+    let saturn_orbit = crate::ephemeris::SATURN_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (saturn_pos, saturn_vel) = saturn_orbit.evaluate_state_at_time(0.0);
+    let (sat_base_rot, sat_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(40.589, 83.537, 38.90, 810.793_902_4, j2000_days);
+    let (sat_rot_state, sat_init_rot) = AxialRotationState::from_epoch(sat_base_rot, sat_spin_rad);
     let saturn_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(saturn_pos),
@@ -4284,6 +4278,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 1.6544e-4, // 10h 33m (37,978 s) Saturnian day
         },
+        sat_rot_state,
         NavTarget {
             name: "Saturn",
             classification: "Ringed Gas Giant",
@@ -4302,7 +4297,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 134.0,
         },
         Transform::from_xyz(saturn_pos.x as f32, saturn_pos.y as f32, saturn_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(26.73_f32.to_radians()))
+            .with_rotation(sat_init_rot)
             .with_scale(Vec3::splat(saturn_radius as f32)),
     )).with_children(|parent| {
         parent.spawn((
@@ -4743,7 +4738,6 @@ pub fn spawn_realistic_solar_system(
 
     // 8. URANUS
     let uranus_radius = 25_362_000.0;
-    let uranus_semi_major = 2_872_458_500_000.0;
     let uranus_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(uranus_texture),
@@ -4751,18 +4745,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let ur_inc: f64 = 0.01349;
-    let uranus_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        uranus_semi_major,
-        0.0463, // Uranus eccentricity
-        ur_inc,
-        1.2917, // Longitude of ascending node (74.01 deg)
-        1.6929, // Argument of periapsis (96.99 deg)
-        2_651_218_560.0,
-        0.90,
-    );
+    let uranus_orbit = crate::ephemeris::URANUS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (uranus_pos, uranus_vel) = uranus_orbit.evaluate_state_at_time(0.0);
+    let (ur_base_rot, ur_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(257.311, -15.175, 203.81, -501.160_092_8, j2000_days);
+    let (ur_rot_state, ur_init_rot) = AxialRotationState::from_epoch(ur_base_rot, ur_spin_rad);
     let uranus_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(uranus_pos),
@@ -4775,6 +4762,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: -1.0124e-4, // 17h 14m (62,064 s) retrograde rotation
         },
+        ur_rot_state,
         NavTarget {
             name: "Uranus",
             classification: "Tilted Ice Giant",
@@ -4793,7 +4781,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 76.0,
         },
         Transform::from_xyz(uranus_pos.x as f32, uranus_pos.y as f32, uranus_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(97.77_f32.to_radians()))
+            .with_rotation(ur_init_rot)
             .with_scale(Vec3::splat(uranus_radius as f32)),
     )).with_children(|parent| {
         let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
@@ -5103,7 +5091,6 @@ pub fn spawn_realistic_solar_system(
 
     // 9. NEPTUNE
     let neptune_radius = 24_622_000.0;
-    let neptune_semi_major = 4_495_038_600_000.0;
     let neptune_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(neptune_texture),
@@ -5111,18 +5098,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.05,
         ..default()
     });
-    let nep_inc: f64 = 0.03087;
-    let neptune_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        neptune_semi_major,
-        0.00946, // Neptune eccentricity
-        nep_inc,
-        2.3000, // Longitude of ascending node (131.78 deg)
-        4.7680, // Argument of periapsis (273.19 deg)
-        5_200_329_600.0,
-        3.80,
-    );
+    let neptune_orbit = crate::ephemeris::NEPTUNE_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (neptune_pos, neptune_vel) = neptune_orbit.evaluate_state_at_time(0.0);
+    let (nep_base_rot, nep_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(299.36, 43.46, 253.18, 536.312_849_2, j2000_days);
+    let (nep_rot_state, nep_init_rot) = AxialRotationState::from_epoch(nep_base_rot, nep_spin_rad);
     let neptune_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(neptune_pos),
@@ -5135,6 +5115,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 1.0834e-4, // 16h 6m (57,996 s) Neptunian day
         },
+        nep_rot_state,
         NavTarget {
             name: "Neptune",
             classification: "Deep Azure Ice Giant",
@@ -5153,7 +5134,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 72.0,
         },
         Transform::from_xyz(neptune_pos.x as f32, neptune_pos.y as f32, neptune_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(28.32_f32.to_radians()))
+            .with_rotation(nep_init_rot)
             .with_scale(Vec3::splat(neptune_radius as f32)),
     )).with_children(|parent| {
         let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
@@ -5357,7 +5338,6 @@ pub fn spawn_realistic_solar_system(
 
     // 10. PLUTO & CHARON BINARY DWARF PLANET SYSTEM
     let pluto_radius = 1_188_300.0;
-    let pluto_semi_major = 5_906_400_000_000.0; // 39.482 AU
     let pluto_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         base_color_texture: Some(pluto_texture),
@@ -5365,19 +5345,11 @@ pub fn spawn_realistic_solar_system(
         metallic: 0.03,
         ..default()
     });
-    let pluto_inc: f64 = 0.2995; // 17.16 deg inclination
-    let pluto_mean_anomaly: f64 = 5.20;
-    let pluto_orbit = KeplerOrbit::eccentric(
-        Some(sol_entity),
-        pluto_semi_major,
-        0.2488, // Significant eccentricity (perihelion 29.66 AU, aphelion 49.30 AU)
-        pluto_inc,
-        1.9251, // Longitude of ascending node (110.30 deg)
-        1.9856, // Argument of periapsis (113.76 deg)
-        7_824_000_000.0, // 247.94 y
-        pluto_mean_anomaly,
-    );
+    let pluto_orbit = crate::ephemeris::PLUTO_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (pluto_pos, pluto_vel) = pluto_orbit.evaluate_state_at_time(0.0);
+    let (pluto_base_rot, pluto_spin_rad) =
+        crate::ephemeris::iau_planet_axial_state_at_epoch(132.993, -6.163, 302.695, 56.362_522_5, j2000_days);
+    let (pluto_rot_state, pluto_init_rot) = AxialRotationState::from_epoch(pluto_base_rot, pluto_spin_rad);
     let pluto_entity = commands.spawn((
         UniverseEntity,
         UniversalPosition(pluto_pos),
@@ -5390,6 +5362,7 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 1.139e-5, // 6.387 d
         },
+        pluto_rot_state,
         NavTarget {
             name: "Pluto",
             classification: "Dwarf Planet (Kuiper Belt)",
@@ -5408,7 +5381,7 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 44.0,
         },
         Transform::from_xyz(pluto_pos.x as f32, pluto_pos.y as f32, pluto_pos.z as f32)
-            .with_rotation(Quat::from_rotation_z(122.53_f32.to_radians()))
+            .with_rotation(pluto_init_rot)
             .with_scale(Vec3::splat(pluto_radius as f32)),
     )).id();
 
@@ -5482,7 +5455,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let haumea_inc: f64 = 0.4920; // 28.19 deg inclination
-    let haumea_mean_anomaly: f64 = 3.75;
+    let haumea_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(205.5, 8_966_000_000.0, j2000_days);
     let haumea_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         haumea_semi_major,
@@ -5540,7 +5514,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let makemake_inc: f64 = 0.5055; // 28.96 deg inclination
-    let makemake_mean_anomaly: f64 = 2.40;
+    let makemake_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(152.9, 9_779_000_000.0, j2000_days);
     let makemake_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         makemake_semi_major,
@@ -5597,7 +5572,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let eris_inc: f64 = 0.7686; // 44.04 deg high inclination
-    let eris_mean_anomaly: f64 = 4.95;
+    let eris_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(197.6, 17_610_000_000.0, j2000_days);
     let eris_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         eris_semi_major,
@@ -5654,7 +5630,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let gonggong_inc: f64 = 0.5358; // 30.70 deg inclination
-    let gonggong_mean_anomaly: f64 = 1.10;
+    let gonggong_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(105.0, 17_450_000_000.0, j2000_days);
     let gonggong_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         gonggong_semi_major,
@@ -5711,7 +5688,8 @@ pub fn spawn_realistic_solar_system(
         ..default()
     });
     let sedna_inc: f64 = 0.2082; // 11.93 deg inclination
-    let sedna_mean_anomaly: f64 = 0.35;
+    let sedna_mean_anomaly: f64 =
+        crate::ephemeris::propagate_j2000_mean_anomaly_rad(357.6, 359_800_000_000.0, j2000_days);
     let sedna_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         sedna_semi_major,
@@ -5872,6 +5850,14 @@ pub fn spawn_realistic_solar_system(
     ));
 }
 
+/// Grouped Terra custom material assets for systems approaching Bevy's 16-parameter limit.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct EarthMaterialAssets<'w> {
+    pub surface: ResMut<'w, Assets<EarthSurfaceMaterial>>,
+    pub clouds: ResMut<'w, Assets<EarthCloudsMaterial>>,
+    pub atmosphere: ResMut<'w, Assets<EarthAtmosphereMaterial>>,
+}
+
 /// Dynamically switches between the Scaled Demo Sector and the 1:1 Realistic Scale Solar System.
 /// Listens to hotkeys KeyU and F10, or responds to pending switch requests from the UI.
 pub fn universe_switch_system(
@@ -5879,6 +5865,7 @@ pub fn universe_switch_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut universe_config: ResMut<UniverseConfig>,
     mut rel_config: ResMut<RelativisticConfig>,
+    mut epoch: ResMut<crate::ephemeris::RealTimeEpoch>,
     mut nav: ResMut<NavigationComputer>,
     mut shuttle_query: Query<(&mut Shuttle, &mut UniversalPosition, &mut RelativisticState, &mut Transform)>,
     sector_entities: Query<Entity, With<UniverseEntity>>,
@@ -5887,9 +5874,7 @@ pub fn universe_switch_system(
     mut sun_materials: ResMut<Assets<SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<SolarCoronaMaterial>>,
     mut atmosphere_materials: ResMut<Assets<AtmosphereShellMaterial>>,
-    mut earth_surface_materials: ResMut<Assets<EarthSurfaceMaterial>>,
-    mut earth_clouds_materials: ResMut<Assets<EarthCloudsMaterial>>,
-    mut earth_atmo_materials: ResMut<Assets<EarthAtmosphereMaterial>>,
+    mut earth_mats: EarthMaterialAssets,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -5960,17 +5945,25 @@ pub fn universe_switch_system(
                 &mut sun_materials,
                 &mut corona_materials,
                 &mut atmosphere_materials,
-                &mut earth_surface_materials,
-                &mut earth_clouds_materials,
-                &mut earth_atmo_materials,
+                &mut earth_mats.surface,
+                &mut earth_mats.clouds,
+                &mut earth_mats.atmosphere,
                 &asset_server,
             );
             crate::world::spawn_demo_props(&mut commands, &mut meshes, &mut materials);
         }
         UniverseMode::RealisticSolarSystem => {
+            // Re-sync to current real-world UTC clock so Solar System matches right now
+            epoch.refresh_now();
+            let j2000_days = epoch.j2000_days_at_t0;
+            info!(
+                "[Ephemeris] Synchronized 1:1 Solar System to {} (J2000 + {:.4} d)",
+                crate::ephemeris::format_utc_timestamp(epoch.unix_secs_at_t0),
+                j2000_days
+            );
             rel_config.c = REAL_C;
             rel_config.is_demo_mode = false;
-            let (spawn_pos, spawn_rot, spawn_vel) = realistic_earth_orbital_spawn();
+            let (spawn_pos, spawn_rot, spawn_vel) = realistic_earth_orbital_spawn_at_epoch(j2000_days);
             upos.0 = spawn_pos;
             transform.rotation = spawn_rot;
             rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, rel_config.c);
@@ -5978,7 +5971,7 @@ pub fn universe_switch_system(
             rel_state.proper_time = 0.0;
             rel_state.coordinate_time = 0.0;
 
-            // Spawn 1:1 Scale Solar System
+            // Spawn 1:1 Scale Solar System at real-world UTC epoch
             spawn_realistic_solar_system(
                 &mut commands,
                 &mut meshes,
@@ -5986,11 +5979,12 @@ pub fn universe_switch_system(
                 &mut sun_materials,
                 &mut corona_materials,
                 &mut atmosphere_materials,
-                &mut earth_surface_materials,
-                &mut earth_clouds_materials,
-                &mut earth_atmo_materials,
+                &mut earth_mats.surface,
+                &mut earth_mats.clouds,
+                &mut earth_mats.atmosphere,
                 &asset_server,
                 None,
+                j2000_days,
             );
         }
     }
@@ -6061,23 +6055,33 @@ pub fn axial_rotation_system(
     time: Res<Time>,
     pause: Res<crate::flight::SimulationPause>,
     config: Res<crate::relativity::RelativisticConfig>,
+    shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
     mut query: Query<(Entity, &AxialRotation, &mut Transform, Option<&mut AxialRotationState>)>,
 ) {
     if pause.0 {
         return;
     }
     let dt = time.delta_secs_f64().min(0.05) * config.time_scale;
-    if dt == 0.0 {
-        return;
-    }
+    let coord_time = shuttle_query.get_single().ok().map(|rel| rel.coordinate_time);
 
     for (entity, rot, mut transform, state_opt) in query.iter_mut() {
-        let d_angle = (rot.speed_rad_per_sec as f64) * dt;
         if let Some(mut state) = state_opt {
-            state.angle_rad = (state.angle_rad + d_angle).rem_euclid(std::f64::consts::TAU);
+            if let (Some(init_angle), Some(t)) = (state.initial_angle_rad, coord_time) {
+                state.angle_rad = (init_angle + (rot.speed_rad_per_sec as f64) * t).rem_euclid(std::f64::consts::TAU);
+            } else {
+                if dt == 0.0 {
+                    continue;
+                }
+                let d_angle = (rot.speed_rad_per_sec as f64) * dt;
+                state.angle_rad = (state.angle_rad + d_angle).rem_euclid(std::f64::consts::TAU);
+            }
             let exact_rot = (state.base_rotation * bevy::math::DQuat::from_rotation_y(state.angle_rad)).normalize();
             transform.rotation = exact_rot.as_quat().normalize();
         } else {
+            if dt == 0.0 {
+                continue;
+            }
+            let d_angle = (rot.speed_rad_per_sec as f64) * dt;
             let base_rotation = transform.rotation.normalize().as_dquat();
             let angle_rad = d_angle.rem_euclid(std::f64::consts::TAU);
             let exact_rot = (base_rotation * bevy::math::DQuat::from_rotation_y(angle_rad)).normalize();
@@ -6085,6 +6089,7 @@ pub fn axial_rotation_system(
             commands.entity(entity).insert(AxialRotationState {
                 base_rotation,
                 angle_rad,
+                initial_angle_rad: None,
             });
         }
     }
@@ -7076,9 +7081,15 @@ mod tests {
         let u2 = u1.next();
         assert_eq!(u2, UniverseMode::DemoSector);
 
-        // Verify realistic Earth spawn vantage point
-        let spawn_pos = realistic_earth_orbital_spawn_position();
-        let earth_pos = DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0);
+        // Verify realistic Terra spawn vantage point at a deterministic real-world epoch
+        let j2000_days = crate::ephemeris::RealTimeEpoch::from_unix_secs(
+            crate::ephemeris::utc_to_unix_secs(2026, 11, 29, 2, 46, 0.0),
+        )
+        .j2000_days_at_t0;
+        let (spawn_pos, _, _) = realistic_earth_orbital_spawn_at_epoch(j2000_days);
+        let (earth_pos, _) = crate::ephemeris::TERRA_JPL
+            .to_kepler_orbit(None, j2000_days)
+            .evaluate_state_at_time(0.0);
         let dist_to_earth = (spawn_pos - earth_pos).length();
 
         // 1. Altitude is safely ~3,500 km above Earth's surface (radius 6,371 km)
@@ -7894,47 +7905,43 @@ mod tests {
 
     #[test]
     fn test_moon_near_side_faces_earth_at_spawn_and_orbital_motion() {
-        let luna_mean_anomaly = 1.20f64;
-        let luna_inc = 0.0898f64;
-        let luna_semi_major = 384_400_000.0f64;
-
-        // Position of Moon relative to Earth at t=0
-        let orb_x = luna_semi_major * luna_mean_anomaly.cos();
-        let orb_z = luna_semi_major * luna_mean_anomaly.sin();
-        let moon_rel_earth = DVec3::new(orb_x * luna_inc.cos(), orb_x * luna_inc.sin(), orb_z);
+        let j2000_days = crate::ephemeris::RealTimeEpoch::from_unix_secs(
+            crate::ephemeris::utc_to_unix_secs(2026, 11, 29, 2, 46, 0.0),
+        )
+        .j2000_days_at_t0;
+        let luna_orbit = crate::ephemeris::luna_orbit_at_epoch(None, j2000_days);
+        let (moon_rel_earth, _) = luna_orbit.evaluate_state_at_time(0.0);
         let to_earth = (-moon_rel_earth).normalize().as_vec3();
 
         // Near-side normal vector in local mesh space is (-1, 0, 0)
         let v_near_local = Vec3::new(-1.0, 0.0, 0.0);
 
-        // Moon rotation at spawn:
-        let spawn_rot = Quat::from_rotation_z(6.68_f32.to_radians()) * Quat::from_rotation_y(-luna_mean_anomaly as f32);
+        // Moon rotation at spawn via live ephemeris tidal lock:
+        let (base_rot, spin_rad) = crate::ephemeris::luna_tidal_lock_state_at_epoch(moon_rel_earth);
+        let (_, spawn_rot) = AxialRotationState::from_epoch(base_rot, spin_rad);
         let v_near_world = spawn_rot * v_near_local;
 
-        // Verify near side points directly at Earth within 1 degree
+        // Verify near side points directly at Terra within orbital inclination libration (~6.7 deg)
         let cos_angle = v_near_world.dot(to_earth).clamp(-1.0, 1.0);
         let angle_err_deg = cos_angle.acos().to_degrees();
-        assert!(angle_err_deg < 1.0, "Moon near side must face Earth within 1 deg at spawn, got {angle_err_deg} deg");
+        assert!(angle_err_deg < 7.0, "Moon near side must face Terra within inclination libration, got {angle_err_deg} deg");
 
-        // Verify synchronous rotation preserves tidal locking over orbit
-        let period = 2_360_585.0f64;
+        // Verify prograde synchronous rotation preserves tidal locking across a quarter orbit
+        let period = luna_orbit.orbital_period_seconds;
         let delta_t = period * 0.25; // 1/4 orbit later
-        let new_mean_anomaly = luna_mean_anomaly + (2.0 * std::f64::consts::PI / period) * delta_t;
-        let new_orb_x = luna_semi_major * new_mean_anomaly.cos();
-        let new_orb_z = luna_semi_major * new_mean_anomaly.sin();
-        let new_moon_rel = DVec3::new(new_orb_x * luna_inc.cos(), new_orb_x * luna_inc.sin(), new_orb_z);
+        let (new_moon_rel, _) = luna_orbit.evaluate_state_at_time(delta_t);
         let new_to_earth = (-new_moon_rel).normalize().as_vec3();
 
-        // Spin by -speed * dt:
-        let speed = (2.0 * std::f64::consts::PI / period) as f32;
-        let mut sim_rot = spawn_rot;
-        sim_rot = sim_rot * Quat::from_rotation_y(-speed * delta_t as f32);
-        let v_near_quarter = sim_rot * v_near_local;
+        // Prograde synchronous spin (+speed * dt)
+        let speed = 2.0 * std::f64::consts::PI / period;
+        let new_spin = spin_rad + speed * delta_t;
+        let new_rot = (base_rot * bevy::math::DQuat::from_rotation_y(new_spin)).normalize().as_quat();
+        let v_near_quarter = new_rot * v_near_local;
 
         let cos_quarter = v_near_quarter.dot(new_to_earth).clamp(-1.0, 1.0);
         let err_quarter_deg = cos_quarter.acos().to_degrees();
-        // Due to lunar orbital inclination (5.1 deg) vs lunar polar tilt (6.68 deg), physical geometric libration is ~1.5 deg
-        assert!(err_quarter_deg < 2.0, "Moon near side must remain locked facing Earth during orbit, got {err_quarter_deg} deg");
+        // Eccentricity (0.0549 -> ~6.3° longitudinal libration) + inclination (~5.1°) => < 10° max physical libration
+        assert!(err_quarter_deg < 10.0, "Moon near side must remain tidally locked during orbit, got {err_quarter_deg} deg");
     }
 
     #[test]

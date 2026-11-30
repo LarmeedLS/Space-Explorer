@@ -1,6 +1,7 @@
 mod camera;
 mod celestial;
 mod coords;
+mod ephemeris;
 mod flight;
 mod navigation;
 mod radar;
@@ -115,6 +116,8 @@ fn main() {
         .insert_resource(RelativisticOpticsConfig::default())
         // Universe scale & solar system sector configuration (Demo Sector vs 1:1 Realistic Scale)
         .insert_resource(UniverseConfig::default())
+        // Offline real-world UTC / J2000 ephemeris epoch captured from local OS clock
+        .init_resource::<ephemeris::RealTimeEpoch>()
         // Simulation pause state
         .insert_resource(SimulationPause::default())
         // Frame rate and performance tracker

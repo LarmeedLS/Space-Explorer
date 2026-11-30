@@ -331,7 +331,16 @@ pub fn spawn_world(
     mut earth_atmo_materials: ResMut<Assets<crate::celestial::EarthAtmosphereMaterial>>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
 ) {
+    let active_epoch = epoch.map(|e| *e).unwrap_or_else(crate::ephemeris::RealTimeEpoch::now);
+    let j2000_days = active_epoch.j2000_days_at_t0;
+    info!(
+        "[Ephemeris] Offline J2000 Solar System Epoch: {} (JD {:.4}, J2000 + {:.4} d)",
+        crate::ephemeris::format_utc_timestamp(active_epoch.unix_secs_at_t0),
+        active_epoch.julian_date_at_t0(),
+        j2000_days
+    );
     // 1a. Dynamic World Sun Directional Light (Layer 0: illuminates planets, moons, rings, stations;
     // never darkened when the player's ship ducks into a planet's shadow)
     commands.spawn((
@@ -374,7 +383,14 @@ pub fn spawn_world(
     ));
 
     // 2. Spawn the Player's Space Shuttle with Universal Coordinates
-    spawn_shuttle(&mut commands, &mut meshes, &mut materials, &asset_server, loading_tracker.as_deref_mut());
+    spawn_shuttle(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &asset_server,
+        loading_tracker.as_deref_mut(),
+        j2000_days,
+    );
 
     // 3. Spawn Procedural 12,000-star Cosmos & Real GPU CMB Sphere (Morgan-Keenan Blackbody Spectra)
     crate::stars::spawn_procedural_starfield(
@@ -385,7 +401,7 @@ pub fn spawn_world(
         &mut cmb_materials,
     );
 
-    // 4. Spawn 1:1 Scale Authentic Solar System (Default Universe Mode)
+    // 4. Spawn 1:1 Scale Authentic Solar System at real-world UTC epoch (Default Universe Mode)
     crate::celestial::spawn_realistic_solar_system(
         &mut commands,
         &mut meshes,
@@ -398,6 +414,7 @@ pub fn spawn_world(
         &mut earth_atmo_materials,
         &asset_server,
         loading_tracker.as_deref_mut(),
+        j2000_days,
     );
 }
 
@@ -474,6 +491,7 @@ fn spawn_shuttle(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
+    j2000_days: f64,
 ) {
     // Engine Slat Material (4 glowing horizontal rectangular emitter bars per engine)
     let engine_slat_material = materials.add(StandardMaterial {
@@ -493,8 +511,8 @@ fn spawn_shuttle(
     });
 
     // Root Shuttle Entity at Universal Coordinates:
-    // Spawns in orbit around Earth with orbital velocity, overlooking Earth on the right and Sol on the left
-    let (spawn_pos, spawn_rot, spawn_vel) = crate::celestial::realistic_earth_orbital_spawn();
+    // Spawns in orbit around Terra at the active real-world UTC epoch, overlooking Terra on the right and Sol on the left
+    let (spawn_pos, spawn_rot, spawn_vel) = crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
     let mut initial_rel_state = RelativisticState::default();
     initial_rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, crate::relativity::REAL_C);
     initial_rel_state.update_from_rapidity(crate::relativity::REAL_C);

@@ -1189,6 +1189,7 @@ pub fn update_ui_system(
     mut clocks_query: Query<&mut Text, (With<SpacetimeClocksText>, Without<TelemetryText>, Without<FlightModeText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_query: Query<&mut Text, (With<NavTelemetryText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
 ) {
     let Ok((shuttle, rel_state, upos, transform)) = shuttle_query.get_single() else {
         return;
@@ -1493,6 +1494,10 @@ pub fn update_ui_system(
 
         let ship_time = format_timestamp_aligned(rel_state.proper_time);
         let universe_time = format_timestamp_aligned(rel_state.coordinate_time);
+        let utc_epoch_str = epoch
+            .as_ref()
+            .map(|e| crate::ephemeris::format_utc_timestamp(e.simulated_unix_secs(rel_state.coordinate_time)))
+            .unwrap_or_else(|| "J2000.0".to_string());
 
         let detected_hz = monitors
             .get_single()
@@ -1544,10 +1549,11 @@ pub fn update_ui_system(
         };
 
         **text = format!(
-            "FPS: {:>5.1} ({:>4.1} ms) | {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {:>8.3} : 1\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
+            "FPS: {:>5.1} ({:>4.1} ms) | {}\nSIMULATED UTC:       {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {:>8.3} : 1\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
             fps_tracker.smoothed_fps,
             fps_tracker.smoothed_frame_time_ms,
             vsync_str,
+            utc_epoch_str,
             ship_time,
             universe_time,
             rel_state.gamma,

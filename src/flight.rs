@@ -462,6 +462,7 @@ pub fn shuttle_input_system(
     windows: Query<&Window>,
     mut camera_query: Query<&mut SpaceCamera>,
     loading_tracker: Option<Res<crate::ui::StartupLoadingTracker>>,
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
 ) {
     let Ok(window) = windows.get_single() else {
         return;
@@ -872,7 +873,12 @@ pub fn shuttle_input_system(
                 transform.rotation = Quat::IDENTITY;
                 rel_state.rapidity = DVec3::ZERO;
             } else {
-                let (spawn_pos, spawn_rot, spawn_vel) = crate::celestial::realistic_earth_orbital_spawn();
+                let j2000_days = epoch
+                    .as_ref()
+                    .map(|e| e.j2000_days_at_t0)
+                    .unwrap_or_else(|| crate::ephemeris::RealTimeEpoch::now().j2000_days_at_t0);
+                let (spawn_pos, spawn_rot, spawn_vel) =
+                    crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
                 upos.0 = spawn_pos;
                 transform.rotation = spawn_rot;
                 rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, config.c);
