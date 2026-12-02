@@ -1159,7 +1159,6 @@ pub fn sun_light_tracking_system(
             (LinearRgba::WHITE, 1.0)
         };
 
-        light.color = Color::LinearRgba(light_col);
         let dist_to_sol = shuttle_to_sol.length();
         let au = 149_597_870_700.0f64;
         let proximity_factor = if dist_to_sol > 1.0 {
@@ -1210,19 +1209,23 @@ pub fn sun_light_tracking_system(
             }
         }
 
-        let world_illuminance = 4_500.0 * visor_dim * beaming * proximity_factor;
-        // Layer 0 (Solar System planets, moons, rings): stays illuminated by Sol even when the player's
-        // shuttle flies behind Earth or another planet.
+        let world_illuminance = 4_500.0 * visor_dim * proximity_factor;
+        // Layer 0 (Solar System planets, moons, rings): strictly rest-frame white sunlight & rest-frame
+        // illuminance — NEVER modulated by Sol's Doppler/beaming relative to the ship! Sunlight strikes
+        // each planet in its own rest frame (5,778 K white), and each body's material (`celestial_optics_system`)
+        // applies the exact per-body Doppler shift & beaming for reflected photons traveling from that
+        // planet toward the ship (so approaching outer planets with Sol behind you brighten & blueshift
+        // instead of being redshifted to darkness!).
+        light.color = Color::WHITE;
         light.illuminance = world_illuminance;
 
-        // Layer 1 (Player Ship): smoothly eclipsed to 0 lux in planetary umbra so the hull & cockpit
-        // lose sunlight and reflections behind Earth without turning off sunlight on the Moon/planets,
-        // and oriented along the aberrated solar ray direction matching Sol's apparent sky direction.
+        // Layer 1 (Player Ship): receives Sol's direct relativistic Doppler color, beaming, aberration,
+        // and planetary eclipse umbra shadow (photons traveling directly from Sol to the ship hull).
         if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
             ship_tf.translation = -ship_sun_ray_dir * 150.0;
             *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
-            ship_light.color = light.color;
-            ship_light.illuminance = world_illuminance * occlusion_factor;
+            ship_light.color = Color::LinearRgba(light_col);
+            ship_light.illuminance = world_illuminance * beaming * occlusion_factor;
         }
 
         // 4. Relativistic Cosmic Searchlight Directional Light & Ambient Illumination:
@@ -1461,6 +1464,41 @@ mod tests {
             ship_forward.z
         );
         assert!(light.illuminance > 0.0, "Light illuminance must be positive");
+        assert_eq!(
+            light.color,
+            Color::WHITE,
+            "Layer 0 planetary sunlight must stay rest-frame white so per-body reflected Doppler is never double-shifted or redshifted by Sol!"
+        );
+
+        // Now fly directly AWAY from Sol (+X at 0.9c, e.g. approaching an outer planet like Mars/Jupiter):
+        // Layer 0 (planets) MUST stay bright rest-frame white (full rest-frame illuminance) while
+        // Layer 1 (ship hull) dims & redshifts due to Sol receding directly aft!
+        let beta_away = 0.9f64;
+        let zeta_away = beta_away.atanh();
+        let gamma_away = 1.0 / (1.0 - beta_away * beta_away).sqrt();
+        for mut rel in app.world_mut().query::<&mut RelativisticState>().iter_mut(app.world_mut()) {
+            rel.rapidity = DVec3::new(zeta_away, 0.0, 0.0);
+            rel.velocity = DVec3::new(beta_away * c, 0.0, 0.0);
+            rel.beta = beta_away;
+            rel.beta_vec = DVec3::new(beta_away, 0.0, 0.0);
+            rel.gamma = gamma_away;
+        }
+        app.update();
+
+        let world_light_away = app.world().get::<DirectionalLight>(light_ent).unwrap();
+        let ship_light_away = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        assert_eq!(world_light_away.color, Color::WHITE);
+        assert!(
+            world_light_away.illuminance > 4_000.0,
+            "Layer 0 planetary sunlight must NOT dim when flying away from Sol toward an outer planet! got {} lux",
+            world_light_away.illuminance
+        );
+        assert!(
+            ship_light_away.illuminance < world_light_away.illuminance * 0.05,
+            "Layer 1 ship hull sunlight must dim strongly when Sol is receding directly aft at 0.9c (ship={} vs world={})",
+            ship_light_away.illuminance,
+            world_light_away.illuminance
+        );
     }
 
     #[test]

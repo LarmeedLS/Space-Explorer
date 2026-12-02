@@ -169,7 +169,7 @@ impl RelativisticState {
 
 /// System to toggle speed of light presets or continuously adjust c while holding O/P.
 /// Single canonical list of simulation time-scale presets (F6 / '[' slows down, F7 / ']' speeds up, F8 / '\' resets to 1.0x)
-pub const TIME_SCALE_PRESETS: &[f64] = &[0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0];
+pub const TIME_SCALE_PRESETS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
 /// Returns the next slower time scale preset below `current` (clamped to the minimum preset)
 pub fn step_time_scale_down(current: f64) -> f64 {

@@ -135,13 +135,13 @@ pub struct FlashlightStatusText;
 #[derive(Component)]
 pub struct VisorScreenOverlay;
 
-/// Active HUD display mode: Full telemetry, Minimal essential info, or completely Hidden
+/// Active HUD display mode: Minimal essential info (default), Full telemetry, or completely Hidden
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 pub enum HudDisplayMode {
     /// Complete scientific telemetry panels, gauges, orbital radar, clocks, and controls bar
-    #[default]
     Full,
     /// Compact, unobtrusive flight HUD showing only essential telemetry (speed, β/γ, altitude, target, clocks)
+    #[default]
     Minimal,
     /// Pure game view — 100% of HUD panels, reticles, crosshair, and bars hidden
     Hidden,
@@ -157,31 +157,27 @@ impl HudDisplayMode {
     }
 }
 
-/// Resource managing the active HUD display mode (Hotkeys: I to cycle, Shift+I to toggle Hidden)
+/// Resource managing the active HUD display mode (Hotkeys: I next, Shift+I previous, Ctrl+I hide/show)
 #[derive(Resource, Debug, Clone)]
 pub struct HudDisplayState {
     pub mode: HudDisplayMode,
-    /// Remembers the last visible mode (Full or Minimal) so Shift+I restores it cleanly
+    /// Remembers the last visible mode (Minimal or Full) so Ctrl+I restores it cleanly
     pub last_visible_mode: HudDisplayMode,
 }
 
 impl Default for HudDisplayState {
     fn default() -> Self {
         Self {
-            mode: HudDisplayMode::Full,
-            last_visible_mode: HudDisplayMode::Full,
+            mode: HudDisplayMode::Minimal,
+            last_visible_mode: HudDisplayMode::Minimal,
         }
     }
 }
 
 impl HudDisplayState {
-    /// Cycles Full -> Minimal -> Hidden -> Full
+    /// Cycles forward: Minimal (Simple) -> Hidden (None) -> Full -> Minimal
     pub fn cycle(&mut self) {
         self.mode = match self.mode {
-            HudDisplayMode::Full => {
-                self.last_visible_mode = HudDisplayMode::Minimal;
-                HudDisplayMode::Minimal
-            }
             HudDisplayMode::Minimal => {
                 self.last_visible_mode = HudDisplayMode::Minimal;
                 HudDisplayMode::Hidden
@@ -190,14 +186,36 @@ impl HudDisplayState {
                 self.last_visible_mode = HudDisplayMode::Full;
                 HudDisplayMode::Full
             }
+            HudDisplayMode::Full => {
+                self.last_visible_mode = HudDisplayMode::Minimal;
+                HudDisplayMode::Minimal
+            }
         };
     }
 
-    /// Instantly toggles between Hidden and the last active visible mode (Full or Minimal)
+    /// Cycles backward (Shift+I): Minimal (Simple) -> Full -> Hidden (None) -> Minimal
+    pub fn cycle_prev(&mut self) {
+        self.mode = match self.mode {
+            HudDisplayMode::Minimal => {
+                self.last_visible_mode = HudDisplayMode::Full;
+                HudDisplayMode::Full
+            }
+            HudDisplayMode::Full => {
+                self.last_visible_mode = HudDisplayMode::Full;
+                HudDisplayMode::Hidden
+            }
+            HudDisplayMode::Hidden => {
+                self.last_visible_mode = HudDisplayMode::Minimal;
+                HudDisplayMode::Minimal
+            }
+        };
+    }
+
+    /// Instantly toggles between Hidden and the last active visible mode (Minimal or Full) via Ctrl+I
     pub fn toggle_hidden(&mut self) {
         if self.mode == HudDisplayMode::Hidden {
             self.mode = match self.last_visible_mode {
-                HudDisplayMode::Hidden => HudDisplayMode::Full,
+                HudDisplayMode::Hidden => HudDisplayMode::Minimal,
                 other => other,
             };
         } else {
@@ -430,7 +448,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I]           Cycle HUD (Full/Minimal/Hide) / Hide UI\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.005×-5×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -543,7 +561,7 @@ pub fn setup_ui(
                                     padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     min_width: Val::Px(310.0),
-                                    display: Display::None,
+                                    display: Display::Flex,
                                     ..default()
                                 },
                                 BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
@@ -572,6 +590,7 @@ pub fn setup_ui(
                                     row_gap: Val::Px(5.0),
                                     border: UiRect::all(Val::Px(1.0)),
                                     min_width: Val::Px(460.0),
+                                    display: Display::None,
                                     ..default()
                                 },
                                 BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.85)),
@@ -802,7 +821,7 @@ pub fn setup_ui(
                             justify_content: JustifyContent::FlexStart,
                             align_items: AlignItems::Center,
                             row_gap: Val::Px(6.0),
-                            display: Display::None,
+                            display: Display::Flex,
                             ..default()
                         },
                     ))
@@ -876,6 +895,7 @@ pub fn setup_ui(
                             max_width: Val::Px(520.0),
                             align_items: AlignItems::Center,
                             align_self: AlignSelf::FlexStart,
+                            display: Display::None,
                             ..default()
                         },
                         BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.85)),
@@ -1002,7 +1022,7 @@ pub fn setup_ui(
                         Node {
                             padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            display: Display::None,
+                            display: Display::Flex,
                             ..default()
                         },
                         BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.72)),
@@ -1032,6 +1052,7 @@ pub fn setup_ui(
                             border: UiRect::all(Val::Px(1.0)),
                             min_width: Val::Px(430.0),
                             align_items: AlignItems::FlexEnd,
+                            display: Display::None,
                             ..default()
                         },
                         BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.85)),
@@ -1258,6 +1279,7 @@ pub fn setup_ui(
                     align_items: AlignItems::Center,
                     padding: UiRect::all(Val::Px(10.0)),
                     border: UiRect::all(Val::Px(1.0)),
+                    display: Display::None,
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.85)),
@@ -2200,15 +2222,18 @@ pub fn ship_flashlight_ui_system(
     }
 }
 
-/// Listens for [I] (cycle Full -> Minimal -> Hidden) and [Shift+I] (instant toggle Hidden)
+/// Listens for [I] (cycle Minimal -> Hidden -> Full), [Shift+I] (previous mode), and [Ctrl+I] (hide/show toggle)
 pub fn hud_display_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut hud_state: ResMut<HudDisplayState>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyI) {
+        let ctrl_pressed = keyboard.pressed(KeyCode::ControlLeft) || keyboard.pressed(KeyCode::ControlRight);
         let shift_pressed = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
-        if shift_pressed {
+        if ctrl_pressed {
             hud_state.toggle_hidden();
+        } else if shift_pressed {
+            hud_state.cycle_prev();
         } else {
             hud_state.cycle();
         }
@@ -2288,12 +2313,12 @@ pub fn hud_display_update_system(
         format!("{:>7.2}×", rel_state.gamma)
     };
 
-    let time_scale_part = if (config.time_scale - 1.0).abs() < 0.0005 {
-        format!("TIME: {:>6}", format_time_scale(config.time_scale))
+    let time_scale_part = if (config.time_scale - 1.0).abs() < 0.00005 {
+        format!("TIME: {:>7}", format_time_scale(config.time_scale))
     } else if config.time_scale < 1.0 {
-        format!("TIME: {:>6} [SLOW-MO]", format_time_scale(config.time_scale))
+        format!("TIME: {:>7} [SLOW-MO]", format_time_scale(config.time_scale))
     } else {
-        format!("TIME: {:>6} [FAST-FWD]", format_time_scale(config.time_scale))
+        format!("TIME: {:>7} [FAST-FWD]", format_time_scale(config.time_scale))
     };
 
     let mut status_tags: Vec<String> = Vec::new();
@@ -3051,7 +3076,7 @@ pub fn update_settings_overlay_system(
             if shuttle.align_to_target { "ACTIVE CONTINUOUS (F)" } else { "STANDBY (F)" },
             target_name,
             format!("{} (B)", flashlight_state.as_ref().map_or("OFF", |f| f.mode.label())),
-            format!("{} (I / Shift+I)", hud_state.as_ref().map_or("FULL", |h| h.mode.label())),
+            format!("{} (I / Shift+I / Ctrl+I)", hud_state.as_ref().map_or("MINIMAL", |h| h.mode.label())),
             audio_str,
             vsync_str,
         );
@@ -3211,7 +3236,11 @@ pub fn format_minimal_beta_pct(beta: f64, gamma: f64) -> String {
 }
 
 fn format_time_scale(scale: f64) -> String {
-    if scale < 0.01 {
+    if scale < 0.0001 {
+        format!("{:.5}×", scale)
+    } else if scale < 0.001 {
+        format!("{:.4}×", scale)
+    } else if scale < 0.01 {
         format!("{:.3}×", scale)
     } else if scale < 1.0 {
         format!("{:.2}×", scale)
@@ -4015,29 +4044,37 @@ mod tests {
     #[test]
     fn test_hud_display_mode_cycling_and_hide_toggle() {
         let mut state = HudDisplayState::default();
-        assert_eq!(state.mode, HudDisplayMode::Full);
-
-        // I cycles Full -> Minimal -> Hidden -> Full
-        state.cycle();
         assert_eq!(state.mode, HudDisplayMode::Minimal);
+
+        // I cycles forward: Minimal (Simple) -> Hidden (None) -> Full -> Minimal
         state.cycle();
         assert_eq!(state.mode, HudDisplayMode::Hidden);
         state.cycle();
         assert_eq!(state.mode, HudDisplayMode::Full);
+        state.cycle();
+        assert_eq!(state.mode, HudDisplayMode::Minimal);
 
-        // Shift+I toggles Full <-> Hidden
+        // Shift+I cycles backward: Minimal -> Full -> Hidden -> Minimal
+        state.cycle_prev();
+        assert_eq!(state.mode, HudDisplayMode::Full);
+        state.cycle_prev();
+        assert_eq!(state.mode, HudDisplayMode::Hidden);
+        state.cycle_prev();
+        assert_eq!(state.mode, HudDisplayMode::Minimal);
+
+        // Ctrl+I toggles Minimal <-> Hidden
+        state.toggle_hidden();
+        assert_eq!(state.mode, HudDisplayMode::Hidden);
+        state.toggle_hidden();
+        assert_eq!(state.mode, HudDisplayMode::Minimal);
+
+        // Switch to Full (via Shift+I), then Ctrl+I toggles Full <-> Hidden
+        state.cycle_prev();
+        assert_eq!(state.mode, HudDisplayMode::Full);
         state.toggle_hidden();
         assert_eq!(state.mode, HudDisplayMode::Hidden);
         state.toggle_hidden();
         assert_eq!(state.mode, HudDisplayMode::Full);
-
-        // Switch to Minimal, then Shift+I toggles Minimal <-> Hidden
-        state.cycle();
-        assert_eq!(state.mode, HudDisplayMode::Minimal);
-        state.toggle_hidden();
-        assert_eq!(state.mode, HudDisplayMode::Hidden);
-        state.toggle_hidden();
-        assert_eq!(state.mode, HudDisplayMode::Minimal);
     }
 
     #[test]
@@ -4051,8 +4088,8 @@ mod tests {
         app.insert_resource(crate::navigation::NavigationComputer::default());
 
         app.world_mut().spawn((Shuttle::default(), RelativisticState::default()));
-        let full_ent = app.world_mut().spawn((FullHudElement, Node::default())).id();
-        let min_root_ent = app.world_mut().spawn((MinimalHudRoot, Node { display: Display::None, ..default() })).id();
+        let full_ent = app.world_mut().spawn((FullHudElement, Node { display: Display::None, ..default() })).id();
+        let min_root_ent = app.world_mut().spawn((MinimalHudRoot, Node::default())).id();
         let min_tgt_box_ent = app.world_mut().spawn((MinimalTargetBox, Node::default())).id();
         let toast_ent = app.world_mut().spawn((StartupCreditsToast { time_remaining: 10.0 }, Node::default())).id();
         app.world_mut().spawn((MinimalKinematicsText, Text::new("")));
@@ -4061,35 +4098,62 @@ mod tests {
 
         app.add_systems(Update, (hud_display_input_system, hud_display_update_system).chain());
 
-        // 1. Default Full mode
+        // 1. Default Minimal mode (Full hidden, Minimal visible, Target box hidden when no target)
         app.update();
-        assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::Flex);
-        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
-        assert_eq!(app.world().get::<Node>(toast_ent).unwrap().display, Display::Flex);
-
-        // 2. Press I -> Minimal mode (Full hidden, Minimal visible, Target box hidden when no target)
-        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyI);
-        app.update();
-        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyI);
-        assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Minimal);
         assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::None);
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::Flex);
         assert_eq!(app.world().get::<Node>(min_tgt_box_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(toast_ent).unwrap().display, Display::Flex);
 
-        // 3. Press I again -> Hidden mode (Full, Minimal, and Toast all hidden)
-        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyI);
+        // 2. Press I -> Hidden mode (Full, Minimal, and Toast all hidden)
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyI);
         app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyI);
         assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Hidden);
         assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::None);
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
         assert_eq!(app.world().get::<Node>(toast_ent).unwrap().display, Display::None);
 
-        // 4. Press Shift+I -> restores Minimal mode (the last visible mode)
+        // 3. Press I again -> Full mode (Full visible, Minimal hidden)
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyI);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyI);
+        app.update();
+        assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Full);
+        assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
+
+        // 4. Press Ctrl+I -> hides Full; Ctrl+I again -> restores Full (last visible mode)
         {
             let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             kb.release(KeyCode::KeyI);
+            kb.press(KeyCode::ControlLeft);
+            kb.press(KeyCode::KeyI);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Hidden);
+        assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::None);
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(KeyCode::KeyI);
+            kb.press(KeyCode::KeyI);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Full);
+        assert_eq!(app.world().get::<Node>(full_ent).unwrap().display, Display::Flex);
+
+        // 5. Press Shift+I from Full -> Hidden; Shift+I again -> Minimal
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(KeyCode::ControlLeft);
+            kb.release(KeyCode::KeyI);
             kb.press(KeyCode::ShiftLeft);
+            kb.press(KeyCode::KeyI);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<HudDisplayState>().mode, HudDisplayMode::Hidden);
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(KeyCode::KeyI);
             kb.press(KeyCode::KeyI);
         }
         app.update();
@@ -4248,6 +4312,7 @@ mod tests {
         assert_eq!(app.world().get::<Node>(min_root_ent).unwrap().display, Display::None);
 
         // 2. Hyperdrive Calculating in Full HUD -> shows explanatory Full banner, hides Minimal docked pill
+        app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Full;
         {
             let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
             s.autopilot_mode = crate::flight::AutopilotMode::Hyperdrive;
@@ -4342,5 +4407,18 @@ mod tests {
             app.world().get::<BorderColor>(full_nav_panel_ent).unwrap().0,
             Color::srgba(0.2, 0.8, 0.6, 0.45)
         );
+    }
+
+    #[test]
+    fn test_format_time_scale_extreme_slow_mo_and_fast_forward() {
+        assert_eq!(format_time_scale(0.00005), "0.00005×");
+        assert_eq!(format_time_scale(0.0001), "0.0001×");
+        assert_eq!(format_time_scale(0.0005), "0.0005×");
+        assert_eq!(format_time_scale(0.001), "0.001×");
+        assert_eq!(format_time_scale(0.005), "0.005×");
+        assert_eq!(format_time_scale(0.05), "0.05×");
+        assert_eq!(format_time_scale(0.25), "0.25×");
+        assert_eq!(format_time_scale(1.0), "1.0×");
+        assert_eq!(format_time_scale(100.0), "100.0×");
     }
 }

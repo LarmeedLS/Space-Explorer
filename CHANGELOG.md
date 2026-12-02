@@ -3,6 +3,22 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.6.34] - 2026-12-02
+
+### Features
+- **Minimal HUD by Default & Updated Mode Controls**:
+  - Set the **Minimal** (Simplified) HUD as the default startup layout with zero 1-frame flicker so new players launch into a clean, uncluttered view.
+  - Updated HUD display hotkeys and cycling order: **`I`** cycles forward (`Minimal → Hidden → Full → Minimal`), **`Shift+I`** cycles backward (`Minimal → Full → Hidden → Minimal`), and **`Ctrl+I`** toggles Hide/Show while remembering the last visible mode.
+- **Expanded Time-Scale Range (`0.0001×` – `1000×`)**:
+  - Added extreme slow-motion presets down to **`0.0001×`** and fast-forward presets up to **`1000×`** (`F6`/`F7`/`F8` or `[`/`]`/`\`), with dynamic 4–5 decimal precision formatting in extreme slow-motion across Full HUD, Minimal HUD, and the F9 menu.
+
+### Bug Fixes
+- **Relativistic Brightness When Approaching Planets & Moons**:
+  - Fixed Layer 0 planetary sunlight (`SunDirectionalLight`) to remain strictly rest-frame white instead of applying Sol's ship-relative Doppler shift and beaming. Approaching sunlit planets and moons (even with Sol directly behind you) now brighten and blueshift accurately via each body's own reflected-sunlight Doppler optics rather than dimming toward darkness, while Layer 1 (`ShipSunDirectionalLight`) preserves Sol's direct Doppler color, beaming, aberration, and planetary eclipse shadows on the spacecraft hull.
+- **Circular Orbit Stability at Spawn & Extreme Fast-Forward (`100×` – `1000×`)**:
+  - Paused simulation time stepping (`shuttle_time_system`) during the startup asset loading screen so Terra no longer drifts ~100 km along its orbit before gameplay begins.
+  - Upgraded free-fall gravitational integration (including `AlignOnly` / `F` tracking) to synchronized 2nd-order symplectic Drift-Kick-Drift Leapfrog, eliminating the 1-frame heliocentric gravity offset and inward spiral so circular orbits remain stable even at `100×`–`1000×` simulation speed.
+
 ## [v0.6.33] - 2026-12-01
 
 ### Features

@@ -62,10 +62,11 @@ pub fn shuttle_time_system(
     pause: Res<SimulationPause>,
     config: Res<RelativisticConfig>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
+    loading_tracker: Option<Res<crate::ui::StartupLoadingTracker>>,
     mut step_state: Option<ResMut<SimulationStepState>>,
     mut query: Query<(&Shuttle, &mut RelativisticState)>,
 ) {
-    if pause.0 {
+    if pause.0 || loading_tracker.as_ref().map_or(false, |t| !t.is_loaded) {
         if let Some(ref mut st) = step_state {
             st.d_tau = 0.0;
             st.dt_coordinate = 0.0;
@@ -1127,7 +1128,7 @@ pub fn shuttle_input_system(
         .unwrap_or(dt_frame * config.time_scale);
     // In slow-motion, manual steering scales smoothly with simulation speed; autonomous autopilot
     // slewing uses exact `d_tau` so rotation and linear motion never desync at 5x fast-forward!
-    let sim_time_factor = (config.time_scale as f32).clamp(0.001, 5.0);
+    let sim_time_factor = (config.time_scale as f32).clamp(0.0001, 5.0);
     let dt_f32 = (time.delta_secs() * sim_time_factor).min(0.05);
     let ap_rot_dt_f32 = (d_tau as f32).clamp(1e-5, 0.25);
 
@@ -2922,11 +2923,31 @@ pub fn shuttle_input_system(
             .unwrap_or(rel_state.gamma * d_tau);
 
         // --- RELATIVISTIC PSEUDO-NEWTONIAN GRAVITY (Paczyński–Wiita) ---
+        // During free-fall coasting (including AlignOnly `F`, which fires no main thrusters),
+        // use exact 2nd-order symplectic Drift-Kick-Drift Leapfrog at midpoint `t + 0.5 * dt_coordinate`.
+        // During powered thrust / braking / Hyperdrive / Lorentz, evaluate gravity at consistent
+        // start-of-step timestamp `t` so midpoint gravity is never mixed with full-step Euler position!
+        let use_symplectic_leapfrog = shuttle.landed_body.is_none()
+            && !user_active_thrust
+            && !shuttle.braking_active
+            && !matches!(
+                shuttle.autopilot_mode,
+                AutopilotMode::Hyperdrive | AutopilotMode::Lorentz
+            );
+        let v_before_step = rel_state.velocity;
+        let half_dt = 0.5 * dt_coordinate;
+        let (grav_ship_pos, body_back_dt) = if use_symplectic_leapfrog {
+            (upos.0 + v_before_step * half_dt, half_dt)
+        } else {
+            (upos.0, dt_coordinate)
+        };
         let mut total_grav_accel = DVec3::ZERO;
-        for (_, body_upos, body, _, _, _, _, _) in celestial_query.iter() {
+        for (_, body_upos, body, body_vel_opt, _, _, _, _) in celestial_query.iter() {
+            let b_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+            let body_pos_sync = body_upos.0 - b_vel * body_back_dt;
             total_grav_accel += crate::relativity::paczynski_wiita_gravity(
-                upos.0,
-                body_upos.0,
+                grav_ship_pos,
+                body_pos_sync,
                 body.mass_kg,
                 body.physical_radius,
                 config.c,
@@ -3019,8 +3040,14 @@ pub fn shuttle_input_system(
                 shuttle.landed_body = None;
             }
         } else {
-            // Floating Origin: dx = v * dt
-            upos.0 += rel_state.velocity * dt_coordinate;
+            // Floating Origin position integration:
+            // During free-fall coasting (including AlignOnly `F`), complete the exact 2nd-order
+            // symplectic Drift-Kick-Drift Leapfrog step `x(t+dt) = x_mid + v_new * (0.5*dt)`.
+            if use_symplectic_leapfrog {
+                upos.0 = grav_ship_pos + rel_state.velocity * half_dt;
+            } else {
+                upos.0 += rel_state.velocity * dt_coordinate;
+            }
         }
 
         // Terrain collision resolution & surface contact (inherits body orbital motion & normal contact force)
@@ -7045,5 +7072,114 @@ mod tests {
                 brake_entries
             );
         }
+    }
+
+    #[test]
+    fn test_terra_spawn_circular_orbit_stable_at_100x_fast_forward() {
+        let c = crate::relativity::REAL_C;
+        let j2000_days = 9_832.0;
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.add_event::<MouseMotion>();
+        app.add_event::<MouseWheel>();
+        app.insert_resource(RelativisticConfig { c, time_scale: 1.0, ..default() });
+        app.insert_resource(SimulationPause(false));
+        app.insert_resource(SimulationStepState::default());
+        app.insert_resource(crate::navigation::NavigationComputer::default());
+        let mut loading = crate::ui::StartupLoadingTracker::default();
+        loading.is_loaded = false;
+        app.insert_resource(loading);
+        app.world_mut().spawn(Window::default());
+
+        let sol_ent = app.world_mut().spawn((
+            UniversalPosition(DVec3::ZERO),
+            crate::celestial::CelestialBody { physical_radius: 696_340_000.0, mass_kg: 1.9885e30 },
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+            Transform::IDENTITY,
+        )).id();
+
+        let earth_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(Some(sol_ent), j2000_days);
+        let (ep0, ev0) = earth_orbit.evaluate_state_at_time(0.0);
+        let earth_radius = 6_371_000.0;
+        let earth_ent = app.world_mut().spawn((
+            UniversalPosition(ep0),
+            crate::celestial::CelestialBody { physical_radius: earth_radius, mass_kg: 5.9722e24 },
+            crate::celestial::BodyVelocity(ev0),
+            earth_orbit,
+            Transform::IDENTITY,
+        )).id();
+
+        let (spawn_pos, spawn_rot, spawn_vel) = crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
+        let mut rel0 = RelativisticState::default();
+        rel0.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, c);
+        rel0.update_from_rapidity(c);
+        let shuttle_ent = app.world_mut().spawn((
+            Shuttle::default(),
+            rel0,
+            UniversalPosition(spawn_pos),
+            Transform::from_rotation(spawn_rot),
+        )).id();
+
+        app.add_systems(
+            Update,
+            (
+                shuttle_time_system,
+                crate::celestial::planet_orbit_system,
+                shuttle_input_system,
+            ).chain(),
+        );
+
+        // 1. During startup loading screen (!is_loaded): Terra and Shuttle MUST stay locked at t = 0
+        //    with ZERO orbital altitude drift!
+        for _ in 0..150 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+            app.update();
+        }
+        let alt_after_load = (app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0
+            - app.world().get::<UniversalPosition>(earth_ent).unwrap().0)
+            .length()
+            - earth_radius;
+        assert!(
+            (alt_after_load - 3_500_000.0).abs() < 1.0,
+            "Loading screen must not let Terra drift away from the shuttle! alt={:.1} m",
+            alt_after_load
+        );
+
+        // 2. Unlock loading screen, enable AlignOnly (F) on Terra, and run a FULL 360° orbit (~9,800 s)
+        //    at 100× fast-forward (165 Hz frames): altitude must stay circular with ZERO inward spiral!
+        app.world_mut().resource_mut::<crate::ui::StartupLoadingTracker>().is_loaded = true;
+        app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 100.0;
+        {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.autopilot_mode = AutopilotMode::AlignOnly;
+            s.autopilot_phase = AutopilotPhase::Aligning;
+            s.align_to_target = true;
+        }
+        app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().target_entity = Some(earth_ent);
+
+        let mut min_alt = f64::MAX;
+        let mut max_alt = 0.0_f64;
+        // 16,500 frames * 6.06 ms * 100x = ~10,000 s (> 1 full 9,760 s orbit around Terra!)
+        for _ in 0..16_500 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_micros(6_060));
+            app.update();
+            let sp = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
+            let ep = app.world().get::<UniversalPosition>(earth_ent).unwrap().0;
+            let alt = (sp - ep).length() - earth_radius;
+            min_alt = min_alt.min(alt);
+            max_alt = max_alt.max(alt);
+        }
+
+        let swing_km = (max_alt - min_alt) / 1_000.0;
+        assert!(
+            swing_km < 2.0,
+            "Circular Terra spawn orbit drifted by {:.2} km at 100× fast-forward with AlignOnly (min={:.2} km, max={:.2} km)!",
+            swing_km,
+            min_alt / 1_000.0,
+            max_alt / 1_000.0
+        );
     }
 }
