@@ -5,6 +5,34 @@ pub const REAL_C: f64 = 299_792_458.0; // True speed of light in vacuum (m/s)
 pub const DEMO_C: f64 = 5_000.0;       // Scaled demonstration speed of light (m/s)
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11; // Universal Gravitational Constant G (m³·kg⁻¹·s⁻²)
 
+/// Internal asset handle for `assets/shaders/spectral.wgsl` (`#import space_explorer::spectral`)
+pub const SPECTRAL_SHADER_HANDLE: Handle<Shader> =
+    Handle::weak_from_u128(0x5A3C_7E11_A001_0001_5E1C_72A1_0000_0001);
+/// Internal asset handle for `assets/shaders/relativity_ray.wgsl` (`#import space_explorer::relativity_ray`)
+pub const RELATIVITY_RAY_SHADER_HANDLE: Handle<Shader> =
+    Handle::weak_from_u128(0x5A3C_7E11_A001_0002_5E1C_72A1_0000_0002);
+
+/// Registers shared Special/General Relativity WGSL shader libraries (`space_explorer::spectral`
+/// and `space_explorer::relativity_ray`) into Bevy's shader pipeline before materials compile.
+pub struct RelativisticShadersPlugin;
+
+impl Plugin for RelativisticShadersPlugin {
+    fn build(&self, app: &mut App) {
+        bevy::asset::load_internal_asset!(
+            app,
+            SPECTRAL_SHADER_HANDLE,
+            "../assets/shaders/spectral.wgsl",
+            Shader::from_wgsl
+        );
+        bevy::asset::load_internal_asset!(
+            app,
+            RELATIVITY_RAY_SHADER_HANDLE,
+            "../assets/shaders/relativity_ray.wgsl",
+            Shader::from_wgsl
+        );
+    }
+}
+
 #[derive(Resource)]
 pub struct RelativisticConfig {
     /// Active speed of light constant (m/s)
@@ -434,6 +462,96 @@ pub fn aberrate_direction_from_rapidity(dir_to_source: DVec3, rapidity: DVec3) -
     (beta_hat * theta_prime.cos() + u_perp * theta_prime.sin()).normalize()
 }
 
+/// Exact inverse relativistic aberration (observed camera screen ray -> rest-frame photon direction):
+/// Uses the cancellation-free half-angle inverse `theta = 2 * atan2(tan(theta'/2), exp(-zeta))`
+/// so `unaberrate_direction_from_rapidity(aberrate_direction_from_rapidity(d, r), r) == d`
+/// down to `< 1e-12` even at `gamma > 30,000`.
+#[allow(dead_code)]
+pub fn unaberrate_direction_from_rapidity(obs_dir: DVec3, rapidity: DVec3) -> DVec3 {
+    let zeta = rapidity.length();
+    if zeta < 1e-12 {
+        return obs_dir.normalize_or_zero();
+    }
+
+    let beta_hat = rapidity / zeta;
+    let dir = obs_dir.normalize_or_zero();
+    if dir.length_squared() < 1e-12 {
+        return beta_hat;
+    }
+
+    let diff = dir - beta_hat;
+    let sum = dir + beta_hat;
+    let diff_len = diff.length();
+    let sum_len = sum.length();
+
+    if diff_len < 1e-14 {
+        return beta_hat;
+    }
+    if sum_len < 1e-14 {
+        return -beta_hat;
+    }
+
+    let tan_half_prime = diff_len / sum_len;
+    let exp_minus_zeta = (-zeta).exp();
+    let theta = 2.0 * tan_half_prime.atan2(exp_minus_zeta);
+
+    let base_vec = if dir.dot(beta_hat) >= 0.0 { diff } else { sum };
+    let n_perp = base_vec - beta_hat * base_vec.dot(beta_hat);
+    let len_perp = n_perp.length();
+    let u_perp = if len_perp > 1e-15 {
+        n_perp / len_perp
+    } else {
+        DVec3::ZERO
+    };
+
+    (beta_hat * theta.cos() + u_perp * theta.sin()).normalize()
+}
+
+/// Exact Schwarzschild General Relativity gravitational frequency shift factor:
+/// `D_grav = ν_obs / ν_emit = sqrt((1 - r_s / r_emit) / (1 - r_s / r_obs))`.
+/// - Distant observer looking at a neutron star / black hole disk: `D_grav < 1.0` (redshift).
+/// - Observer deep in a gravity well looking out at distant stars: `D_grav > 1.0` (blueshift).
+#[allow(dead_code)]
+pub fn gravitational_redshift_factor(r_obs: f64, r_emit: f64, r_s: f64) -> f64 {
+    if r_s <= 0.0 {
+        return 1.0;
+    }
+    let g_emit = (1.0 - r_s / r_emit.max(r_s * 1.000_001)).max(1e-12);
+    let g_obs = (1.0 - r_s / r_obs.max(r_s * 1.000_001)).max(1e-12);
+    (g_emit / g_obs).sqrt()
+}
+
+/// Precision-safe analytical Ray-Sphere intersection (Hearn-Baker / Haines discriminant):
+/// avoids `b^2 - c` catastrophic cancellation at astronomical distances (`dist >> radius`).
+/// Returns `Some((t_near, t_far))` when the forward ray hits the sphere (`t_far >= 0.0`).
+#[allow(dead_code)]
+pub fn intersect_ray_sphere(
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    sphere_center: DVec3,
+    radius: f64,
+) -> Option<(f64, f64)> {
+    let dir = ray_dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 || radius <= 0.0 {
+        return None;
+    }
+    let oc = sphere_center - ray_origin;
+    let t_ca = oc.dot(dir);
+    let perp = oc - dir * t_ca;
+    let d2 = perp.length_squared();
+    let r2 = radius * radius;
+    if d2 > r2 {
+        return None;
+    }
+    let t_hc = (r2 - d2).max(0.0).sqrt();
+    let t_near = t_ca - t_hc;
+    let t_far = t_ca + t_hc;
+    if t_far < 0.0 {
+        return None;
+    }
+    Some((t_near, t_far))
+}
+
 /// Computes the exact apparent visual radius of a spherical celestial body under relativistic aberration:
 /// In Special Relativity, Penrose (1959) proved that the apparent boundary of a moving sphere
 /// remains an exact circle under any Lorentz transformation.
@@ -621,56 +739,189 @@ pub fn relativistic_beaming_factor(doppler: f32) -> f32 {
 /// - 1,800 K <= T <= 6,600 K: Warm incandescent Planckian locus (deep ruby red -> orange -> solar yellow).
 /// - 6,600 K < T <= 40,000 K: Crisp white -> diamond blue-white -> electric cyan (A, B, O spectral classes).
 /// - T > 40,000 K: Asymptotic Rayleigh-Jeans limit in the visible spectrum (intense violet-blue).
+/// CIE 1931 2° Standard Observer color-matching functions (Wyman, Sloan & Shirley 2013 analytic fit)
+/// for wavelength `lambda_nm` in nanometers (matches `assets/shaders/spectral.wgsl::cie1931_xyz`).
+pub fn cie1931_xyz_nm(lambda_nm: f32) -> Vec3 {
+    let x1 = (lambda_nm - 442.0) * if lambda_nm < 442.0 { 0.0624 } else { 0.0374 };
+    let x2 = (lambda_nm - 599.8) * if lambda_nm < 599.8 { 0.0264 } else { 0.0323 };
+    let x3 = (lambda_nm - 501.1) * if lambda_nm < 501.1 { 0.0490 } else { 0.0382 };
+    let cx = 0.362 * (-0.5 * x1 * x1).exp()
+        + 1.056 * (-0.5 * x2 * x2).exp()
+        - 0.065 * (-0.5 * x3 * x3).exp();
+
+    let y1 = (lambda_nm - 568.8) * if lambda_nm < 568.8 { 0.0213 } else { 0.0247 };
+    let y2 = (lambda_nm - 530.9) * if lambda_nm < 530.9 { 0.0613 } else { 0.0322 };
+    let cy = 0.821 * (-0.5 * y1 * y1).exp() + 0.286 * (-0.5 * y2 * y2).exp();
+
+    let z1 = (lambda_nm - 437.0) * if lambda_nm < 437.0 { 0.0845 } else { 0.0278 };
+    let z2 = (lambda_nm - 459.0) * if lambda_nm < 459.0 { 0.0385 } else { 0.0725 };
+    let cz = 1.217 * (-0.5 * z1 * z1).exp() + 0.681 * (-0.5 * z2 * z2).exp();
+
+    Vec3::new(cx.max(0.0), cy.max(0.0), cz.max(0.0))
+}
+
+#[inline]
+fn xyz_to_linear_srgb_vec3(xyz: Vec3) -> Vec3 {
+    let r = 3.240_454_2 * xyz.x - 1.537_138_5 * xyz.y - 0.498_531_4 * xyz.z;
+    let g = -0.969_266_0 * xyz.x + 1.876_010_8 * xyz.y + 0.041_556_0 * xyz.z;
+    let b = 0.055_643_4 * xyz.x - 0.204_025_9 * xyz.y + 1.057_225_2 * xyz.z;
+    Vec3::new(r.max(0.0), g.max(0.0), b.max(0.0))
+}
+
+#[inline]
+fn planck_relative_spectrum(lambda_nm: f32, temp_k: f32, x_ref: f32) -> f32 {
+    const PLANCK_C2_NM_K: f32 = 14_387_768.8;
+    let l_norm = lambda_nm / 550.0;
+    let l5 = l_norm * l_norm * l_norm * l_norm * l_norm;
+    let x = PLANCK_C2_NM_K / (lambda_nm * temp_k);
+    if x < 0.001 {
+        return x_ref.exp() / (l5 * x).max(1e-12);
+    }
+    let dx = x - x_ref;
+    if dx > 80.0 {
+        return 0.0;
+    }
+    let inv_ex = (-x.min(80.0)).exp();
+    let denom = (1.0 - inv_ex).max(1e-7);
+    (-dx).exp() / (l5 * denom)
+}
+
+/// True 16-band CIE 1931 Planck blackbody chromaticity in Linear sRGB (matches `spectral.wgsl`).
+/// - T <= 300 K: deep infrared, invisible (0, 0, 0).
+/// - 300 K < T < 1,800 K: continuous Wien extinction into infrared without cliff edges.
+/// - 1,800 K..6,600 K: authentic Planckian ruby red -> amber -> solar white-gold (5,778 K).
+/// - > 6,600 K: crisp white -> Rayleigh-Jeans electric blue-white (A/B/O stars & UV blueshift).
 pub fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> LinearRgba {
     if temp_kelvin <= 300.0 {
         return LinearRgba::new(0.0, 0.0, 0.0, 1.0);
     }
 
-    let t = (temp_kelvin / 100.0).clamp(3.0, 1000.0);
+    const PLANCK_C2_NM_K: f32 = 14_387_768.8;
+    const LAMBDA_START_NM: f32 = 380.0;
+    const LAMBDA_STEP_NM: f32 = 25.0;
+    const LAMBDA_MAX_NM: f32 = 755.0;
 
-    // Calculate non-linear sRGB chromaticity based on analytical Planckian locus polynomial fits
-    let r_srgb = if t <= 66.0 {
-        1.0
-    } else {
-        (329.698727446 * (t - 60.0).powf(-0.1332047592) / 255.0).clamp(0.0, 1.0)
-    };
+    let t_clamped = temp_kelvin.clamp(300.0, 1.0e8);
+    let x_ref = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_clamped);
 
-    let g_srgb = if t <= 66.0 {
-        ((99.4708025861 * t.ln() - 161.1195681661) / 255.0).clamp(0.0, 1.0)
-    } else {
-        ((288.1221695283 * (t - 60.0).powf(-0.0755148492)) / 255.0).clamp(0.0, 1.0)
-    };
+    let mut xyz = Vec3::ZERO;
+    for i in 0..16 {
+        let lambda_nm = LAMBDA_START_NM + (i as f32) * LAMBDA_STEP_NM;
+        let radiance = planck_relative_spectrum(lambda_nm, t_clamped, x_ref);
+        xyz += cie1931_xyz_nm(lambda_nm) * radiance;
+    }
 
-    let b_srgb = if t <= 19.0 {
-        0.0
-    } else if t < 66.0 {
-        ((138.5177312231 * (t - 10.0).ln() - 305.0447927307) / 255.0).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
+    let rgb = xyz_to_linear_srgb_vec3(xyz);
+    let peak = rgb.x.max(rgb.y).max(rgb.z);
+    if peak <= 1e-12 {
+        return LinearRgba::new(0.0, 0.0, 0.0, 1.0);
+    }
 
-    // Smoothstep transition below 1,800 K to model continuous Wien extinction into the infrared
-    let infrared_fade = if temp_kelvin < 1800.0 {
-        let x = (temp_kelvin / 1800.0).clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
+    let infrared_fade = if t_clamped < 1800.0 {
+        let u = (t_clamped / 1800.0).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
     } else {
         1.0
     };
 
-    // Convert from sRGB non-linear curve to Linear sRGB for physically based HDR shading
-    let to_linear = |c: f32| -> f32 {
-        if c <= 0.04045 {
-            c / 12.92
+    let norm = rgb / peak * infrared_fade;
+    LinearRgba::new(norm.x, norm.y, norm.z, 1.0)
+}
+
+/// CPU counterpart of `spectral.wgsl::spectral_reflected_sunlight_rgb`:
+/// uplifts `(R, G, B)` surface albedo into a continuous UV/Visible/Near-IR reflectance curve `R(λ)`
+/// and integrates `R(D * λ_obs) * B(λ_obs, D * 5778 K)` against CIE 1931 across 16 visible bands.
+#[allow(dead_code)]
+pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> Vec3 {
+    const PLANCK_C2_NM_K: f32 = 14_387_768.8;
+    const SOLAR_TEMP_K: f32 = 5778.0;
+    const LAMBDA_START_NM: f32 = 380.0;
+    const LAMBDA_STEP_NM: f32 = 25.0;
+    const LAMBDA_MAX_NM: f32 = 755.0;
+
+    let d = total_doppler.max(0.001);
+    if (d - 1.0).abs() < 1e-4 {
+        return albedo_rgb;
+    }
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let uplift = |lambda_nm: f32| -> f32 {
+        let b_d = (lambda_nm - 455.0) / 48.0;
+        let g_d = (lambda_nm - 540.0) / 52.0;
+        let r_d = (lambda_nm - 630.0) / 62.0;
+        let wb = (-0.5 * b_d * b_d).exp();
+        let wg = (-0.5 * g_d * g_d).exp();
+        let wr = (-0.5 * r_d * r_d).exp();
+        let w_sum = wb + wg + wr;
+        let vis_refl = if w_sum > 1e-4 {
+            (albedo_rgb.x * wr + albedo_rgb.y * wg + albedo_rgb.z * wb) / w_sum
         } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
+            0.0
+        };
+        let nir_level = (0.60 * albedo_rgb.x + 0.35 * albedo_rgb.y + 0.05 * albedo_rgb.z).clamp(0.02, 1.0);
+        let nir_blend = smoothstep(660.0, 760.0, lambda_nm);
+        let nir_tail = (-(lambda_nm - 760.0).max(0.0) / 700.0).exp();
+        let uv_level = (0.75 * albedo_rgb.z + 0.20 * albedo_rgb.y + 0.05 * albedo_rgb.x).clamp(0.02, 1.0);
+        let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
+        let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
+        let r1 = vis_refl * (1.0 - nir_blend) + (nir_level * nir_tail) * nir_blend;
+        let r2 = r1 * (1.0 - uv_blend) + (uv_level * uv_rolloff) * uv_blend;
+        r2.clamp(0.0, 1.5)
     };
 
-    let r_lin = to_linear(r_srgb) * infrared_fade;
-    let g_lin = to_linear(g_srgb) * infrared_fade;
-    let b_lin = to_linear(b_srgb) * infrared_fade;
+    let t_shifted = (d * SOLAR_TEMP_K).clamp(300.0, 1.0e8);
+    let x_ref_shift = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_shifted);
+    let x_ref_rest = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * SOLAR_TEMP_K);
 
-    LinearRgba::new(r_lin, g_lin, b_lin, 1.0)
+    let mut xyz_shift = Vec3::ZERO;
+    let mut xyz_rest_albedo = Vec3::ZERO;
+    let mut xyz_rest_white = Vec3::ZERO;
+    let mut xyz_shift_white = Vec3::ZERO;
+
+    for i in 0..16 {
+        let lambda_obs = LAMBDA_START_NM + (i as f32) * LAMBDA_STEP_NM;
+        let cie = cie1931_xyz_nm(lambda_obs);
+        let b_rest = planck_relative_spectrum(lambda_obs, SOLAR_TEMP_K, x_ref_rest);
+        let b_shift = planck_relative_spectrum(lambda_obs, t_shifted, x_ref_shift);
+        let refl_rest = uplift(lambda_obs);
+        let refl_shift = uplift(lambda_obs * d);
+
+        xyz_rest_white += cie * b_rest;
+        xyz_rest_albedo += cie * (b_rest * refl_rest);
+        xyz_shift_white += cie * b_shift;
+        xyz_shift += cie * (b_shift * refl_shift);
+    }
+
+    let rgb_rest_white = xyz_to_linear_srgb_vec3(xyz_rest_white).max(Vec3::splat(1e-5));
+    let rgb_shift_white = xyz_to_linear_srgb_vec3(xyz_shift_white).max(Vec3::splat(1e-5));
+    let rgb_rest_albedo = xyz_to_linear_srgb_vec3(xyz_rest_albedo).max(Vec3::splat(1e-6));
+    let rgb_shift = xyz_to_linear_srgb_vec3(xyz_shift);
+
+    let rest_peak = rgb_rest_white.x.max(rgb_rest_white.y).max(rgb_rest_white.z);
+    let shift_peak = rgb_shift_white.x.max(rgb_shift_white.y).max(rgb_shift_white.z);
+    let norm_shift = rgb_shift / shift_peak.max(1e-6);
+    let norm_rest = rgb_rest_albedo / rest_peak.max(1e-6);
+
+    let shift_blend = (d.ln().abs() * 4.0).clamp(0.0, 1.0);
+    let ratio_adapted = norm_shift * (albedo_rgb / norm_rest.max(Vec3::splat(1e-4)));
+    let adapted = albedo_rgb.lerp(ratio_adapted, 1.0 - shift_blend);
+    let spectral_rgb = adapted.lerp(norm_shift, shift_blend);
+
+    let beaming = d * d * d;
+    if d < 1.0 {
+        let ir_fade = if t_shifted < 1800.0 {
+            let u = (t_shifted / 1800.0).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            1.0
+        };
+        spectral_rgb * (beaming * ir_fade).clamp(0.0, 1.0)
+    } else {
+        spectral_rgb * beaming.clamp(1.0, 6.0)
+    }
 }
 
 /// Computes the Doppler-shifted blackbody color and relativistic radiance amplification
@@ -1535,5 +1786,68 @@ mod tests {
             );
             prev_fwd_cos = fwd_cos;
         }
+    }
+
+    #[test]
+    fn test_step1_spectral_ray_library_and_shader_registration() {
+        // 1. Exact inverse aberration round-trip up to extreme Lorentz factors (gamma = 30,000)
+        for &gamma in &[1.0_f64, 2.539, 100.0, 30_000.0] {
+            let zeta = gamma.acosh();
+            let rapidity = DVec3::new(0.0, 0.0, -zeta);
+            for rest_dir in [
+                DVec3::new(0.0, 0.0, -1.0),
+                DVec3::new(1.0, 0.0, 0.0),
+                DVec3::new(0.3, -0.5, 0.8).normalize(),
+                DVec3::new(-0.2, 0.7, -0.68).normalize(),
+            ] {
+                let obs = aberrate_direction_from_rapidity(rest_dir, rapidity);
+                let recovered = unaberrate_direction_from_rapidity(obs, rapidity);
+                assert!(
+                    (recovered - rest_dir).length() < 1e-10,
+                    "Inverse aberration round-trip failed at gamma={}: rest={:?}, obs={:?}, rec={:?}",
+                    gamma,
+                    rest_dir,
+                    obs,
+                    recovered
+                );
+            }
+        }
+
+        // 2. Schwarzschild gravitational redshift / blueshift bounds
+        let r_s = 3_000.0_f64;
+        // Distant observer looking at neutron star surface (r_emit = 3 * r_s): sqrt(1 - 1/3) = sqrt(2/3)
+        let d_ns = gravitational_redshift_factor(1.0e12, 3.0 * r_s, r_s);
+        assert!((d_ns - (2.0_f64 / 3.0).sqrt()).abs() < 1e-6);
+        // Deep-well observer looking out at distant star: exact reciprocal blueshift
+        let d_out = gravitational_redshift_factor(3.0 * r_s, 1.0e12, r_s);
+        assert!((d_ns * d_out - 1.0).abs() < 1e-6);
+
+        // 3. Astronomical-scale precision-safe ray-sphere intersection (100 AU distance, Earth radius)
+        let au = 149_597_870_700.0_f64;
+        let center = DVec3::new(0.0, 0.0, -100.0 * au);
+        let r_earth = 6_371_000.0_f64;
+        let hit = intersect_ray_sphere(DVec3::ZERO, DVec3::NEG_Z, center, r_earth)
+            .expect("Direct ray at 100 AU must hit Earth cleanly without f64 cancellation");
+        assert!(((hit.0 - (100.0 * au - r_earth)).abs()) < 1.0);
+        assert!(((hit.1 - (100.0 * au + r_earth)).abs()) < 1.0);
+        // Grazing miss just outside radius
+        let miss_dir = DVec3::new(r_earth * 1.01, 0.0, -100.0 * au).normalize();
+        assert!(intersect_ray_sphere(DVec3::ZERO, miss_dir, center, r_earth).is_none());
+
+        // 4. Spectral reflected sunlight: identity at D = 1.0, blueshift brightens blue, redshift dims red
+        let terra_ocean = Vec3::new(0.08, 0.25, 0.65);
+        assert_eq!(spectral_reflected_sunlight_rgb(terra_ocean, 1.0), terra_ocean);
+        let shifted_blue = spectral_reflected_sunlight_rgb(terra_ocean, 2.0);
+        assert!(shifted_blue.z > shifted_blue.x && shifted_blue.z > terra_ocean.z);
+        let shifted_red = spectral_reflected_sunlight_rgb(terra_ocean, 0.35);
+        assert!(shifted_red.x > shifted_red.z && shifted_red.length() < terra_ocean.length());
+
+        // 5. RelativisticShadersPlugin registers both WGSL libraries in Bevy's Assets<Shader>
+        let mut app = App::new();
+        app.init_resource::<Assets<Shader>>();
+        app.add_plugins(RelativisticShadersPlugin);
+        let shaders = app.world().resource::<Assets<Shader>>();
+        assert!(shaders.get(&SPECTRAL_SHADER_HANDLE).is_some(), "spectral.wgsl must be registered");
+        assert!(shaders.get(&RELATIVITY_RAY_SHADER_HANDLE).is_some(), "relativity_ray.wgsl must be registered");
     }
 }

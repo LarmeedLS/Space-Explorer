@@ -2,6 +2,8 @@
     mesh_functions,
     view_transformations::position_world_to_clip,
 }
+#import space_explorer::spectral::spectral_blackbody_rgb
+#import space_explorer::relativity_ray::doppler_from_obs_dir
 
 struct CmbUniform {
     flight_dir: vec3<f32>,
@@ -24,65 +26,16 @@ struct CmbVertexOutput {
     @location(0) local_dir: vec3<f32>,
 };
 
-fn to_linear(c: f32) -> f32 {
-    if (c <= 0.04045) {
-        return c / 12.92;
-    } else {
-        return pow((c + 0.055) / 1.055, 2.4);
-    }
-}
-
-// Physical Planckian blackbody locus with astrophotographic electric sapphire-blue transition above 6,500 K.
-// Tuned for Bevy's ACES Fitted tonemapper so hot CMB (> 8,000 K) stays vividly glowing blue across
-// all Canopy Visor modes instead of clipping all three RGB channels into flat white.
-fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
-    if (temp_kelvin <= 300.0) {
-        return vec3<f32>(0.0);
-    }
-
-    let t = clamp(temp_kelvin / 100.0, 3.0, 1000.0);
-
-    var r_srgb = 1.0;
-    if (t > 66.0) {
-        r_srgb = clamp(329.698727446 * pow(t - 60.0, -0.1332047592) / 255.0, 0.0, 1.0);
-    }
-
-    var g_srgb = 0.0;
-    if (t <= 66.0) {
-        g_srgb = clamp((99.4708025861 * log(t) - 161.1195681661) / 255.0, 0.0, 1.0);
-    } else {
-        g_srgb = clamp((288.1221695283 * pow(t - 60.0, -0.0755148492)) / 255.0, 0.0, 1.0);
-    }
-
-    var b_srgb = 1.0;
-    if (t <= 19.0) {
-        b_srgb = 0.0;
-    } else if (t < 66.0) {
-        b_srgb = clamp((138.5177312231 * log(t - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0);
-    }
-
-    var infrared_fade = 1.0;
-    if (temp_kelvin < 1800.0) {
-        let x = clamp(temp_kelvin / 1800.0, 0.0, 1.0);
-        infrared_fade = x * x * (3.0 - 2.0 * x);
-    }
-
-    var rgb = vec3<f32>(
-        to_linear(r_srgb) * infrared_fade,
-        to_linear(g_srgb) * infrared_fade,
-        to_linear(b_srgb) * infrared_fade,
-    );
-
-    // Above 6,500 K (hotter than solar white), transition cleanly into bright electric sapphire blue
-    // as the Planck peak moves into ultraviolet/X-rays, keeping strong green-cyan luminance so blue
-    // stays intensely luminous & opaque-looking under ACES + Bloom without washing out to flat white.
+// True 16-band CIE 1931 Planck blackbody color with ACES-preserving sapphire blue above 6,500 K
+// so ultra-hot CMB (> 8,000 K) retains vivid electric-blue chromaticity under HDR Bloom.
+fn cmb_spectral_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
+    var rgb = spectral_blackbody_rgb(temp_kelvin);
     if (temp_kelvin > 6500.0) {
         let log_t = clamp((log(temp_kelvin) - log(6500.0)) / (log(16000.0) - log(6500.0)), 0.0, 1.0);
         let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
         let sapphire = vec3<f32>(0.0, 0.16, 1.0);
         rgb = mix(rgb, sapphire, blue_t);
     }
-
     return rgb;
 }
 
@@ -139,18 +92,12 @@ fn fragment(in: CmbVertexOutput) -> @location(0) vec4<f32> {
     var hdr_rgb = vec3<f32>(0.0);
 
     if (uniforms.aberration_enabled != 0u) {
-        // 100% EXACT Einstein relativistic Doppler formula under light aberration:
-        //   D(theta') = 1 / [gamma * (1 - beta * cos(theta'))]
-        //             = 1 / [1 / (gamma * (1 + beta)) + 2 * gamma * beta * sin^2(theta'/2)]
-        // Using sin^2(theta'/2) = 0.25 * |dir - flight_dir|^2 gives full f32 precision even at gamma > 10^7.
-        let diff = dir - flight_dir;
-        let sin_half_sq = 0.25 * dot(diff, diff);
-        let inv_d = (1.0 / max(uniforms.d_apex, 1.0)) + 2.0 * uniforms.gamma * uniforms.beta * sin_half_sq;
-        let d_local = 1.0 / max(inv_d, 1e-30);
+        // 100% EXACT cancellation-free Einstein Doppler under light aberration via space_explorer::relativity_ray
+        let d_local = doppler_from_obs_dir(dir, flight_dir, uniforms.beta, uniforms.gamma, uniforms.d_apex);
         let temp_k = d_local * 2.7255;
 
         if (temp_k > 500.0) {
-            let bb_rgb = blackbody_temperature_to_linear_rgb(temp_k);
+            let bb_rgb = cmb_spectral_linear_rgb(temp_k);
             let radiance = cmb_blackbody_hdr_radiance(temp_k) * uniforms.visor_scale;
             hdr_rgb = bb_rgb * radiance;
         }
@@ -158,6 +105,7 @@ fn fragment(in: CmbVertexOutput) -> @location(0) vec4<f32> {
         // Sub-pixel Airy diffraction anti-aliasing ONLY when the true physical visible CMB spot
         // shrinks smaller than ~1.5 screen pixels (at gamma > ~1,500): keeps the pinpoint stably
         // visible dead ahead without blinking between pixels, and strictly zero outside ~4.5 pixels.
+        let diff = dir - flight_dir;
         let dist_chord = length(diff);
         let psf_sigma = 1.35 * px_rad;
         if (dist_chord < 4.5 * px_rad) {
@@ -167,7 +115,7 @@ fn fragment(in: CmbVertexOutput) -> @location(0) vec4<f32> {
                 let u_psf = dist_chord / psf_sigma;
                 let psf = exp(-0.5 * u_psf * u_psf);
                 let apex_temp = uniforms.d_apex * 2.7255;
-                let apex_rgb = blackbody_temperature_to_linear_rgb(apex_temp);
+                let apex_rgb = cmb_spectral_linear_rgb(apex_temp);
                 let apex_rad = cmb_blackbody_hdr_radiance(apex_temp) * uniforms.visor_scale;
                 hdr_rgb = max(hdr_rgb, apex_rgb * (apex_rad * psf * subpixel_blend));
             }
@@ -180,7 +128,7 @@ fn fragment(in: CmbVertexOutput) -> @location(0) vec4<f32> {
         let temp_k = d_local * 2.7255;
 
         if (temp_k > 500.0) {
-            let bb_rgb = blackbody_temperature_to_linear_rgb(temp_k);
+            let bb_rgb = cmb_spectral_linear_rgb(temp_k);
             let radiance = cmb_blackbody_hdr_radiance(temp_k) * uniforms.visor_scale;
             hdr_rgb = bb_rgb * radiance;
         }

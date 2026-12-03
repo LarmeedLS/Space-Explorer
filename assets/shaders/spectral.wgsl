@@ -1,0 +1,247 @@
+#define_import_path space_explorer::spectral
+
+// =============================================================================
+// SPACE-EXPLORER — TRUE WAVELENGTH-BASED SPECTRAL DOPPLER ENGINE (CIE 1931)
+// =============================================================================
+// Evaluates physical Planck blackbody radiation and spectrally uplifted surface
+// reflectance across 16 visible wavelengths (380 nm -> 755 nm, Δλ = 25 nm)
+// integrated against the CIE 1931 2° Standard Observer color-matching functions
+// (Wyman, Sloan & Shirley 2013 analytic multi-lobe fit) and converted to Linear
+// sRGB (IEC 61966-2-1, D65).
+//
+// Accepts a unified frequency ratio `total_doppler = ν_obs / ν_emit` that
+// combines BOTH Special Relativity kinetic Doppler and General Relativity
+// gravitational redshift/blueshift seamlessly:
+//   λ_emit = total_doppler * λ_obs
+// =============================================================================
+
+// CODATA 2018 second radiation constant: c2 = h * c / k_B in (nm * K)
+const PLANCK_C2_NM_K: f32 = 14387768.8;
+const SOLAR_TEMP_K: f32 = 5778.0;
+
+// 16-band visible spectrum sampling grid: 380 nm ..= 755 nm (Δλ = 25 nm)
+const SPECTRAL_BANDS: i32 = 16;
+const LAMBDA_START_NM: f32 = 380.0;
+const LAMBDA_STEP_NM: f32 = 25.0;
+const LAMBDA_MAX_NM: f32 = 755.0;
+
+// CIE 1931 2° Standard Observer color-matching functions (Wyman et al. 2013)
+fn cie1931_xyz(lambda_nm: f32) -> vec3<f32> {
+    let x1 = (lambda_nm - 442.0) * select(0.0374, 0.0624, lambda_nm < 442.0);
+    let x2 = (lambda_nm - 599.8) * select(0.0323, 0.0264, lambda_nm < 599.8);
+    let x3 = (lambda_nm - 501.1) * select(0.0382, 0.0490, lambda_nm < 501.1);
+    let cx = 0.362 * exp(-0.5 * x1 * x1)
+        + 1.056 * exp(-0.5 * x2 * x2)
+        - 0.065 * exp(-0.5 * x3 * x3);
+
+    let y1 = (lambda_nm - 568.8) * select(0.0247, 0.0213, lambda_nm < 568.8);
+    let y2 = (lambda_nm - 530.9) * select(0.0322, 0.0613, lambda_nm < 530.9);
+    let cy = 0.821 * exp(-0.5 * y1 * y1)
+        + 0.286 * exp(-0.5 * y2 * y2);
+
+    let z1 = (lambda_nm - 437.0) * select(0.0278, 0.0845, lambda_nm < 437.0);
+    let z2 = (lambda_nm - 459.0) * select(0.0725, 0.0385, lambda_nm < 459.0);
+    let cz = 1.217 * exp(-0.5 * z1 * z1)
+        + 0.681 * exp(-0.5 * z2 * z2);
+
+    return max(vec3<f32>(cx, cy, cz), vec3<f32>(0.0));
+}
+
+// IEC 61966-2-1 CIE XYZ -> Linear sRGB (D65 white point)
+fn xyz_to_linear_srgb(xyz: vec3<f32>) -> vec3<f32> {
+    let r =  3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z;
+    let g = -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z;
+    let b =  0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z;
+    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+}
+
+// Overflow/underflow-free relative Planck spectral radiance at (lambda_nm, temp_k),
+// factored by exp(-x_ref) where x_ref = c2 / (755 nm * temp_k) so low temperatures
+// (300 K..1,500 K) retain full f32 precision across the entire visible band.
+fn planck_relative_spectrum(lambda_nm: f32, temp_k: f32, x_ref: f32) -> f32 {
+    let l_norm = lambda_nm / 550.0;
+    let l5 = l_norm * l_norm * l_norm * l_norm * l_norm;
+    let x = PLANCK_C2_NM_K / (lambda_nm * temp_k);
+
+    if (x < 0.001) {
+        // Exact Rayleigh-Jeans high-temperature limit: B(λ, T) ~ T / λ^4
+        // Preserve consistent relative weighting when x_ref is also tiny.
+        return exp(x_ref) / max(l5 * x, 1e-12);
+    }
+
+    let dx = x - x_ref;
+    if (dx > 80.0) {
+        return 0.0;
+    }
+
+    // 1 / (exp(x) - 1) = exp(-x) / (1 - exp(-x))
+    // Multiply by exp(+x_ref) => exp(-(x - x_ref)) / (1 - exp(-x))
+    let inv_ex = exp(-min(x, 80.0));
+    let denom = max(1.0 - inv_ex, 1e-7);
+    return exp(-dx) / (l5 * denom);
+}
+
+// True 16-band CIE 1931 Planck blackbody chromaticity in Linear sRGB (peak normalized to 1.0),
+// with smooth continuous Wien extinction below 1,800 K (0.0 at <= 300 K).
+// Works smoothly from 300 K infrared embers to 10^8 K Rayleigh-Jeans UV/X-ray blueshift.
+fn spectral_blackbody_rgb(temp_k: f32) -> vec3<f32> {
+    if (temp_k <= 300.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let t_clamped = clamp(temp_k, 300.0, 1.0e8);
+    let x_ref = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_clamped);
+
+    var xyz = vec3<f32>(0.0);
+    for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
+        let lambda_nm = LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM;
+        let radiance = planck_relative_spectrum(lambda_nm, t_clamped, x_ref);
+        xyz += cie1931_xyz(lambda_nm) * radiance;
+    }
+
+    let rgb = xyz_to_linear_srgb(xyz);
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
+    if (peak <= 1e-12) {
+        return vec3<f32>(0.0);
+    }
+
+    // Continuous Wien infrared extinction below 1,800 K (Draper visibility rolloff)
+    var infrared_fade = 1.0;
+    if (t_clamped < 1800.0) {
+        let u = clamp(t_clamped / 1800.0, 0.0, 1.0);
+        infrared_fade = u * u * (3.0 - 2.0 * u);
+    }
+
+    return (rgb / peak) * infrared_fade;
+}
+
+// Astrophotographic saturation-enhanced spectral blackbody for HDR starfields & Bloom:
+// preserves exact CIE 1931 Planckian hue while keeping stars vividly colorful under ACES tonemapping.
+fn spectral_star_rgb(temp_k: f32, sat_boost: f32) -> vec3<f32> {
+    let base_rgb = spectral_blackbody_rgb(temp_k);
+    let peak_orig = max(base_rgb.r, max(base_rgb.g, base_rgb.b));
+    if (peak_orig <= 1e-6) {
+        return vec3<f32>(0.0);
+    }
+    let y = dot(base_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat_rgb = max(vec3<f32>(0.0), vec3<f32>(y) + sat_boost * (base_rgb - vec3<f32>(y)));
+    let peak_sat = max(sat_rgb.r, max(sat_rgb.g, max(sat_rgb.b, 1e-4)));
+    return sat_rgb * (peak_orig / peak_sat);
+}
+
+// Smooth physical RGB-to-spectrum reflectance uplifting R(λ) across UV (200 nm),
+// Visible (380-700 nm), and Near-IR (700-1400 nm).
+fn uplift_albedo_spectrum(albedo_rgb: vec3<f32>, lambda_nm: f32) -> f32 {
+    let b_d = (lambda_nm - 455.0) / 48.0;
+    let g_d = (lambda_nm - 540.0) / 52.0;
+    let r_d = (lambda_nm - 630.0) / 62.0;
+
+    let wb = exp(-0.5 * b_d * b_d);
+    let wg = exp(-0.5 * g_d * g_d);
+    let wr = exp(-0.5 * r_d * r_d);
+
+    let w_sum = wb + wg + wr;
+    var vis_refl = 0.0;
+    if (w_sum > 1e-4) {
+        vis_refl = (albedo_rgb.r * wr + albedo_rgb.g * wg + albedo_rgb.b * wb) / w_sum;
+    }
+
+    // Physical Near-IR extension (> 690 nm): rocky/vegetated land retains strong NIR reflectance,
+    // while deep blue oceans absorb NIR smoothly.
+    let nir_level = clamp(0.60 * albedo_rgb.r + 0.35 * albedo_rgb.g + 0.05 * albedo_rgb.b, 0.02, 1.0);
+    let nir_blend = smoothstep(660.0, 760.0, lambda_nm);
+    let nir_tail = exp(-max(lambda_nm - 760.0, 0.0) / 700.0);
+
+    // Physical Near-UV attenuation (< 400 nm): planetary atmospheres & regolith absorb deep UV.
+    let uv_level = clamp(0.75 * albedo_rgb.b + 0.20 * albedo_rgb.g + 0.05 * albedo_rgb.r, 0.02, 1.0);
+    let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
+    let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
+
+    var refl = mix(vis_refl, nir_level * nir_tail, nir_blend);
+    refl = mix(refl, uv_level * uv_rolloff, uv_blend);
+    return clamp(refl, 0.0, 1.5);
+}
+
+// True wavelength-shifted reflected sunlight for planetary surfaces, clouds, and rings:
+// Evaluates R(D * λ_obs) * B(λ_obs, D * 5778 K) across 16 CIE 1931 visible bands.
+// Guaranteed exact rest-frame identity at total_doppler == 1.0 (blends smoothly near D = 1).
+fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) -> vec3<f32> {
+    let d = max(total_doppler, 0.001);
+    if (abs(d - 1.0) < 1e-4) {
+        return albedo_rgb;
+    }
+
+    let t_shifted = clamp(d * SOLAR_TEMP_K, 300.0, 1.0e8);
+    let x_ref_shift = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_shifted);
+    let x_ref_rest = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * SOLAR_TEMP_K);
+
+    var xyz_shift = vec3<f32>(0.0);
+    var xyz_rest_albedo = vec3<f32>(0.0);
+    var xyz_rest_white = vec3<f32>(0.0);
+    var xyz_shift_white = vec3<f32>(0.0);
+
+    for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
+        let lambda_obs = LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM;
+        let cie = cie1931_xyz(lambda_obs);
+
+        let b_rest = planck_relative_spectrum(lambda_obs, SOLAR_TEMP_K, x_ref_rest);
+        let b_shift = planck_relative_spectrum(lambda_obs, t_shifted, x_ref_shift);
+
+        let refl_rest = uplift_albedo_spectrum(albedo_rgb, lambda_obs);
+        let refl_shift = uplift_albedo_spectrum(albedo_rgb, lambda_obs * d);
+
+        xyz_rest_white += cie * b_rest;
+        xyz_rest_albedo += cie * (b_rest * refl_rest);
+        xyz_shift_white += cie * b_shift;
+        xyz_shift += cie * (b_shift * refl_shift);
+    }
+
+    let rgb_rest_white = max(xyz_to_linear_srgb(xyz_rest_white), vec3<f32>(1e-5));
+    let rgb_shift_white = max(xyz_to_linear_srgb(xyz_shift_white), vec3<f32>(1e-5));
+    let rgb_rest_albedo = max(xyz_to_linear_srgb(xyz_rest_albedo), vec3<f32>(1e-6));
+    let rgb_shift = xyz_to_linear_srgb(xyz_shift);
+
+    // Preserve exact rest-frame texture chromaticity at D = 1.0 while smoothly applying
+    // the full spectral shift ratio as D departs from 1.0.
+    let rest_peak = max(rgb_rest_white.r, max(rgb_rest_white.g, rgb_rest_white.b));
+    let shift_peak = max(rgb_shift_white.r, max(rgb_shift_white.g, rgb_shift_white.b));
+    let norm_shift = rgb_shift / max(shift_peak, 1e-6);
+    let norm_rest = rgb_rest_albedo / max(rest_peak, 1e-6);
+
+    // Chromatic adaptation ratio anchored to the exact input albedo at D = 1.0
+    let shift_blend = clamp(abs(log(d)) * 4.0, 0.0, 1.0);
+    let adapted = mix(albedo_rgb, norm_shift * (albedo_rgb / max(norm_rest, vec3<f32>(1e-4))), 1.0 - shift_blend);
+    let spectral_rgb = mix(adapted, norm_shift, shift_blend);
+
+    // Relativistic beaming & infrared visibility envelope
+    let beaming = d * d * d;
+    if (d < 1.0) {
+        var ir_fade = 1.0;
+        if (t_shifted < 1800.0) {
+            let u = clamp(t_shifted / 1800.0, 0.0, 1.0);
+            ir_fade = u * u * (3.0 - 2.0 * u);
+        }
+        return spectral_rgb * clamp(beaming * ir_fade, 0.0, 1.0);
+    } else {
+        return spectral_rgb * clamp(beaming, 1.0, 6.0);
+    }
+}
+
+// Relativistic blueshifted intrinsic thermal emission for planets/moons (100 K..737 K)
+// using the same CIE 1931 spectral integration above the 800 K Draper incandescence threshold.
+fn spectral_planet_thermal_rgb(rest_temp_k: f32, total_doppler: f32) -> vec3<f32> {
+    let t_eff = max(total_doppler, 0.0) * rest_temp_k;
+    if (t_eff < 800.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let u = clamp((t_eff - 800.0) / 2200.0, 0.0, 1.0);
+    let intensity_fade = u * u * (3.0 - 2.0 * u);
+
+    var beaming_mult = clamp(total_doppler * 0.5, 0.2, 4.0);
+    if (total_doppler > 8.0) {
+        beaming_mult = 4.0 + min((total_doppler - 8.0) * 1.5, 36.0);
+    }
+
+    return spectral_blackbody_rgb(t_eff) * (intensity_fade * beaming_mult);
+}

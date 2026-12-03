@@ -985,7 +985,11 @@ mod tests {
         assert!(t_120 > 500.0, "gamma 120 should cross visible threshold");
 
         let col_120 = crate::relativity::blackbody_temperature_to_linear_rgb(t_120);
-        assert!(col_120.red > col_120.green && col_120.green > col_120.blue, "650 K ember must be crimson red");
+        assert!(
+            col_120.red > 0.05 && col_120.red > col_120.green && col_120.green >= col_120.blue,
+            "650 K ember must be pure crimson red (got {:?})",
+            col_120
+        );
     }
 
     #[test]

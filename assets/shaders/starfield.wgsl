@@ -2,6 +2,11 @@
     mesh_functions,
     view_transformations::position_world_to_clip,
 }
+#import space_explorer::spectral::spectral_star_rgb
+#import space_explorer::relativity_ray::{
+    aberrate_dir_from_rapidity,
+    doppler_from_rest_dir,
+}
 
 struct StarfieldUniform {
     rapidity: vec3<f32>,
@@ -30,98 +35,6 @@ struct StarVertexOutput {
     @location(1) uv: vec2<f32>,
 };
 
-fn to_linear(c: f32) -> f32 {
-    if (c <= 0.04045) {
-        return c / 12.92;
-    } else {
-        return pow((c + 0.055) / 1.055, 2.4);
-    }
-}
-
-// Analytical Planckian blackbody chromaticity fit with astrophotographic saturation boost
-fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
-    if (temp_kelvin <= 300.0) {
-        return vec3<f32>(0.0);
-    }
-
-    let t = clamp(temp_kelvin / 100.0, 3.0, 1000.0);
-
-    var r_srgb = 1.0;
-    if (t > 66.0) {
-        r_srgb = clamp(329.698727446 * pow(t - 60.0, -0.1332047592) / 255.0, 0.0, 1.0);
-    }
-
-    var g_srgb = 0.0;
-    if (t <= 66.0) {
-        g_srgb = clamp((99.4708025861 * log(t) - 161.1195681661) / 255.0, 0.0, 1.0);
-    } else {
-        g_srgb = clamp((288.1221695283 * pow(t - 60.0, -0.0755148492)) / 255.0, 0.0, 1.0);
-    }
-
-    var b_srgb = 1.0;
-    if (t <= 19.0) {
-        b_srgb = 0.0;
-    } else if (t < 66.0) {
-        b_srgb = clamp((138.5177312231 * log(t - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0);
-    }
-
-    var infrared_fade = 1.0;
-    if (temp_kelvin < 1800.0) {
-        let x = clamp(temp_kelvin / 1800.0, 0.0, 1.0);
-        infrared_fade = x * x * (3.0 - 2.0 * x);
-    }
-
-    let r_lin = to_linear(r_srgb);
-    let g_lin = to_linear(g_srgb);
-    let b_lin = to_linear(b_srgb);
-
-    // Astrophotographic saturation boost: prevents stars from washing out to pure white under bloom and tonemapping
-    let y = 0.2126 * r_lin + 0.7152 * g_lin + 0.0722 * b_lin;
-    let sat = 2.0;
-    let r_sat = max(0.0, y + sat * (r_lin - y));
-    let g_sat = max(0.0, y + sat * (g_lin - y));
-    let b_sat = max(0.0, y + sat * (b_lin - y));
-    let peak = max(r_sat, max(g_sat, max(b_sat, 1e-4)));
-    let peak_orig = max(r_lin, max(g_lin, b_lin));
-    let norm = peak_orig / peak;
-
-    return vec3<f32>(r_sat * norm * infrared_fade, g_sat * norm * infrared_fade, b_sat * norm * infrared_fade);
-}
-
-// Analytical relativistic aberration using rapidity half-angle formulation:
-// tan(theta'/2) = exp(-||zeta||) * tan(theta/2)
-fn aberrate_direction_from_rapidity(dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<f32> {
-    let zeta = length(rapidity);
-    if (zeta < 1e-6) {
-        return normalize(dir);
-    }
-
-    let beta_hat = rapidity / zeta;
-    let cos_theta = clamp(dot(dir, beta_hat), -1.0, 1.0);
-    let theta = acos(cos_theta);
-
-    if (theta < 1e-5) {
-        return beta_hat;
-    }
-    if (theta > 3.14159265 - 1e-5) {
-        return -beta_hat;
-    }
-
-    let half_theta = theta * 0.5;
-    let exp_minus_zeta = exp(-zeta);
-    let tan_half_prime = exp_minus_zeta * tan(half_theta);
-    let theta_prime = 2.0 * atan(tan_half_prime);
-
-    let n_perp = dir - beta_hat * cos_theta;
-    let len_perp = length(n_perp);
-    var u_perp = vec3<f32>(0.0);
-    if (len_perp > 1e-6) {
-        u_perp = n_perp / len_perp;
-    }
-
-    return normalize(beta_hat * cos(theta_prime) + u_perp * sin(theta_prime));
-}
-
 @vertex
 fn vertex(in: StarVertexInput) -> StarVertexOutput {
     var out: StarVertexOutput;
@@ -130,7 +43,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let n0 = normalize(in.normal);
     var obs_dir = n0;
     if (uniforms.aberration_enabled != 0u && length(uniforms.rapidity) > 1e-6) {
-        obs_dir = aberrate_direction_from_rapidity(n0, uniforms.rapidity);
+        obs_dir = aberrate_dir_from_rapidity(n0, uniforms.rapidity);
     }
 
     // Billboarding orientation perpendicular to observed ray direction
@@ -152,18 +65,13 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     // so all physical 1:1 celestial bodies (even at 100 AU) strictly occlude background stars.
     out.clip_position.z = 0.0;
 
-    // Relativistic Doppler shift, thermal blackbody radiation & relativistic beaming
+    // True 16-band CIE 1931 wavelength-based relativistic Doppler shift & beaming
     var shifted_col = in.color.rgb;
     var beaming = 1.0;
     let rest_temp = in.color.a;
     let brightness = in.position.z;
 
     if (uniforms.doppler_enabled != 0u && uniforms.beta > 1e-5) {
-        // Cancellation-free relativistic Doppler factor computed from rest star direction n0:
-        //   D(theta_0) = gamma * (1 + beta * cos(theta_0))
-        //              = 1 / [gamma * (1 + beta)] + 2 * gamma * beta * cos^2(theta_0 / 2)
-        // Using cos^2(theta_0 / 2) = 0.25 * |n0 + beta_hat|^2 eliminates f32 `1 - cos` underflow
-        // and prevents the forward star cluster from strobing white <-> blue while accelerating near c.
         let rap_len = length(uniforms.rapidity);
         var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
         if (rap_len > 1e-6) {
@@ -174,12 +82,9 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
                 beta_hat = uniforms.beta_vec / bv_len;
             }
         }
-        let sum_vec = n0 + beta_hat;
-        let cos_half_sq = 0.25 * dot(sum_vec, sum_vec);
-        let d_apex = max(uniforms.gamma * (1.0 + uniforms.beta), 1.0);
-        let doppler = clamp((1.0 / d_apex) + 2.0 * uniforms.gamma * uniforms.beta * cos_half_sq, 0.001, 20.0);
+        let doppler = clamp(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001, 20.0);
         let shifted_temp = doppler * rest_temp;
-        shifted_col = blackbody_temperature_to_linear_rgb(shifted_temp);
+        shifted_col = spectral_star_rgb(shifted_temp, 2.0);
         beaming = clamp(doppler * doppler * doppler, 0.0, 10.0);
     }
 
