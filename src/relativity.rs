@@ -647,7 +647,8 @@ pub fn exact_penrose_bounding_cone(
         return (DVec3::NEG_Z, std::f64::consts::FRAC_PI_2);
     }
     if distance <= physical_radius || distance < 1.0 {
-        return (c_hat, std::f64::consts::FRAC_PI_2);
+        let obs_c = aberrate_direction_from_rapidity(c_hat, rapidity);
+        return (obs_c, std::f64::consts::FRAC_PI_2);
     }
 
     let alpha = (physical_radius / distance).clamp(0.0, 1.0).asin();

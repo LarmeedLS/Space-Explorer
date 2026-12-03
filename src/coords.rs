@@ -129,6 +129,47 @@ pub fn calculate_uv_sphere_sagitta_drop(local_dir: DVec3, radius: f64) -> f64 {
 ///    - Combined with Reversed-Z 32-bit float depth and astronomical far plane (1.0e16 m ~ 1.05 ly),
 ///      depth buffer precision is monotonic and uniform across 16 orders of magnitude.
 ///    - Completely eliminates artificial mesh scaling, flattening, and depth inversions.
+/// Computes the smooth landing-skid belly clearance shift (ZERO UV-sphere polygon sagitta!)
+/// for any analytically ray-traced spherical or triaxial-ellipsoid celestial body.
+/// Shared between `floating_origin_system` and `celestial_optics_system` so proxy & ray-traced
+/// surfaces stay 100% flush with the Corvette's landing skids (-13.95 m) everywhere on the globe.
+pub fn compute_raytraced_belly_shift(
+    body_radius: f64,
+    dist: f64,
+    dir_to_body: DVec3,
+    body_rot: Quat,
+    ellipsoid_opt: Option<&crate::celestial::EllipsoidRadii>,
+    is_landed_on_this_body: bool,
+) -> DVec3 {
+    if body_radius >= 100_000_000.0 {
+        return DVec3::ZERO;
+    }
+    let to_shuttle_normal = -dir_to_body;
+    let body_drot = body_rot.as_dquat();
+    let (effective_r, world_surf_normal) = if let Some(ellipsoid) = ellipsoid_opt {
+        let local_dir = body_drot.inverse() * to_shuttle_normal;
+        let eff_r = ellipsoid.surface_radius_in_local_dir(local_dir);
+        let local_n = ellipsoid.surface_normal_in_local_dir(local_dir);
+        let world_n = (body_drot * local_n).normalize();
+        (eff_r, world_n)
+    } else {
+        (body_radius, to_shuttle_normal)
+    };
+
+    let altitude = if is_landed_on_this_body {
+        0.0
+    } else {
+        (dist - effective_r).max(0.0)
+    };
+    if altitude < 50_000.0 {
+        let t = (1.0 - altitude / 50_000.0).clamp(0.0, 1.0);
+        let smooth_blend = t * t * (3.0 - 2.0 * t);
+        -world_surf_normal * (crate::flight::SHUTTLE_BELLY_CLEARANCE * smooth_blend)
+    } else {
+        DVec3::ZERO
+    }
+}
+
 pub fn floating_origin_system(
     shuttle_query: Query<(&UniversalPosition, &crate::relativity::RelativisticState, &crate::flight::Shuttle), With<Shuttle>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
@@ -142,6 +183,8 @@ pub fn floating_origin_system(
             Option<&crate::celestial::BodyVelocity>,
             Option<&crate::celestial::EllipsoidRadii>,
             Option<&crate::celestial::EarthSurfaceBody>,
+            Option<&crate::celestial::RayTracedCelestialBody>,
+            Option<&MeshMaterial3d<crate::celestial::RelativisticPlanetMaterial>>,
         ),
         Without<Shuttle>,
     >,
@@ -153,8 +196,17 @@ pub fn floating_origin_system(
     let origin = shuttle_upos.0;
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(crate::relativity::REAL_C);
 
-    for (entity, upos, mut transform, celestial, body_vel_opt, ellipsoid_opt, earth_surface_opt) in
-        world_query.iter_mut()
+    for (
+        entity,
+        upos,
+        mut transform,
+        celestial,
+        body_vel_opt,
+        ellipsoid_opt,
+        earth_surface_opt,
+        raytraced_opt,
+        rt_planet_opt,
+    ) in world_query.iter_mut()
     {
         let relative_pos = upos.0 - origin;
         let dist = relative_pos.length();
@@ -167,17 +219,18 @@ pub fn floating_origin_system(
         let dir = relative_pos / dist;
 
         if let Some(body) = celestial {
-            // Relativistic Aberration depends strictly on the RELATIVE velocity between the observer and the source.
-            // If the shuttle is landed on a celestial body, its relative velocity to that body's surface is exactly zero.
-            // At ultra-relativistic speeds (beta >= 0.95) or stationary bodies (Sol), use exact `rel_state.rapidity`
-            // directly instead of round-tripping through `atanh(v_rel / c)`, which loses precision and causes
-            // left/right visual & target-reticle jitter when accelerating near c.
             let is_landed_on_this_body = shuttle.landed_body == Some(entity);
 
-            // Step 2: Per-pixel relativistic ray-traced Terra (`EarthSurfaceBody`) uses an exact
-            // Penrose bounding proxy sphere (with 0 m UV-sphere polygon sagitta!) while the fragment
-            // shaders un-aberrate every pixel ray and intersect Terra at true 1:1 physical radius.
-            if earth_surface_opt.is_some() {
+            // Step 2 & Step 3: Per-pixel relativistic ray-traced celestial bodies (Sol, Terra, all ~38
+            // planets/moons/triaxial ellipsoids, rings & atmospheres) use an exact Penrose bounding proxy
+            // sphere (with ZERO UV-sphere polygon sagitta!) while their fragment shaders un-aberrate
+            // every pixel ray and intersect the true 1:1 analytical geometry.
+            let rt_envelope_mult = raytraced_opt
+                .map(|rt| rt.envelope_multiplier)
+                .or_else(|| earth_surface_opt.map(|_| 1.03))
+                .or_else(|| rt_planet_opt.map(|_| 1.01));
+
+            if let Some(envelope_mult) = rt_envelope_mult {
                 let rel_rapidity = if optics.aberration_enabled && !is_landed_on_this_body {
                     let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
                     crate::relativity::exact_relative_rapidity(
@@ -192,46 +245,59 @@ pub fn floating_origin_system(
                     DVec3::ZERO
                 };
 
-                // Exact ray-traced sphere has ZERO polygon sagitta deficit; only apply the smooth
-                // -13.95 m belly landing skid clearance when close to / landed on Terra.
-                let altitude = if is_landed_on_this_body {
-                    0.0
-                } else {
-                    (dist - body.physical_radius).max(0.0)
-                };
-                let belly_shift = if altitude < 50_000.0 {
-                    let t = (1.0 - altitude / 50_000.0).clamp(0.0, 1.0);
-                    let smooth_blend = t * t * (3.0 - 2.0 * t);
-                    // Push Earth center away along `dir` (inward normal) by SHUTTLE_BELLY_CLEARANCE
-                    dir * (crate::flight::SHUTTLE_BELLY_CLEARANCE * smooth_blend)
-                } else {
-                    DVec3::ZERO
-                };
+                let belly_shift = compute_raytraced_belly_shift(
+                    body.physical_radius,
+                    dist,
+                    dir,
+                    transform.rotation,
+                    ellipsoid_opt,
+                    is_landed_on_this_body,
+                );
 
-                // Envelope covers outer atmosphere (1.022 R_earth) with margin so neither surface,
-                // clouds, nor volumetric limb atmosphere ever clip against the proxy boundary.
-                let r_envelope = body.physical_radius * 1.03;
-                let (penrose_dir, alpha_prime_env) = crate::relativity::exact_penrose_bounding_cone(
+                let max_r = ellipsoid_opt
+                    .map(|e| e.radii.max_element())
+                    .unwrap_or(body.physical_radius);
+                let r_envelope = max_r * envelope_mult;
+                // Aim transform.translation dead-center on the ACTUAL solid body's Penrose disk
+                // (never jumping to un-aberrated rest direction when entering Sol's 1.40x corona,
+                // Saturn's 2.42x rings, or a planet's atmosphere envelope!), while sizing the proxy
+                // bounding cone to strictly enclose the full outer envelope around `penrose_dir`.
+                let (penrose_dir, _) = crate::relativity::exact_penrose_bounding_cone(
+                    max_r,
+                    dist,
+                    dir,
+                    rel_rapidity,
+                );
+                let (env_dir, alpha_prime_env) = crate::relativity::exact_penrose_bounding_cone(
                     r_envelope,
                     dist,
                     dir,
                     rel_rapidity,
                 );
+                let env_offset = penrose_dir.dot(env_dir).clamp(-1.0, 1.0).acos();
+                let alpha_bound = (alpha_prime_env + env_offset).min(std::f64::consts::FRAC_PI_2);
 
                 const MAX_RENDER_DIST_M: f64 = 1.0e15;
                 let render_dist = dist.min(MAX_RENDER_DIST_M);
                 let outside_proxy =
-                    dist > r_envelope * 1.08 && alpha_prime_env < 72.0_f64.to_radians();
+                    dist > r_envelope * 1.08 && alpha_bound < 72.0_f64.to_radians();
+
+                let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
+                    // Sol far-field Gaussian star PSF footprint (~8px) so it never blinks at 30 AU..200 ly
+                    0.0052
+                } else {
+                    0.0004
+                };
 
                 let proxy_radius = if outside_proxy {
-                    let alpha_padded = (alpha_prime_env * 1.06)
-                        .clamp(0.0004, 78.0_f64.to_radians());
-                    (render_dist * alpha_padded.sin()).clamp(1.0, render_dist * 0.94)
+                    let alpha_padded = (alpha_bound * 1.06)
+                        .clamp(min_alpha_rad, 78.0_f64.to_radians());
+                    (render_dist * alpha_padded.sin()).clamp(1.0, render_dist * 0.92)
                 } else {
-                    // Close to Terra, inside atmosphere, landed, or wide receding relativistic cone:
+                    // Close to body, inside atmosphere/rings/corona, landed, or wide receding relativistic cone:
                     // expand proxy well past camera so back-faces cover 100% of the viewport while
-                    // translation still aims dead-center on Terra's apparent Penrose direction (HUD reticle).
-                    (render_dist * 1.35).max(body.physical_radius * 1.35)
+                    // translation still aims dead-center on the apparent Penrose direction (HUD reticle).
+                    (render_dist * 1.35).max(r_envelope * 1.35)
                 };
 
                 transform.translation = ((penrose_dir * render_dist) + belly_shift).as_vec3();
@@ -676,5 +742,140 @@ mod tests {
             tf_far.scale.x
         );
         assert!(tf_far.translation.z < -99_000_000.0, "Proxy center must remain aimed directly at Terra");
+    }
+
+    #[test]
+    fn test_step3_sol_receding_penrose_proxy_and_haumea_ellipsoid_clearance() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticConfig::default());
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            ..default()
+        });
+
+        let r_sol = 696_340_000.0_f64;
+        let sol_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::PrimaryStar,
+                crate::celestial::RayTracedCelestialBody {
+                    envelope_multiplier: 1.40,
+                },
+                UniversalPosition(DVec3::ZERO),
+                Transform::default(),
+                CelestialBody {
+                    physical_radius: r_sol,
+                    mass_kg: 1.9885e30,
+                },
+            ))
+            .id();
+
+        let haumea_pos = DVec3::new(6.0e12, 0.0, 0.0);
+        let haumea_ell = crate::celestial::EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+        let haumea_rot = Quat::from_rotation_z(0.45);
+        let haumea_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::RayTracedCelestialBody {
+                    envelope_multiplier: 1.01,
+                },
+                haumea_ell.clone(),
+                UniversalPosition(haumea_pos),
+                Transform::from_rotation(haumea_rot),
+                CelestialBody {
+                    physical_radius: 780_000.0,
+                    mass_kg: 4.006e21,
+                },
+            ))
+            .id();
+
+        // 1. Receding from Sol at 0.99c from 5 R_sol:
+        //    Penrose expansion blows Sol's apparent radius past the Case B threshold (NO 3.5x cap!),
+        //    so floating_origin_system MUST switch Sol's proxy to Case B enclosing sphere.
+        let mut rel_state = crate::relativity::RelativisticState::default();
+        rel_state.rapidity = DVec3::new(0.0, 0.0, -(0.99_f64.atanh())); // flying -Z away from Sol at +Z
+        rel_state.update_from_rapidity(crate::relativity::REAL_C);
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                crate::flight::Shuttle::default(),
+                rel_state,
+                UniversalPosition(DVec3::new(0.0, 0.0, -5.0 * r_sol)),
+                Transform::default(),
+            ))
+            .id();
+
+        app.add_systems(Update, floating_origin_system);
+        app.update();
+
+        let sol_tf = *app.world().get::<Transform>(sol_ent).unwrap();
+        assert!(
+            sol_tf.scale.x > sol_tf.translation.length() * 1.15,
+            "Receding Sol at 0.99c must expand seamlessly into Case B enclosing proxy (no 3.5x cap), scale={} dist={}",
+            sol_tf.scale.x,
+            sol_tf.translation.length()
+        );
+
+        // 1b. Flying past Sol at 97.73% c INSIDE Sol's 1.40x corona envelope (dist = 917,425 km < 974,876 km):
+        //     `transform.translation` (HUD apparent reticle) MUST stay aimed at Sol's aberrated visible disk
+        //     center (pulled forward toward flight direction), NEVER snapping back to un-aberrated rest direction!
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            // Sol is 917,425 km to our left (-X) while we fly forward (-Z) at 97.73% c
+            upos.0 = DVec3::new(917_425_000.0, 0.0, 0.0);
+        }
+        {
+            let mut rs = app.world_mut().get_mut::<crate::relativity::RelativisticState>(shuttle_ent).unwrap();
+            rs.rapidity = DVec3::new(0.0, 0.0, -(0.9773_f64.atanh()));
+            rs.update_from_rapidity(crate::relativity::REAL_C);
+        }
+        app.update();
+        let sol_tf_corona = *app.world().get::<Transform>(sol_ent).unwrap();
+        let sol_reticle_dir = sol_tf_corona.translation.normalize();
+        assert!(
+            sol_reticle_dir.z < -0.65,
+            "Inside Sol's 1.40x corona envelope at 97.73% c, HUD apparent reticle must stay strongly aberrated forward (-Z), got {:?}",
+            sol_reticle_dir
+        );
+
+        // 2. Landed on sloped mid-latitude of triaxial Haumea:
+        //    ZERO polygon sagitta — proxy center shifts strictly along Haumea's true ellipsoid surface normal by -13.95 m!
+        let local_dir = DVec3::new(0.6, 0.7, 0.387_298_334_6).normalize();
+        let surf_r = haumea_ell.surface_radius_in_local_dir(local_dir);
+        let local_n = haumea_ell.surface_normal_in_local_dir(local_dir);
+        let world_dir = (haumea_rot.as_dquat() * local_dir).normalize();
+        let world_n = (haumea_rot.as_dquat() * local_n).normalize();
+        let landed_pos = haumea_pos + world_dir * surf_r;
+
+        {
+            let mut s = app.world_mut().get_mut::<crate::flight::Shuttle>(shuttle_ent).unwrap();
+            s.landed_body = Some(haumea_ent);
+        }
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = landed_pos;
+        }
+        {
+            let mut rs = app.world_mut().get_mut::<crate::relativity::RelativisticState>(shuttle_ent).unwrap();
+            rs.rapidity = DVec3::ZERO;
+            rs.update_from_rapidity(crate::relativity::REAL_C);
+        }
+        app.update();
+
+        let haumea_tf = *app.world().get::<Transform>(haumea_ent).unwrap();
+        let expected_center = (haumea_pos - landed_pos) - world_n * crate::flight::SHUTTLE_BELLY_CLEARANCE;
+        assert!(
+            (haumea_tf.translation.as_dvec3() - expected_center).length() < 1.0,
+            "Ray-traced Haumea must shift strictly along ellipsoid normal by -13.95 m with zero sagitta: got {:?} vs {:?}",
+            haumea_tf.translation,
+            expected_center
+        );
+        assert!(
+            haumea_tf.scale.x > haumea_tf.translation.length() * 1.2,
+            "Landed Haumea must use Case B enclosing proxy, scale={} dist={}",
+            haumea_tf.scale.x,
+            haumea_tf.translation.length()
+        );
     }
 }

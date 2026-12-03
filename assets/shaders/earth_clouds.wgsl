@@ -31,6 +31,10 @@ struct EarthCloudsUniformData {
     aber_rapidity_and_beta: vec4<f32>,
     // XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
     flight_dir_and_gamma: vec4<f32>,
+    // Ship bow spotlight for realistic night-side cloud illumination (with round-trip D^2 Doppler)
+    bow_spot_pos_inv_range_sq: vec4<f32>,
+    bow_spot_dir_cos_outer: vec4<f32>,
+    bow_spot_power_cos_inner: vec4<f32>,
 }
 
 struct CloudFragOut {
@@ -141,11 +145,41 @@ fn fragment(
     let city_glow = city_under * vec3<f32>(1.0, 0.70, 0.35)
         * (0.28 * visor_tint * night_mask) * white_doppler;
 
-    // Night clouds remain softly translucent dark silhouettes so bright cities shine through
-    let night_alpha_scale = mix(0.45, 0.92, smoothstep(-0.20, 0.15, ndotl));
+    // Ship bow spotlight illumination on Earth's dark-side cloud banks (with exact D^2 double-Doppler)
+    var spot_cloud_rgb = vec3<f32>(0.0);
+    var spot_boost = 0.0;
+    if dot(clouds.bow_spot_power_cos_inner.rgb, clouds.bow_spot_power_cos_inner.rgb) > 1e-8 {
+        let P_cloud = view.world_position.xyz + rest_dir * t_cloud;
+        let to_light = clouds.bow_spot_pos_inv_range_sq.xyz - P_cloud;
+        let dist_sq = dot(to_light, to_light);
+        let factor = dist_sq * clouds.bow_spot_pos_inv_range_sq.w;
+        if dist_sq > 1e-4 && factor < 1.0 {
+            let L = to_light * inverseSqrt(dist_sq);
+            let ndotl_spot = max(dot(N, L), 0.0);
+            if ndotl_spot > 0.0 {
+                let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+                let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+                let cd = dot(-clouds.bow_spot_dir_cos_outer.xyz, L);
+                let cos_outer = clouds.bow_spot_dir_cos_outer.w;
+                let cos_inner = clouds.bow_spot_power_cos_inner.w;
+                let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+                let irrad = (clouds.bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2800.0;
+                let d_spot = d_pixel * d_pixel;
+                let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
+                let lit_c = irrad * spot_white * (0.25 + 0.75 * ndotl_spot) * visor_tint;
+                spot_cloud_rgb = lit_c;
+                spot_boost = clamp(max(lit_c.r, max(lit_c.g, lit_c.b)) * 1.8, 0.0, 1.0);
+            }
+        }
+    }
+
+    // Night clouds remain softly translucent dark silhouettes so bright cities shine through,
+    // and become opaque white banks wherever sunlight OR the ship's High Beam hits them!
+    let lit_presence = max(smoothstep(-0.20, 0.15, ndotl), spot_boost);
+    let night_alpha_scale = mix(0.45, 0.92, lit_presence);
     let alpha = clamp(pow(density, 0.82) * night_alpha_scale, 0.0, 0.94);
 
-    let final_rgb = day_rgb + city_glow + thermal_pixel;
+    let final_rgb = day_rgb + spot_cloud_rgb + city_glow + thermal_pixel;
 
     // Depth-test (read-only, depth_write_enabled = false) at exact cloud shell distance along obs_dir
     let t_depth = clamp(t_cloud * 0.9999, 0.101, 1.0e15);

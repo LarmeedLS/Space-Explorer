@@ -117,7 +117,7 @@ impl FlashlightMode {
                 // Always softer than HighBeam (~1,200 lux) and scales smoothly with surface altitude
                 // (min 30 m) so dark landing terrain (e.g. Haumea) stays clearly visible without flare.
                 let d_eff = target_surface_alt_m.clamp(30.0, 15_000.0) as f32;
-                let intensity = 600.0 * 4.0 * std::f32::consts::PI * d_eff * d_eff;
+                let intensity = 900.0 * 4.0 * std::f32::consts::PI * d_eff * d_eff;
                 let range = (d_eff * 3.0).clamp(15_000.0, 45_000.0);
                 (
                     intensity,
@@ -208,13 +208,16 @@ pub fn ship_flashlight_update_system(
     let (surface_alt, body_radius, focus_entity) = nav
         .as_ref()
         .map(|n| {
-            // Prefer the locked target when pointing near it and within searchlight reach
+            // Prefer the locked target when pointing near it and within its full spotlight falloff
+            // envelope (`range = 3 * max_reach + 2 * R`) so High Beam fades in smoothly from 0% via
+            // inverse-square + Filament falloff instead of popping abruptly at `2 * max_reach`.
             if let Some(t_alt) = n.altitude_m {
                 let target_reach = high_beam_max_reach_m(n.target_radius_m);
+                let full_falloff_range = target_reach * 3.0 + n.target_radius_m.max(0.0) * 2.0;
                 if n.target_entity.is_some()
                     && n.is_in_front
                     && n.bearing_deg.abs() <= 40.0
-                    && t_alt <= target_reach * 2.0
+                    && t_alt <= full_falloff_range * 1.1
                 {
                     return (t_alt, n.target_radius_m, n.target_entity);
                 }
@@ -320,9 +323,7 @@ pub fn spawn_world(
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
     mut dust_halo_materials: ResMut<Assets<crate::stars::InterstellarDustHaloMaterial>>,
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
-    mut sun_materials: ResMut<Assets<crate::celestial::SolarPhotosphereMaterial>>,
-    mut corona_materials: ResMut<Assets<crate::celestial::SolarCoronaMaterial>>,
-    mut atmosphere_materials: ResMut<Assets<crate::celestial::AtmosphereShellMaterial>>,
+    mut celestial_mats: crate::celestial::CelestialMaterialAssets,
     mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
     mut earth_clouds_materials: ResMut<Assets<crate::celestial::EarthCloudsMaterial>>,
     mut earth_atmo_materials: ResMut<Assets<crate::celestial::EarthAtmosphereMaterial>>,
@@ -403,9 +404,7 @@ pub fn spawn_world(
         &mut commands,
         &mut meshes,
         &mut materials,
-        &mut sun_materials,
-        &mut corona_materials,
-        &mut atmosphere_materials,
+        &mut celestial_mats,
         &mut earth_surface_materials,
         &mut earth_clouds_materials,
         &mut earth_atmo_materials,

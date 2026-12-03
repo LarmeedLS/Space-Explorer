@@ -291,3 +291,47 @@ fn intersect_ray_planet_exact(
     out.normal_far = normalize(ro + rd * t_far);
     return out;
 }
+
+// Precision-safe analytical Ray-Ring-Plane intersection in planet body-local equatorial coordinates (y = 0):
+// Returns vec2(t_hit_m, radial_u) where radial_u = (r - r_inner) / (r_outer - r_inner) in [0, 1].
+// Miss is indicated by t_hit_m < 0.0 (returns vec2(-1.0, 0.0)).
+// Cancellation-free from 1 m above the ring plane out to 100 AU+.
+fn intersect_ray_ring_plane(
+    ro_local: vec3<f32>,
+    rd_local: vec3<f32>,
+    c_unit_local: vec3<f32>,
+    dist_m: f32,
+    r_inner: f32,
+    r_outer: f32,
+) -> vec2<f32> {
+    if (abs(rd_local.y) < 1e-6) {
+        return vec2<f32>(-1.0, 0.0);
+    }
+
+    var t_hit: f32;
+    var p_xz: vec2<f32>;
+
+    if (dist_m >= 50.0 * r_outer) {
+        let t_u = c_unit_local.y / rd_local.y;
+        if (t_u <= 0.0) {
+            return vec2<f32>(-1.0, 0.0);
+        }
+        t_hit = t_u * dist_m;
+        let p_u = rd_local * t_u - c_unit_local;
+        p_xz = p_u.xz * dist_m;
+    } else {
+        t_hit = -ro_local.y / rd_local.y;
+        if (t_hit <= 0.0) {
+            return vec2<f32>(-1.0, 0.0);
+        }
+        p_xz = ro_local.xz + rd_local.xz * t_hit;
+    }
+
+    let r_hit = length(p_xz);
+    let radial_u = clamp((r_hit - r_inner) / max(r_outer - r_inner, 1.0), 0.0, 1.0);
+    if (r_hit < r_inner || r_hit > r_outer) {
+        return vec2<f32>(-1.0, radial_u);
+    }
+
+    return vec2<f32>(t_hit, radial_u);
+}

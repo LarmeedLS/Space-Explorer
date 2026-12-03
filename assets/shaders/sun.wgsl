@@ -1,92 +1,187 @@
-#import bevy_pbr::{
-    mesh_functions,
-    mesh_view_bindings::view,
-    view_transformations::position_world_to_clip,
+#import bevy_pbr::forward_io::VertexOutput
+#import bevy_pbr::mesh_view_bindings::view
+#import space_explorer::relativity_ray::{
+    unaberrate_ray_from_rapidity,
+    doppler_from_rest_dir,
+    intersect_ray_planet_exact,
+    quat_rotate,
+    sphere_dir_to_uv,
 }
+#import space_explorer::spectral::spectral_blackbody_rgb
 
 struct SolarUniform {
-    // rgb: uniform solar HDR color (true 5,778 K white-gold or H-Alpha / Doppler shifted)
+    // rgb: rest-frame solar HDR color (5,778 K white-gold or H-Alpha / visor-scaled)
     // a:   visor_mode (0.0 = Clear, 1.0 = Polarized, 2.0 = SolarFilter)
     hdr_color: vec4<f32>,
-    // Apparent angular radius of Sol (physical_radius / distance, in radians)
-    apparent_radius_rad: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    // x: physical radius R_sol (m), y: observed Penrose apparent half-angle (rad),
+    // z: rest temperature (5778 K), w: far-field anti-aliased PSF angular radius (rad)
+    sol_radii_and_psf: vec4<f32>,
+    // xyz: camera offset from true Sol center (`ro`), w: exact f64 `|ro| - R_sol` (m)
+    cam_rel_center_and_h: vec4<f32>,
+    // xyz: exact f64 unit vector from camera toward Sol (`-ro / |ro|`), w: exact f64 `|ro|` (m)
+    center_unit_and_dist: vec4<f32>,
+    // Sol inverse axial rotation quaternion (world -> local)
+    inv_rot_quat: vec4<f32>,
+    // xyz: relative rapidity for per-pixel ray un-aberration (0 when F4 OFF),
+    // w:   1.0 if camera inside Sol proxy sphere (shade back faces), 0.0 if outside
+    aber_rapidity_and_inside: vec4<f32>,
+    // xyz: unit flight direction, w: beta (0.0 when F5 Doppler OFF)
+    flight_dir_and_beta: vec4<f32>,
+    // xyz: observed Penrose center unit direction (for far star PSF), w: gamma (>= 1.0)
+    obs_center_and_gamma: vec4<f32>,
 };
+
+struct SunFragOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
 
 @group(2) @binding(0) var<uniform> uniforms: SolarUniform;
 @group(2) @binding(1) var photosphere_texture: texture_2d<f32>;
 @group(2) @binding(2) var photosphere_sampler: sampler;
 
-struct SunVertexInput {
-    @builtin(instance_index) instance_index: u32,
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
+// Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for Sol
+fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
+    if abs(d_pixel - 1.0) < 1e-4 {
+        return base_hdr;
+    }
+    let t_eff = d_pixel * rest_temp_k;
+    if t_eff < 300.0 {
+        return vec3<f32>(0.0);
+    }
+    let bb = spectral_blackbody_rgb(t_eff);
+    let bb_norm = bb / max(max(bb.r, max(bb.g, bb.b)), 1e-4);
+    let base_peak = max(base_hdr.r, max(base_hdr.g, max(base_hdr.b, 1e-5)));
+    let rest_tint = base_hdr / base_peak;
 
-struct SunVertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_position: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-@vertex
-fn vertex(in: SunVertexInput) -> SunVertexOutput {
-    var out: SunVertexOutput;
-    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
-    let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
-    out.world_position = world_pos.xyz;
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
-    out.uv = in.uv;
-    out.clip_position = position_world_to_clip(world_pos.xyz);
-    return out;
+    var chroma: vec3<f32>;
+    if visor_mode > 1.5 {
+        // Solar Filter (1% H-alpha / amber observatory filter):
+        // Apply the warm filter monotonically across D (never an abs(log(D)) dip at D = 1.0!),
+        // smoothly transitioning deep crimson (D < 1) -> H-alpha orange (D = 1) -> gold -> blue-white (D >> 1).
+        let blue_breakthrough = smoothstep(0.0, 1.8, log(max(d_pixel, 1e-4)));
+        let filter_tint = mix(rest_tint, vec3<f32>(1.0), blue_breakthrough);
+        let filtered = bb_norm * filter_tint;
+        chroma = filtered / max(max(filtered.r, max(filtered.g, filtered.b)), 1e-4);
+    } else {
+        // Clear & Polarized visors: rest_tint is already ~5778 K white-gold, matching bb_norm smoothly
+        let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);
+        chroma = mix(rest_tint, bb_norm, shift_blend);
+    }
+    // Relativistic beaming (smoothly clamped so ACES + Bloom stay vivid without NaN/whitewash)
+    var beaming = 1.0;
+    if d_pixel < 1.0 {
+        let b3 = d_pixel * d_pixel * d_pixel;
+        let ir_fade = smoothstep(300.0, 1600.0, t_eff);
+        beaming = clamp(b3 * ir_fade, 0.0, 1.0);
+    } else {
+        let cap = select(4.5, 2.2, visor_mode > 1.5);
+        beaming = clamp(pow(d_pixel, 1.35), 1.0, cap);
+    }
+    // Preserve electric sapphire-blue saturation under high-gamma blueshift (> 9,000 K)
+    var out_col = chroma * (base_peak * beaming);
+    if t_eff > 9000.0 && visor_mode < 1.5 {
+        let blue_t = smoothstep(9000.0, 22000.0, t_eff);
+        let sapphire = vec3<f32>(0.18, 0.45, 1.0) * (base_peak * beaming);
+        out_col = mix(out_col, sapphire, blue_t * 0.55);
+    }
+    return out_col;
 }
 
 @fragment
-fn fragment(in: SunVertexOutput) -> @location(0) vec4<f32> {
-    // Overflow-safe view vector (stable even at clamped interstellar render distance 1e15 m)
-    let to_cam = view.world_position - in.world_position;
-    let max_c = max(abs(to_cam.x), max(abs(to_cam.y), abs(to_cam.z)));
-    let v = normalize(to_cam / max(max_c, 1e-6));
-    let n = normalize(in.world_normal);
-    let ndotv = clamp(dot(n, v), 0.0, 1.0);
+fn fragment(
+    in: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> SunFragOut {
+    // 1. Per-pixel camera ray un-aberration into Sol's rest frame (100% uniform control flow)
+    let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
+    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);
 
-    // Extract monochrome luminance detail (sunspots, convective granules, active regions) from sun.ktx2.
-    // Using scalar luminance with a uniform solar blackbody tint guarantees 100% uniform chromaticity
-    // across poles & equator — completely eliminating the orange-equator / green-pole artifact!
-    let tex_rgb = textureSample(photosphere_texture, photosphere_sampler, in.uv).rgb;
-    let raw_lum = dot(tex_rgb, vec3<f32>(0.299, 0.587, 0.114));
-    var granule = clamp(raw_lum / 0.52, 0.16, 1.38);
+    let r_sol = uniforms.sol_radii_and_psf.x;
+    let apparent_rad = uniforms.sol_radii_and_psf.y;
+    let rest_temp_k = uniforms.sol_radii_and_psf.z;
+    let psf_rad = uniforms.sol_radii_and_psf.w;
 
-    // Visor contrast tuning:
-    // - Polarized (1.0): crisp white-light solar telescope granulation & sunspots
-    // - Solar Filter 1% H-Alpha (2.0): high-contrast chromospheric filaments & sunspots
-    if (uniforms.hdr_color.a > 1.5) {
-        granule = pow(granule, 1.50);
-    } else if (uniforms.hdr_color.a > 0.5) {
-        granule = pow(granule, 1.22);
-    }
+    let ro = uniforms.cam_rel_center_and_h.xyz;
+    let h_sol = uniforms.cam_rel_center_and_h.w;
+    let c_unit = uniforms.center_unit_and_dist.xyz;
+    let dist_m = uniforms.center_unit_and_dist.w;
 
-    // Physical G2V stellar limb darkening (brightest white-hot at disk center, gently softer toward limb)
-    let limb_dark = 0.58 + 0.42 * pow(ndotv, 0.45);
+    // 2. Exact analytical ray-sphere intersection on 696,340 km Sol
+    let hit = intersect_ray_planet_exact(ro, rest_dir, r_sol, h_sol, c_unit, dist_m);
+    let expect_front = uniforms.aber_rapidity_and_inside.w < 0.5;
+    let hit_disk = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
-    // Smooth transition from resolved close-up disk (apparent_radius >= 0.0045 rad, i.e., Earth & closer)
-    // to flicker-free anti-aliased Gaussian pinpoint star (Jupiter & beyond, <= 0.0012 rad).
-    // Averaging out high-frequency granulation + applying a smooth ~6px radial PSF eliminates 100% of
-    // sub-pixel rasterization blinking and mipmap shimmer at any distance or display resolution.
-    let far_t = 1.0 - smoothstep(0.0012, 0.0045, uniforms.apparent_radius_rad);
-    let psf = pow(ndotv, 2.8);
+    // Smooth transition from resolved close-up disk (>= 0.0045 rad) to flicker-free Gaussian star PSF (<= 0.0012 rad)
+    let far_t = 1.0 - smoothstep(0.0012, 0.0045, apparent_rad);
+    let obs_center = normalize(uniforms.obs_center_and_gamma.xyz);
+    let obs_cos = dot(obs_dir, obs_center);
+    let obs_perp = length(obs_dir - obs_center * obs_cos);
+    let psf_u = obs_perp / max(psf_rad, 1e-4);
+    let psf = select(0.0, exp(-2.8 * psf_u * psf_u) * smoothstep(1.35, 0.25, psf_u), obs_cos > 0.0 && psf_u < 1.35);
 
-    if (far_t > 0.01 && psf < 0.01) {
+    let hit_valid = (is_front == expect_front) && (hit_disk || (far_t > 0.01 && psf > 0.01));
+
+    // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
+    let N_geom = hit.normal_near;
+    let n_local = normalize(quat_rotate(uniforms.inv_rot_quat, N_geom));
+    let uv = sphere_dir_to_uv(n_local);
+    let u_shifted = fract(uv.x + 0.5);
+
+    let du_x_raw = dpdx(uv.x);
+    let du_y_raw = dpdy(uv.x);
+    let du_x_shift = dpdx(u_shifted);
+    let du_y_shift = dpdy(u_shifted);
+    let du_x = select(du_x_raw, du_x_shift, abs(du_x_shift) < abs(du_x_raw));
+    let du_y = select(du_y_raw, du_y_shift, abs(du_y_shift) < abs(du_y_raw));
+    let dv_x = dpdx(uv.y);
+    let dv_y = dpdy(uv.y);
+    let grad_x = vec2<f32>(du_x, dv_x);
+    let grad_y = vec2<f32>(du_y, dv_y);
+
+    if !hit_valid {
         discard;
     }
 
-    let detail = mix(granule * limb_dark, psf, far_t);
-    let alpha = mix(1.0, smoothstep(0.0, 0.28, psf), far_t);
-    let rgb = uniforms.hdr_color.rgb * detail;
+    // Extract monochrome granulation & sunspot detail from sun.ktx2
+    let tex_rgb = textureSampleGrad(photosphere_texture, photosphere_sampler, uv, grad_x, grad_y).rgb;
+    let raw_lum = dot(tex_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    var granule = clamp(raw_lum / 0.52, 0.16, 1.38);
+    let visor_mode = uniforms.hdr_color.a;
+    if visor_mode > 1.5 {
+        granule = pow(granule, 1.50);
+    } else if visor_mode > 0.5 {
+        granule = pow(granule, 1.22);
+    }
 
-    return vec4<f32>(rgb, alpha);
+    // Physical G2V stellar limb darkening across resolved disk
+    let ndotv = clamp(dot(N_geom, -rest_dir), 0.0, 1.0);
+    let limb_dark = 0.58 + 0.42 * pow(ndotv, 0.45);
+    let disk_detail = select(0.0, granule * limb_dark, hit_disk);
+
+    // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler across Sol's disk!
+    let d_pixel = doppler_from_rest_dir(
+        rest_dir,
+        uniforms.flight_dir_and_beta.xyz,
+        uniforms.flight_dir_and_beta.w,
+        uniforms.obs_center_and_gamma.w,
+    );
+    let sol_hdr = eval_sol_spectral_hdr(uniforms.hdr_color.rgb, visor_mode, rest_temp_k, d_pixel);
+
+    let detail = mix(disk_detail, psf, far_t);
+    let alpha = mix(select(0.0, 1.0, hit_disk), smoothstep(0.0, 0.25, psf), far_t);
+    if alpha < 0.005 {
+        discard;
+    }
+
+    // 4. Write exact Reversed-Z depth along obs_dir so Mercury/Venus/Terra/Luna cleanly eclipse Sol!
+    let t_raw = select(dist_m, hit.t_range.x, hit_disk);
+    let t_depth = clamp(t_raw, 0.101, 1.0e15);
+    let p_vis = view.world_position.xyz + obs_dir * t_depth;
+    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
+
+    var out: SunFragOut;
+    out.color = vec4<f32>(sol_hdr * detail, alpha);
+    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    return out;
 }

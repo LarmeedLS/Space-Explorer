@@ -3,7 +3,7 @@ use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::mesh::MeshVertexBufferLayoutRef;
 use bevy::render::render_resource::{
-    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Face,
+    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction,
     RenderPipelineDescriptor, ShaderRef, ShaderType, SpecializedMeshPipelineError,
 };
 use bevy::render::renderer::RenderAdapterInfo;
@@ -2185,6 +2185,7 @@ pub fn sol_corona_visor_base_hdr(mode: CanopyVisorMode) -> LinearRgba {
 /// - Blueshifted (`doppler > 1.0`): deepens chromaticity toward electric sapphire-blue while keeping
 ///   peak HDR inside ACES's saturated blue glow band so high-speed Sol (`> 0.6c`) visibly glows blue
 ///   instead of clipping all three RGB channels to flat white.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn sol_doppler_hdr_color(
     effective_base: LinearRgba,
     rest_temperature_k: f32,
@@ -2256,19 +2257,30 @@ pub fn sol_doppler_hdr_color(
 mod solar_materials {
     use super::*;
 
-    /// 32-byte GPU uniform for `assets/shaders/sun.wgsl`
+    /// GPU uniform for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`)
     #[derive(ShaderType, Debug, Clone, Copy, Default)]
     pub struct SolarUniformData {
+        /// rgb: rest-frame solar HDR color (visor-scaled), a: visor_mode (0/1/2)
         pub hdr_color: Vec4,
-        pub apparent_radius_rad: f32,
-        pub _pad0: f32,
-        pub _pad1: f32,
-        pub _pad2: f32,
+        /// x: physical R_sol (m), y: observed Penrose apparent half-angle (rad), z: rest_temp_k (5778 K), w: far PSF rad
+        pub sol_radii_and_psf: Vec4,
+        /// xyz: camera offset from true Sol center (`ro`), w: exact f64 `|ro| - R_sol` (m)
+        pub cam_rel_center_and_h: Vec4,
+        /// xyz: exact f64 unit vector from camera toward Sol, w: exact f64 `|ro|` (m)
+        pub center_unit_and_dist: Vec4,
+        /// Sol inverse axial rotation quaternion (world -> local)
+        pub inv_rot_quat: Vec4,
+        /// xyz: relative rapidity for ray un-aberration, w: 1.0 if camera inside proxy
+        pub aber_rapidity_and_inside: Vec4,
+        /// xyz: unit flight direction, w: beta (0 if F5 OFF)
+        pub flight_dir_and_beta: Vec4,
+        /// xyz: observed Penrose center unit direction (for far PSF), w: gamma (>= 1.0)
+        pub obs_center_and_gamma: Vec4,
     }
 
-    /// Custom GPU Material for Sol's photosphere (`assets/shaders/sun.wgsl`):
-    /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` tinted uniformly by 5,778 K / Doppler color
-    /// - Applies realistic G2V limb darkening up close
+    /// Custom GPU Material for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`):
+    /// - Un-aberrates every pixel ray and intersects true 1:1 696,340 km Sol (expands unboundedly when receding!)
+    /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` with per-pixel CIE 1931 Planck Doppler
     /// - Smoothly transitions into an anti-aliased Gaussian star PSF far away, eliminating sub-pixel blinking
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct SolarPhotosphereMaterial {
@@ -2280,10 +2292,6 @@ mod solar_materials {
     }
 
     impl Material for SolarPhotosphereMaterial {
-        fn vertex_shader() -> ShaderRef {
-            "shaders/sun.wgsl".into()
-        }
-
         fn fragment_shader() -> ShaderRef {
             "shaders/sun.wgsl".into()
         }
@@ -2298,6 +2306,7 @@ mod solar_materials {
             _layout: &MeshVertexBufferLayoutRef,
             _key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = true;
                 ds.depth_compare = CompareFunction::GreaterEqual;
@@ -2306,20 +2315,26 @@ mod solar_materials {
         }
     }
 
-    /// 32-byte GPU uniform for `assets/shaders/solar_corona.wgsl`
+    /// GPU uniform for per-pixel relativistic ray-traced Sol corona (`assets/shaders/solar_corona.wgsl`)
     #[derive(ShaderType, Debug, Clone, Copy, Default)]
     pub struct SolarCoronaUniformData {
+        /// rgb: rest-frame HDR corona color, a: corona strength (0.0 in SolarFilter mode)
         pub hdr_color: Vec4,
-        pub corona_scale: f32,
-        pub _pad0: f32,
-        pub _pad1: f32,
-        pub _pad2: f32,
+        /// x: physical R_sol, y: outer corona radius (1.35 * R_sol), z: exact f64 h_corona, w: rest_temp_k
+        pub corona_radii_and_temp: Vec4,
+        /// xyz: camera offset from true Sol center (`ro`), w: exact f64 `|ro| - R_sol` (m)
+        pub cam_rel_center_and_h: Vec4,
+        /// xyz: exact f64 unit vector from camera toward Sol, w: exact f64 `|ro|` (m)
+        pub center_unit_and_dist: Vec4,
+        /// xyz: relative rapidity for ray un-aberration, w: 1.0 if camera inside proxy
+        pub aber_rapidity_and_inside: Vec4,
+        /// xyz: unit flight direction, w: beta (0 if F5 OFF)
+        pub flight_dir_and_beta: Vec4,
+        /// x: gamma (>= 1.0), y: visor_mode, z: reserved, w: reserved
+        pub doppler_params: Vec4,
     }
 
-    /// Custom GPU Material for Sol's smooth radial exponential corona (`assets/shaders/solar_corona.wgsl`).
-    /// Rendered on the back inner hemisphere (`Face::Front` culled) with additive blending so hardware depth
-    /// testing cleanly masks Sol's photosphere disk while preserving a silky uniform 360-degree halo even
-    /// when flying inside the outer corona.
+    /// Custom GPU Material for Sol's per-pixel relativistic volumetric corona (`assets/shaders/solar_corona.wgsl`)
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct SolarCoronaMaterial {
         #[uniform(0)]
@@ -2327,10 +2342,6 @@ mod solar_materials {
     }
 
     impl Material for SolarCoronaMaterial {
-        fn vertex_shader() -> ShaderRef {
-            "shaders/solar_corona.wgsl".into()
-        }
-
         fn fragment_shader() -> ShaderRef {
             "shaders/solar_corona.wgsl".into()
         }
@@ -2345,7 +2356,7 @@ mod solar_materials {
             _layout: &MeshVertexBufferLayoutRef,
             _key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = Some(Face::Front);
+            descriptor.primitive.cull_mode = None;
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
@@ -2370,17 +2381,30 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for sun-lit planetary Rayleigh atmosphere shells (`assets/shaders/atmosphere.wgsl`).
-    /// Strictly illuminated by Sol (plus relativistic Doppler shift) — immune to ship SpotLight glare.
+    /// GPU Uniform data for per-pixel relativistic ray-traced planetary atmosphere shells (`assets/shaders/atmosphere.wgsl`)
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct AtmosphereUniformData {
-        /// RGB = linear atmospheric scatter color, A = peak limb opacity
+        /// RGB = linear rest-frame atmospheric scatter color (visor-scaled), A = peak limb opacity
         pub color_and_alpha: Vec4,
         /// XYZ = unit direction from planet toward Sol, W = twilight sunset scatter factor (0..1)
         pub sun_dir_and_twilight: Vec4,
+        /// X = inner planet radius (m), Y = outer atmosphere radius (m), Z = exact f64 h_planet, W = exact f64 h_atmo
+        pub radii_and_heights: Vec4,
+        /// XYZ = camera offset from true planet center (`ro`), W = exact f64 `|ro|` (m)
+        pub cam_rel_center_and_dist: Vec4,
+        /// XYZ = exact f64 unit vector from camera toward planet center, W = 1.0 if camera inside proxy
+        pub center_unit_and_inside: Vec4,
+        /// XYZ = relative rapidity for per-pixel ray un-aberration, W = relative beta (0 if F5 OFF)
+        pub aber_rapidity_and_beta: Vec4,
+        /// XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
+        pub flight_dir_and_gamma: Vec4,
+        /// Ship bow spotlight for dark-side planetary atmospheric scattering
+        pub bow_spot_pos_inv_range_sq: Vec4,
+        pub bow_spot_dir_cos_outer: Vec4,
+        pub bow_spot_power_cos_inner: Vec4,
     }
 
-    /// Custom Bevy Material for planetary Rayleigh/haze atmosphere shells
+    /// Custom Bevy Material for per-pixel relativistic ray-traced planetary Rayleigh/haze atmosphere shells
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct AtmosphereShellMaterial {
         #[uniform(0)]
@@ -2402,6 +2426,109 @@ mod solar_materials {
             _layout: &MeshVertexBufferLayoutRef,
             _key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
+            if let Some(ds) = descriptor.depth_stencil.as_mut() {
+                ds.depth_write_enabled = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// GPU Uniform data for shared per-pixel relativistic ray-traced planets, moons & triaxial ellipsoids
+    /// (`assets/shaders/planet_raytrace.wgsl`): supports all ~38 spherical & triaxial-ellipsoid worlds
+    /// (including Haumea, Methone, Proteus) with 0 m polygon sagitta, 16-band CIE 1931 spectral Doppler,
+    /// analytical Saturn ring shadows, ship spotlights, and exact Reversed-Z depth writes.
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct PlanetRaytraceUniformData {
+        pub sun_dir_and_intensity: Vec4,
+        pub base_color_and_roughness: Vec4,
+        pub radii_ref_and_inv_scale: Vec4,
+        pub cam_local_scaled_and_h: Vec4,
+        pub center_unit_scaled_and_dist: Vec4,
+        pub inv_rot_quat: Vec4,
+        pub rot_quat: Vec4,
+        pub aber_rapidity_and_inside: Vec4,
+        pub flight_dir_and_beta: Vec4,
+        pub doppler_params: Vec4,
+        pub ring_shadow_params: Vec4,
+        pub bow_spot_pos_inv_range_sq: Vec4,
+        pub bow_spot_dir_cos_outer: Vec4,
+        pub bow_spot_power_cos_inner: Vec4,
+        pub belly_spot_pos_inv_range_sq: Vec4,
+        pub belly_spot_dir_cos_outer: Vec4,
+        pub belly_spot_power_cos_inner: Vec4,
+    }
+
+    /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct RelativisticPlanetMaterial {
+        #[uniform(0)]
+        pub uniform_data: PlanetRaytraceUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub albedo_texture: Handle<Image>,
+    }
+
+    impl Material for RelativisticPlanetMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/planet_raytrace.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Opaque
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
+            Ok(())
+        }
+    }
+
+    /// GPU Uniform data for per-pixel relativistic ray-traced planetary rings (`assets/shaders/planet_ring.wgsl`)
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct PlanetRingUniformData {
+        pub sun_dir_and_intensity: Vec4,
+        pub radii_and_planet_r: Vec4,
+        pub cam_local_and_dist: Vec4,
+        pub center_unit_local_and_inside: Vec4,
+        pub inv_rot_quat: Vec4,
+        pub aber_rapidity_and_beta: Vec4,
+        pub flight_dir_and_gamma: Vec4,
+        pub doppler_params: Vec4,
+        pub sun_dir_local_and_pad: Vec4,
+    }
+
+    /// Custom Bevy Material for per-pixel relativistic ray-traced planetary ring systems (e.g. Saturn)
+    #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    pub struct RelativisticRingMaterial {
+        #[uniform(0)]
+        pub uniform_data: PlanetRingUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub ring_texture: Handle<Image>,
+    }
+
+    impl Material for RelativisticRingMaterial {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/planet_ring.wgsl".into()
+        }
+
+        fn alpha_mode(&self) -> AlphaMode {
+            AlphaMode::Blend
+        }
+
+        fn specialize(
+            _pipeline: &MaterialPipeline<Self>,
+            descriptor: &mut RenderPipelineDescriptor,
+            _layout: &MeshVertexBufferLayoutRef,
+            _key: MaterialPipelineKey<Self>,
+        ) -> Result<(), SpecializedMeshPipelineError> {
+            descriptor.primitive.cull_mode = None;
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = false;
             }
@@ -2500,6 +2627,10 @@ mod solar_materials {
         pub aber_rapidity_and_beta: Vec4,
         /// XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
         pub flight_dir_and_gamma: Vec4,
+        /// Ship bow spotlight for dark-side planetary atmospheric scattering
+        pub bow_spot_pos_inv_range_sq: Vec4,
+        pub bow_spot_dir_cos_outer: Vec4,
+        pub bow_spot_power_cos_inner: Vec4,
     }
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer
@@ -2554,6 +2685,10 @@ mod solar_materials {
         pub flight_dir_and_beta: Vec4,
         /// X = relative gamma (>= 1.0), Y = exact f64 `|ro| - R_atmo`, Z = canopy visor tint, W = reserved
         pub doppler_gamma_h_atmo: Vec4,
+        /// Ship bow spotlight for dark-side Rayleigh blue atmospheric scatter & limb glow
+        pub bow_spot_pos_inv_range_sq: Vec4,
+        pub bow_spot_dir_cos_outer: Vec4,
+        pub bow_spot_power_cos_inner: Vec4,
     }
 
     /// Custom Bevy Material for Earth's volumetric Rayleigh + Mie scattering atmosphere (space + surface sky)
@@ -2609,9 +2744,30 @@ mod solar_materials {
 pub use solar_materials::{
     AtmosphereShellMaterial, AtmosphereUniformData, EarthAtmosphereMaterial,
     EarthAtmosphereUniformData, EarthCloudsMaterial, EarthCloudsUniformData, EarthSurfaceMaterial,
-    EarthSurfaceUniformData, SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial,
-    SolarUniformData,
+    EarthSurfaceUniformData, PlanetRaytraceUniformData, PlanetRingUniformData,
+    RelativisticPlanetMaterial, RelativisticRingMaterial, SolarCoronaMaterial,
+    SolarCoronaUniformData, SolarPhotosphereMaterial, SolarUniformData,
 };
+
+/// Marks a celestial body rendered via per-pixel relativistic ray-tracing (`unaberrate_ray_from_rapidity`
+/// + exact analytical sphere/ellipsoid/ring/atmosphere intersection + custom Reversed-Z depth), using an
+/// exact Penrose bounding proxy in `floating_origin_system` with ZERO UV-sphere polygon sagitta.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct RayTracedCelestialBody {
+    /// Outer bounding envelope multiple relative to `max(rx, ry, rz)` (e.g. 1.01 airless, 1.05 atmosphere,
+    /// 1.40 Sol corona, 2.42 Saturn rings).
+    pub envelope_multiplier: f64,
+}
+
+/// Bundled celestial GPU material assets (keeps Bevy system signatures well under the 16-param limit)
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct CelestialMaterialAssets<'w> {
+    pub sun: ResMut<'w, Assets<SolarPhotosphereMaterial>>,
+    pub corona: ResMut<'w, Assets<SolarCoronaMaterial>>,
+    pub atmosphere: ResMut<'w, Assets<AtmosphereShellMaterial>>,
+    pub planet: ResMut<'w, Assets<RelativisticPlanetMaterial>>,
+    pub ring: ResMut<'w, Assets<RelativisticRingMaterial>>,
+}
 
 /// Marker component on Earth's surface entity (uses `EarthSurfaceMaterial`)
 #[derive(Component)]
@@ -2625,15 +2781,20 @@ pub struct EarthCloudLayer;
 #[derive(Component)]
 pub struct EarthVolumetricAtmosphere;
 
-/// Marker component on planetary atmosphere shell child meshes (e.g. Earth, Venus, Mars, Titan, Uranus, Neptune)
+/// Marker component on planetary atmosphere shell child meshes (Venus, Mars, Titan, Uranus, Neptune)
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PlanetaryAtmosphere {
     pub twilight_strength: f32,
+    /// Outer atmosphere radius multiple relative to host planet's physical radius (e.g. 1.025)
+    pub shell_scale: f32,
 }
 
-/// Marker for ring meshes around gas giants
-#[derive(Component)]
-pub struct PlanetaryRing;
+/// Marker & geometry bounds for per-pixel ray-traced planetary ring systems (e.g. Saturn)
+#[derive(Component, Clone, Copy, Debug)]
+pub struct PlanetaryRing {
+    pub inner_mult: f32,
+    pub outer_mult: f32,
+}
 
 /// Stores the resting optical properties of celestial bodies for real-time Relativistic Doppler and Beaming shifts
 #[derive(Component, Clone, Debug)]
@@ -2726,6 +2887,7 @@ pub fn configure_celestial_model_materials_system(
 /// - South pole is at -Y
 /// - Equator is in the XZ plane
 /// (Bevy's raw uv sphere has North pole at +Z; rotating by -90 deg around X aligns +Z to +Y)
+#[cfg_attr(not(test), allow(dead_code))]
 fn generate_planet_sphere_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     let mut mesh = Sphere::new(1.0).mesh().uv(
         crate::coords::UV_SPHERE_SUBDIVISIONS as u32,
@@ -2749,6 +2911,21 @@ fn generate_planet_sphere_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
             *norm = v.to_array();
         }
     }
+    meshes.add(mesh)
+}
+
+/// Generates a lightweight 320-triangle circumscribed icosphere proxy cage for per-pixel
+/// relativistic ray-traced celestial bodies (Sol, Terra, planets, moons, rings, atmospheres).
+/// - Radius `1.035` ensures every flat triangle face sits strictly outside the unit sphere
+///   (`inradius = 1.035 * cos(9.5 deg) = 1.020 > 1.0`) so ZERO silhouette pixels are ever clipped.
+/// - Replaces the legacy 512x512 UV sphere (524,288 triangles per body = 25M triangles/frame!)
+///   with 320 triangles per body (15,040 triangles across the entire Solar System — a 1,638x
+///   reduction in geometry & GPU 2x2 quad-helper overshading with 100% identical ray-traced visuals).
+fn generate_raytrace_proxy_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+    let mesh = Sphere::new(1.035)
+        .mesh()
+        .ico(2)
+        .expect("level-2 icosphere proxy must build");
     meshes.add(mesh)
 }
 
@@ -2848,6 +3025,31 @@ pub fn realistic_earth_orbital_spawn_position() -> DVec3 {
     realistic_earth_orbital_spawn().0
 }
 
+/// Helper creating a per-pixel relativistic ray-traced planetary material (`RelativisticPlanetMaterial`)
+/// with exact resting roughness, starlight ambient floor, and optional host-planet ring shadow.
+fn make_raytraced_planet_mat(
+    planet_materials: &mut Assets<RelativisticPlanetMaterial>,
+    albedo_texture: Handle<Image>,
+    roughness: f32,
+    ring_shadow: Option<(f32, f32, f32)>,
+) -> Handle<RelativisticPlanetMaterial> {
+    planet_materials.add(RelativisticPlanetMaterial {
+        uniform_data: PlanetRaytraceUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            base_color_and_roughness: Vec4::new(1.0, 1.0, 1.0, roughness),
+            radii_ref_and_inv_scale: Vec4::new(1_000_000.0, 1.0, 1.0, 1.0),
+            inv_rot_quat: Vec4::W,
+            rot_quat: Vec4::W,
+            doppler_params: Vec4::new(1.0, 200.0, 1.0, 0.0045),
+            ring_shadow_params: ring_shadow
+                .map(|(ri, ro, s)| Vec4::new(ri, ro, s, 0.0))
+                .unwrap_or(Vec4::ZERO),
+            ..default()
+        },
+        albedo_texture,
+    })
+}
+
 /// Spawns the 1:1 Scale Authentic Solar System at the specified J2000 ephemeris epoch (`j2000_days`):
 /// Sol, Mercury, Venus, Terra (+ Luna), Mars (+ Phobos/Deimos), Ceres, Jupiter, Saturn (+ Rings),
 /// Uranus, Neptune, Pluto (+ Charon), and outer dwarf planets.
@@ -2855,9 +3057,7 @@ pub fn spawn_realistic_solar_system(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
-    sun_materials: &mut ResMut<Assets<SolarPhotosphereMaterial>>,
-    corona_materials: &mut ResMut<Assets<SolarCoronaMaterial>>,
-    atmosphere_materials: &mut ResMut<Assets<AtmosphereShellMaterial>>,
+    celestial_mats: &mut CelestialMaterialAssets,
     earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
     earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
     earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
@@ -2865,7 +3065,7 @@ pub fn spawn_realistic_solar_system(
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
 ) {
-    let sphere_mesh = generate_planet_sphere_mesh(meshes);
+    let sphere_mesh = generate_raytrace_proxy_mesh(meshes);
 
     let sun_path = resolve_planet_texture_path("sun");
     let earth_path = resolve_planet_texture_path("earth_day");
@@ -3009,20 +3209,28 @@ pub fn spawn_realistic_solar_system(
     // 1. SOL (The Sun) - 696,340 km radius at Barycenter (0, 0, 0)
     let sol_radius = 696_340_000.0;
     let sol_clear_hdr = sol_visor_base_hdr(CanopyVisorMode::Clear);
-    let sol_mat = sun_materials.add(SolarPhotosphereMaterial {
+    let sol_mat = celestial_mats.sun.add(SolarPhotosphereMaterial {
         uniform_data: SolarUniformData {
             hdr_color: Vec4::new(sol_clear_hdr.red, sol_clear_hdr.green, sol_clear_hdr.blue, 0.0),
-            apparent_radius_rad: 0.00465,
+            sol_radii_and_psf: Vec4::new(sol_radius as f32, 0.00465, 5778.0, 0.0028),
+            inv_rot_quat: Vec4::W,
+            obs_center_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
             ..default()
         },
         photosphere_texture: sun_texture.clone(),
     });
 
     let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
-    let sol_corona_mat = corona_materials.add(SolarCoronaMaterial {
+    let sol_corona_mat = celestial_mats.corona.add(SolarCoronaMaterial {
         uniform_data: SolarCoronaUniformData {
             hdr_color: Vec4::new(corona_clear_hdr.red, corona_clear_hdr.green, corona_clear_hdr.blue, 1.0),
-            corona_scale: SOLAR_CORONA_SCALE,
+            corona_radii_and_temp: Vec4::new(
+                sol_radius as f32,
+                (sol_radius as f32) * SOLAR_CORONA_SCALE,
+                0.0,
+                5778.0,
+            ),
+            doppler_params: Vec4::new(1.0, 0.0, 0.0, 0.0),
             ..default()
         },
     });
@@ -3031,6 +3239,9 @@ pub fn spawn_realistic_solar_system(
         .spawn((
             UniverseEntity,
             PrimaryStar,
+            RayTracedCelestialBody {
+                envelope_multiplier: 1.40,
+            },
             UniversalPosition(DVec3::ZERO),
             BodyVelocity(DVec3::ZERO),
             CelestialBody {
@@ -3066,20 +3277,14 @@ pub fn spawn_realistic_solar_system(
                     is_emissive_star: true,
                     rest_temperature_k: 5778.0,
                 },
-                Transform::from_scale(Vec3::splat(SOLAR_CORONA_SCALE)),
+                Transform::IDENTITY,
             ));
         })
         .id();
 
     // 2. MERCURY
     let mercury_radius = 2_439_700.0;
-    let mercury_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(mercury_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.05,
-        ..default()
-    });
+    let mercury_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, mercury_texture, 0.90, None);
     let mercury_orbit = crate::ephemeris::MERCURY_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (mercury_pos, mercury_vel) = mercury_orbit.evaluate_state_at_time(0.0);
     let (mercury_base_rot, mercury_spin_rad) =
@@ -3122,13 +3327,7 @@ pub fn spawn_realistic_solar_system(
 
     // 3. VENUS
     let venus_radius = 6_051_800.0;
-    let venus_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(venus_texture),
-        perceptual_roughness: 0.65,
-        metallic: 0.05,
-        ..default()
-    });
+    let venus_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, venus_texture, 0.65, None);
     let venus_orbit = crate::ephemeris::VENUS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (venus_pos, venus_vel) = venus_orbit.evaluate_state_at_time(0.0);
     let (venus_base_rot, venus_spin_rad) =
@@ -3167,15 +3366,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(venus_pos.x as f32, venus_pos.y as f32, venus_pos.z as f32)
             .with_rotation(venus_init_rot)
             .with_scale(Vec3::splat(venus_radius as f32)),
-    )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
                 color_and_alpha: Vec4::new(0.95, 0.84, 0.55, 0.38),
                 sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.35),
+                ..default()
             },
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.35 },
+            PlanetaryAtmosphere { twilight_strength: 0.35, shell_scale: 1.025 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
@@ -3184,7 +3384,7 @@ pub fn spawn_realistic_solar_system(
                 is_emissive_star: false,
                 rest_temperature_k: 737.0,
             },
-            Transform::from_scale(Vec3::splat(1.025)),
+            Transform::IDENTITY,
         ));
     });
 
@@ -3265,18 +3465,20 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(earth_radius as f32)),
     )).with_children(|parent| {
         // Independent drifting tropospheric cloud deck (~14 km altitude above Earth's surface)
+        // Uses Transform::IDENTITY because parent Terra's 1.03 Penrose proxy already encloses 1.0022.
         parent.spawn((
             EarthCloudLayer,
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(earth_clouds_mat),
-            Transform::from_scale(Vec3::splat(1.0022)),
+            Transform::IDENTITY,
         ));
         // Volumetric Rayleigh + Mie atmosphere (~140 km Kármán line, works from orbit & surface sky!)
+        // Uses Transform::IDENTITY because parent Terra's 1.03 Penrose proxy already encloses 1.022.
         parent.spawn((
             EarthVolumetricAtmosphere,
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(earth_atmo_mat),
-            Transform::from_scale(Vec3::splat(1.022)),
+            Transform::IDENTITY,
         ));
     }).id();
 
@@ -3293,14 +3495,7 @@ pub fn spawn_realistic_solar_system(
 
     // 4b. MOON (LUNA — Real Lunar Phase + Nodal/Apsidal Precession + Prograde Tidal Lock)
     let luna_radius = 1_737_400.0;
-    let luna_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(moon_texture.clone()),
-        perceptual_roughness: 0.90,
-        metallic: 0.0,
-        cull_mode: None, // Visible from both outside and inside
-        ..default()
-    });
+    let luna_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, moon_texture.clone(), 0.90, None);
     let luna_orbit = crate::ephemeris::luna_orbit_at_epoch(Some(earth_entity), j2000_days);
     let (luna_rel_pos, luna_rel_vel) = luna_orbit.evaluate_state_at_time(0.0);
     let luna_pos = earth_pos + luna_rel_pos;
@@ -3345,14 +3540,7 @@ pub fn spawn_realistic_solar_system(
 
     // 5. MARS
     let mars_radius = 3_389_500.0;
-    let mars_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(mars_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.05,
-        cull_mode: None, // Visible from both outside and inside
-        ..default()
-    });
+    let mars_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, mars_texture, 0.85, None);
     let mars_orbit = crate::ephemeris::MARS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (mars_pos, mars_vel) = mars_orbit.evaluate_state_at_time(0.0);
     let (mars_base_rot, mars_spin_rad) =
@@ -3391,15 +3579,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(mars_pos.x as f32, mars_pos.y as f32, mars_pos.z as f32)
             .with_rotation(mars_init_rot)
             .with_scale(Vec3::splat(mars_radius as f32)),
-    )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
                 color_and_alpha: Vec4::new(0.88, 0.55, 0.36, 0.30),
                 sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.55),
+                ..default()
             },
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.55 },
+            PlanetaryAtmosphere { twilight_strength: 0.55, shell_scale: 1.02 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
@@ -3408,7 +3597,7 @@ pub fn spawn_realistic_solar_system(
                 is_emissive_star: false,
                 rest_temperature_k: 210.0,
             },
-            Transform::from_scale(Vec3::splat(1.02)),
+            Transform::IDENTITY,
         ));
     }).id();
 
@@ -3549,13 +3738,7 @@ pub fn spawn_realistic_solar_system(
     // 5c. CERES (Dwarf Planet of the Asteroid Belt)
     let ceres_radius = 473_000.0;
     let ceres_semi_major = 413_970_000_000.0; // 2.7675 AU
-    let ceres_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(ceres_texture),
-        perceptual_roughness: 0.88,
-        metallic: 0.02,
-        ..default()
-    });
+    let ceres_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, ceres_texture, 0.88, None);
     let ceres_inc: f64 = 0.1848; // 10.59 deg inclination to ecliptic
     let ceres_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(95.989, 145_324_800.0, j2000_days);
@@ -3606,13 +3789,7 @@ pub fn spawn_realistic_solar_system(
 
     // 6. JUPITER (King of Planets)
     let jupiter_radius = 69_911_000.0;
-    let jupiter_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(jupiter_texture),
-        perceptual_roughness: 0.55,
-        metallic: 0.05,
-        ..default()
-    });
+    let jupiter_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, jupiter_texture, 0.55, None);
     let jupiter_orbit = crate::ephemeris::JUPITER_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (jupiter_pos, jupiter_vel) = jupiter_orbit.evaluate_state_at_time(0.0);
     let (jup_base_rot, jup_spin_rad) =
@@ -3656,13 +3833,7 @@ pub fn spawn_realistic_solar_system(
     // 6a. IO (Jupiter I - Volcanic Moon)
     let io_radius = 1_821_600.0;
     let io_semi_major = 421_700_000.0;
-    let io_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(io_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.0,
-        ..default()
-    });
+    let io_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, io_texture, 0.85, None);
     let io_inc: f64 = 0.00087266; // 0.05 deg inclination to Jupiter equator
     let io_mean_anomaly: f64 = 0.80;
     let io_orbit = KeplerOrbit::circular(
@@ -3713,14 +3884,7 @@ pub fn spawn_realistic_solar_system(
     // 6b. EUROPA (Jupiter II - Subsurface Ocean Moon)
     let europa_radius = 1_560_800.0;
     let europa_semi_major = 670_900_000.0;
-    let europa_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(europa_texture),
-        perceptual_roughness: 0.35,
-        metallic: 0.05,
-        reflectance: 0.5,
-        ..default()
-    });
+    let europa_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, europa_texture, 0.35, None);
     let europa_inc: f64 = 0.008203; // 0.47 deg inclination
     let europa_mean_anomaly: f64 = 2.40;
     let europa_orbit = KeplerOrbit::circular(
@@ -3771,13 +3935,7 @@ pub fn spawn_realistic_solar_system(
     // 6c. GANYMEDE (Jupiter III - Magnetic Giant Moon)
     let ganymede_radius = 2_634_100.0;
     let ganymede_semi_major = 1_070_400_000.0;
-    let ganymede_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(ganymede_texture),
-        perceptual_roughness: 0.75,
-        metallic: 0.02,
-        ..default()
-    });
+    let ganymede_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, ganymede_texture, 0.75, None);
     let ganymede_inc: f64 = 0.0034907; // 0.20 deg inclination
     let ganymede_mean_anomaly: f64 = 4.10;
     let ganymede_orbit = KeplerOrbit::circular(
@@ -3828,13 +3986,7 @@ pub fn spawn_realistic_solar_system(
     // 6d. CALLISTO (Jupiter IV - Ancient Cratered Moon)
     let callisto_radius = 2_410_300.0;
     let callisto_semi_major = 1_882_700_000.0;
-    let callisto_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(callisto_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.0,
-        ..default()
-    });
+    let callisto_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, callisto_texture, 0.90, None);
     let callisto_inc: f64 = 0.0048869; // 0.28 deg inclination
     let callisto_mean_anomaly: f64 = 5.60;
     let callisto_orbit = KeplerOrbit::circular(
@@ -3882,25 +4034,31 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(callisto_radius as f32)),
     ));
 
-    // 7. SATURN (Ringed Giant)
+    // 7. SATURN (Ringed Giant — Per-Pixel Ray-Traced Globe + Analytical Relativistic Rings + Ring Shadow!)
     let saturn_radius = 58_232_000.0;
-    let ring_mesh = generate_planetary_ring_mesh(meshes, 1.25, 2.35, 128);
-    let ring_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(ring_texture),
-        perceptual_roughness: 0.5,
-        metallic: 0.05,
-        alpha_mode: AlphaMode::Blend,
-        cull_mode: None,
-        ..default()
+    let ring_mat = celestial_mats.ring.add(RelativisticRingMaterial {
+        uniform_data: PlanetRingUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            radii_and_planet_r: Vec4::new(
+                (saturn_radius * 1.25) as f32,
+                (saturn_radius * 2.35) as f32,
+                saturn_radius as f32,
+                0.92,
+            ),
+            inv_rot_quat: Vec4::W,
+            flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+            doppler_params: Vec4::new(110.0, 1.0, 0.0, 0.0),
+            sun_dir_local_and_pad: Vec4::new(-1.0, 0.0, 0.0, 0.0),
+            ..default()
+        },
+        ring_texture,
     });
-    let saturn_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(saturn_texture),
-        perceptual_roughness: 0.55,
-        metallic: 0.05,
-        ..default()
-    });
+    let saturn_mat = make_raytraced_planet_mat(
+        &mut celestial_mats.planet,
+        saturn_texture,
+        0.55,
+        Some(((saturn_radius * 1.25) as f32, (saturn_radius * 2.35) as f32, 0.85)),
+    );
     let saturn_orbit = crate::ephemeris::SATURN_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (saturn_pos, saturn_vel) = saturn_orbit.evaluate_state_at_time(0.0);
     let (sat_base_rot, sat_spin_rad) =
@@ -3939,13 +4097,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(saturn_pos.x as f32, saturn_pos.y as f32, saturn_pos.z as f32)
             .with_rotation(sat_init_rot)
             .with_scale(Vec3::splat(saturn_radius as f32)),
-    )).with_children(|parent| {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 2.42 }).with_children(|parent| {
         parent.spawn((
-            PlanetaryRing,
-            Mesh3d(ring_mesh),
+            PlanetaryRing {
+                inner_mult: 1.25,
+                outer_mult: 2.35,
+            },
+            Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(ring_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(1.0, 1.0, 1.0, 0.85),
+                base_color: LinearRgba::new(1.0, 1.0, 1.0, 0.92),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 110.0,
@@ -3957,13 +4118,7 @@ pub fn spawn_realistic_solar_system(
     // 7a. MIMAS (Saturn I - Cratered Icy Moon)
     let mimas_radius = 198_200.0;
     let mimas_semi_major = 185_539_000.0;
-    let mimas_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(mimas_texture),
-        perceptual_roughness: 0.80,
-        metallic: 0.0,
-        ..default()
-    });
+    let mimas_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, mimas_texture, 0.80, None);
     let mimas_inc: f64 = 0.02733; // 1.566 deg
     let mimas_mean_anomaly: f64 = 0.50;
     let mimas_orbit = KeplerOrbit::circular(
@@ -4016,13 +4171,7 @@ pub fn spawn_realistic_solar_system(
     let methone_radius = 1_450.0;
     let methone_radii = EllipsoidRadii::new(1_940.0, 1_250.0, 1_300.0);
     let methone_semi_major = 194_440_000.0;
-    let methone_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(methone_texture),
-        perceptual_roughness: 0.60,
-        metallic: 0.0,
-        ..default()
-    });
+    let methone_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, methone_texture, 0.60, None);
     let methone_inc: f64 = 0.00012; // 0.007 deg
     let methone_mean_anomaly: f64 = 1.20;
     let methone_orbit = KeplerOrbit::circular(
@@ -4074,14 +4223,7 @@ pub fn spawn_realistic_solar_system(
     // 7c. ENCELADUS (Saturn II - Cryovolcanic Ocean Moon)
     let enceladus_radius = 252_100.0;
     let enceladus_semi_major = 237_948_000.0;
-    let enceladus_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(enceladus_texture),
-        perceptual_roughness: 0.25,
-        metallic: 0.05,
-        reflectance: 0.70, // Ultra-high albedo > 0.99
-        ..default()
-    });
+    let enceladus_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, enceladus_texture, 0.25, None);
     let enceladus_inc: f64 = 0.000157; // 0.009 deg
     let enceladus_mean_anomaly: f64 = 2.10;
     let enceladus_orbit = KeplerOrbit::circular(
@@ -4132,13 +4274,7 @@ pub fn spawn_realistic_solar_system(
     // 7d. DIONE (Saturn IV - Fractured Ice Chasm Moon)
     let dione_radius = 561_400.0;
     let dione_semi_major = 377_396_000.0;
-    let dione_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(dione_texture),
-        perceptual_roughness: 0.65,
-        metallic: 0.02,
-        ..default()
-    });
+    let dione_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, dione_texture, 0.65, None);
     let dione_inc: f64 = 0.00033; // 0.019 deg
     let dione_mean_anomaly: f64 = 3.40;
     let dione_orbit = KeplerOrbit::circular(
@@ -4189,13 +4325,7 @@ pub fn spawn_realistic_solar_system(
     // 7e. RHEA (Saturn V - Cratered Ice Giant Moon)
     let rhea_radius = 763_800.0;
     let rhea_semi_major = 527_108_000.0;
-    let rhea_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(rhea_texture),
-        perceptual_roughness: 0.80,
-        metallic: 0.0,
-        ..default()
-    });
+    let rhea_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, rhea_texture, 0.80, None);
     let rhea_inc: f64 = 0.00602; // 0.345 deg
     let rhea_mean_anomaly: f64 = 4.30;
     let rhea_orbit = KeplerOrbit::circular(
@@ -4246,13 +4376,7 @@ pub fn spawn_realistic_solar_system(
     // 7f. TITAN (Saturn VI - Hydrocarbon Atmosphere Giant Moon)
     let titan_radius = 2_574_700.0;
     let titan_semi_major = 1_221_870_000.0;
-    let titan_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(titan_texture),
-        perceptual_roughness: 0.70,
-        metallic: 0.05,
-        ..default()
-    });
+    let titan_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, titan_texture, 0.70, None);
     let titan_inc: f64 = 0.00608; // 0.3485 deg
     let titan_mean_anomaly: f64 = 5.20;
     let titan_orbit = KeplerOrbit::circular(
@@ -4298,15 +4422,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(titan_pos.x as f32, titan_pos.y as f32, titan_pos.z as f32)
             .with_rotation(Quat::IDENTITY)
             .with_scale(Vec3::splat(titan_radius as f32)),
-    )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
                 color_and_alpha: Vec4::new(0.95, 0.65, 0.22, 0.48),
                 sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.50),
+                ..default()
             },
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.50 },
+            PlanetaryAtmosphere { twilight_strength: 0.50, shell_scale: 1.035 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
@@ -4315,20 +4440,14 @@ pub fn spawn_realistic_solar_system(
                 is_emissive_star: false,
                 rest_temperature_k: 94.0,
             },
-            Transform::from_scale(Vec3::splat(1.035)),
+            Transform::IDENTITY,
         ));
     });
 
     // 7g. IAPETUS (Saturn VIII - Two-Tone Yin-Yang Ridge Moon)
     let iapetus_radius = 734_500.0;
     let iapetus_semi_major = 3_560_820_000.0;
-    let iapetus_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(iapetus_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.0,
-        ..default()
-    });
+    let iapetus_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, iapetus_texture, 0.85, None);
     let iapetus_inc: f64 = 0.2700; // 15.47 deg (high inclination)
     let iapetus_mean_anomaly: f64 = 0.90;
     let iapetus_orbit = KeplerOrbit::circular(
@@ -4378,13 +4497,7 @@ pub fn spawn_realistic_solar_system(
 
     // 8. URANUS
     let uranus_radius = 25_362_000.0;
-    let uranus_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(uranus_texture),
-        perceptual_roughness: 0.55,
-        metallic: 0.05,
-        ..default()
-    });
+    let uranus_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, uranus_texture, 0.55, None);
     let uranus_orbit = crate::ephemeris::URANUS_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (uranus_pos, uranus_vel) = uranus_orbit.evaluate_state_at_time(0.0);
     let (ur_base_rot, ur_spin_rad) =
@@ -4423,15 +4536,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(uranus_pos.x as f32, uranus_pos.y as f32, uranus_pos.z as f32)
             .with_rotation(ur_init_rot)
             .with_scale(Vec3::splat(uranus_radius as f32)),
-    )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
                 color_and_alpha: Vec4::new(0.50, 0.85, 0.95, 0.36),
                 sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+                ..default()
             },
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.15 },
+            PlanetaryAtmosphere { twilight_strength: 0.15, shell_scale: 1.025 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
@@ -4440,20 +4554,14 @@ pub fn spawn_realistic_solar_system(
                 is_emissive_star: false,
                 rest_temperature_k: 76.0,
             },
-            Transform::from_scale(Vec3::splat(1.025)),
+            Transform::IDENTITY,
         ));
     }).id();
 
     // 8a. MIRANDA (Uranus V - Chaotic Verona Rupes Ice Moon)
     let miranda_radius = 235_800.0;
     let miranda_semi_major = 129_390_000.0;
-    let miranda_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(miranda_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.02,
-        ..default()
-    });
+    let miranda_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, miranda_texture, 0.85, None);
     let miranda_inc: f64 = 1.78028; // Uranus axial tilt 97.77 deg + 4.232 deg orbital inclination
     let miranda_mean_anomaly: f64 = 0.85;
     let miranda_orbit = KeplerOrbit::circular(
@@ -4504,13 +4612,7 @@ pub fn spawn_realistic_solar_system(
     // 8b. ARIEL (Uranus I - Faulted Graben Rift Valley Moon)
     let ariel_radius = 578_900.0;
     let ariel_semi_major = 191_020_000.0;
-    let ariel_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(ariel_texture),
-        perceptual_roughness: 0.80,
-        metallic: 0.02,
-        ..default()
-    });
+    let ariel_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, ariel_texture, 0.80, None);
     let ariel_inc: f64 = 1.70641; // Coplanar with Uranus equator (97.77 deg)
     let ariel_mean_anomaly: f64 = 2.10;
     let ariel_orbit = KeplerOrbit::circular(
@@ -4561,13 +4663,7 @@ pub fn spawn_realistic_solar_system(
     // 8c. UMBRIEL (Uranus II - Ancient Dark Cratered Moon)
     let umbriel_radius = 584_700.0;
     let umbriel_semi_major = 266_000_000.0;
-    let umbriel_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(umbriel_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.02,
-        ..default()
-    });
+    let umbriel_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, umbriel_texture, 0.90, None);
     let umbriel_inc: f64 = 1.70641;
     let umbriel_mean_anomaly: f64 = 3.45;
     let umbriel_orbit = KeplerOrbit::circular(
@@ -4618,13 +4714,7 @@ pub fn spawn_realistic_solar_system(
     // 8d. TITANIA (Uranus III - Giant Fault Canyon Moon, Largest Uranian Satellite)
     let titania_radius = 788_400.0;
     let titania_semi_major = 435_910_000.0;
-    let titania_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(titania_texture),
-        perceptual_roughness: 0.80,
-        metallic: 0.02,
-        ..default()
-    });
+    let titania_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, titania_texture, 0.80, None);
     let titania_inc: f64 = 1.70641;
     let titania_mean_anomaly: f64 = 4.70;
     let titania_orbit = KeplerOrbit::circular(
@@ -4675,13 +4765,7 @@ pub fn spawn_realistic_solar_system(
     // 8e. OBERON (Uranus IV - Heavily Impacted Outermost Major Moon)
     let oberon_radius = 761_400.0;
     let oberon_semi_major = 583_520_000.0;
-    let oberon_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(oberon_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.02,
-        ..default()
-    });
+    let oberon_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, oberon_texture, 0.85, None);
     let oberon_inc: f64 = 1.70641;
     let oberon_mean_anomaly: f64 = 5.95;
     let oberon_orbit = KeplerOrbit::circular(
@@ -4731,13 +4815,7 @@ pub fn spawn_realistic_solar_system(
 
     // 9. NEPTUNE
     let neptune_radius = 24_622_000.0;
-    let neptune_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(neptune_texture),
-        perceptual_roughness: 0.50,
-        metallic: 0.05,
-        ..default()
-    });
+    let neptune_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, neptune_texture, 0.50, None);
     let neptune_orbit = crate::ephemeris::NEPTUNE_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (neptune_pos, neptune_vel) = neptune_orbit.evaluate_state_at_time(0.0);
     let (nep_base_rot, nep_spin_rad) =
@@ -4776,15 +4854,16 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(neptune_pos.x as f32, neptune_pos.y as f32, neptune_pos.z as f32)
             .with_rotation(nep_init_rot)
             .with_scale(Vec3::splat(neptune_radius as f32)),
-    )).with_children(|parent| {
-        let atmo_mat = atmosphere_materials.add(AtmosphereShellMaterial {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
                 color_and_alpha: Vec4::new(0.20, 0.45, 1.0, 0.40),
                 sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+                ..default()
             },
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.15 },
+            PlanetaryAtmosphere { twilight_strength: 0.15, shell_scale: 1.025 },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
@@ -4793,20 +4872,14 @@ pub fn spawn_realistic_solar_system(
                 is_emissive_star: false,
                 rest_temperature_k: 72.0,
             },
-            Transform::from_scale(Vec3::splat(1.025)),
+            Transform::IDENTITY,
         ));
     }).id();
 
     // 9a. PROTEUS (Neptune VIII - Heavily Cratered Irregular Inner Moon)
     let proteus_radius = 210_000.0;
     let proteus_semi_major = 117_647_000.0;
-    let proteus_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(proteus_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.02,
-        ..default()
-    });
+    let proteus_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, proteus_texture, 0.90, None);
     // Triaxial dimensions: 424 x 390 x 396 km (semi-axes: a=212km, b=195km, c=198km)
     let proteus_ellipsoid = EllipsoidRadii::new(212_000.0, 195_000.0, 198_000.0);
     let proteus_scale = proteus_ellipsoid.shape_scale(proteus_radius) * (proteus_radius as f32);
@@ -4861,13 +4934,7 @@ pub fn spawn_realistic_solar_system(
     // 9b. TRITON (Neptune I - Captured Kuiper Belt Dwarf Planet & Nitrogen Geyser Moon)
     let triton_radius = 1_353_400.0;
     let triton_semi_major = 354_759_000.0;
-    let triton_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(triton_texture),
-        perceptual_roughness: 0.70,
-        metallic: 0.02,
-        ..default()
-    });
+    let triton_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, triton_texture, 0.70, None);
     // Triton has a famous retrograde orbit inclined at 156.885 degrees (2.73815 rad) relative to Neptune's orbital plane
     let triton_inc: f64 = 2.738150;
     let triton_mean_anomaly: f64 = 1.25;
@@ -4919,13 +4986,7 @@ pub fn spawn_realistic_solar_system(
     // 9c. NEREID (Neptune II - Highly Eccentric Outer Ocean-Ice Moon)
     let nereid_radius = 178_500.0;
     let nereid_semi_major = 5_513_818_000.0;
-    let nereid_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(nereid_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.02,
-        ..default()
-    });
+    let nereid_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, nereid_texture, 0.85, None);
     let nereid_inc: f64 = 0.1262; // 7.23 deg relative to Neptune's orbit
     let nereid_mean_anomaly: f64 = 2.15;
     let nereid_orbit = KeplerOrbit::eccentric(
@@ -4978,13 +5039,7 @@ pub fn spawn_realistic_solar_system(
 
     // 10. PLUTO & CHARON BINARY DWARF PLANET SYSTEM
     let pluto_radius = 1_188_300.0;
-    let pluto_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(pluto_texture),
-        perceptual_roughness: 0.80,
-        metallic: 0.03,
-        ..default()
-    });
+    let pluto_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, pluto_texture, 0.80, None);
     let pluto_orbit = crate::ephemeris::PLUTO_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (pluto_pos, pluto_vel) = pluto_orbit.evaluate_state_at_time(0.0);
     let (pluto_base_rot, pluto_spin_rad) =
@@ -5028,13 +5083,7 @@ pub fn spawn_realistic_solar_system(
     // 10b. CHARON (Major Moon & Binary Companion of Pluto)
     let charon_radius = 606_000.0;
     let charon_semi_major = 19_591_000.0; // 19,591 km
-    let charon_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(charon_texture),
-        perceptual_roughness: 0.82,
-        metallic: 0.02,
-        ..default()
-    });
+    let charon_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, charon_texture, 0.82, None);
     let charon_inc: f64 = 0.001;
     let charon_mean_anomaly: f64 = 0.80;
     let charon_orbit = KeplerOrbit::circular(
@@ -5087,13 +5136,7 @@ pub fn spawn_realistic_solar_system(
     let haumea_ellipsoid = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
     let haumea_scale = haumea_ellipsoid.shape_scale(haumea_mean_r) * (haumea_mean_r as f32);
     let haumea_semi_major = 6_465_300_000_000.0; // 43.218 AU
-    let haumea_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(haumea_texture),
-        perceptual_roughness: 0.70,
-        metallic: 0.05,
-        ..default()
-    });
+    let haumea_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, haumea_texture, 0.70, None);
     let haumea_inc: f64 = 0.4920; // 28.19 deg inclination
     let haumea_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(205.5, 8_966_000_000.0, j2000_days);
@@ -5146,13 +5189,7 @@ pub fn spawn_realistic_solar_system(
     // 12. MAKEMAKE (Classical Kuiper Belt Dwarf Planet)
     let makemake_radius = 715_000.0;
     let makemake_semi_major = 6_850_000_000_000.0; // 45.79 AU
-    let makemake_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(makemake_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.02,
-        ..default()
-    });
+    let makemake_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, makemake_texture, 0.85, None);
     let makemake_inc: f64 = 0.5055; // 28.96 deg inclination
     let makemake_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(152.9, 9_779_000_000.0, j2000_days);
@@ -5204,13 +5241,7 @@ pub fn spawn_realistic_solar_system(
     // 13. ERIS (Most Massive Scattered Disc Dwarf Planet)
     let eris_radius = 1_163_000.0;
     let eris_semi_major = 10_140_000_000_000.0; // 67.78 AU
-    let eris_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(eris_texture),
-        perceptual_roughness: 0.75,
-        metallic: 0.04,
-        ..default()
-    });
+    let eris_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, eris_texture, 0.75, None);
     let eris_inc: f64 = 0.7686; // 44.04 deg high inclination
     let eris_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(197.6, 17_610_000_000.0, j2000_days);
@@ -5262,13 +5293,7 @@ pub fn spawn_realistic_solar_system(
     // 14. GONGGONG (Resonant Trans-Neptunian Dwarf Planet)
     let gonggong_radius = 615_000.0;
     let gonggong_semi_major = 10_080_000_000_000.0; // 67.38 AU
-    let gonggong_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(gonggong_texture),
-        perceptual_roughness: 0.88,
-        metallic: 0.02,
-        ..default()
-    });
+    let gonggong_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, gonggong_texture, 0.88, None);
     let gonggong_inc: f64 = 0.5358; // 30.70 deg inclination
     let gonggong_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(105.0, 17_450_000_000.0, j2000_days);
@@ -5320,13 +5345,7 @@ pub fn spawn_realistic_solar_system(
     // 15. SEDNA (Detached Inner Oort Cloud Dwarf Planet)
     let sedna_radius = 498_000.0;
     let sedna_semi_major = 75_700_000_000_000.0; // 506 AU
-    let sedna_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(sedna_texture),
-        perceptual_roughness: 0.85,
-        metallic: 0.02,
-        ..default()
-    });
+    let sedna_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, sedna_texture, 0.85, None);
     let sedna_inc: f64 = 0.2082; // 11.93 deg inclination
     let sedna_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(357.6, 359_800_000_000.0, j2000_days);
@@ -5378,13 +5397,7 @@ pub fn spawn_realistic_solar_system(
     // 16. FARFAROUT (Farthest Observed Solar System Body)
     let farfarout_radius = 200_000.0;
     let farfarout_semi_major = 19_747_000_000_000.0; // 132 AU
-    let farfarout_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(farfarout_texture),
-        perceptual_roughness: 0.90,
-        metallic: 0.02,
-        ..default()
-    });
+    let farfarout_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, farfarout_texture, 0.90, None);
     let farfarout_inc: f64 = 0.3246; // 18.6 deg inclination
     let farfarout_mean_anomaly: f64 = 2.80;
     let farfarout_orbit = KeplerOrbit::eccentric(
@@ -5435,13 +5448,7 @@ pub fn spawn_realistic_solar_system(
     // 17. PLANET NINE (Hypothetical Outer Ice Giant)
     let planet9_radius = 15_000_000.0; // ~2.35 Earth radii
     let planet9_semi_major = 68_815_000_000_000.0; // 460 AU
-    let planet9_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(planet9_texture),
-        perceptual_roughness: 0.65,
-        metallic: 0.05,
-        ..default()
-    });
+    let planet9_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, planet9_texture, 0.65, None);
     let planet9_inc: f64 = 0.3491; // 20.0 deg inclination
     let planet9_mean_anomaly: f64 = 4.10;
     let planet9_orbit = KeplerOrbit::eccentric(
@@ -5511,9 +5518,7 @@ pub fn universe_switch_system(
     sector_entities: Query<Entity, With<UniverseEntity>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut sun_materials: ResMut<Assets<SolarPhotosphereMaterial>>,
-    mut corona_materials: ResMut<Assets<SolarCoronaMaterial>>,
-    mut atmosphere_materials: ResMut<Assets<AtmosphereShellMaterial>>,
+    mut celestial_mats: CelestialMaterialAssets,
     mut earth_mats: EarthMaterialAssets,
     asset_server: Res<AssetServer>,
 ) {
@@ -5590,9 +5595,7 @@ pub fn universe_switch_system(
                 &mut commands,
                 &mut meshes,
                 &mut materials,
-                &mut sun_materials,
-                &mut corona_materials,
-                &mut atmosphere_materials,
+                &mut celestial_mats,
                 &mut earth_mats.surface,
                 &mut earth_mats.clouds,
                 &mut earth_mats.atmosphere,
@@ -5605,6 +5608,7 @@ pub fn universe_switch_system(
 }
 
 /// Generates a flat ring annulus mesh with inner and outer radii multipliers
+#[allow(dead_code)]
 fn generate_planetary_ring_mesh(
     meshes: &mut ResMut<Assets<Mesh>>,
     inner_mult: f32,
@@ -5783,76 +5787,320 @@ pub fn canopy_visor_input_system(
     }
 }
 
-/// Dynamically transforms celestial bodies and atmospheres under Einstein's Relativistic Doppler & Beaming,
-/// modulated by the variable canopy visor attenuation filter (Clear / Polarized / Solar Filter):
-/// 1. In Solar Filter mode, cuts 99% of Sol's blinding glare to reveal the photographic sunspots & convective granules
-/// 2. Blueshifts and intensifies radiation in the forward flight vector (approaching)
-/// 3. Redshifts and dims radiation in the aft flight vector (receding)
-/// 4. Automatically restores natural resting materials when coasting or stationary
-pub fn celestial_optics_system(
-    shuttle_query: Query<(&crate::relativity::RelativisticState, &UniversalPosition), With<crate::flight::Shuttle>>,
-    optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    visor: Res<CanopyVisorState>,
-    query: Query<(
-        &GlobalTransform,
-        &MeshMaterial3d<StandardMaterial>,
-        &RelativisticOpticsBody,
-        Option<&PrimaryStar>,
-        Option<&SolarCorona>,
-        Option<&UniversalPosition>,
-        Option<&Parent>,
-    )>,
-    sun_query: Query<
+/// Frame-exact aggregated ship bow & ventral belly spotlight uniforms for ray-traced planetary shaders
+#[derive(Clone, Copy, Debug)]
+struct ShipSpotlightsUniforms {
+    bow_pos_inv_range_sq: Vec4,
+    bow_dir_cos_outer: Vec4,
+    bow_power_cos_inner: Vec4,
+    belly_pos_inv_range_sq: Vec4,
+    belly_dir_cos_outer: Vec4,
+    belly_power_cos_inner: Vec4,
+    /// Maximum active spotlight range (m) across bow & belly lamps (0.0 when all lamps are Off)
+    max_range_m: f32,
+}
+
+impl ShipSpotlightsUniforms {
+    const ZERO: Self = Self {
+        bow_pos_inv_range_sq: Vec4::ZERO,
+        bow_dir_cos_outer: Vec4::new(0.0, 0.0, -1.0, 0.8),
+        bow_power_cos_inner: Vec4::new(0.0, 0.0, 0.0, 0.9),
+        belly_pos_inv_range_sq: Vec4::ZERO,
+        belly_dir_cos_outer: Vec4::new(0.0, -1.0, 0.0, 0.3),
+        belly_power_cos_inner: Vec4::new(0.0, 0.0, 0.0, 0.7),
+        max_range_m: 0.0,
+    };
+}
+
+/// Bundled optional celestial material assets so `celestial_optics_system` stays well under Bevy's
+/// 16-parameter limit AND remains compatible with minimal unit-test Worlds that omit unused shaders.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct OptionalCelestialMaterials<'w> {
+    pub standard: Option<ResMut<'w, Assets<StandardMaterial>>>,
+    pub sun: Option<ResMut<'w, Assets<SolarPhotosphereMaterial>>>,
+    pub corona: Option<ResMut<'w, Assets<SolarCoronaMaterial>>>,
+    pub atmosphere: Option<ResMut<'w, Assets<AtmosphereShellMaterial>>>,
+    pub planet: Option<ResMut<'w, Assets<RelativisticPlanetMaterial>>>,
+    pub ring: Option<ResMut<'w, Assets<RelativisticRingMaterial>>>,
+}
+
+/// Bundled ship bow & belly spotlight queries shared by `celestial_optics_system` and `earth_optics_system`.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct ShipSpotlightsParam<'w, 's> {
+    pub bow: Query<'w, 's, (&'static Transform, &'static SpotLight), With<crate::world::ShipFloodlight>>,
+    pub belly:
+        Query<'w, 's, (&'static Transform, &'static SpotLight), With<crate::world::ShipBellyFloodlight>>,
+}
+
+impl ShipSpotlightsParam<'_, '_> {
+    fn collect(&self, shuttle_rot: Quat) -> ShipSpotlightsUniforms {
+        let mut bow_pos = Vec3::ZERO;
+        let mut bow_dir = Vec3::NEG_Z;
+        let mut bow_power = Vec3::ZERO;
+        let mut bow_inv_range_sq = 0.0_f32;
+        let mut bow_cos_outer = 0.8_f32;
+        let mut bow_cos_inner = 0.9_f32;
+        let mut bow_count = 0.0_f32;
+        let mut max_range_m = 0.0_f32;
+        for (local_tf, spot) in self.bow.iter() {
+            if spot.intensity > 0.0 && spot.range > 0.0 {
+                bow_pos += shuttle_rot * local_tf.translation;
+                bow_dir = (shuttle_rot * local_tf.rotation * Vec3::NEG_Z).normalize();
+                let col = spot.color.to_linear();
+                let candela = spot.intensity / (4.0 * std::f32::consts::PI);
+                bow_power += Vec3::new(col.red, col.green, col.blue) * candela;
+                bow_inv_range_sq = 1.0 / (spot.range * spot.range);
+                bow_cos_outer = spot.outer_angle.cos();
+                bow_cos_inner = spot.inner_angle.cos();
+                bow_count += 1.0;
+                max_range_m = max_range_m.max(spot.range);
+            }
+        }
+        if bow_count > 0.0 {
+            bow_pos /= bow_count;
+        }
+
+        let mut belly_pos = Vec3::ZERO;
+        let mut belly_dir = Vec3::NEG_Y;
+        let mut belly_power = Vec3::ZERO;
+        let mut belly_inv_range_sq = 0.0_f32;
+        let mut belly_cos_outer = 0.3_f32;
+        let mut belly_cos_inner = 0.7_f32;
+        for (local_tf, spot) in self.belly.iter() {
+            if spot.intensity > 0.0 && spot.range > 0.0 {
+                belly_pos = shuttle_rot * local_tf.translation;
+                belly_dir = (shuttle_rot * local_tf.rotation * Vec3::NEG_Z).normalize();
+                let col = spot.color.to_linear();
+                let candela = spot.intensity / (4.0 * std::f32::consts::PI);
+                belly_power = Vec3::new(col.red, col.green, col.blue) * candela;
+                belly_inv_range_sq = 1.0 / (spot.range * spot.range);
+                belly_cos_outer = spot.outer_angle.cos();
+                belly_cos_inner = spot.inner_angle.cos();
+                max_range_m = max_range_m.max(spot.range);
+            }
+        }
+
+        ShipSpotlightsUniforms {
+            bow_pos_inv_range_sq: Vec4::new(bow_pos.x, bow_pos.y, bow_pos.z, bow_inv_range_sq),
+            bow_dir_cos_outer: Vec4::new(bow_dir.x, bow_dir.y, bow_dir.z, bow_cos_outer),
+            bow_power_cos_inner: Vec4::new(bow_power.x, bow_power.y, bow_power.z, bow_cos_inner),
+            belly_pos_inv_range_sq: Vec4::new(
+                belly_pos.x,
+                belly_pos.y,
+                belly_pos.z,
+                belly_inv_range_sq,
+            ),
+            belly_dir_cos_outer: Vec4::new(belly_dir.x, belly_dir.y, belly_dir.z, belly_cos_outer),
+            belly_power_cos_inner: Vec4::new(
+                belly_power.x,
+                belly_power.y,
+                belly_power.z,
+                belly_cos_inner,
+            ),
+            max_range_m,
+        }
+    }
+}
+
+/// Bundled read-only celestial entity queries for `celestial_optics_system`
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct CelestialOpticsQueries<'w, 's> {
+    pub sun: Query<
+        'w,
+        's,
         (
-            &MeshMaterial3d<SolarPhotosphereMaterial>,
-            &RelativisticOpticsBody,
-            &CelestialBody,
-            Option<&UniversalPosition>,
+            Entity,
+            Option<&'static Transform>,
+            &'static MeshMaterial3d<SolarPhotosphereMaterial>,
+            &'static RelativisticOpticsBody,
+            &'static CelestialBody,
+            Option<&'static UniversalPosition>,
+            Option<&'static BodyVelocity>,
         ),
         With<PrimaryStar>,
     >,
-    corona_query: Query<
+    pub corona: Query<
+        'w,
+        's,
         (
-            &MeshMaterial3d<SolarCoronaMaterial>,
-            &RelativisticOpticsBody,
-            Option<&UniversalPosition>,
-            Option<&Parent>,
+            &'static MeshMaterial3d<SolarCoronaMaterial>,
+            &'static RelativisticOpticsBody,
+            Option<&'static UniversalPosition>,
+            Option<&'static Parent>,
         ),
         With<SolarCorona>,
     >,
-    atmo_query: Query<(
-        &MeshMaterial3d<AtmosphereShellMaterial>,
-        &PlanetaryAtmosphere,
-        &RelativisticOpticsBody,
-        Option<&UniversalPosition>,
-        Option<&Parent>,
-    )>,
-    parent_upos_query: Query<(Option<&UniversalPosition>, Option<&Parent>)>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut sun_materials: Option<ResMut<Assets<SolarPhotosphereMaterial>>>,
-    mut corona_materials: Option<ResMut<Assets<SolarCoronaMaterial>>>,
-    mut atmosphere_materials: Option<ResMut<Assets<AtmosphereShellMaterial>>>,
+    pub planet: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static UniversalPosition,
+            Option<&'static Transform>,
+            &'static CelestialBody,
+            Option<&'static BodyVelocity>,
+            Option<&'static EllipsoidRadii>,
+            &'static MeshMaterial3d<RelativisticPlanetMaterial>,
+            &'static RelativisticOpticsBody,
+        ),
+        Without<PrimaryStar>,
+    >,
+    pub ring: Query<
+        'w,
+        's,
+        (
+            &'static MeshMaterial3d<RelativisticRingMaterial>,
+            &'static PlanetaryRing,
+            &'static RelativisticOpticsBody,
+            Option<&'static Parent>,
+        ),
+    >,
+    pub atmo: Query<
+        'w,
+        's,
+        (
+            &'static MeshMaterial3d<AtmosphereShellMaterial>,
+            &'static PlanetaryAtmosphere,
+            &'static RelativisticOpticsBody,
+            Option<&'static UniversalPosition>,
+            Option<&'static Parent>,
+        ),
+    >,
+    pub standard: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            &'static MeshMaterial3d<StandardMaterial>,
+            &'static RelativisticOpticsBody,
+            Option<&'static PrimaryStar>,
+            Option<&'static SolarCorona>,
+            Option<&'static UniversalPosition>,
+            Option<&'static Parent>,
+        ),
+    >,
+    pub parent_body: Query<
+        'w,
+        's,
+        (
+            Option<&'static UniversalPosition>,
+            Option<&'static Transform>,
+            Option<&'static CelestialBody>,
+            Option<&'static BodyVelocity>,
+            Option<&'static EllipsoidRadii>,
+            Option<&'static Parent>,
+        ),
+    >,
+}
+
+/// Dynamically transforms celestial bodies, rings, Sol, corona, and atmospheres under Einstein's
+/// Special Relativity (per-pixel ray un-aberration, exact analytical sphere/ellipsoid/ring/atmosphere
+/// intersection, and 16-band CIE 1931 wavelength-shifted spectral Doppler & beaming), modulated by
+/// the variable canopy visor attenuation filter (Clear / Polarized / Solar Filter):
+/// 1. Feeds exact `f64`-computed camera-to-center offsets, altitudes, inverse spin quaternions, and
+///    relative rapidity into Sol, Corona, all ~38 planets/moons/ellipsoids, Saturn's Rings, and all
+///    5 planetary atmosphere shells
+/// 2. Preserves legacy `StandardMaterial` Doppler updates for irregular `.glb` meshes (Phobos/Deimos)
+///    and Station Alpha until Step 4's software BVH mesh ray-tracer
+pub fn celestial_optics_system(
+    shuttle_query: Query<
+        (
+            &crate::relativity::RelativisticState,
+            &UniversalPosition,
+            Option<&Transform>,
+            &crate::flight::Shuttle,
+        ),
+        With<crate::flight::Shuttle>,
+    >,
+    camera_query: Query<&Transform, (With<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>)>,
+    optics: Res<crate::relativity::RelativisticOpticsConfig>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
+    visor: Res<CanopyVisorState>,
+    spotlights: ShipSpotlightsParam,
+    queries: CelestialOpticsQueries,
+    mut mats: OptionalCelestialMaterials,
 ) {
-    let Ok((rel_state, shuttle_upos)) = shuttle_query.get_single() else {
+    let Ok((rel_state, shuttle_upos, shuttle_tf_opt, shuttle)) = shuttle_query.get_single() else {
         return;
     };
 
-    let resolve_ancestor_upos = |start_parent: Option<&Parent>| -> DVec3 {
+    let c = config
+        .as_ref()
+        .map(|cfg| cfg.c)
+        .unwrap_or(crate::relativity::REAL_C);
+    let cam_pos = camera_query
+        .get_single()
+        .map(|tf| tf.translation)
+        .unwrap_or(Vec3::ZERO);
+    let shuttle_rot = shuttle_tf_opt.map(|tf| tf.rotation).unwrap_or(Quat::IDENTITY);
+    let ship_spots = spotlights.collect(shuttle_rot);
+
+    // Resolve ancestor physical body (position, proxy Transform, CelestialBody, BodyVelocity, EllipsoidRadii)
+    let resolve_ancestor_body = |start_parent: Option<&Parent>| -> (
+        Option<Entity>,
+        DVec3,
+        Transform,
+        Option<f64>,
+        DVec3,
+        Option<EllipsoidRadii>,
+    ) {
         let mut cursor = start_parent.map(|p| p.get());
         for _ in 0..8 {
             let Some(ent) = cursor else {
                 break;
             };
-            if let Ok((u_opt, next_p)) = parent_upos_query.get(ent) {
+            if let Ok((u_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p)) =
+                queries.parent_body.get(ent)
+            {
                 if let Some(u) = u_opt {
-                    return u.0;
+                    return (
+                        Some(ent),
+                        u.0,
+                        tf_opt.copied().unwrap_or(Transform::IDENTITY),
+                        body_opt.map(|b| b.physical_radius),
+                        vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
+                        ell_opt.cloned(),
+                    );
                 }
                 cursor = next_p.map(|p| p.get());
             } else {
                 break;
             }
         }
-        DVec3::ZERO
+        (None, DVec3::ZERO, Transform::IDENTITY, None, DVec3::ZERO, None)
+    };
+
+    // Helper: compute exact relative rapidity, aberration vector, and Doppler parameters for a body
+    let body_kinematics = |body_entity: Option<Entity>, body_vel: DVec3| -> (DVec3, Vec3, Vec3, f32, f32) {
+        let is_landed = body_entity.is_some() && shuttle.landed_body == body_entity;
+        let rel_rapidity = if is_landed {
+            DVec3::ZERO
+        } else {
+            crate::relativity::exact_relative_rapidity(
+                rel_state.rapidity,
+                rel_state.velocity,
+                rel_state.beta,
+                rel_state.gamma,
+                body_vel,
+                c,
+            )
+        };
+        let rel_zeta = rel_rapidity.length();
+        let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
+            rel_rapidity.as_vec3()
+        } else {
+            Vec3::ZERO
+        };
+        let (flight_dir, doppler_beta, doppler_gamma) =
+            if optics.doppler_enabled && rel_zeta > 1e-9 {
+                let dir = (rel_rapidity / rel_zeta).as_vec3();
+                let beta = rel_zeta.tanh() as f32;
+                let gamma = rel_zeta.cosh() as f32;
+                (dir, beta, gamma)
+            } else {
+                (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
+            };
+        (rel_rapidity, aber_rapidity, flight_dir, doppler_beta, doppler_gamma)
     };
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
@@ -5889,9 +6137,14 @@ pub fn celestial_optics_system(
         CanopyVisorMode::Polarized => 1.0_f32,
         CanopyVisorMode::SolarFilter => 2.0_f32,
     };
+    let planet_visor_tint = match visor.mode {
+        CanopyVisorMode::Clear => 1.0_f32,
+        CanopyVisorMode::Polarized => 0.85_f32,
+        CanopyVisorMode::SolarFilter => 0.50_f32,
+    };
 
-    // 1. Update Sol Photosphere custom GPU shader (`assets/shaders/sun.wgsl`)
-    if let Some(ref mut sun_mats) = sun_materials {
+    // 1. Update Sol Photosphere per-pixel relativistic ray-traced GPU shader (`assets/shaders/sun.wgsl`)
+    if let Some(ref mut sun_mats) = mats.sun {
         let base = sol_visor_base_hdr(visor.mode);
         let effective_base = LinearRgba::new(
             base.red * star_lum_scale,
@@ -5899,148 +6152,525 @@ pub fn celestial_optics_system(
             base.blue * star_lum_scale,
             1.0,
         );
-        for (mat_handle, body_optics, body, upos_opt) in sun_query.iter() {
+        for (sol_ent, sol_tf_opt, mat_handle, body_optics, body, upos_opt, vel_opt) in
+            queries.sun.iter()
+        {
             let Some(mat) = sun_mats.get_mut(&mat_handle.0) else {
                 continue;
             };
+            let sol_tf = sol_tf_opt.copied().unwrap_or(Transform::IDENTITY);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
-            let rest_rel = body_pos - shuttle_upos.0;
-            let dist_m = rest_rel.length().max(1.0);
-            let apparent_radius_rad = (body.physical_radius / dist_m).clamp(0.0, 1.5) as f32;
+            let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let (rel_rapidity, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(sol_ent), body_vel);
 
-            let (r, g, b) = if has_doppler {
-                let rest_dir = rest_rel / dist_m;
-                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
-                    rest_dir,
-                    rel_state.rapidity,
-                ) as f32;
-                sol_doppler_hdr_color(
-                    effective_base,
-                    body_optics.rest_temperature_k,
-                    doppler,
-                    visor.mode,
-                    false,
-                )
+            let r_sol_f64 = body.physical_radius.max(1.0);
+            let ro_f64 = cam_pos.as_dvec3() - (body_pos - shuttle_upos.0);
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let h_sol_f64 = cam_dist_f64 - r_sol_f64;
+            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+
+            let (obs_center_dir, alpha_prime_sol) =
+                if optics.aberration_enabled && rel_rapidity.length_squared() > 1e-18 && h_sol_f64 > 0.0 {
+                    crate::relativity::exact_penrose_bounding_cone(
+                        r_sol_f64,
+                        cam_dist_f64,
+                        c_unit_f64,
+                        rel_rapidity,
+                    )
+                } else {
+                    (c_unit_f64, (r_sol_f64 / cam_dist_f64).clamp(0.0, 0.999_999).asin())
+                };
+
+            let inside_proxy = if (cam_pos - sol_tf.translation).length() < sol_tf.scale.x {
+                1.0_f32
             } else {
-                (effective_base.red, effective_base.green, effective_base.blue)
+                0.0_f32
             };
+            let inv_rot = sol_tf.rotation.inverse().normalize();
 
             mat.uniform_data = SolarUniformData {
-                hdr_color: Vec4::new(r, g, b, visor_mode_f32),
-                apparent_radius_rad,
-                ..default()
+                hdr_color: Vec4::new(
+                    effective_base.red,
+                    effective_base.green,
+                    effective_base.blue,
+                    visor_mode_f32,
+                ),
+                sol_radii_and_psf: Vec4::new(
+                    r_sol_f64 as f32,
+                    alpha_prime_sol as f32,
+                    body_optics.rest_temperature_k,
+                    0.0045_f32,
+                ),
+                cam_rel_center_and_h: Vec4::new(
+                    ro_f64.x as f32,
+                    ro_f64.y as f32,
+                    ro_f64.z as f32,
+                    h_sol_f64 as f32,
+                ),
+                center_unit_and_dist: Vec4::new(
+                    c_unit_f64.x as f32,
+                    c_unit_f64.y as f32,
+                    c_unit_f64.z as f32,
+                    cam_dist_f64 as f32,
+                ),
+                inv_rot_quat: Vec4::new(inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w),
+                aber_rapidity_and_inside: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    inside_proxy,
+                ),
+                flight_dir_and_beta: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_beta,
+                ),
+                obs_center_and_gamma: Vec4::new(
+                    obs_center_dir.x as f32,
+                    obs_center_dir.y as f32,
+                    obs_center_dir.z as f32,
+                    doppler_gamma,
+                ),
             };
         }
     }
 
-    // 2. Update Sol Radial Corona custom GPU shader (`assets/shaders/solar_corona.wgsl`)
-    if let Some(ref mut corona_mats) = corona_materials {
+    // 2. Update Sol Volumetric Corona per-pixel relativistic ray-traced GPU shader (`assets/shaders/solar_corona.wgsl`)
+    if let Some(ref mut corona_mats) = mats.corona {
         let base = sol_corona_visor_base_hdr(visor.mode);
         let corona_strength = base.alpha * corona_dist_fade;
-        for (mat_handle, body_optics, upos_opt, parent_opt) in corona_query.iter() {
+        for (mat_handle, body_optics, upos_opt, parent_opt) in queries.corona.iter() {
             let Some(mat) = corona_mats.get_mut(&mat_handle.0) else {
                 continue;
             };
             if corona_strength <= 0.001 {
                 mat.uniform_data = SolarCoronaUniformData {
                     hdr_color: Vec4::ZERO,
-                    corona_scale: SOLAR_CORONA_SCALE,
                     ..default()
                 };
                 continue;
             }
 
-            let body_pos = if let Some(u) = upos_opt {
-                u.0
-            } else {
-                resolve_ancestor_upos(parent_opt)
-            };
-            let rest_rel = body_pos - shuttle_upos.0;
-            let dist_m = rest_rel.length().max(1.0);
+            let (parent_ent, ancestor_pos, parent_tf, parent_r_opt, parent_vel, _) =
+                resolve_ancestor_body(parent_opt);
+            let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
+            let r_sol_f64 = parent_r_opt.unwrap_or(696_340_000.0).max(1.0);
+            let r_corona_f64 = r_sol_f64 * (SOLAR_CORONA_SCALE as f64);
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, parent_vel);
 
-            let (r, g, b) = if has_doppler {
-                let rest_dir = rest_rel / dist_m;
-                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
-                    rest_dir,
-                    rel_state.rapidity,
-                ) as f32;
-                sol_doppler_hdr_color(
-                    base,
-                    body_optics.rest_temperature_k,
-                    doppler,
-                    visor.mode,
-                    true,
-                )
+            let ro_f64 = cam_pos.as_dvec3() - (body_pos - shuttle_upos.0);
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let h_sol_f64 = cam_dist_f64 - r_sol_f64;
+            let h_corona_f64 = cam_dist_f64 - r_corona_f64;
+            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+            let inside_proxy = if (cam_pos - parent_tf.translation).length() < parent_tf.scale.x {
+                1.0_f32
             } else {
-                (base.red, base.green, base.blue)
+                0.0_f32
             };
 
             mat.uniform_data = SolarCoronaUniformData {
-                hdr_color: Vec4::new(r, g, b, corona_strength),
-                corona_scale: SOLAR_CORONA_SCALE,
-                ..default()
+                hdr_color: Vec4::new(base.red, base.green, base.blue, corona_strength),
+                corona_radii_and_temp: Vec4::new(
+                    r_sol_f64 as f32,
+                    r_corona_f64 as f32,
+                    h_corona_f64 as f32,
+                    body_optics.rest_temperature_k,
+                ),
+                cam_rel_center_and_h: Vec4::new(
+                    ro_f64.x as f32,
+                    ro_f64.y as f32,
+                    ro_f64.z as f32,
+                    h_sol_f64 as f32,
+                ),
+                center_unit_and_dist: Vec4::new(
+                    c_unit_f64.x as f32,
+                    c_unit_f64.y as f32,
+                    c_unit_f64.z as f32,
+                    cam_dist_f64 as f32,
+                ),
+                aber_rapidity_and_inside: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    inside_proxy,
+                ),
+                flight_dir_and_beta: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_beta,
+                ),
+                doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, 0.0, 0.0),
             };
         }
     }
 
-    // 3. Update Sun-Lit Planetary Atmosphere Shells (`assets/shaders/atmosphere.wgsl`)
-    if let Some(ref mut atmo_mats) = atmosphere_materials {
-        let visor_tint = match visor.mode {
-            CanopyVisorMode::Clear => 1.0_f32,
-            CanopyVisorMode::Polarized => 0.85_f32,
-            CanopyVisorMode::SolarFilter => 0.50_f32,
-        };
-        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt) in atmo_query.iter() {
+    // 3. Update All Per-Pixel Relativistic Ray-Traced Planets, Moons & Triaxial Ellipsoids (`assets/shaders/planet_raytrace.wgsl`)
+    if let Some(ref mut planet_mats) = mats.planet {
+        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, mat_handle, body_optics) in
+            queries.planet.iter()
+        {
+            let Some(mat) = planet_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let is_landed = shuttle.landed_body == Some(entity);
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel);
+
+            let raw_rel = upos.0 - shuttle_upos.0;
+            let raw_dist = raw_rel.length();
+            let raw_dir = if raw_dist > 1e-6 {
+                raw_rel / raw_dist
+            } else {
+                DVec3::NEG_Y
+            };
+            let belly_shift = crate::coords::compute_raytraced_belly_shift(
+                body.physical_radius,
+                raw_dist,
+                raw_dir,
+                body_tf.rotation,
+                ellipsoid_opt,
+                is_landed,
+            );
+            let true_rel = raw_rel + belly_shift;
+            let ro_f64 = cam_pos.as_dvec3() - true_rel;
+
+            // Body-local scaled ellipsoid coordinates in f64 (handles BOTH spheres & triaxial ellipsoids
+            // like Haumea, Methone, Proteus with millimeter precision from 0.01 m to 100 AU+)
+            let radii_f64 = ellipsoid_opt
+                .map(|e| e.radii)
+                .unwrap_or(DVec3::splat(body.physical_radius));
+            let r_ref_f64 = radii_f64.max_element().max(1.0);
+            let inv_scale_f64 = DVec3::splat(r_ref_f64) / radii_f64.max(DVec3::splat(1.0));
+            let rot_q = body_tf.rotation.normalize();
+            let inv_rot_q = rot_q.inverse().normalize();
+            let inv_rot_f64 = inv_rot_q.as_dquat();
+            let o_s_f64 = (inv_rot_f64 * ro_f64) * inv_scale_f64;
+            let o_s_len_f64 = o_s_f64.length().max(1.0);
+            let h_s_f64 = o_s_len_f64 - r_ref_f64;
+            let c_s_unit_f64 = (-o_s_f64) / o_s_len_f64;
+
+            // Lorentz-invariant rest-frame sunlight direction & proximity-scaled solar illuminance
+            let to_sol_rest = (-upos.0).normalize_or_zero();
+            let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
+                Vec3::NEG_X
+            } else {
+                to_sol_rest.as_vec3()
+            };
+            let sun_scale = crate::world::solar_proximity_illuminance_factor(
+                upos.0.length() / ASTRONOMICAL_UNIT,
+            );
+
+            let inside_proxy = if (cam_pos - body_tf.translation).length() < body_tf.scale.x {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+
+            // Preserve per-planet roughness, starlight ambient floor, and optional host-planet ring shadow
+            let roughness = mat.uniform_data.base_color_and_roughness.w;
+            let ambient_floor = mat.uniform_data.doppler_params.w;
+            let ring_shadow_params = mat.uniform_data.ring_shadow_params;
+
+            // Feed ship spotlights dynamically up to their true active range (e.g. 45 km Flood,
+            // 8,000+ km orbital High Beam on Luna, up to 2.5M km on gas giants) while skipping
+            // out-of-range worlds cleanly with zero f32 overflow at interstellar distances.
+            let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
+            let spots = if ship_spots.max_range_m > 0.0 && h_s_f64 < max_spot_alt {
+                ship_spots
+            } else {
+                ShipSpotlightsUniforms::ZERO
+            };
+
+            mat.uniform_data = PlanetRaytraceUniformData {
+                sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
+                base_color_and_roughness: Vec4::new(
+                    body_optics.base_color.red,
+                    body_optics.base_color.green,
+                    body_optics.base_color.blue,
+                    roughness,
+                ),
+                radii_ref_and_inv_scale: Vec4::new(
+                    r_ref_f64 as f32,
+                    inv_scale_f64.x as f32,
+                    inv_scale_f64.y as f32,
+                    inv_scale_f64.z as f32,
+                ),
+                cam_local_scaled_and_h: Vec4::new(
+                    o_s_f64.x as f32,
+                    o_s_f64.y as f32,
+                    o_s_f64.z as f32,
+                    h_s_f64 as f32,
+                ),
+                center_unit_scaled_and_dist: Vec4::new(
+                    c_s_unit_f64.x as f32,
+                    c_s_unit_f64.y as f32,
+                    c_s_unit_f64.z as f32,
+                    o_s_len_f64 as f32,
+                ),
+                inv_rot_quat: Vec4::new(inv_rot_q.x, inv_rot_q.y, inv_rot_q.z, inv_rot_q.w),
+                rot_quat: Vec4::new(rot_q.x, rot_q.y, rot_q.z, rot_q.w),
+                aber_rapidity_and_inside: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    inside_proxy,
+                ),
+                flight_dir_and_beta: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_beta,
+                ),
+                doppler_params: Vec4::new(
+                    doppler_gamma,
+                    body_optics.rest_temperature_k,
+                    planet_visor_tint,
+                    ambient_floor,
+                ),
+                ring_shadow_params,
+                bow_spot_pos_inv_range_sq: spots.bow_pos_inv_range_sq,
+                bow_spot_dir_cos_outer: spots.bow_dir_cos_outer,
+                bow_spot_power_cos_inner: spots.bow_power_cos_inner,
+                belly_spot_pos_inv_range_sq: spots.belly_pos_inv_range_sq,
+                belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
+                belly_spot_power_cos_inner: spots.belly_power_cos_inner,
+            };
+        }
+    }
+
+    // 4. Update Per-Pixel Relativistic Ray-Traced Planetary Rings (`assets/shaders/planet_ring.wgsl`)
+    if let Some(ref mut ring_mats) = mats.ring {
+        for (mat_handle, ring_cfg, body_optics, parent_opt) in queries.ring.iter() {
+            let Some(mat) = ring_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            let (parent_ent, p_upos, p_tf, p_r_opt, p_vel, p_ell_opt) =
+                resolve_ancestor_body(parent_opt);
+            let r_planet_f64 = p_r_opt.unwrap_or(58_232_000.0).max(1.0);
+            let r_inner_f64 = r_planet_f64 * (ring_cfg.inner_mult as f64);
+            let r_outer_f64 = r_planet_f64 * (ring_cfg.outer_mult as f64);
+
+            let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel);
+
+            let raw_rel = p_upos - shuttle_upos.0;
+            let raw_dist = raw_rel.length();
+            let raw_dir = if raw_dist > 1e-6 {
+                raw_rel / raw_dist
+            } else {
+                DVec3::NEG_Y
+            };
+            let belly_shift = crate::coords::compute_raytraced_belly_shift(
+                r_planet_f64,
+                raw_dist,
+                raw_dir,
+                p_tf.rotation,
+                p_ell_opt.as_ref(),
+                is_landed,
+            );
+            let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+
+            let inv_rot_q = p_tf.rotation.inverse().normalize();
+            let inv_rot_f64 = inv_rot_q.as_dquat();
+            let ro_local_f64 = inv_rot_f64 * ro_f64;
+            let c_unit_local_f64 = (-ro_local_f64) / cam_dist_f64;
+
+            let to_sol_rest = (-p_upos).normalize_or_zero();
+            let sun_dir_f64 = if to_sol_rest.length_squared() < 1e-12 {
+                DVec3::NEG_X
+            } else {
+                to_sol_rest
+            };
+            let sun_dir_local_f64 = (inv_rot_f64 * sun_dir_f64).normalize_or_zero();
+            let sun_scale = crate::world::solar_proximity_illuminance_factor(
+                p_upos.length() / ASTRONOMICAL_UNIT,
+            );
+            let inside_proxy = if (cam_pos - p_tf.translation).length() < p_tf.scale.x {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+
+            mat.uniform_data = PlanetRingUniformData {
+                sun_dir_and_intensity: Vec4::new(
+                    sun_dir_f64.x as f32,
+                    sun_dir_f64.y as f32,
+                    sun_dir_f64.z as f32,
+                    sun_scale,
+                ),
+                radii_and_planet_r: Vec4::new(
+                    r_inner_f64 as f32,
+                    r_outer_f64 as f32,
+                    r_planet_f64 as f32,
+                    body_optics.base_color.alpha,
+                ),
+                cam_local_and_dist: Vec4::new(
+                    ro_local_f64.x as f32,
+                    ro_local_f64.y as f32,
+                    ro_local_f64.z as f32,
+                    cam_dist_f64 as f32,
+                ),
+                center_unit_local_and_inside: Vec4::new(
+                    c_unit_local_f64.x as f32,
+                    c_unit_local_f64.y as f32,
+                    c_unit_local_f64.z as f32,
+                    inside_proxy,
+                ),
+                inv_rot_quat: Vec4::new(inv_rot_q.x, inv_rot_q.y, inv_rot_q.z, inv_rot_q.w),
+                aber_rapidity_and_beta: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    doppler_beta,
+                ),
+                flight_dir_and_gamma: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_gamma,
+                ),
+                doppler_params: Vec4::new(
+                    body_optics.rest_temperature_k,
+                    planet_visor_tint,
+                    0.0,
+                    0.0,
+                ),
+                sun_dir_local_and_pad: Vec4::new(
+                    sun_dir_local_f64.x as f32,
+                    sun_dir_local_f64.y as f32,
+                    sun_dir_local_f64.z as f32,
+                    0.0,
+                ),
+            };
+        }
+    }
+
+    // 5. Update Per-Pixel Relativistic Ray-Traced Planetary Atmosphere Shells (`assets/shaders/atmosphere.wgsl`)
+    if let Some(ref mut atmo_mats) = mats.atmosphere {
+        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt) in queries.atmo.iter() {
             let Some(mat) = atmo_mats.get_mut(&mat_handle.0) else {
                 continue;
             };
-            let body_pos = if let Some(u) = upos_opt {
-                u.0
+            let (parent_ent, ancestor_pos, p_tf, p_r_opt, p_vel, p_ell_opt) =
+                resolve_ancestor_body(parent_opt);
+            let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
+            let r_planet_f64 = p_r_opt.unwrap_or(6_051_800.0).max(1.0);
+            let r_atmo_f64 = r_planet_f64 * (atmo_cfg.shell_scale as f64);
+
+            let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel);
+
+            let raw_rel = body_pos - shuttle_upos.0;
+            let raw_dist = raw_rel.length();
+            let raw_dir = if raw_dist > 1e-6 {
+                raw_rel / raw_dist
             } else {
-                resolve_ancestor_upos(parent_opt)
+                DVec3::NEG_Y
             };
-            // Direction FROM planet TOWARDS Sol (universal origin DVec3::ZERO):
-            // A planet's physical day/night terminator and shadow are Lorentz-invariant local events
-            // independent of the observer's velocity — never aberrate planet-local sun_dir by ship rapidity!
+            let belly_shift = crate::coords::compute_raytraced_belly_shift(
+                r_planet_f64,
+                raw_dist,
+                raw_dir,
+                p_tf.rotation,
+                p_ell_opt.as_ref(),
+                is_landed,
+            );
+            let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let h_planet_f64 = cam_dist_f64 - r_planet_f64;
+            let h_atmo_f64 = cam_dist_f64 - r_atmo_f64;
+            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+
             let to_sol_rest = (-body_pos).normalize_or_zero();
             let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
                 Vec3::Z
             } else {
                 to_sol_rest.as_vec3()
             };
+            let inside_proxy = if (cam_pos - p_tf.translation).length() < p_tf.scale.x {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
 
-            let mut col = LinearRgba::new(
-                body_optics.base_color.red * visor_tint,
-                body_optics.base_color.green * visor_tint,
-                body_optics.base_color.blue * visor_tint,
-                body_optics.base_color.alpha,
-            );
-            let mut twilight = atmo_cfg.twilight_strength;
+            // Feed bow spotlight into dark planetary atmospheres using altitude above the OUTER
+            // atmosphere (`h_atmo_f64`) so beams never pop on while already inside the atmosphere!
+            let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
+            let spots = if ship_spots.max_range_m > 0.0 && h_atmo_f64 < max_spot_alt {
+                ship_spots
+            } else {
+                ShipSpotlightsUniforms::ZERO
+            };
 
-            if has_doppler {
-                let rest_dir = (body_pos - shuttle_upos.0).normalize_or_zero();
-                if rest_dir.length_squared() > 1e-12 {
-                    let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
-                        rest_dir,
-                        rel_state.rapidity,
-                    ) as f32;
-                    let (spectral_tint, _, _) =
-                        crate::relativity::blackbody_reflected_sunlight_shift(doppler);
-                    col.red *= spectral_tint.red;
-                    col.green *= spectral_tint.green;
-                    col.blue *= spectral_tint.blue;
-                    twilight *= spectral_tint.red.clamp(0.0, 1.0);
-                }
-            }
-
+            // Rest-frame visor-scaled tint — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler!
             mat.uniform_data = AtmosphereUniformData {
-                color_and_alpha: Vec4::new(col.red, col.green, col.blue, col.alpha),
-                sun_dir_and_twilight: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, twilight),
+                color_and_alpha: Vec4::new(
+                    body_optics.base_color.red * planet_visor_tint,
+                    body_optics.base_color.green * planet_visor_tint,
+                    body_optics.base_color.blue * planet_visor_tint,
+                    body_optics.base_color.alpha,
+                ),
+                sun_dir_and_twilight: Vec4::new(
+                    sun_dir.x,
+                    sun_dir.y,
+                    sun_dir.z,
+                    atmo_cfg.twilight_strength,
+                ),
+                radii_and_heights: Vec4::new(
+                    r_planet_f64 as f32,
+                    r_atmo_f64 as f32,
+                    h_planet_f64 as f32,
+                    h_atmo_f64 as f32,
+                ),
+                cam_rel_center_and_dist: Vec4::new(
+                    ro_f64.x as f32,
+                    ro_f64.y as f32,
+                    ro_f64.z as f32,
+                    cam_dist_f64 as f32,
+                ),
+                center_unit_and_inside: Vec4::new(
+                    c_unit_f64.x as f32,
+                    c_unit_f64.y as f32,
+                    c_unit_f64.z as f32,
+                    inside_proxy,
+                ),
+                aber_rapidity_and_beta: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    doppler_beta,
+                ),
+                flight_dir_and_gamma: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_gamma,
+                ),
+                bow_spot_pos_inv_range_sq: spots.bow_pos_inv_range_sq,
+                bow_spot_dir_cos_outer: spots.bow_dir_cos_outer,
+                bow_spot_power_cos_inner: spots.bow_power_cos_inner,
             };
         }
     }
 
-    for (_gt, mat_handle, body_optics, primary_star, solar_corona, upos_opt, parent_opt) in query.iter() {
+    // 6. Legacy StandardMaterial Doppler loop (Phobos/Deimos `.glb` meshes & Station Alpha until Step 4 BVH)
+    let Some(ref mut materials) = mats.standard else {
+        return;
+    };
+
+    for (_gt, mat_handle, body_optics, primary_star, solar_corona, upos_opt, parent_opt) in
+        queries.standard.iter()
+    {
         let Some(mat) = materials.get_mut(&mat_handle.0) else {
             continue;
         };
@@ -6074,10 +6704,7 @@ pub fn celestial_optics_system(
             )
         } else if is_solar_corona {
             let (raw_base, _) = match visor.mode {
-                CanopyVisorMode::Clear => (
-                    body_optics.base_color,
-                    LinearRgba::BLACK,
-                ),
+                CanopyVisorMode::Clear => (body_optics.base_color, LinearRgba::BLACK),
                 CanopyVisorMode::Polarized => (
                     LinearRgba::new(
                         body_optics.base_color.red * 0.25,
@@ -6094,40 +6721,35 @@ pub fn celestial_optics_system(
                 ),
             };
             (
-                LinearRgba::new(raw_base.red * corona_dist_fade, raw_base.green * corona_dist_fade, raw_base.blue * corona_dist_fade, raw_base.alpha * corona_dist_fade),
+                LinearRgba::new(
+                    raw_base.red * corona_dist_fade,
+                    raw_base.green * corona_dist_fade,
+                    raw_base.blue * corona_dist_fade,
+                    raw_base.alpha * corona_dist_fade,
+                ),
                 LinearRgba::BLACK,
             )
         } else {
-            let tint = match visor.mode {
-                CanopyVisorMode::Clear => 1.0,
-                CanopyVisorMode::Polarized => 0.85,
-                CanopyVisorMode::SolarFilter => 0.50,
-            };
             (
                 LinearRgba::new(
-                    body_optics.base_color.red * tint,
-                    body_optics.base_color.green * tint,
-                    body_optics.base_color.blue * tint,
+                    body_optics.base_color.red * planet_visor_tint,
+                    body_optics.base_color.green * planet_visor_tint,
+                    body_optics.base_color.blue * planet_visor_tint,
                     body_optics.base_color.alpha,
                 ),
                 LinearRgba::rgb(
-                    body_optics.base_emissive.red * tint,
-                    body_optics.base_emissive.green * tint,
-                    body_optics.base_emissive.blue * tint,
+                    body_optics.base_emissive.red * planet_visor_tint,
+                    body_optics.base_emissive.green * planet_visor_tint,
+                    body_optics.base_emissive.blue * planet_visor_tint,
                 ),
             )
         };
 
         if has_doppler {
-            // Relativistic Doppler is physically determined by the emitter's direction relative to the observer's
-            // velocity in the rest reference frame (not the aberrated camera view vector).
-            // A star receding behind the observer is physically redshifted, while approaching sources are blueshifted.
-            // For child entities (planetary atmospheres, planetary rings, solar coronas), resolve the physical
-            // universal coordinate from the parent entity if UniversalPosition is not directly attached.
             let body_pos = if let Some(upos) = upos_opt {
                 upos.0
             } else {
-                resolve_ancestor_upos(parent_opt)
+                resolve_ancestor_body(parent_opt).1
             };
             let rest_rel = body_pos - shuttle_upos.0;
             let rest_dir = rest_rel.normalize_or_zero();
@@ -6141,10 +6763,8 @@ pub fn celestial_optics_system(
             ) as f32;
 
             if body_optics.is_emissive_star {
-                // Sol and its Coronal atmospheres: Direct thermal blackbody emitter
-                let (shifted_star_col, beaming) = crate::relativity::blackbody_star_doppler(body_optics.rest_temperature_k, doppler);
-
-                // Relativistic beaming scaling across visor modes (allows dimming smoothly to 0.0 in aft flight)
+                let (shifted_star_col, beaming) =
+                    crate::relativity::blackbody_star_doppler(body_optics.rest_temperature_k, doppler);
                 let star_scale = match visor.mode {
                     CanopyVisorMode::Clear => beaming.clamp(0.0, 180.0),
                     CanopyVisorMode::Polarized => beaming.clamp(0.0, 180.0),
@@ -6156,7 +6776,10 @@ pub fn celestial_optics_system(
                     let mut g = shifted_star_col.green * effective_base.green * star_scale;
                     let mut b = shifted_star_col.blue * effective_base.blue * star_scale;
 
-                    let rest_peak = effective_base.red.max(effective_base.green).max(effective_base.blue);
+                    let rest_peak = effective_base
+                        .red
+                        .max(effective_base.green)
+                        .max(effective_base.blue);
                     let max_allowed = rest_peak * 4.0;
                     let peak = r.max(g).max(b);
                     if peak > max_allowed {
@@ -6168,8 +6791,6 @@ pub fn celestial_optics_system(
                     mat.emissive = LinearRgba::BLACK;
                     mat.base_color = Color::LinearRgba(LinearRgba::new(r, g, b, 1.0));
                 } else {
-                    // Solar Corona (pure additive unlit gas mesh, no texture):
-                    // Radiates pure Planckian blackbody chromaticity matching Sol and background stars
                     let corona_lum = effective_base.red;
                     let mut r = shifted_star_col.red * corona_lum * star_scale;
                     let mut g = shifted_star_col.green * corona_lum * star_scale;
@@ -6193,31 +6814,21 @@ pub fn celestial_optics_system(
                     ));
                 }
             } else {
-                // Planetary bodies and rings: Sunlight reflector (T_sol = 5,778 K)
                 let (spectral_tint, _bright_or_dim, reflectance_scale) =
                     crate::relativity::blackbody_reflected_sunlight_shift(doppler);
 
-                // 1. Modulate diffuse albedo / base color
                 mat.base_color = Color::LinearRgba(LinearRgba::new(
                     effective_base.red * spectral_tint.red,
                     effective_base.green * spectral_tint.green,
                     effective_base.blue * spectral_tint.blue,
                     effective_base.alpha,
                 ));
-
-                // 2. Scale specular reflectance: When redshifting (aft motion), specular highlight
-                // completely extinguishes to 0.0, eliminating the reflection of Sol!
                 mat.reflectance = (0.5 * reflectance_scale).clamp(0.0, 1.0);
 
-                // 3. Relativistic blueshift of intrinsic infrared thermal radiation:
-                // At rest & sub-relativistic speeds, planets emit zero visible light (pitch black on night side).
-                // At high relativistic speeds, thermal emission blueshifts smoothly:
-                // dim brown dwarf ember -> crimson red -> orange -> yellow -> white -> sapphire blue!
                 let thermal_emissive = crate::relativity::planet_blueshifted_thermal_emission(
                     body_optics.rest_temperature_k,
                     doppler,
                 );
-
                 mat.emissive = LinearRgba::rgb(
                     effective_emissive.red + thermal_emissive.red,
                     effective_emissive.green + thermal_emissive.green,
@@ -6225,7 +6836,6 @@ pub fn celestial_optics_system(
                 );
             }
         } else {
-            // Restore resting base color, emissive, and specular reflectance for current visor mode
             if is_solar_corona {
                 mat.emissive = LinearRgba::BLACK;
                 mat.base_color = Color::LinearRgba(effective_base);
@@ -6405,11 +7015,12 @@ pub fn earth_optics_system(
     let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
     // Proxy inside/outside flags matching `floating_origin_system`'s exact Penrose proxy spheres
+    // (All 3 Earth layers share Terra's 1.03 enclosing proxy cage via Transform::IDENTITY!)
     let cam_dist_to_proxy = (cam_pos - earth_tf.translation).length();
     let proxy_r = earth_tf.scale.x.max(1.0);
     let surface_inside_proxy = if cam_dist_to_proxy < proxy_r { 1.0_f32 } else { 0.0_f32 };
-    let clouds_inside_proxy = if cam_dist_to_proxy < proxy_r * 1.0022 { 1.0_f32 } else { 0.0_f32 };
-    let atmo_inside_proxy = if cam_dist_to_proxy < proxy_r * 1.022 { 1.0_f32 } else { 0.0_f32 };
+    let clouds_inside_proxy = surface_inside_proxy;
+    let atmo_inside_proxy = surface_inside_proxy;
 
     // Legacy/center-line Doppler fallback values (used for HUD/tests & scalar visor tint;
     // the shaders compute exact per-pixel CIE 1931 wavelength-shifted Doppler directly!)
@@ -6448,6 +7059,7 @@ pub fn earth_optics_system(
     let mut bow_cos_outer = 0.8_f32;
     let mut bow_cos_inner = 0.9_f32;
     let mut bow_count = 0.0_f32;
+    let mut bow_max_range = 0.0_f32;
     for (local_tf, spot) in bow_spot_query.iter() {
         if spot.intensity > 0.0 && spot.range > 0.0 {
             bow_pos += shuttle_tf.rotation * local_tf.translation;
@@ -6459,10 +7071,16 @@ pub fn earth_optics_system(
             bow_cos_outer = spot.outer_angle.cos();
             bow_cos_inner = spot.inner_angle.cos();
             bow_count += 1.0;
+            bow_max_range = bow_max_range.max(spot.range);
         }
     }
     if bow_count > 0.0 {
         bow_pos /= bow_count;
+    }
+    // Gate on altitude above Earth's OUTER 140 km atmosphere (`h_atmo_f64`), NOT surface altitude,
+    // so the 45 km Flood beam never pops on at 51.7 km while the ship is already inside the atmosphere!
+    if bow_max_range <= 0.0 || h_atmo_f64 > (bow_max_range as f64) * 1.15 {
+        bow_power = Vec3::ZERO;
     }
 
     let mut belly_pos = Vec3::ZERO;
@@ -6620,6 +7238,24 @@ pub fn earth_optics_system(
                         flight_dir.z,
                         doppler_gamma,
                     ),
+                    bow_spot_pos_inv_range_sq: Vec4::new(
+                        bow_pos.x,
+                        bow_pos.y,
+                        bow_pos.z,
+                        bow_inv_range_sq,
+                    ),
+                    bow_spot_dir_cos_outer: Vec4::new(
+                        bow_dir.x,
+                        bow_dir.y,
+                        bow_dir.z,
+                        bow_cos_outer,
+                    ),
+                    bow_spot_power_cos_inner: Vec4::new(
+                        bow_power.x,
+                        bow_power.y,
+                        bow_power.z,
+                        bow_cos_inner,
+                    ),
                 };
             }
         }
@@ -6667,6 +7303,24 @@ pub fn earth_optics_system(
                         h_atmo_f64 as f32,
                         visor_tint,
                         0.0,
+                    ),
+                    bow_spot_pos_inv_range_sq: Vec4::new(
+                        bow_pos.x,
+                        bow_pos.y,
+                        bow_pos.z,
+                        bow_inv_range_sq,
+                    ),
+                    bow_spot_dir_cos_outer: Vec4::new(
+                        bow_dir.x,
+                        bow_dir.y,
+                        bow_dir.z,
+                        bow_cos_outer,
+                    ),
+                    bow_spot_power_cos_inner: Vec4::new(
+                        bow_power.x,
+                        bow_power.y,
+                        bow_power.z,
+                        bow_cos_inner,
                     ),
                 };
             }
@@ -8389,5 +9043,320 @@ mod tests {
             "Landed h_cam must equal cam_z + 13.95 m belly clearance, got {}",
             surf_landed.uniform_data.cam_rel_center_and_h.w
         );
+    }
+
+    #[test]
+    fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticConfig::default());
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            ..default()
+        });
+        app.insert_resource(CanopyVisorState::default());
+        app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<SolarPhotosphereMaterial>>();
+        app.init_resource::<Assets<SolarCoronaMaterial>>();
+        app.init_resource::<Assets<RelativisticPlanetMaterial>>();
+        app.init_resource::<Assets<RelativisticRingMaterial>>();
+        app.init_resource::<Assets<AtmosphereShellMaterial>>();
+
+        // 1. Sol + Volumetric Corona
+        let sol_mat = app
+            .world_mut()
+            .resource_mut::<Assets<SolarPhotosphereMaterial>>()
+            .add(SolarPhotosphereMaterial {
+                uniform_data: SolarUniformData::default(),
+                photosphere_texture: Handle::default(),
+            });
+        let corona_mat = app
+            .world_mut()
+            .resource_mut::<Assets<SolarCoronaMaterial>>()
+            .add(SolarCoronaMaterial {
+                uniform_data: SolarCoronaUniformData::default(),
+            });
+        let corona_child = app
+            .world_mut()
+            .spawn((
+                SolarCorona,
+                MeshMaterial3d(corona_mat.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::WHITE,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: true,
+                    rest_temperature_k: 5778.0,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.world_mut()
+            .spawn((
+                PrimaryStar,
+                UniversalPosition(DVec3::ZERO),
+                Transform::from_scale(Vec3::splat(974_876_000.0)),
+                CelestialBody {
+                    physical_radius: 696_340_000.0,
+                    mass_kg: 1.9885e30,
+                },
+                MeshMaterial3d(sol_mat.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::WHITE,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: true,
+                    rest_temperature_k: 5778.0,
+                },
+            ))
+            .add_child(corona_child);
+
+        // 2. Haumea triaxial ellipsoid (1161 x 513 x 852 km)
+        let haumea_mat = make_raytraced_planet_mat(
+            &mut app.world_mut().resource_mut::<Assets<RelativisticPlanetMaterial>>(),
+            Handle::default(),
+            0.70,
+            None,
+        );
+        let haumea_pos = DVec3::new(0.0, 0.0, 1.0e11);
+        let haumea_rot = Quat::from_rotation_y(0.5);
+        app.world_mut().spawn((
+            UniversalPosition(haumea_pos),
+            Transform::from_rotation(haumea_rot).with_scale(Vec3::splat(1_200_000.0)),
+            CelestialBody {
+                physical_radius: 780_000.0,
+                mass_kg: 4.006e21,
+            },
+            EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0),
+            MeshMaterial3d(haumea_mat.clone()),
+            RelativisticOpticsBody {
+                base_color: LinearRgba::WHITE,
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: false,
+                rest_temperature_k: 45.0,
+            },
+        ));
+
+        // 3. Saturn (with ring shadow) + Saturn Rings child
+        let r_saturn = 58_232_000.0_f64;
+        let saturn_mat = make_raytraced_planet_mat(
+            &mut app.world_mut().resource_mut::<Assets<RelativisticPlanetMaterial>>(),
+            Handle::default(),
+            0.60,
+            Some(((r_saturn * 1.24) as f32, (r_saturn * 2.38) as f32, 0.78)),
+        );
+        let ring_mat = app
+            .world_mut()
+            .resource_mut::<Assets<RelativisticRingMaterial>>()
+            .add(RelativisticRingMaterial {
+                uniform_data: PlanetRingUniformData::default(),
+                ring_texture: Handle::default(),
+            });
+        let ring_child = app
+            .world_mut()
+            .spawn((
+                PlanetaryRing {
+                    inner_mult: 1.24,
+                    outer_mult: 2.38,
+                },
+                MeshMaterial3d(ring_mat.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::new(1.0, 1.0, 1.0, 0.92),
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 110.0,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.world_mut()
+            .spawn((
+                UniversalPosition(DVec3::new(1.4e12, 0.0, 0.0)),
+                Transform::from_rotation(Quat::from_rotation_z(26.73_f32.to_radians()))
+                    .with_scale(Vec3::splat((r_saturn * 2.42) as f32)),
+                CelestialBody {
+                    physical_radius: r_saturn,
+                    mass_kg: 5.6834e26,
+                },
+                MeshMaterial3d(saturn_mat.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::WHITE,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 134.0,
+                },
+            ))
+            .add_child(ring_child);
+
+        // 4. Venus + Venus Atmosphere child
+        let r_venus = 6_051_800.0_f64;
+        let venus_atmo_mat = app
+            .world_mut()
+            .resource_mut::<Assets<AtmosphereShellMaterial>>()
+            .add(AtmosphereShellMaterial {
+                uniform_data: AtmosphereUniformData::default(),
+            });
+        let venus_atmo_child = app
+            .world_mut()
+            .spawn((
+                PlanetaryAtmosphere {
+                    twilight_strength: 0.40,
+                    shell_scale: 1.042,
+                },
+                MeshMaterial3d(venus_atmo_mat.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::new(0.95, 0.80, 0.48, 0.40),
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 737.0,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.world_mut()
+            .spawn((
+                UniversalPosition(DVec3::new(1.08e11, 0.0, 0.0)),
+                Transform::from_scale(Vec3::splat((r_venus * 1.05) as f32)),
+                CelestialBody {
+                    physical_radius: r_venus,
+                    mass_kg: 4.8675e24,
+                },
+            ))
+            .add_child(venus_atmo_child);
+
+        // Shuttle flying at 0.90c toward -Z, positioned at 1 AU on +X
+        let mut rel_state = crate::relativity::RelativisticState::default();
+        rel_state.rapidity = DVec3::new(0.0, 0.0, -(0.90_f64.atanh()));
+        rel_state.update_from_rapidity(crate::relativity::REAL_C);
+        app.world_mut().spawn((
+            crate::flight::Shuttle::default(),
+            rel_state,
+            UniversalPosition(DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0)),
+            Transform::IDENTITY,
+        ));
+        app.world_mut().spawn((
+            crate::camera::SpaceCamera::default(),
+            Transform::from_xyz(0.0, 0.0, 20.0),
+        ));
+
+        app.add_systems(Update, celestial_optics_system);
+        app.update();
+
+        // Verify Sol & Corona ray-trace uniforms
+        let sol_u = app.world().resource::<Assets<SolarPhotosphereMaterial>>().get(&sol_mat).unwrap().uniform_data;
+        assert!((sol_u.sol_radii_and_psf.x - 696_340_000.0).abs() < 1.0);
+        assert!(sol_u.sol_radii_and_psf.y > 0.0, "Sol observed Penrose half-angle must be positive");
+        assert!((sol_u.flight_dir_and_beta.w - 0.90).abs() < 0.01);
+        assert!(sol_u.obs_center_and_gamma.w > 2.2);
+        assert!(sol_u.aber_rapidity_and_inside.z < -1.4);
+
+        let cor_u = app.world().resource::<Assets<SolarCoronaMaterial>>().get(&corona_mat).unwrap().uniform_data;
+        assert!((cor_u.corona_radii_and_temp.x - 696_340_000.0).abs() < 1.0);
+        assert!(
+            (cor_u.corona_radii_and_temp.y - (696_340_000.0_f64 * SOLAR_CORONA_SCALE as f64) as f32).abs()
+                < 100.0
+        );
+        assert!(cor_u.hdr_color.w > 0.0);
+
+        // Verify Haumea triaxial ellipsoid inv_scale & preserved roughness
+        let hau_u = app.world().resource::<Assets<RelativisticPlanetMaterial>>().get(&haumea_mat).unwrap().uniform_data;
+        assert!((hau_u.radii_ref_and_inv_scale.x - 1_161_000.0).abs() < 1.0);
+        assert!((hau_u.radii_ref_and_inv_scale.y - 1.0).abs() < 1e-4);
+        assert!((hau_u.radii_ref_and_inv_scale.z - (1_161_000.0 / 513_000.0)).abs() < 1e-3);
+        assert!((hau_u.radii_ref_and_inv_scale.w - (1_161_000.0 / 852_000.0)).abs() < 1e-3);
+        assert!((hau_u.base_color_and_roughness.w - 0.70).abs() < 1e-5);
+        assert!(hau_u.aber_rapidity_and_inside.z < -1.4);
+
+        // Verify Saturn preserved ring shadow & Saturn Ring ray-trace uniforms
+        let sat_u = app.world().resource::<Assets<RelativisticPlanetMaterial>>().get(&saturn_mat).unwrap().uniform_data;
+        assert!(sat_u.ring_shadow_params.x > 0.0 && sat_u.ring_shadow_params.y > sat_u.ring_shadow_params.x);
+        assert!((sat_u.ring_shadow_params.z - 0.78).abs() < 1e-4);
+
+        let rng_u = app.world().resource::<Assets<RelativisticRingMaterial>>().get(&ring_mat).unwrap().uniform_data;
+        assert!((rng_u.radii_and_planet_r.x - (r_saturn * 1.24) as f32).abs() < 10.0);
+        assert!((rng_u.radii_and_planet_r.y - (r_saturn * 2.38) as f32).abs() < 10.0);
+        assert!((rng_u.radii_and_planet_r.z - r_saturn as f32).abs() < 10.0);
+        assert!(rng_u.sun_dir_local_and_pad.xyz().length() > 0.99);
+        assert!(rng_u.aber_rapidity_and_beta.z < -1.4);
+
+        // Verify Venus Atmosphere shell ray-trace uniforms
+        let ven_u = app.world().resource::<Assets<AtmosphereShellMaterial>>().get(&venus_atmo_mat).unwrap().uniform_data;
+        assert!((ven_u.radii_and_heights.x - r_venus as f32).abs() < 10.0);
+        assert!((ven_u.radii_and_heights.y - (r_venus * 1.042) as f32).abs() < 10.0);
+        assert!(ven_u.aber_rapidity_and_beta.z < -1.4);
+        assert!((ven_u.aber_rapidity_and_beta.w - 0.90).abs() < 0.01);
+
+        // Verify lightweight 320-triangle circumscribed icosphere proxy (replaces 524K-tri UV sphere!)
+        let mut test_meshes = Assets::<Mesh>::default();
+        let proxy_h = generate_raytrace_proxy_mesh(&mut test_meshes);
+        let proxy_mesh = test_meshes.get(&proxy_h).unwrap();
+        let tri_count = proxy_mesh.indices().unwrap().len() / 3;
+        assert!(
+            tri_count <= 400 && tri_count >= 80,
+            "Ray-trace proxy must be a lightweight circumscribed icosphere (got {tri_count} tris)"
+        );
+
+        // Verify High Beam spotlight reaches Luna at 500 km altitude (no 50 km cutoff!) while
+        // still skipping out-of-range outer planets (Saturn at 9 AU).
+        let r_luna = 1_737_400.0_f64;
+        let luna_mat = make_raytraced_planet_mat(
+            &mut app.world_mut().resource_mut::<Assets<RelativisticPlanetMaterial>>(),
+            Handle::default(),
+            0.90,
+            None,
+        );
+        app.world_mut().spawn((
+            UniversalPosition(DVec3::new(ASTRONOMICAL_UNIT, 0.0, -(r_luna + 500_000.0))),
+            Transform::from_scale(Vec3::splat(r_luna as f32)),
+            CelestialBody {
+                physical_radius: r_luna,
+                mass_kg: 7.342e22,
+            },
+            MeshMaterial3d(luna_mat.clone()),
+            RelativisticOpticsBody {
+                base_color: LinearRgba::WHITE,
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: false,
+                rest_temperature_k: 250.0,
+            },
+        ));
+        let (hb_int, hb_range, hb_in, hb_out) =
+            crate::world::FlashlightMode::HighBeam.spotlight_params(500_000.0, r_luna);
+        app.world_mut().spawn((
+            crate::world::ShipFloodlight,
+            Transform::from_xyz(0.0, 0.0, -10.0),
+            SpotLight {
+                color: Color::WHITE,
+                intensity: hb_int,
+                range: hb_range,
+                inner_angle: hb_in,
+                outer_angle: hb_out,
+                ..default()
+            },
+        ));
+        app.update();
+
+        let luna_u = app.world().resource::<Assets<RelativisticPlanetMaterial>>().get(&luna_mat).unwrap().uniform_data;
+        assert!(
+            luna_u.bow_spot_power_cos_inner.xyz().length() > 1e6,
+            "High Beam must illuminate Luna smoothly at 500 km altitude (no 50 km cutoff)"
+        );
+        let sat_u_after = app.world().resource::<Assets<RelativisticPlanetMaterial>>().get(&saturn_mat).unwrap().uniform_data;
+        assert!(
+            sat_u_after.bow_spot_power_cos_inner.xyz().length() < 1e-6,
+            "Distant Saturn at 9 AU must still skip spotlight evaluation cleanly"
+        );
+
+        // Verify all 5 Step 3 ray-tracing WGSL shaders exist and wire into the shared relativity + spectral libraries
+        for path in [
+            "assets/shaders/planet_raytrace.wgsl",
+            "assets/shaders/planet_ring.wgsl",
+            "assets/shaders/sun.wgsl",
+            "assets/shaders/solar_corona.wgsl",
+            "assets/shaders/atmosphere.wgsl",
+        ] {
+            let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Missing shader {path}: {e}"));
+            assert!(src.contains("space_explorer::relativity_ray"), "{path} must import relativity_ray");
+            assert!(src.contains("space_explorer::spectral"), "{path} must import spectral");
+            assert!(src.contains("unaberrate_ray_from_rapidity"), "{path} must un-aberrate rays per pixel");
+        }
     }
 }

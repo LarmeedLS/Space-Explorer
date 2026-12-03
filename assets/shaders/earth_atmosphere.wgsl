@@ -24,6 +24,10 @@ struct EarthAtmosphereUniformData {
     flight_dir_and_beta: vec4<f32>,
     // X = relative gamma (>= 1.0), Y = exact f64 `|ro| - R_atmo`, Z = canopy visor tint, W = reserved
     doppler_gamma_h_atmo: vec4<f32>,
+    // Ship bow spotlight for realistic Rayleigh blue atmospheric scatter & limb glow under High Beam
+    bow_spot_pos_inv_range_sq: vec4<f32>,
+    bow_spot_dir_cos_outer: vec4<f32>,
+    bow_spot_power_cos_inner: vec4<f32>,
 }
 
 struct AtmoFragOut {
@@ -105,8 +109,12 @@ fn fragment(
 
     var accum_r = vec3<f32>(0.0);
     var accum_m = vec3<f32>(0.0);
+    var spot_accum_r = vec3<f32>(0.0);
+    var spot_accum_m = vec3<f32>(0.0);
     var view_opt_r = 0.0;
     var view_opt_m = 0.0;
+
+    let has_bow_spot = dot(atmo.bow_spot_power_cos_inner.rgb, atmo.bow_spot_power_cos_inner.rgb) > 1e-8;
 
     for (var i = 0; i < 6; i = i + 1) {
         let t = t_start + (f32(i) + 0.5) * step_t;
@@ -135,6 +143,31 @@ fn fragment(
         let trans = exp(-(beta_r * (view_opt_r * 0.32 + sun_opt_r) + beta_m * (view_opt_m * 0.18 + sun_opt_m)));
         accum_r += trans * dens_r * sun_vis;
         accum_m += trans * dens_m * sun_vis;
+
+        // Ship bow spotlight Rayleigh/Mie atmospheric scattering (lights up dark-side sky haze & limb!)
+        if has_bow_spot {
+            let P_w = view.world_position.xyz + rd * t;
+            let to_light = atmo.bow_spot_pos_inv_range_sq.xyz - P_w;
+            let dist_sq = dot(to_light, to_light);
+            let factor = dist_sq * atmo.bow_spot_pos_inv_range_sq.w;
+            if dist_sq > 1e-4 && factor < 1.0 {
+                let L = to_light * inverseSqrt(dist_sq);
+                let cd = dot(-atmo.bow_spot_dir_cos_outer.xyz, L);
+                let cos_outer = atmo.bow_spot_dir_cos_outer.w;
+                let cos_inner = atmo.bow_spot_power_cos_inner.w;
+                let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+                if cone_t > 0.0 {
+                    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+                    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+                    let spot_irrad = (atmo.bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2800.0;
+                    // Atmospheric attenuation along view ray + gentle back-scatter Rayleigh phase
+                    let view_trans = exp(-(beta_r * (view_opt_r * 0.45) + beta_m * (view_opt_m * 0.25)));
+                    let spot_vis = smoothstep(horizon_cos - 0.08, horizon_cos + 0.18, dot(up, L));
+                    spot_accum_r += view_trans * spot_irrad * (dens_r * spot_vis);
+                    spot_accum_m += view_trans * spot_irrad * (dens_m * spot_vis);
+                }
+            }
+        }
     }
 
     let scatter_r = accum_r * beta_r * phase_r;
@@ -153,6 +186,17 @@ fn fragment(
     if scatter_peak > 1e-6 {
         let shifted_chroma = spectral_reflected_sunlight_rgb(raw_scatter / scatter_peak, d_pixel);
         color = shifted_chroma * (scatter_peak * visor_tint);
+    }
+
+    // Add ship spotlight Rayleigh + Mie scatter shifted by exact round-trip double-Doppler (D^2)
+    if has_bow_spot {
+        let spot_raw = (spot_accum_r * beta_r * 1.15 + spot_accum_m * beta_m * 0.22) * 0.95;
+        let spot_peak = max(spot_raw.r, max(spot_raw.g, spot_raw.b));
+        if spot_peak > 1e-6 {
+            let d_spot = d_pixel * d_pixel;
+            let spot_shifted = spectral_reflected_sunlight_rgb(spot_raw / spot_peak, d_spot);
+            color += spot_shifted * (spot_peak * visor_tint);
+        }
     }
 
     // Soft Reinhard-like highlight rolloff before additive composite

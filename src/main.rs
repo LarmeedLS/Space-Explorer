@@ -103,6 +103,8 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::AtmosphereShellMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticPlanetMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticRingMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthSurfaceMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial>::default())

@@ -96,6 +96,9 @@ fn eval_spotlight(
 
     // Filament distance & range attenuation (matching Bevy PBR)
     let factor = dist_sq * pos_inv_range_sq.w;
+    if factor >= 1.0 {
+        return vec3<f32>(0.0);
+    }
     let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
     let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
 
@@ -106,8 +109,8 @@ fn eval_spotlight(
     let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
     let spot_atten = cone_t * cone_t;
 
-    // Convert Bevy candela-equivalent lux into ACES display radiance (4500 lux ~ 1.0 sunlit factor)
-    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 4500.0;
+    // Convert Bevy candela-equivalent lux into ACES display radiance (calibrated to Bevy PBR EV100 exposure)
+    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2800.0;
 
     let H = normalize(L + V);
     let spec = pow(max(dot(N, H), 0.0), 40.0) * ocean_mask * 0.35;
@@ -275,19 +278,39 @@ fn fragment(
     let city_contrib = night_raw * city_color * (2.3 * earth.thermal_and_night_scale.a * night_mask * cloud_city_atten)
         * white_doppler;
 
-    // 8. Ship Bow & Belly Floodlights (illuminates night continents/oceans cleanly)
-    let bow_lit = eval_spotlight(
-        P, N_surf, V, day_albedo, ocean_mask,
-        earth.bow_spot_pos_inv_range_sq,
-        earth.bow_spot_dir_cos_outer,
-        earth.bow_spot_power_cos_inner,
-    );
-    let belly_lit = eval_spotlight(
-        P, N_surf, V, day_albedo, ocean_mask,
-        earth.belly_spot_pos_inv_range_sq,
-        earth.belly_spot_dir_cos_outer,
-        earth.belly_spot_power_cos_inner,
-    );
+    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2), cloud shadows,
+    //    ocean marine subsurface blue, and atmospheric Rayleigh aerial haze matching sunlight!
+    var bow_lit = vec3<f32>(0.0);
+    var belly_lit = vec3<f32>(0.0);
+    let has_bow = dot(earth.bow_spot_power_cos_inner.rgb, earth.bow_spot_power_cos_inner.rgb) > 1e-8;
+    let has_belly = dot(earth.belly_spot_power_cos_inner.rgb, earth.belly_spot_power_cos_inner.rgb) > 1e-8;
+    if has_bow || has_belly {
+        let d_spot = d_pixel * d_pixel;
+        let spot_albedo = spectral_reflected_sunlight_rgb(day_albedo, d_spot);
+        let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
+        let spot_cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density);
+        if has_bow {
+            let raw_bow = eval_spotlight(
+                P, N_surf, V, spot_albedo, ocean_mask,
+                earth.bow_spot_pos_inv_range_sq,
+                earth.bow_spot_dir_cos_outer,
+                earth.bow_spot_power_cos_inner,
+            );
+            // Measure beam irradiance scale for marine blue subsurface & Rayleigh aerial perspective
+            let bow_scale = clamp(max(raw_bow.r, max(raw_bow.g, raw_bow.b)) * 1.8, 0.0, 1.4);
+            let spot_marine = vec3<f32>(0.016, 0.072, 0.175) * (ocean_mask * bow_scale * spot_cloud_shadow) * spot_white;
+            let spot_aerial = vec3<f32>(0.14, 0.38, 0.90) * (pow(1.0 - ndotv, 2.5) * 0.34 * bow_scale) * spot_white;
+            bow_lit = raw_bow * spot_cloud_shadow + spot_marine + spot_aerial;
+        }
+        if has_belly {
+            belly_lit = eval_spotlight(
+                P, N_surf, V, spot_albedo, ocean_mask,
+                earth.belly_spot_pos_inv_range_sq,
+                earth.belly_spot_dir_cos_outer,
+                earth.belly_spot_power_cos_inner,
+            );
+        }
+    }
 
     let final_rgb = day_contrib + city_contrib + bow_lit + belly_lit + thermal_pixel;
 
