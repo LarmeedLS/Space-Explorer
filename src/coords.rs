@@ -141,6 +141,7 @@ pub fn floating_origin_system(
             Option<&CelestialBody>,
             Option<&crate::celestial::BodyVelocity>,
             Option<&crate::celestial::EllipsoidRadii>,
+            Option<&crate::celestial::EarthSurfaceBody>,
         ),
         Without<Shuttle>,
     >,
@@ -152,7 +153,9 @@ pub fn floating_origin_system(
     let origin = shuttle_upos.0;
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(crate::relativity::REAL_C);
 
-    for (entity, upos, mut transform, celestial, body_vel_opt, ellipsoid_opt) in world_query.iter_mut() {
+    for (entity, upos, mut transform, celestial, body_vel_opt, ellipsoid_opt, earth_surface_opt) in
+        world_query.iter_mut()
+    {
         let relative_pos = upos.0 - origin;
         let dist = relative_pos.length();
 
@@ -171,16 +174,81 @@ pub fn floating_origin_system(
             // left/right visual & target-reticle jitter when accelerating near c.
             let is_landed_on_this_body = shuttle.landed_body == Some(entity);
 
+            // Step 2: Per-pixel relativistic ray-traced Terra (`EarthSurfaceBody`) uses an exact
+            // Penrose bounding proxy sphere (with 0 m UV-sphere polygon sagitta!) while the fragment
+            // shaders un-aberrate every pixel ray and intersect Terra at true 1:1 physical radius.
+            if earth_surface_opt.is_some() {
+                let rel_rapidity = if optics.aberration_enabled && !is_landed_on_this_body {
+                    let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                    crate::relativity::exact_relative_rapidity(
+                        rel_state.rapidity,
+                        rel_state.velocity,
+                        rel_state.beta,
+                        rel_state.gamma,
+                        body_vel,
+                        c,
+                    )
+                } else {
+                    DVec3::ZERO
+                };
+
+                // Exact ray-traced sphere has ZERO polygon sagitta deficit; only apply the smooth
+                // -13.95 m belly landing skid clearance when close to / landed on Terra.
+                let altitude = if is_landed_on_this_body {
+                    0.0
+                } else {
+                    (dist - body.physical_radius).max(0.0)
+                };
+                let belly_shift = if altitude < 50_000.0 {
+                    let t = (1.0 - altitude / 50_000.0).clamp(0.0, 1.0);
+                    let smooth_blend = t * t * (3.0 - 2.0 * t);
+                    // Push Earth center away along `dir` (inward normal) by SHUTTLE_BELLY_CLEARANCE
+                    dir * (crate::flight::SHUTTLE_BELLY_CLEARANCE * smooth_blend)
+                } else {
+                    DVec3::ZERO
+                };
+
+                // Envelope covers outer atmosphere (1.022 R_earth) with margin so neither surface,
+                // clouds, nor volumetric limb atmosphere ever clip against the proxy boundary.
+                let r_envelope = body.physical_radius * 1.03;
+                let (penrose_dir, alpha_prime_env) = crate::relativity::exact_penrose_bounding_cone(
+                    r_envelope,
+                    dist,
+                    dir,
+                    rel_rapidity,
+                );
+
+                const MAX_RENDER_DIST_M: f64 = 1.0e15;
+                let render_dist = dist.min(MAX_RENDER_DIST_M);
+                let outside_proxy =
+                    dist > r_envelope * 1.08 && alpha_prime_env < 72.0_f64.to_radians();
+
+                let proxy_radius = if outside_proxy {
+                    let alpha_padded = (alpha_prime_env * 1.06)
+                        .clamp(0.0004, 78.0_f64.to_radians());
+                    (render_dist * alpha_padded.sin()).clamp(1.0, render_dist * 0.94)
+                } else {
+                    // Close to Terra, inside atmosphere, landed, or wide receding relativistic cone:
+                    // expand proxy well past camera so back-faces cover 100% of the viewport while
+                    // translation still aims dead-center on Terra's apparent Penrose direction (HUD reticle).
+                    (render_dist * 1.35).max(body.physical_radius * 1.35)
+                };
+
+                transform.translation = ((penrose_dir * render_dist) + belly_shift).as_vec3();
+                transform.scale = Vec3::splat(proxy_radius as f32);
+                continue;
+            }
+
             let (obs_dir, visual_radius) = if optics.aberration_enabled && !is_landed_on_this_body {
                 let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-                let rel_rapidity = if body_vel.length_squared() < 1e-6 {
-                    rel_state.rapidity
-                } else if rel_state.beta >= 0.95 {
-                    rel_state.rapidity - body_vel / c
-                } else {
-                    let v_rel = rel_state.velocity - body_vel;
-                    crate::relativity::rapidity_from_velocity(v_rel, c)
-                };
+                let rel_rapidity = crate::relativity::exact_relative_rapidity(
+                    rel_state.rapidity,
+                    rel_state.velocity,
+                    rel_state.beta,
+                    rel_state.gamma,
+                    body_vel,
+                    c,
+                );
 
                 let zeta = rel_rapidity.length();
                 if zeta > 1e-9 {
@@ -519,5 +587,94 @@ mod tests {
             "Rendered polygon under shuttle must be placed flush at landing gear plane (-13.95m), got dist {}",
             visual_polygon_pos.length()
         );
+    }
+
+    #[test]
+    fn test_step2_terra_raytraced_penrose_proxy_and_zero_sagitta() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            beaming_enabled: true,
+        });
+
+        let earth_radius = 6_371_000.0_f64;
+        let earth_pos = DVec3::new(149_597_870_700.0, 0.0, 0.0);
+        let earth_vel = DVec3::new(0.0, 0.0, 29_780.0);
+
+        // Spawn ray-traced Terra (`EarthSurfaceBody`)
+        let earth_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::EarthSurfaceBody,
+                UniversalPosition(earth_pos),
+                Transform::default(),
+                CelestialBody {
+                    physical_radius: earth_radius,
+                    mass_kg: 5.9722e24,
+                },
+                crate::celestial::BodyVelocity(earth_vel),
+            ))
+            .id();
+
+        // 1. Landed at Corsica (42N, 9E): legacy UV-sphere had ~50-150 m sagitta,
+        //    but ray-traced Terra has ZERO sagitta — only exact -13.95 m belly clearance!
+        let phi = 42.0_f64.to_radians();
+        let lam = 9.0_f64.to_radians();
+        let corsica_normal = DVec3::new(phi.cos() * lam.cos(), phi.sin(), -phi.cos() * lam.sin()).normalize();
+        let landed_pos = earth_pos + corsica_normal * earth_radius;
+
+        let mut shuttle = crate::flight::Shuttle::default();
+        shuttle.landed_body = Some(earth_ent);
+        let mut rel_state = crate::relativity::RelativisticState::default();
+        rel_state.velocity = earth_vel;
+        rel_state.rapidity = crate::relativity::rapidity_from_velocity(earth_vel, crate::relativity::REAL_C);
+
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((shuttle, rel_state, UniversalPosition(landed_pos), Transform::default()))
+            .id();
+
+        app.add_systems(Update, floating_origin_system);
+        app.update();
+
+        let tf_landed = *app.world().get::<Transform>(earth_ent).unwrap();
+        let expected_landed_center = -corsica_normal * (earth_radius + crate::flight::SHUTTLE_BELLY_CLEARANCE);
+        assert!(
+            (tf_landed.translation.as_dvec3() - expected_landed_center).length() < 1.0,
+            "Ray-traced landed Terra must have ZERO sagitta (exact -13.95 m clearance), got {:?} vs {:?}",
+            tf_landed.translation,
+            expected_landed_center
+        );
+        assert!(
+            tf_landed.scale.x > (earth_radius * 1.2) as f32,
+            "Landed Terra proxy must enclose camera cleanly (Case B), got scale {}",
+            tf_landed.scale.x
+        );
+
+        // 2. High-altitude relativistic approach (100,000 km away, 0.92c toward Terra):
+        //    must enter Case A compact Penrose proxy (strictly outside camera, < 0.94 * dist)
+        {
+            let mut s = app.world_mut().get_mut::<crate::flight::Shuttle>(shuttle_ent).unwrap();
+            s.landed_body = None;
+        }
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = earth_pos + DVec3::new(0.0, 0.0, 100_000_000.0);
+        }
+        {
+            let mut rs = app.world_mut().get_mut::<crate::relativity::RelativisticState>(shuttle_ent).unwrap();
+            rs.rapidity = DVec3::new(0.0, 0.0, -(0.92_f64.atanh()));
+            rs.update_from_rapidity(crate::relativity::REAL_C);
+        }
+        app.update();
+
+        let tf_far = *app.world().get::<Transform>(earth_ent).unwrap();
+        assert!(
+            tf_far.scale.x < 94_000_000.0 && tf_far.scale.x > 1_000_000.0,
+            "Far relativistic Terra must use compact Case A Penrose proxy, got scale {}",
+            tf_far.scale.x
+        );
+        assert!(tf_far.translation.z < -99_000_000.0, "Proxy center must remain aimed directly at Terra");
     }
 }

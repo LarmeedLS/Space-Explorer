@@ -624,6 +624,99 @@ pub fn penrose_apparent_angular_radius(
     }
 }
 
+/// Computes the exact apparent Penrose (1959) circular bounding cone `(center_dir, half_angle_rad)`
+/// of a sphere of `physical_radius` at rest-frame distance `distance` along unit vector `dir_to_source`,
+/// as seen by an observer moving with rapidity vector `rapidity`.
+///
+/// Unlike an approximate single-ray center aberration, this transforms BOTH extreme limb rays
+/// `theta_1 = theta_c - alpha` and `theta_2 = theta_c + alpha` via the exact singularity-free
+/// rapidity half-angle mapping `theta' = 2 * atan2(exp(-zeta) * sin(theta/2), cos(theta/2))`,
+/// which remains continuous and exact across the forward apex (`theta = 0`), transverse (`90 deg`),
+/// and rear antapex (`180 deg`).
+///
+/// Used by per-pixel relativistic ray-traced bodies (Step 2 Terra, Step 3 Planets) to size and
+/// aim the proxy bounding sphere so ZERO limb pixels are clipped at any altitude, angle, or gamma.
+pub fn exact_penrose_bounding_cone(
+    physical_radius: f64,
+    distance: f64,
+    dir_to_source: DVec3,
+    rapidity: DVec3,
+) -> (DVec3, f64) {
+    let c_hat = dir_to_source.normalize_or_zero();
+    if c_hat.length_squared() < 1e-12 {
+        return (DVec3::NEG_Z, std::f64::consts::FRAC_PI_2);
+    }
+    if distance <= physical_radius || distance < 1.0 {
+        return (c_hat, std::f64::consts::FRAC_PI_2);
+    }
+
+    let alpha = (physical_radius / distance).clamp(0.0, 1.0).asin();
+    let zeta = rapidity.length();
+    if zeta < 1e-12 {
+        return (c_hat, alpha);
+    }
+
+    let beta_hat = rapidity / zeta;
+    let cos_c = c_hat.dot(beta_hat).clamp(-1.0, 1.0);
+    let perp = c_hat - beta_hat * cos_c;
+    let sin_c = perp.length();
+    let theta_c = sin_c.atan2(cos_c); // exact in [0, pi]
+
+    let exp_minus_zeta = (-zeta).exp();
+    let aberrate_signed_angle = |theta: f64| -> f64 {
+        let half = theta * 0.5;
+        2.0 * (exp_minus_zeta * half.sin()).atan2(half.cos())
+    };
+
+    let theta_1_prime = aberrate_signed_angle(theta_c - alpha);
+    let theta_2_prime = aberrate_signed_angle(theta_c + alpha);
+
+    let theta_mid_prime = 0.5 * (theta_1_prime + theta_2_prime);
+    let alpha_prime = (0.5 * (theta_2_prime - theta_1_prime))
+        .abs()
+        .clamp(1e-7, std::f64::consts::PI);
+
+    let penrose_dir = if sin_c > 1e-12 {
+        let u_perp = perp / sin_c;
+        (beta_hat * theta_mid_prime.cos() + u_perp * theta_mid_prime.sin()).normalize()
+    } else if cos_c >= 0.0 {
+        beta_hat
+    } else {
+        -beta_hat
+    };
+
+    (penrose_dir, alpha_prime)
+}
+
+/// Computes the exact observer-frame relative rapidity for relativistic aberration and Doppler:
+/// - At sublight speeds (`beta < 0.05`, e.g., orbiting or hovering near Terra at 30 km/s), reduces to
+///   `rapidity_from_velocity(ship_vel - body_vel, c)` so comoving bodies have exact zero aberration.
+/// - At relativistic speeds (`beta >= 0.05`, up to `gamma > 10^6`), applies exact Lorentz transverse
+///   time dilation (`body_vel_perp / (gamma * c)`) instead of raw 3D vector subtraction `rapidity - body_vel/c`,
+///   which previously tilted `beta_hat` by `~0.00044°` (`17,500×` too big at `gamma = 229,000`) and
+///   slingshotted orbiting planets wildly across the sky inside the `0.0005°` aberration beam!
+pub fn exact_relative_rapidity(
+    ship_rapidity: DVec3,
+    ship_vel: DVec3,
+    ship_beta: f64,
+    ship_gamma: f64,
+    body_vel: DVec3,
+    c: f64,
+) -> DVec3 {
+    if body_vel.length_squared() < 1e-6 {
+        return ship_rapidity;
+    }
+    let zeta = ship_rapidity.length();
+    if ship_beta < 0.05 || zeta < 1e-9 {
+        return rapidity_from_velocity(ship_vel - body_vel, c);
+    }
+    let beta_hat = ship_rapidity / zeta;
+    let body_beta = body_vel / c;
+    let body_par = beta_hat * body_beta.dot(beta_hat);
+    let body_perp = body_beta - body_par;
+    ship_rapidity - body_par - (body_perp / ship_gamma.max(1.0))
+}
+
 /// Calculates the relativistic Doppler shift factor D = nu' / nu (legacy f32 helper kept for unit tests;
 /// runtime code uses the exact cancellation-free f64 `relativistic_doppler_factor_from_rapidity`).
 /// D > 1.0 indicates blueshift (higher frequency, shorter wavelength).
@@ -849,9 +942,9 @@ pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> 
         t * t * (3.0 - 2.0 * t)
     };
     let uplift = |lambda_nm: f32| -> f32 {
-        let b_d = (lambda_nm - 455.0) / 48.0;
-        let g_d = (lambda_nm - 540.0) / 52.0;
-        let r_d = (lambda_nm - 630.0) / 62.0;
+        let b_d = (lambda_nm - 455.0) / 55.0;
+        let g_d = (lambda_nm - 540.0) / 58.0;
+        let r_d = (lambda_nm - 630.0) / 68.0;
         let wb = (-0.5 * b_d * b_d).exp();
         let wg = (-0.5 * g_d * g_d).exp();
         let wr = (-0.5 * r_d * r_d).exp();
@@ -861,10 +954,11 @@ pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> 
         } else {
             0.0
         };
-        let nir_level = (0.60 * albedo_rgb.x + 0.35 * albedo_rgb.y + 0.05 * albedo_rgb.z).clamp(0.02, 1.0);
-        let nir_blend = smoothstep(660.0, 760.0, lambda_nm);
-        let nir_tail = (-(lambda_nm - 760.0).max(0.0) / 700.0).exp();
-        let uv_level = (0.75 * albedo_rgb.z + 0.20 * albedo_rgb.y + 0.05 * albedo_rgb.x).clamp(0.02, 1.0);
+        let veg_nir = (albedo_rgb.y - albedo_rgb.z).max(0.0) * 0.45;
+        let nir_level = (albedo_rgb.x + veg_nir).clamp(0.01, 1.0);
+        let nir_blend = smoothstep(660.0, 780.0, lambda_nm);
+        let nir_tail = (-(lambda_nm - 780.0).max(0.0) / 700.0).exp();
+        let uv_level = albedo_rgb.z.clamp(0.01, 1.0);
         let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
         let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
         let r1 = vis_refl * (1.0 - nir_blend) + (nir_level * nir_tail) * nir_blend;
@@ -1834,11 +1928,15 @@ mod tests {
         let miss_dir = DVec3::new(r_earth * 1.01, 0.0, -100.0 * au).normalize();
         assert!(intersect_ray_sphere(DVec3::ZERO, miss_dir, center, r_earth).is_none());
 
-        // 4. Spectral reflected sunlight: identity at D = 1.0, blueshift brightens blue, redshift dims red
+        // 4. Spectral reflected sunlight: identity at D = 1.0, blueshift shifts hue strongly blue
+        //    (and brightens NIR-reflective land/clouds under D^3 beaming), redshift shifts red & dims
         let terra_ocean = Vec3::new(0.08, 0.25, 0.65);
         assert_eq!(spectral_reflected_sunlight_rgb(terra_ocean, 1.0), terra_ocean);
         let shifted_blue = spectral_reflected_sunlight_rgb(terra_ocean, 2.0);
-        assert!(shifted_blue.z > shifted_blue.x && shifted_blue.z > terra_ocean.z);
+        assert!(shifted_blue.z > shifted_blue.x && shifted_blue.z > shifted_blue.y);
+        let terra_land = Vec3::new(0.40, 0.48, 0.25);
+        let shifted_land = spectral_reflected_sunlight_rgb(terra_land, 2.0);
+        assert!(shifted_land.z > shifted_land.x && shifted_land.z > terra_land.z);
         let shifted_red = spectral_reflected_sunlight_rgb(terra_ocean, 0.35);
         assert!(shifted_red.x > shifted_red.z && shifted_red.length() < terra_ocean.length());
 
@@ -1849,5 +1947,102 @@ mod tests {
         let shaders = app.world().resource::<Assets<Shader>>();
         assert!(shaders.get(&SPECTRAL_SHADER_HANDLE).is_some(), "spectral.wgsl must be registered");
         assert!(shaders.get(&RELATIVITY_RAY_SHADER_HANDLE).is_some(), "relativity_ray.wgsl must be registered");
+    }
+
+    #[test]
+    fn test_step2_exact_penrose_bounding_cone() {
+        // 1. Direct approach to Terra at ALT = 73.8 km, beta = 0.919169:
+        //    Exact Penrose apparent angular diameter must be 40.0 deg (half-angle ~20.0 deg).
+        let r_terra = 6_371_000.0_f64;
+        let d_approach = r_terra + 73_800.0;
+        let beta = 0.919_169_f64;
+        let zeta = beta.atanh();
+        let rapidity = DVec3::new(0.0, 0.0, -zeta);
+        let (center_dir, alpha_prime) = exact_penrose_bounding_cone(r_terra, d_approach, DVec3::NEG_Z, rapidity);
+        assert!((center_dir - DVec3::NEG_Z).length() < 1e-12);
+        let full_diam_deg = (2.0 * alpha_prime).to_degrees();
+        assert!(
+            (full_diam_deg - 40.0).abs() < 0.2,
+            "Approaching Terra at 0.919c, 73.8 km alt must subtend ~40.0 deg Penrose disk, got {:.3} deg",
+            full_diam_deg
+        );
+
+        // 2. Off-axis (45 deg, 90 deg transverse) and rear antapex (175 deg straddling -beta_hat)
+        //    bounding cones must strictly enclose 100% of aberrated limb rays on the sphere.
+        for &(theta_deg, dist) in &[(45.0_f64, 15_000_000.0), (90.0, 12_000_000.0), (175.0, 30_000_000.0)] {
+            let theta = theta_deg.to_radians();
+            let c_hat = DVec3::new(theta.sin(), 0.0, -theta.cos()).normalize();
+            let alpha = (r_terra / dist).asin();
+            let (p_dir, p_half) = exact_penrose_bounding_cone(r_terra, dist, c_hat, rapidity);
+
+            // Sample 16 rays around the rest limb ring of the sphere and verify every aberrated
+            // limb ray sits at angular distance == p_half from p_dir!
+            let up = DVec3::Y;
+            let right = c_hat.cross(up).normalize();
+            let true_up = right.cross(c_hat).normalize();
+            for k in 0..16 {
+                let phi = (k as f64) * std::f64::consts::TAU / 16.0;
+                let limb_rest = (c_hat * alpha.cos() + (right * phi.cos() + true_up * phi.sin()) * alpha.sin()).normalize();
+                let limb_obs = aberrate_direction_from_rapidity(limb_rest, rapidity);
+                let ang_from_center = limb_obs.dot(p_dir).clamp(-1.0, 1.0).acos();
+                assert!(
+                    (ang_from_center - p_half).abs() < 1e-7,
+                    "Penrose limb circle mismatch at theta={} deg, phi={}: got {:.6} vs {:.6}",
+                    theta_deg,
+                    phi,
+                    ang_from_center,
+                    p_half
+                );
+            }
+        }
+
+        // 3. Rest limit (rapidity = 0) equals exact Euclidean cone (c_hat, asin(R / d))
+        let (rest_dir, rest_alpha) = exact_penrose_bounding_cone(r_terra, 20_000_000.0, DVec3::X, DVec3::ZERO);
+        assert!((rest_dir - DVec3::X).length() < 1e-12);
+        assert!((rest_alpha - (r_terra / 20_000_000.0).asin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_exact_relative_rapidity_and_smooth_blue_spectral_shift() {
+        // 1. At gamma = 229,042 (216 ly from Terra), Terra's 30 km/s perpendicular orbital velocity
+        //    must NEVER tilt the ship's aberration apex by ~0.00044 deg (which slingshotted Terra
+        //    across the 0.0005 deg searchlight beam every 13 seconds!).
+        let gamma = 229_042.0_f64;
+        let zeta = gamma.acosh();
+        let ship_rap = DVec3::new(0.0, 0.0, -zeta);
+        let ship_beta = zeta.tanh();
+        let ship_vel = DVec3::new(0.0, 0.0, -ship_beta * REAL_C);
+        let earth_vel_perp = DVec3::new(29_780.0, 0.0, 0.0);
+
+        let rel_rap = exact_relative_rapidity(ship_rap, ship_vel, ship_beta, gamma, earth_vel_perp, REAL_C);
+        let tilt_rad = rel_rap.normalize().cross(DVec3::NEG_Z).length();
+        assert!(
+            tilt_rad < 1e-8,
+            "At gamma=229,042, perpendicular 30 km/s orbit must tilt aberration apex < 1e-8 rad, got {:.3e} rad",
+            tilt_rad
+        );
+
+        // 2. Comoving at low speed (hovering beside Terra at 30 km/s): exact zero relative rapidity
+        let hover_rap = rapidity_from_velocity(earth_vel_perp, REAL_C);
+        let hover_beta = hover_rap.length().tanh();
+        let hover_gamma = hover_rap.length().cosh();
+        let rel_hover = exact_relative_rapidity(
+            hover_rap,
+            earth_vel_perp,
+            hover_beta,
+            hover_gamma,
+            earth_vel_perp,
+            REAL_C,
+        );
+        assert!(rel_hover.length() < 1e-12, "Comoving observer must have zero relative rapidity");
+
+        // 3. Blue Rayleigh sky at D = 1.25 must stay smoothly blue (R < G < B) without a fake magenta spike
+        let blue_sky = Vec3::new(0.16, 0.42, 1.0);
+        let shifted = spectral_reflected_sunlight_rgb(blue_sky, 1.25);
+        assert!(
+            shifted.x < shifted.y && shifted.y < shifted.z,
+            "Rayleigh blue sky at D=1.25 must stay monotonic blue (no fake NIR magenta band), got {:?}",
+            shifted
+        );
     }
 }

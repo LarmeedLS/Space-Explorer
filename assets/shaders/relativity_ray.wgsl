@@ -179,3 +179,115 @@ fn intersect_ray_ellipsoid(
     }
     return hit / d_len;
 }
+
+// Rotate a 3D vector by a unit quaternion q = (x, y, z, w)
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+// Exact bit-for-bit equirectangular UV mapping matching `generate_planet_sphere_mesh`
+// (Bevy Sphere::uv rotated by Quat::from_rotation_x(-FRAC_PI_2)):
+//   +Y = North Pole (v = 0), -Y = South Pole (v = 1)
+//   +X -> u = 0.0, -Z -> u = 0.25, -X (Greenwich) -> u = 0.50, +Z -> u = 0.75
+fn sphere_dir_to_uv(n_local: vec3<f32>) -> vec2<f32> {
+    let u_raw = atan2(-n_local.z, n_local.x) * (1.0 / 6.28318530718);
+    let u = u_raw - floor(u_raw);
+    let v = acos(clamp(n_local.y, -1.0, 1.0)) * (1.0 / 3.14159265359);
+    return vec2<f32>(u, v);
+}
+
+// Result of millimeter-exact analytical ray-planet intersection across 16 orders of magnitude
+// (from 0.01 m landed on the surface out to 100 AU+ interstellar viewing).
+struct PlanetRayHit {
+    // (t_near, t_far) in meters along `rd`; miss indicated by `t_far < 0.0` (returns -1, -1)
+    t_range: vec2<f32>,
+    // Exact outward unit surface normal at `t_near` (or closest limb point on miss, for smooth dpdx/dpdy)
+    normal_near: vec3<f32>,
+    // Exact outward unit surface normal at `t_far` (used when camera is inside a shell looking out)
+    normal_far: vec3<f32>,
+}
+
+// Precision-safe analytical ray-sphere intersection from 0.01 m altitude to 100 AU+:
+// - `ro`: camera position relative to planet center (meters, computed in f64 on CPU)
+// - `rd`: unit rest-frame ray direction
+// - `r_shell`: physical sphere radius (meters)
+// - `h_shell`: exact CPU f64 altitude `|ro| - r_shell` (positive outside, negative inside)
+// - `c_unit`: exact CPU f64 unit vector from camera toward planet center (`-ro / |ro|`)
+// - `dist_m`: exact CPU f64 distance `|ro|` (meters)
+fn intersect_ray_planet_exact(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    r_shell: f32,
+    h_shell: f32,
+    c_unit: vec3<f32>,
+    dist_m: f32,
+) -> PlanetRayHit {
+    var out: PlanetRayHit;
+    out.t_range = vec2<f32>(-1.0, -1.0);
+
+    // Closest point unit normal fallback (continuous across limb silhouette for clean mipmap gradients)
+    let t_ca_u = dot(c_unit, rd);
+    let perp_u = rd * t_ca_u - c_unit;
+    let perp_len_sq = dot(perp_u, perp_u);
+    let limb_fallback = select(-c_unit, perp_u * inverseSqrt(max(perp_len_sq, 1e-18)), perp_len_sq > 1e-14);
+    out.normal_near = limb_fallback;
+    out.normal_far = limb_fallback;
+
+    if (dist_m >= 50.0 * r_shell) {
+        // Far-field unit-distance Hearn-Baker formulation (zero cancellation out to 100 AU+):
+        let r_u = r_shell / max(dist_m, 1.0);
+        let r2 = r_u * r_u;
+        if (perp_len_sq > r2) {
+            return out;
+        }
+        let t_hc_u = sqrt(max(r2 - perp_len_sq, 0.0));
+        let t_near_u = t_ca_u - t_hc_u;
+        let t_far_u = t_ca_u + t_hc_u;
+        if (t_far_u < 0.0) {
+            return out;
+        }
+        out.t_range = vec2<f32>(t_near_u * dist_m, t_far_u * dist_m);
+        let inv_ru = 1.0 / max(r_u, 1e-20);
+        out.normal_near = normalize((perp_u - rd * t_hc_u) * inv_ru);
+        out.normal_far = normalize((perp_u + rd * t_hc_u) * inv_ru);
+        return out;
+    }
+
+    // Near-field Citardauq altitude formulation (millimeter exact down to 0.01 m altitude):
+    // c = |ro|^2 - R^2 = h * (2R + h) eliminates catastrophic R^2 - R^2 cancellation.
+    let b = dot(ro, rd);
+    let c = h_shell * (2.0 * r_shell + h_shell);
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return out;
+    }
+    let s = sqrt(disc);
+
+    var t_near: f32;
+    var t_far: f32;
+    if (h_shell >= 0.0) {
+        if (b >= 0.0) {
+            return out;
+        }
+        t_far = -b + s;
+        t_near = c / max(t_far, 1e-6);
+    } else {
+        if (b >= 0.0) {
+            t_near = -b - s;
+            t_far = (-c) / max(b + s, 1e-6);
+        } else {
+            t_far = -b + s;
+            t_near = c / max(t_far, 1e-6);
+        }
+    }
+
+    if (t_far < 0.0) {
+        return out;
+    }
+
+    out.t_range = vec2<f32>(t_near, t_far);
+    out.normal_near = normalize(ro + rd * t_near);
+    out.normal_far = normalize(ro + rd * t_far);
+    return out;
+}

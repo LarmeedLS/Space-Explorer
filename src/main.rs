@@ -96,8 +96,9 @@ fn main() {
         )
         // Shared Special/General Relativity WGSL Libraries (`space_explorer::spectral`, `space_explorer::relativity_ray`)
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
-        // Custom GPU Relativistic Starfield, CMB & Solar Photosphere/Corona Material Plugins
+        // Custom GPU Relativistic Starfield, Dust Halo, CMB & Solar Photosphere/Corona Material Plugins
         .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::stars::InterstellarDustHaloMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())

@@ -318,6 +318,7 @@ pub fn spawn_world(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
+    mut dust_halo_materials: ResMut<Assets<crate::stars::InterstellarDustHaloMaterial>>,
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
     mut sun_materials: ResMut<Assets<crate::celestial::SolarPhotosphereMaterial>>,
     mut corona_materials: ResMut<Assets<crate::celestial::SolarCoronaMaterial>>,
@@ -392,8 +393,8 @@ pub fn spawn_world(
     crate::stars::spawn_procedural_starfield(
         &mut commands,
         &mut meshes,
-        &mut materials,
         &mut star_materials,
+        &mut dust_halo_materials,
         &mut cmb_materials,
     );
 

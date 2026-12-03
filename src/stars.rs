@@ -111,6 +111,66 @@ impl Material for RealCmbMaterial {
     }
 }
 
+/// GPU Uniform for the Relativistic Interstellar Dust Rainbow Halo (`assets/shaders/dust_halo.wgsl`)
+#[derive(Clone, Copy, Debug, Default, ShaderType)]
+pub struct DustHaloUniformData {
+    /// RGB = tint multiplier, A = halo radiance intensity scale
+    pub color_and_intensity: Vec4,
+}
+
+/// Custom Bevy Material for the 40° relativistic interstellar dust rainbow ring.
+/// Pins its vertices to the infinite far plane (`clip_position.z = 0.0` in Reversed-Z) so
+/// foreground planets (Terra, Luna, Sol, etc.) cleanly occlude the rainbow ring with zero bleed-through.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct InterstellarDustHaloMaterial {
+    #[uniform(0)]
+    pub uniform_data: DustHaloUniformData,
+}
+
+impl Material for InterstellarDustHaloMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/dust_halo.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/dust_halo.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Add
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline<Self>,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+            if let Some(target) = target {
+                target.blend = Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                });
+            }
+        }
+        if let Some(ds) = descriptor.depth_stencil.as_mut() {
+            ds.depth_write_enabled = false;
+            ds.depth_compare = CompareFunction::GreaterEqual;
+        }
+        Ok(())
+    }
+}
+
 /// Solar-calibrated HDR radiance multiplier for a CMB blackbody temperature T (in Kelvin).
 /// Mirrors `cmb_blackbody_hdr_radiance` in `assets/shaders/cmb.wgsl`:
 /// - Below 500 K: 0.0 (invisible microwave / far-infrared)
@@ -308,8 +368,8 @@ impl SpectralClass {
 pub fn spawn_procedural_starfield(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
     star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
+    dust_halo_materials: &mut ResMut<Assets<InterstellarDustHaloMaterial>>,
     cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
 ) {
     let star_count = 12_000;
@@ -438,14 +498,12 @@ pub fn spawn_procedural_starfield(
         NoFrustumCulling,
     ));
 
-    // Spawn the Relativistic Interstellar Dust & Starlight Rainbow Halo (40° Ring)
+    // Spawn the Relativistic Interstellar Dust & Starlight Rainbow Halo (40° Ring, pinned to infinite far plane)
     let dust_mesh = generate_interstellar_dust_halo_mesh(meshes);
-    let dust_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        unlit: true,
-        alpha_mode: AlphaMode::Add,
-        cull_mode: None,
-        ..default()
+    let dust_mat = dust_halo_materials.add(InterstellarDustHaloMaterial {
+        uniform_data: DustHaloUniformData {
+            color_and_intensity: Vec4::new(1.0, 1.0, 1.0, 0.0),
+        },
     });
 
     commands.spawn((
@@ -710,10 +768,10 @@ pub fn interstellar_dust_halo_system(
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
     mut dipole_query: Query<
-        (&mut Transform, &mut Visibility, &MeshMaterial3d<StandardMaterial>),
+        (&mut Transform, &mut Visibility, &MeshMaterial3d<InterstellarDustHaloMaterial>),
         (With<InterstellarDustHalo>, Without<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>),
     >,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<InterstellarDustHaloMaterial>>,
 ) {
     let Ok((rel_state, shuttle_tf)) = shuttle_query.get_single() else {
         return;
@@ -728,7 +786,11 @@ pub fn interstellar_dust_halo_system(
     // Keep dome centered on the camera to eliminate parallax
     dipole_tf.translation = cam_tf.translation;
 
-    if !optics.doppler_enabled || rel_state.beta < 0.55 {
+    // Disabled: the stylized 40° neon rainbow ring at beta >= 0.55 is an artistic placeholder,
+    // not real relativistic dust/CMB physics (real 2.7255 K CMB is handled by `RealCmbDome`,
+    // and real ~20 K galactic dust / synchrotron radio emission can replace it cleanly).
+    const ARTIFICIAL_RAINBOW_HALO_ENABLED: bool = false;
+    if !ARTIFICIAL_RAINBOW_HALO_ENABLED || !optics.doppler_enabled || rel_state.beta < 0.55 {
         if *visibility != Visibility::Hidden {
             *visibility = Visibility::Hidden;
         }
@@ -786,7 +848,7 @@ pub fn interstellar_dust_halo_system(
 
     // Apply intensity to material uniform without any vertex buffer churn
     if let Some(mat) = materials.get_mut(&mat_handle.0) {
-        mat.base_color = Color::srgba(1.0, 1.0, 1.0, total_intensity);
+        mat.uniform_data.color_and_intensity = Vec4::new(1.0, 1.0, 1.0, total_intensity);
     }
 }
 
@@ -1064,5 +1126,21 @@ mod tests {
         );
         assert!(d_90deg * 2.7255 < 1e-4, "90 deg flank at gamma=17.6M must be pitch black");
         assert!(d_180deg * 2.7255 < 1e-4, "180 deg aft at gamma=17.6M must be pitch black");
+    }
+
+    #[test]
+    fn test_dust_halo_material_pins_far_plane_shader() {
+        let shader_src = std::fs::read_to_string("assets/shaders/dust_halo.wgsl")
+            .expect("assets/shaders/dust_halo.wgsl must exist");
+        assert!(
+            shader_src.contains("out.clip_position.z = 0.0;"),
+            "Rainbow dust halo shader must pin clip_position.z = 0.0 (Reversed-Z infinite far plane) so planets occlude it"
+        );
+        let mat = InterstellarDustHaloMaterial {
+            uniform_data: DustHaloUniformData {
+                color_and_intensity: Vec4::new(1.0, 1.0, 1.0, 0.1),
+            },
+        };
+        assert_eq!(mat.alpha_mode(), AlphaMode::Add);
     }
 }

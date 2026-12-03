@@ -2409,9 +2409,10 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for realistic Earth surface (`assets/shaders/earth_surface.wgsl`):
-    /// Day albedo, night city lights, topographic mountain normal relief, ocean sun-glint,
-    /// parallax cloud shadows, relativistic Doppler optics, and ship bow/belly spotlights.
+    /// GPU Uniform data for realistic per-pixel relativistic ray-traced Earth surface (`assets/shaders/earth_surface.wgsl`):
+    /// Un-aberrates every camera ray into Terra's rest frame, intersects Terra's exact 1:1 6,371 km sphere
+    /// with millimeter altitude precision, evaluates 16-band CIE 1931 wavelength-shifted spectral Doppler
+    /// per pixel, and writes exact Reversed-Z depth.
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct EarthSurfaceUniformData {
         pub sun_dir_and_intensity: Vec4,
@@ -2423,10 +2424,23 @@ mod solar_materials {
         pub belly_spot_pos_inv_range_sq: Vec4,
         pub belly_spot_dir_cos_outer: Vec4,
         pub belly_spot_power_cos_inner: Vec4,
+        /// XYZ = true un-aberrated Earth center relative to shuttle (m), W = true physical radius (6,371,000 m)
         pub planet_center_and_radius: Vec4,
-        /// XYZ = unit world-space North Pole axis of Terra (exact analytical spherical tangent frame,
-        /// eliminating low-altitude f32 `dpdx(uv)` quantization lines on continents), W = reserved.
+        /// XYZ = unit world-space North Pole axis of Terra (exact analytical spherical tangent frame), W = rest_temp_k (288 K)
         pub planet_north_and_pad: Vec4,
+        /// XYZ = camera offset from true Earth center (`cam_pos - true_center`), W = exact f64 altitude `|ro| - R_earth` (m)
+        pub cam_rel_center_and_h: Vec4,
+        /// XYZ = exact f64 unit vector from camera toward true Earth center (`-ro / |ro|`), W = exact f64 `|ro|` (m)
+        pub center_unit_and_dist: Vec4,
+        /// Terra inverse rotation quaternion (x, y, z, w) mapping world normals -> body-local equirectangular UV
+        pub inv_rot_quat: Vec4,
+        /// XYZ = relative rapidity vector for per-pixel ray un-aberration (0 when landed or F4 OFF),
+        /// W = 1.0 when camera is inside surface proxy sphere (shade back faces), 0.0 when outside (front faces)
+        pub aber_rapidity_and_inside: Vec4,
+        /// XYZ = unit relative flight direction, W = relative beta (0.0 when landed or F5 Doppler OFF)
+        pub flight_dir_and_beta: Vec4,
+        /// X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = reserved
+        pub doppler_params: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -2468,12 +2482,24 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for Earth's independent drifting 3D cloud deck (`assets/shaders/earth_clouds.wgsl`)
+    /// GPU Uniform data for Earth's per-pixel ray-traced drifting 3D cloud deck (`assets/shaders/earth_clouds.wgsl`)
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct EarthCloudsUniformData {
         pub sun_dir_and_intensity: Vec4,
         pub doppler_tint_and_cloud_offset: Vec4,
         pub thermal_and_night_scale: Vec4,
+        /// X = R_earth, Y = R_clouds (1.0022 * R_earth), Z = exact f64 h_earth, W = exact f64 h_clouds
+        pub planet_radii_and_heights: Vec4,
+        /// XYZ = camera offset from true Earth center (`ro`), W = exact f64 `|ro|` (m)
+        pub cam_rel_center_and_dist: Vec4,
+        /// XYZ = exact f64 unit vector from camera toward true Earth center, W = 1.0 if camera inside clouds proxy
+        pub center_unit_and_inside: Vec4,
+        /// Terra inverse rotation quaternion (x, y, z, w)
+        pub inv_rot_quat: Vec4,
+        /// XYZ = relative rapidity vector for ray un-aberration, W = relative beta (0 if F5 OFF)
+        pub aber_rapidity_and_beta: Vec4,
+        /// XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
+        pub flight_dir_and_gamma: Vec4,
     }
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer
@@ -2512,12 +2538,22 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for Earth's volumetric Rayleigh + Mie atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
+    /// GPU Uniform data for Earth's per-pixel ray-traced volumetric Rayleigh + Mie atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct EarthAtmosphereUniformData {
         pub planet_center_and_radius: Vec4,
         pub sun_dir_and_atmo_radius: Vec4,
         pub doppler_tint_and_intensity: Vec4,
+        /// XYZ = camera offset from true Earth center (`ro`), W = exact f64 altitude `|ro| - R_earth` (m)
+        pub cam_rel_center_and_h: Vec4,
+        /// XYZ = exact f64 unit vector from camera toward true Earth center, W = exact f64 `|ro|` (m)
+        pub center_unit_and_dist: Vec4,
+        /// XYZ = relative rapidity for ray un-aberration, W = 1.0 if camera inside atmosphere proxy
+        pub aber_rapidity_and_inside: Vec4,
+        /// XYZ = unit relative flight direction, W = relative beta (0 if F5 OFF)
+        pub flight_dir_and_beta: Vec4,
+        /// X = relative gamma (>= 1.0), Y = exact f64 `|ro| - R_atmo`, Z = canopy visor tint, W = reserved
+        pub doppler_gamma_h_atmo: Vec4,
     }
 
     /// Custom Bevy Material for Earth's volumetric Rayleigh + Mie scattering atmosphere (space + surface sky)
@@ -3159,6 +3195,8 @@ pub fn spawn_realistic_solar_system(
             sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
             doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
             thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            inv_rot_quat: Vec4::W,
+            doppler_params: Vec4::new(1.0, 288.0, 1.0, 0.0),
             ..default()
         },
         day_texture: earth_texture,
@@ -3171,6 +3209,9 @@ pub fn spawn_realistic_solar_system(
             sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
             doppler_tint_and_cloud_offset: Vec4::new(1.0, 1.0, 1.0, 0.0),
             thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            inv_rot_quat: Vec4::W,
+            flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+            ..default()
         },
         clouds_texture: earth_clouds_texture,
         night_texture: earth_night_texture,
@@ -3180,6 +3221,8 @@ pub fn spawn_realistic_solar_system(
             planet_center_and_radius: Vec4::new(0.0, 0.0, 0.0, earth_radius as f32),
             sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, (earth_radius * 1.022) as f32),
             doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            doppler_gamma_h_atmo: Vec4::new(1.0, 0.0, 1.0, 0.0),
+            ..default()
         },
     });
     let earth_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
@@ -6195,25 +6238,47 @@ pub fn celestial_optics_system(
     }
 }
 
-/// Synchronizes Earth's multi-layer GPU shaders (`EarthSurfaceMaterial`, `EarthCloudsMaterial`,
-/// and `EarthAtmosphereMaterial`) every frame after `floating_origin_system`:
-/// - Aligns day/night solar terminator & Rayleigh sunset ring to Sol's true/aberrated direction
+/// Synchronizes Earth's per-pixel relativistic ray-traced GPU shaders (`EarthSurfaceMaterial`,
+/// `EarthCloudsMaterial`, and `EarthAtmosphereMaterial`) every frame after `floating_origin_system`
+/// and `camera_follow_system`:
+/// - Supplies exact `f64`-computed true Terra center, radius (6,371 km), inverse spin quaternion,
+///   camera altitude `h_cam`, and relative rapidity so every pixel un-aberrates its own camera ray
+///   and intersects Terra's exact analytical sphere with zero polygon sagitta
+/// - Feeds exact relative flight direction, beta, and gamma for per-pixel 16-band CIE 1931 spectral
+///   Doppler shifts across continents, oceans, clouds, and Rayleigh/Mie atmosphere
+/// - Aligns day/night solar terminator & Rayleigh sunset ring to Sol's observer-independent direction
 /// - Drives slow, continuous tropospheric cloud longitude drift synchronized with simulation time
 /// - Feeds frame-exact ship bow & belly spotlights into Earth's surface shader (never the atmosphere)
-/// - Integrates relativistic Doppler shift, 288 K blueshifted thermal emission & canopy visor transmittance
 pub fn earth_optics_system(
     shuttle_query: Query<
-        (&crate::relativity::RelativisticState, &UniversalPosition, &Transform),
+        (
+            &crate::relativity::RelativisticState,
+            &UniversalPosition,
+            &Transform,
+            &crate::flight::Shuttle,
+        ),
         With<crate::flight::Shuttle>,
     >,
+    camera_query: Query<
+        &Transform,
+        (
+            With<crate::camera::SpaceCamera>,
+            Without<crate::flight::Shuttle>,
+            Without<EarthSurfaceBody>,
+        ),
+    >,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
     earth_query: Query<
         (
+            Entity,
             &UniversalPosition,
             &Transform,
             &MeshMaterial3d<EarthSurfaceMaterial>,
             &RelativisticOpticsBody,
+            Option<&CelestialBody>,
+            Option<&BodyVelocity>,
         ),
         (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
     >,
@@ -6228,19 +6293,65 @@ pub fn earth_optics_system(
     mut cloud_mats: Option<ResMut<Assets<EarthCloudsMaterial>>>,
     mut atmo_mats: Option<ResMut<Assets<EarthAtmosphereMaterial>>>,
 ) {
-    let Ok((rel_state, shuttle_upos, shuttle_tf)) = shuttle_query.get_single() else {
+    let Ok((rel_state, shuttle_upos, shuttle_tf, shuttle)) = shuttle_query.get_single() else {
         return;
     };
-    let Ok((earth_upos, earth_tf, surf_mat_handle, body_optics)) = earth_query.get_single() else {
+    let Ok((
+        earth_entity,
+        earth_upos,
+        earth_tf,
+        surf_mat_handle,
+        body_optics,
+        celestial_opt,
+        body_vel_opt,
+    )) = earth_query.get_single()
+    else {
         return;
     };
 
-    let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
+    let c = config
+        .as_ref()
+        .map(|cfg| cfg.c)
+        .unwrap_or(crate::relativity::REAL_C);
+    let is_landed_on_terra = shuttle.landed_body == Some(earth_entity);
     let visor_tint = match visor.mode {
         CanopyVisorMode::Clear => 1.0_f32,
         CanopyVisorMode::Polarized => 0.85_f32,
         CanopyVisorMode::SolarFilter => 0.45_f32,
     };
+
+    // Relative rapidity between shuttle and Terra (exactly ZERO when landed on Terra,
+    // and Lorentz-transverse-dilated at high gamma so Earth's 30 km/s orbit never wobbles the beam!)
+    let rel_rapidity = if is_landed_on_terra {
+        DVec3::ZERO
+    } else {
+        let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+        crate::relativity::exact_relative_rapidity(
+            rel_state.rapidity,
+            rel_state.velocity,
+            rel_state.beta,
+            rel_state.gamma,
+            body_vel,
+            c,
+        )
+    };
+
+    let rel_zeta = rel_rapidity.length();
+    let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
+        rel_rapidity.as_vec3()
+    } else {
+        Vec3::ZERO
+    };
+
+    let (flight_dir, doppler_beta, doppler_gamma) =
+        if optics.doppler_enabled && rel_zeta > 1e-9 {
+            let dir = (rel_rapidity / rel_zeta).as_vec3();
+            let beta = rel_zeta.tanh() as f32;
+            let gamma = rel_zeta.cosh() as f32;
+            (dir, beta, gamma)
+        } else {
+            (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
+        };
 
     // Direction FROM Earth TOWARDS Sol (universal origin DVec3::ZERO):
     // Earth's day/night terminator, twilight zone, and night city lights depend ONLY on the physical
@@ -6252,15 +6363,64 @@ pub fn earth_optics_system(
         to_sol_rest.as_vec3()
     };
 
-    // Relativistic Doppler spectral shift & 288 K infrared thermal blueshift
+    // True physical Terra geometry in f64 (with smooth -13.95 m belly skid clearance below 50 km,
+    // and ZERO UV-sphere polygon sagitta since Terra is analytically ray-traced per pixel!)
+    let r_earth_f64 = celestial_opt
+        .map(|cb| cb.physical_radius)
+        .unwrap_or_else(|| (earth_tf.scale.x as f64).max(1.0));
+    let r_clouds_f64 = r_earth_f64 * 1.0022;
+    let r_atmo_f64 = r_earth_f64 * 1.022;
+
+    let raw_rel_shuttle = earth_upos.0 - shuttle_upos.0;
+    let shuttle_dist_f64 = raw_rel_shuttle.length();
+    let shuttle_to_earth_dir = if shuttle_dist_f64 > 1e-6 {
+        raw_rel_shuttle / shuttle_dist_f64
+    } else {
+        DVec3::NEG_Y
+    };
+    let shuttle_alt_f64 = if is_landed_on_terra {
+        0.0
+    } else {
+        (shuttle_dist_f64 - r_earth_f64).max(0.0)
+    };
+    let belly_shift_f64 = if shuttle_alt_f64 < 50_000.0 {
+        let t = (1.0 - shuttle_alt_f64 / 50_000.0).clamp(0.0, 1.0);
+        let smooth_blend = t * t * (3.0 - 2.0 * t);
+        shuttle_to_earth_dir * (crate::flight::SHUTTLE_BELLY_CLEARANCE * smooth_blend)
+    } else {
+        DVec3::ZERO
+    };
+    let true_earth_rel_shuttle_f64 = raw_rel_shuttle + belly_shift_f64;
+
+    // Exact f64 camera offset from true Terra center (eliminates f32 cancellation from 0.01 m to 100 AU+)
+    let cam_pos = camera_query
+        .get_single()
+        .map(|tf| tf.translation)
+        .unwrap_or(Vec3::ZERO);
+    let ro_f64 = cam_pos.as_dvec3() - true_earth_rel_shuttle_f64;
+    let cam_dist_f64 = ro_f64.length().max(1.0);
+    let h_cam_f64 = cam_dist_f64 - r_earth_f64;
+    let h_clouds_f64 = cam_dist_f64 - r_clouds_f64;
+    let h_atmo_f64 = cam_dist_f64 - r_atmo_f64;
+    let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+
+    // Proxy inside/outside flags matching `floating_origin_system`'s exact Penrose proxy spheres
+    let cam_dist_to_proxy = (cam_pos - earth_tf.translation).length();
+    let proxy_r = earth_tf.scale.x.max(1.0);
+    let surface_inside_proxy = if cam_dist_to_proxy < proxy_r { 1.0_f32 } else { 0.0_f32 };
+    let clouds_inside_proxy = if cam_dist_to_proxy < proxy_r * 1.0022 { 1.0_f32 } else { 0.0_f32 };
+    let atmo_inside_proxy = if cam_dist_to_proxy < proxy_r * 1.022 { 1.0_f32 } else { 0.0_f32 };
+
+    // Legacy/center-line Doppler fallback values (used for HUD/tests & scalar visor tint;
+    // the shaders compute exact per-pixel CIE 1931 wavelength-shifted Doppler directly!)
     let mut doppler_rgb = Vec3::splat(visor_tint);
     let mut thermal_rgb = Vec3::ZERO;
-    if has_doppler {
-        let rest_dir = (earth_upos.0 - shuttle_upos.0).normalize_or_zero();
+    if doppler_beta > 1e-6 {
+        let rest_dir = c_unit_f64;
         if rest_dir.length_squared() > 1e-12 {
             let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
                 rest_dir,
-                rel_state.rapidity,
+                rel_rapidity,
             ) as f32;
             let (spectral_tint, _, _) =
                 crate::relativity::blackbody_reflected_sunlight_shift(doppler);
@@ -6324,14 +6484,22 @@ pub fn earth_optics_system(
         }
     }
 
-    let earth_center = earth_tf.translation;
-    let earth_render_r = earth_tf.scale.x.max(1.0);
+    let earth_true_center_f32 = true_earth_rel_shuttle_f64.as_vec3();
+    let r_earth_f32 = r_earth_f64 as f32;
+    let r_clouds_f32 = r_clouds_f64 as f32;
+    let r_atmo_f32 = r_atmo_f64 as f32;
     let earth_north = (earth_tf.rotation * Vec3::Y).normalize_or_zero();
     let earth_north = if earth_north.length_squared() > 1e-6 {
         earth_north
     } else {
         Vec3::Y
     };
+    let inv_rot = earth_tf.rotation.inverse().normalize();
+    let inv_rot_vec4 = Vec4::new(inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w);
+
+    let ro_f32 = ro_f64.as_vec3();
+    let c_unit_f32 = c_unit_f64.as_vec3();
+    let cam_dist_f32 = cam_dist_f64 as f32;
 
     // 1. Update Earth Surface Shader
     if let Some(ref mut mats) = surface_mats {
@@ -6372,15 +6540,36 @@ pub fn earth_optics_system(
                     belly_cos_inner,
                 ),
                 planet_center_and_radius: Vec4::new(
-                    earth_center.x,
-                    earth_center.y,
-                    earth_center.z,
-                    earth_render_r,
+                    earth_true_center_f32.x,
+                    earth_true_center_f32.y,
+                    earth_true_center_f32.z,
+                    r_earth_f32,
                 ),
                 planet_north_and_pad: Vec4::new(
                     earth_north.x,
                     earth_north.y,
                     earth_north.z,
+                    body_optics.rest_temperature_k,
+                ),
+                cam_rel_center_and_h: Vec4::new(ro_f32.x, ro_f32.y, ro_f32.z, h_cam_f64 as f32),
+                center_unit_and_dist: Vec4::new(c_unit_f32.x, c_unit_f32.y, c_unit_f32.z, cam_dist_f32),
+                inv_rot_quat: inv_rot_vec4,
+                aber_rapidity_and_inside: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    surface_inside_proxy,
+                ),
+                flight_dir_and_beta: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_beta,
+                ),
+                doppler_params: Vec4::new(
+                    doppler_gamma,
+                    body_optics.rest_temperature_k,
+                    visor_tint,
                     0.0,
                 ),
             };
@@ -6405,6 +6594,32 @@ pub fn earth_optics_system(
                         thermal_rgb.z,
                         visor_tint,
                     ),
+                    planet_radii_and_heights: Vec4::new(
+                        r_earth_f32,
+                        r_clouds_f32,
+                        h_cam_f64 as f32,
+                        h_clouds_f64 as f32,
+                    ),
+                    cam_rel_center_and_dist: Vec4::new(ro_f32.x, ro_f32.y, ro_f32.z, cam_dist_f32),
+                    center_unit_and_inside: Vec4::new(
+                        c_unit_f32.x,
+                        c_unit_f32.y,
+                        c_unit_f32.z,
+                        clouds_inside_proxy,
+                    ),
+                    inv_rot_quat: inv_rot_vec4,
+                    aber_rapidity_and_beta: Vec4::new(
+                        aber_rapidity.x,
+                        aber_rapidity.y,
+                        aber_rapidity.z,
+                        doppler_beta,
+                    ),
+                    flight_dir_and_gamma: Vec4::new(
+                        flight_dir.x,
+                        flight_dir.y,
+                        flight_dir.z,
+                        doppler_gamma,
+                    ),
                 };
             }
         }
@@ -6412,22 +6627,46 @@ pub fn earth_optics_system(
 
     // 3. Update Earth Volumetric Rayleigh + Mie Atmosphere Shader
     if let Some(ref mut mats) = atmo_mats {
-        let r_atmo = earth_render_r * 1.022;
         for (mat_handle, _parent) in atmo_query.iter() {
             if let Some(mat) = mats.get_mut(&mat_handle.0) {
                 mat.uniform_data = EarthAtmosphereUniformData {
                     planet_center_and_radius: Vec4::new(
-                        earth_center.x,
-                        earth_center.y,
-                        earth_center.z,
-                        earth_render_r,
+                        earth_true_center_f32.x,
+                        earth_true_center_f32.y,
+                        earth_true_center_f32.z,
+                        r_earth_f32,
                     ),
-                    sun_dir_and_atmo_radius: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, r_atmo),
+                    sun_dir_and_atmo_radius: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, r_atmo_f32),
                     doppler_tint_and_intensity: Vec4::new(
                         doppler_rgb.x,
                         doppler_rgb.y,
                         doppler_rgb.z,
                         1.0,
+                    ),
+                    cam_rel_center_and_h: Vec4::new(ro_f32.x, ro_f32.y, ro_f32.z, h_cam_f64 as f32),
+                    center_unit_and_dist: Vec4::new(
+                        c_unit_f32.x,
+                        c_unit_f32.y,
+                        c_unit_f32.z,
+                        cam_dist_f32,
+                    ),
+                    aber_rapidity_and_inside: Vec4::new(
+                        aber_rapidity.x,
+                        aber_rapidity.y,
+                        aber_rapidity.z,
+                        atmo_inside_proxy,
+                    ),
+                    flight_dir_and_beta: Vec4::new(
+                        flight_dir.x,
+                        flight_dir.y,
+                        flight_dir.z,
+                        doppler_beta,
+                    ),
+                    doppler_gamma_h_atmo: Vec4::new(
+                        doppler_gamma,
+                        h_atmo_f64 as f32,
+                        visor_tint,
+                        0.0,
                     ),
                 };
             }
@@ -7981,6 +8220,174 @@ mod tests {
         assert_eq!(
             day_img.texture_descriptor.format,
             bevy::render::render_resource::TextureFormat::Bc7RgbaUnormSrgb
+        );
+    }
+
+    #[test]
+    fn test_step2_earth_optics_raytrace_uniforms_orbit_and_landed() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            beaming_enabled: true,
+        });
+        app.insert_resource(CanopyVisorState::default());
+        app.init_resource::<Assets<EarthSurfaceMaterial>>();
+        app.init_resource::<Assets<EarthCloudsMaterial>>();
+        app.init_resource::<Assets<EarthAtmosphereMaterial>>();
+
+        let surf_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthSurfaceMaterial>>()
+            .add(EarthSurfaceMaterial {
+                uniform_data: EarthSurfaceUniformData::default(),
+                day_texture: Handle::default(),
+                night_texture: Handle::default(),
+                surface_texture: Handle::default(),
+                clouds_texture: Handle::default(),
+            });
+        let cloud_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthCloudsMaterial>>()
+            .add(EarthCloudsMaterial {
+                uniform_data: EarthCloudsUniformData::default(),
+                clouds_texture: Handle::default(),
+                night_texture: Handle::default(),
+            });
+        let atmo_handle = app
+            .world_mut()
+            .resource_mut::<Assets<EarthAtmosphereMaterial>>()
+            .add(EarthAtmosphereMaterial {
+                uniform_data: EarthAtmosphereUniformData::default(),
+            });
+
+        let r_earth = 6_371_000.0_f64;
+        let earth_pos = DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0);
+        let earth_vel = DVec3::new(0.0, 0.0, 29_780.0);
+        let earth_rot = Quat::from_rotation_y(0.75);
+
+        let earth_ent = app
+            .world_mut()
+            .spawn((
+                EarthSurfaceBody,
+                UniversalPosition(earth_pos),
+                CelestialBody {
+                    physical_radius: r_earth,
+                    mass_kg: 5.9722e24,
+                },
+                BodyVelocity(earth_vel),
+                MeshMaterial3d(surf_handle.clone()),
+                RelativisticOpticsBody {
+                    base_color: LinearRgba::WHITE,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: false,
+                    rest_temperature_k: 288.0,
+                },
+                // Enclosing proxy sphere (Case B at 73.8 km alt)
+                Transform::from_xyz(0.0, 0.0, -(r_earth + 73_800.0) as f32)
+                    .with_rotation(earth_rot)
+                    .with_scale(Vec3::splat(((r_earth + 73_800.0) * 1.35) as f32)),
+            ))
+            .id();
+        let cloud_ent = app
+            .world_mut()
+            .spawn((EarthCloudLayer, MeshMaterial3d(cloud_handle.clone())))
+            .id();
+        let atmo_ent = app
+            .world_mut()
+            .spawn((EarthVolumetricAtmosphere, MeshMaterial3d(atmo_handle.clone())))
+            .id();
+        app.world_mut().entity_mut(earth_ent).add_children(&[cloud_ent, atmo_ent]);
+
+        // Approach at 0.92c, 73.8 km altitude, chase camera 30 m behind ship along +Z
+        let mut rel_state = crate::relativity::RelativisticState::default();
+        rel_state.rapidity = DVec3::new(0.0, 0.0, -(0.92_f64.atanh()));
+        rel_state.update_from_rapidity(crate::relativity::REAL_C);
+
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                crate::flight::Shuttle::default(),
+                rel_state,
+                UniversalPosition(earth_pos + DVec3::new(0.0, 0.0, r_earth + 73_800.0)),
+                Transform::IDENTITY,
+            ))
+            .id();
+        app.world_mut().spawn((
+            crate::camera::SpaceCamera::default(),
+            Transform::from_xyz(0.0, 0.0, 30.0),
+        ));
+
+        app.add_systems(Update, earth_optics_system);
+        app.update();
+
+        let surf = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
+        // True 1:1 physical radius preserved in ray-trace uniforms regardless of proxy scale!
+        assert!((surf.uniform_data.planet_center_and_radius.w - r_earth as f32).abs() < 1.0);
+        // Exact f64 camera altitude = 73,800 m + 30 m chase cam offset
+        assert!(
+            (surf.uniform_data.cam_rel_center_and_h.w - 73_830.0).abs() < 1.0,
+            "Expected h_cam ~73,830 m, got {}",
+            surf.uniform_data.cam_rel_center_and_h.w
+        );
+        // Camera is inside Case B proxy -> inside flag == 1.0
+        assert!((surf.uniform_data.aber_rapidity_and_inside.w - 1.0).abs() < 1e-4);
+        assert!(surf.uniform_data.aber_rapidity_and_inside.z < -1.5);
+        assert!((surf.uniform_data.flight_dir_and_beta.w - 0.92).abs() < 0.01);
+        assert!(surf.uniform_data.doppler_params.x > 2.5);
+
+        // Inverse rotation quaternion matches earth_rot.inverse()
+        let q_inv = earth_rot.inverse();
+        let u_q = surf.uniform_data.inv_rot_quat;
+        assert!((Quat::from_xyzw(u_q.x, u_q.y, u_q.z, u_q.w).dot(q_inv)).abs() > 0.9999);
+
+        // Clouds & atmosphere share exact f64 h_cam and inside_proxy flags
+        let clouds = app.world().resource::<Assets<EarthCloudsMaterial>>().get(&cloud_handle).unwrap();
+        assert!((clouds.uniform_data.planet_radii_and_heights.z - 73_830.0).abs() < 1.0);
+        assert!((clouds.uniform_data.center_unit_and_inside.w - 1.0).abs() < 1e-4);
+
+        let atmo = app.world().resource::<Assets<EarthAtmosphereMaterial>>().get(&atmo_handle).unwrap();
+        assert!((atmo.uniform_data.cam_rel_center_and_h.w - 73_830.0).abs() < 1.0);
+        assert!((atmo.uniform_data.aber_rapidity_and_inside.w - 1.0).abs() < 1e-4);
+
+        // Toggling F4 OFF clears aberration rapidity while keeping F5 Doppler intact
+        app.world_mut()
+            .resource_mut::<crate::relativity::RelativisticOpticsConfig>()
+            .aberration_enabled = false;
+        app.update();
+        let surf_no_aber = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
+        assert!(surf_no_aber.uniform_data.aber_rapidity_and_inside.xyz().length() < 1e-6);
+        assert!((surf_no_aber.uniform_data.flight_dir_and_beta.w - 0.92).abs() < 0.01);
+
+        // Landed on Terra: zero relative rapidity & zero Doppler even while orbiting Sol at 29.78 km/s,
+        // and exact millimeter altitude `13.95 m belly clearance + 30 m camera height`!
+        app.world_mut()
+            .resource_mut::<crate::relativity::RelativisticOpticsConfig>()
+            .aberration_enabled = true;
+        {
+            let mut s = app.world_mut().get_mut::<crate::flight::Shuttle>(shuttle_ent).unwrap();
+            s.landed_body = Some(earth_ent);
+        }
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = earth_pos + DVec3::new(0.0, 0.0, r_earth);
+        }
+        {
+            let mut rs = app.world_mut().get_mut::<crate::relativity::RelativisticState>(shuttle_ent).unwrap();
+            rs.velocity = earth_vel;
+            rs.rapidity = crate::relativity::rapidity_from_velocity(earth_vel, crate::relativity::REAL_C);
+            rs.update_from_rapidity(crate::relativity::REAL_C);
+        }
+        app.update();
+
+        let surf_landed = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
+        assert!(surf_landed.uniform_data.aber_rapidity_and_inside.xyz().length() < 1e-6);
+        assert!(surf_landed.uniform_data.flight_dir_and_beta.w < 1e-6);
+        assert!((surf_landed.uniform_data.doppler_params.x - 1.0).abs() < 1e-5);
+        assert!(
+            (surf_landed.uniform_data.cam_rel_center_and_h.w - (30.0 + crate::flight::SHUTTLE_BELLY_CLEARANCE as f32)).abs() < 0.05,
+            "Landed h_cam must equal cam_z + 13.95 m belly clearance, got {}",
+            surf_landed.uniform_data.cam_rel_center_and_h.w
         );
     }
 }

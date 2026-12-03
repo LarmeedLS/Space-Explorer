@@ -1,12 +1,23 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
+#import space_explorer::relativity_ray::{
+    unaberrate_ray_from_rapidity,
+    doppler_from_rest_dir,
+    intersect_ray_planet_exact,
+    quat_rotate,
+    sphere_dir_to_uv,
+}
+#import space_explorer::spectral::{
+    spectral_reflected_sunlight_rgb,
+    spectral_planet_thermal_rgb,
+}
 
 struct EarthSurfaceUniformData {
     // XYZ = unit direction from Earth toward Sol (world space), W = solar illuminance scale
     sun_dir_and_intensity: vec4<f32>,
-    // RGB = relativistic Doppler + beaming tint on reflected sunlight, A = cloud longitude UV offset
+    // RGB = fallback Doppler + visor tint, A = cloud longitude UV offset
     doppler_tint_and_cloud_offset: vec4<f32>,
-    // RGB = relativistic blueshifted thermal IR emission, A = night city lights intensity scale
+    // RGB = fallback thermal emission, A = night city lights visor scale
     thermal_and_night_scale: vec4<f32>,
     // Ship bow spotlights (combined) for night-side illumination
     bow_spot_pos_inv_range_sq: vec4<f32>,
@@ -16,10 +27,28 @@ struct EarthSurfaceUniformData {
     belly_spot_pos_inv_range_sq: vec4<f32>,
     belly_spot_dir_cos_outer: vec4<f32>,
     belly_spot_power_cos_inner: vec4<f32>,
-    // XYZ = Earth world center (floating origin space), W = Earth render radius (m)
+    // XYZ = true un-aberrated Earth center relative to shuttle (m), W = true physical radius (6,371,000 m)
     planet_center_and_radius: vec4<f32>,
-    // XYZ = unit world-space North Pole axis of Terra (exact analytical tangent frame)
+    // XYZ = unit world-space North Pole axis of Terra (exact analytical tangent frame), W = rest temp (K)
     planet_north_and_pad: vec4<f32>,
+    // XYZ = camera offset from true Earth center (`ro`), W = exact f64 altitude `|ro| - R_earth` (m)
+    cam_rel_center_and_h: vec4<f32>,
+    // XYZ = exact f64 unit vector from camera toward true Earth center, W = exact f64 `|ro|` (m)
+    center_unit_and_dist: vec4<f32>,
+    // Terra inverse rotation quaternion (x, y, z, w) for body-local equirectangular UV lookup
+    inv_rot_quat: vec4<f32>,
+    // XYZ = relative rapidity for per-pixel ray un-aberration (0 when landed / F4 OFF),
+    // W = 1.0 when camera is inside surface proxy sphere (shade back faces), 0.0 when outside
+    aber_rapidity_and_inside: vec4<f32>,
+    // XYZ = unit relative flight direction, W = relative beta (0.0 when landed / F5 OFF)
+    flight_dir_and_beta: vec4<f32>,
+    // X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = reserved
+    doppler_params: vec4<f32>,
+}
+
+struct EarthFragOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
 }
 
 @group(2) @binding(0)
@@ -87,8 +116,6 @@ fn eval_spotlight(
 
 fn perturb_normal(N: vec3<f32>, north_axis_raw: vec3<f32>, map_xy: vec2<f32>) -> vec3<f32> {
     // Exact analytical spherical tangent basis (East = +U, South = +V).
-    // Avoids screen-space dpdx(uv)/dpdy(uv), which hit 1-ULP f32 quantization (< 6e-8)
-    // at low altitude (< 2 km) on a 6,371 km sphere and caused random lines/static on continents.
     let north_len_sq = dot(north_axis_raw, north_axis_raw);
     let north_axis = select(
         vec3<f32>(0.0, 1.0, 0.0),
@@ -112,20 +139,75 @@ fn perturb_normal(N: vec3<f32>, north_axis_raw: vec3<f32>, map_xy: vec2<f32>) ->
 }
 
 @fragment
-fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let N_geom = normalize(in.world_normal);
-    let P = in.world_position.xyz;
-    let V = normalize(view.world_position.xyz - P);
+fn fragment(
+    in: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> EarthFragOut {
+    // 1. Per-pixel camera ray un-aberration into Terra's rest frame (100% uniform control flow!)
+    let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
+    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, earth.aber_rapidity_and_inside.xyz);
+
+    let r_earth = earth.planet_center_and_radius.w;
+    let ro = earth.cam_rel_center_and_h.xyz;
+    let h_cam = earth.cam_rel_center_and_h.w;
+    let c_unit = earth.center_unit_and_dist.xyz;
+    let dist_m = earth.center_unit_and_dist.w;
+
+    // 2. Millimeter-exact analytical ray-sphere intersection at true 1:1 6,371 km radius
+    let hit = intersect_ray_planet_exact(ro, rest_dir, r_earth, h_cam, c_unit, dist_m);
+    let expect_front = earth.aber_rapidity_and_inside.w < 0.5;
+    let hit_valid = (is_front == expect_front) && (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
+
+    // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow
+    // BEFORE discarding so Naga validates cleanly and antimeridian/limb mipmaps stay artifact-free!
+    let N_geom = hit.normal_near;
+    let n_local = normalize(quat_rotate(earth.inv_rot_quat, N_geom));
+    let uv = sphere_dir_to_uv(n_local);
+    let u_shifted = fract(uv.x + 0.5);
+
+    let du_x_raw = dpdx(uv.x);
+    let du_y_raw = dpdy(uv.x);
+    let du_x_shift = dpdx(u_shifted);
+    let du_y_shift = dpdy(u_shifted);
+    let du_x = select(du_x_raw, du_x_shift, abs(du_x_shift) < abs(du_x_raw));
+    let du_y = select(du_y_raw, du_y_shift, abs(du_y_shift) < abs(du_y_raw));
+    let dv_x = dpdx(uv.y);
+    let dv_y = dpdy(uv.y);
+    let grad_x = vec2<f32>(du_x, dv_x);
+    let grad_y = vec2<f32>(du_y, dv_y);
+
+    if !hit_valid {
+        discard;
+    }
+
+    let t_hit = hit.t_range.x;
+    // Exact world-space rest-frame hit point for ship floodlights (exact to < 1 mm on landing)
+    let P = view.world_position.xyz + rest_dir * t_hit;
+    let V = -rest_dir;
     let sun_dir = normalize(earth.sun_dir_and_intensity.xyz);
     let sun_scale = earth.sun_dir_and_intensity.w;
-    let doppler_tint = earth.doppler_tint_and_cloud_offset.rgb;
     let cloud_offset = earth.doppler_tint_and_cloud_offset.a;
+    let visor_tint = earth.doppler_params.z;
 
-    // Sample all surface textures
-    let day_albedo = textureSample(day_tex, day_sampler, in.uv).rgb;
-    let night_raw = textureSample(night_tex, night_sampler, in.uv).rgb;
-    let surf_data = textureSample(surface_tex, surface_sampler, in.uv);
+    // 3. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler
+    let d_pixel = doppler_from_rest_dir(
+        rest_dir,
+        earth.flight_dir_and_beta.xyz,
+        earth.flight_dir_and_beta.w,
+        earth.doppler_params.x,
+    );
+
+    // Sample all surface textures with explicit seam-free mipmap gradients
+    let day_albedo = textureSampleGrad(day_tex, day_sampler, uv, grad_x, grad_y).rgb;
+    let night_raw = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
+    let surf_data = textureSampleGrad(surface_tex, surface_sampler, uv, grad_x, grad_y);
     let ocean_mask = smoothstep(0.35, 0.65, surf_data.b);
+
+    // Spectral Doppler on reflected planetary surface albedo & white sunlight
+    let day_albedo_shifted = spectral_reflected_sunlight_rgb(day_albedo, d_pixel);
+    let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
+    let doppler_visor = white_doppler * visor_tint;
+    let thermal_pixel = spectral_planet_thermal_rgb(earth.doppler_params.y, d_pixel) * visor_tint;
 
     // Apply topographic mountain normal relief strictly on continents (oceans stay smooth)
     let flat_n = vec2<f32>(0.5, 0.5);
@@ -133,15 +215,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let N_surf = perturb_normal(N_geom, earth.planet_north_and_pad.xyz, normal_xy);
 
     // Cloud density directly overhead & slightly parallax-shifted opposite Sol for 3D cloud shadows
-    // (clouds_sampler uses Repeat on U, so skip fract() to avoid 1px mip discontinuity at U=0/1)
-    let cloud_uv = vec2<f32>(in.uv.x + cloud_offset, in.uv.y);
-    let cloud_here = textureSample(clouds_tex, clouds_sampler, cloud_uv).r;
+    let cloud_uv = vec2<f32>(uv.x + cloud_offset, uv.y);
+    let cloud_here = textureSampleGrad(clouds_tex, clouds_sampler, cloud_uv, grad_x, grad_y).r;
     let shadow_uv = vec2<f32>(cloud_uv.x - 0.0012, clamp(cloud_uv.y + 0.0004, 0.001, 0.999));
-    let cloud_shadow_density = textureSample(clouds_tex, clouds_sampler, shadow_uv).r;
+    let cloud_shadow_density = textureSampleGrad(clouds_tex, clouds_sampler, shadow_uv, grad_x, grad_y).r;
 
-    // 1. Solar Day Illumination & Atmospheric Civil Twilight Terminator
-    // Real atmospheric refraction lifts the solar disk ~0.83° above the geometric horizon and
-    // Rayleigh sky-bounce illuminates land smoothly through civil twilight (down to -6°, ndotl ≈ -0.105).
+    // 4. Solar Day Illumination & Atmospheric Civil Twilight Terminator (Lorentz-invariant rest geometry)
     let ndotl_geom = dot(N_geom, sun_dir);
     let ndotl_relief = max(dot(N_surf, sun_dir), 0.0);
     let terminator_smooth = smoothstep(-0.11, 0.14, ndotl_geom);
@@ -151,19 +230,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         + twilight_sky_bounce;
 
     // Cloud shadow dims sunlight hitting oceans & continents beneath thick cloud banks
-    // (slightly softer on water because open-sky bounce still illuminates the ocean surface)
     let cloud_shadow_floor = mix(0.38, 0.56, ocean_mask);
     let cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density * smoothstep(-0.02, 0.25, ndotl_geom));
 
     // Rayleigh-filtered warm sunset/sunrise tint right along the solar terminator
     let twilight = exp(-pow((ndotl_geom + 0.01) / 0.13, 2.0));
-    let sunlight_col = mix(vec3<f32>(1.0, 0.98, 0.95), vec3<f32>(1.0, 0.52, 0.24), twilight * 0.65)
-        * doppler_tint * sun_scale;
+    let twilight_sun = mix(vec3<f32>(1.0, 0.98, 0.95), vec3<f32>(1.0, 0.52, 0.24), twilight * 0.65);
 
-    // 2. Physical Ocean Lighting: Sun-Glint + Subsurface Marine Scatter + Fresnel Daytime Sky Reflection
-    // Satellite deep-ocean albedo in linear space is very dark (~0.01-0.03), so looking straight down
-    // at low altitude requires real daytime sky-dome reflection & volumetric seawater scatter so the
-    // sunlit ocean reads as deep cerulean blue instead of night-black (while still turning dark at night).
+    // 5. Physical Ocean Lighting: Sun-Glint + Subsurface Marine Scatter + Fresnel Daytime Sky Reflection
     let H = normalize(sun_dir + V);
     let ndoth = max(dot(N_surf, H), 0.0);
     let glint_core = pow(ndoth, 72.0) * 0.90;
@@ -173,36 +247,35 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let ndotv = clamp(dot(N_geom, V), 0.0, 1.0);
     let day_sky_vis = smoothstep(-0.10, 0.22, ndotl_geom);
     let ocean_sun_level = day_sky_vis * mix(0.32, 1.0, max(ndotl_geom, 0.0));
-    // Volumetric deep-water blue-teal scatter (clearly visible even looking straight down at ndotv = 1)
     let ocean_subsurface = vec3<f32>(0.016, 0.072, 0.175)
         * (ocean_mask * ocean_sun_level * cloud_shadow)
-        * doppler_tint * sun_scale;
-    // Schlick Fresnel sky-dome reflection (azure sky overhead, warm golden-orange at sunset)
+        * doppler_visor * sun_scale;
+
     let fresnel_water = 0.045 + 0.955 * pow(1.0 - ndotv, 4.0);
     let sky_reflect_col = mix(vec3<f32>(0.16, 0.42, 0.88), vec3<f32>(0.92, 0.48, 0.24), twilight * 0.65);
     let ocean_sky_reflect = sky_reflect_col
         * (fresnel_water * 0.46 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
-        * doppler_tint * sun_scale;
+        * doppler_visor * sun_scale;
 
-    // 3. Subtle Aerial Perspective Rayleigh Blue Haze across the sunlit disk
+    // 6. Subtle Aerial Perspective Rayleigh Blue Haze across the sunlit disk
     let limb_haze = pow(1.0 - ndotv, 2.8) * smoothstep(-0.08, 0.35, ndotl_geom);
-    let aerial_blue = vec3<f32>(0.16, 0.42, 0.95) * doppler_tint * sun_scale * (limb_haze * 0.42);
+    let aerial_blue = vec3<f32>(0.16, 0.42, 0.95) * doppler_visor * sun_scale * (limb_haze * 0.42);
 
     // Tiny isotropic starlight ambient so unlit oceans aren't harsh digital zero
-    let ambient = day_albedo * vec3<f32>(0.0025, 0.0032, 0.0048) * doppler_tint;
-    let day_contrib = sunlight_col * (day_albedo * diffuse_lit * cloud_shadow * 1.15 + vec3<f32>(ocean_spec))
-        + ocean_subsurface + ocean_sky_reflect + aerial_blue + ambient;
+    let ambient = day_albedo_shifted * vec3<f32>(0.0025, 0.0032, 0.0048) * visor_tint;
+    let land_lit = twilight_sun * day_albedo_shifted * (diffuse_lit * cloud_shadow * 1.15 * sun_scale * visor_tint);
+    let spec_lit = twilight_sun * doppler_visor * (ocean_spec * sun_scale);
+    let day_contrib = land_lit + spec_lit + ocean_subsurface + ocean_sky_reflect + aerial_blue + ambient;
 
-    // 4. Night-Side City Lights (emerge cleanly after sunset through civil-to-nautical twilight,
-    // staying off during late-afternoon golden hour before the Sun drops below the horizon)
+    // 7. Night-Side City Lights
     let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
     let cloud_city_atten = mix(1.0, 0.38, cloud_here);
     let city_lum = max(night_raw.r, max(night_raw.g, night_raw.b));
     let city_color = mix(vec3<f32>(1.0, 0.64, 0.28), vec3<f32>(1.0, 0.88, 0.68), smoothstep(0.15, 0.85, city_lum));
     let city_contrib = night_raw * city_color * (2.3 * earth.thermal_and_night_scale.a * night_mask * cloud_city_atten)
-        * doppler_tint;
+        * white_doppler;
 
-    // 5. Ship Bow & Belly Floodlights (illuminates night continents/oceans cleanly)
+    // 8. Ship Bow & Belly Floodlights (illuminates night continents/oceans cleanly)
     let bow_lit = eval_spotlight(
         P, N_surf, V, day_albedo, ocean_mask,
         earth.bow_spot_pos_inv_range_sq,
@@ -216,6 +289,16 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         earth.belly_spot_power_cos_inner,
     );
 
-    let final_rgb = day_contrib + city_contrib + bow_lit + belly_lit + earth.thermal_and_night_scale.rgb;
-    return vec4<f32>(final_rgb, 1.0);
+    let final_rgb = day_contrib + city_contrib + bow_lit + belly_lit + thermal_pixel;
+
+    // 9. Write exact Reversed-Z depth along the observed camera ray so Luna, Station Alpha,
+    // clouds, and atmosphere occlude pixel-accurately against Terra at every speed & altitude
+    let t_depth = clamp(t_hit, 0.101, 1.0e15);
+    let p_vis = view.world_position.xyz + obs_dir * t_depth;
+    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
+
+    var out: EarthFragOut;
+    out.color = vec4<f32>(final_rgb, 1.0);
+    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    return out;
 }

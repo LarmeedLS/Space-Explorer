@@ -132,9 +132,9 @@ fn spectral_star_rgb(temp_k: f32, sat_boost: f32) -> vec3<f32> {
 // Smooth physical RGB-to-spectrum reflectance uplifting R(λ) across UV (200 nm),
 // Visible (380-700 nm), and Near-IR (700-1400 nm).
 fn uplift_albedo_spectrum(albedo_rgb: vec3<f32>, lambda_nm: f32) -> f32 {
-    let b_d = (lambda_nm - 455.0) / 48.0;
-    let g_d = (lambda_nm - 540.0) / 52.0;
-    let r_d = (lambda_nm - 630.0) / 62.0;
+    let b_d = (lambda_nm - 455.0) / 55.0;
+    let g_d = (lambda_nm - 540.0) / 58.0;
+    let r_d = (lambda_nm - 630.0) / 68.0;
 
     let wb = exp(-0.5 * b_d * b_d);
     let wg = exp(-0.5 * g_d * g_d);
@@ -146,14 +146,16 @@ fn uplift_albedo_spectrum(albedo_rgb: vec3<f32>, lambda_nm: f32) -> f32 {
         vis_refl = (albedo_rgb.r * wr + albedo_rgb.g * wg + albedo_rgb.b * wb) / w_sum;
     }
 
-    // Physical Near-IR extension (> 690 nm): rocky/vegetated land retains strong NIR reflectance,
-    // while deep blue oceans absorb NIR smoothly.
-    let nir_level = clamp(0.60 * albedo_rgb.r + 0.35 * albedo_rgb.g + 0.05 * albedo_rgb.b, 0.02, 1.0);
-    let nir_blend = smoothstep(660.0, 760.0, lambda_nm);
-    let nir_tail = exp(-max(lambda_nm - 760.0, 0.0) / 700.0);
+    // Physical Near-IR continuity (> 660 nm): smoothly follows the red channel, with a real
+    // chlorophyll NIR red-edge ONLY on green land/vegetation (g > b), keeping blue oceans & blue
+    // Rayleigh sky strictly monotonic into NIR with zero artificial magenta/rainbow bands.
+    let veg_nir = max(albedo_rgb.g - albedo_rgb.b, 0.0) * 0.45;
+    let nir_level = clamp(albedo_rgb.r + veg_nir, 0.01, 1.0);
+    let nir_blend = smoothstep(660.0, 780.0, lambda_nm);
+    let nir_tail = exp(-max(lambda_nm - 780.0, 0.0) / 700.0);
 
-    // Physical Near-UV attenuation (< 400 nm): planetary atmospheres & regolith absorb deep UV.
-    let uv_level = clamp(0.75 * albedo_rgb.b + 0.20 * albedo_rgb.g + 0.05 * albedo_rgb.r, 0.02, 1.0);
+    // Physical Near-UV continuity (< 410 nm): smoothly anchored to blue channel with deep-UV absorption.
+    let uv_level = clamp(albedo_rgb.b, 0.01, 1.0);
     let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
     let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
 
