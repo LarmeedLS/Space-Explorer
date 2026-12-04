@@ -1953,19 +1953,47 @@ pub fn shuttle_input_system(
                                             nav.relative_speed / 1000.0
                                         );
                                     } else {
-                                        ap_forward_input = 1.0;
-                                        ap_boost = true;
-                                        if rel_state.beta > 0.85 {
+                                        // Only enter genuine coasting (`Cruising`, main engines OFF) once we have reached
+                                        // the flight plan's planned peak rapidity (`Peak γ`) — or when already placed in
+                                        // `Cruising` without an active flight plan. While climbing toward `Peak γ`, stay
+                                        // in `Accelerating` so the HUD banner and engine plumes match the real thrust state.
+                                        let has_peak_cap = shuttle.flight_plan.valid
+                                            && shuttle.flight_plan.planned_peak_rapidity > 1e-4;
+                                        let peak_rap = shuttle.flight_plan.planned_peak_rapidity;
+                                        let reached_peak = if shuttle.autopilot_phase == AutopilotPhase::Cruising {
+                                            !has_peak_cap || rel_rapidity >= peak_rap * 0.995
+                                        } else {
+                                            has_peak_cap && rel_rapidity >= peak_rap - 1e-6
+                                        };
+
+                                        if reached_peak {
                                             shuttle.autopilot_phase = AutopilotPhase::Cruising;
-                                        }
-                                        if periodic_log && in_autonomous_flight {
-                                            info!(
-                                                "[HYPERDRIVE] Cruising at warp | Rem dist: {} | RelSpeed: {:.1} km/s | β: {:.6} | γ: {:.2}",
-                                                crate::navigation::format_nav_distance(remaining_dist),
-                                                nav.relative_speed / 1000.0,
-                                                rel_state.beta,
-                                                rel_state.gamma
-                                            );
+                                            ap_forward_input = 0.0;
+                                            ap_boost = false;
+                                            ap_braking = false;
+                                            if periodic_log && in_autonomous_flight {
+                                                info!(
+                                                    "[HYPERDRIVE] Coasting at Peak γ | Rem dist: {} | RelSpeed: {:.1} km/s | β: {:.6} | γ: {:.2}",
+                                                    crate::navigation::format_nav_distance(remaining_dist),
+                                                    nav.relative_speed / 1000.0,
+                                                    rel_state.beta,
+                                                    rel_state.gamma
+                                                );
+                                            }
+                                        } else {
+                                            shuttle.autopilot_phase = AutopilotPhase::Accelerating;
+                                            ap_forward_input = 1.0;
+                                            ap_boost = true;
+                                            ap_braking = false;
+                                            if periodic_log && in_autonomous_flight {
+                                                info!(
+                                                    "[HYPERDRIVE] Accelerating at warp | Rem dist: {} | RelSpeed: {:.1} km/s | β: {:.6} | γ: {:.2}",
+                                                    crate::navigation::format_nav_distance(remaining_dist),
+                                                    nav.relative_speed / 1000.0,
+                                                    rel_state.beta,
+                                                    rel_state.gamma
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -2857,6 +2885,22 @@ pub fn shuttle_input_system(
                 if rel_rapidity > 0.0 {
                     delta_rapidity = delta_rapidity.min(rel_rapidity);
                 }
+            }
+
+            // In Hyperdrive acceleration: clamp the final thrust step so rapidity lands cleanly
+            // on `planned_peak_rapidity` (`Peak γ`) instead of overshooting before entering `Cruising`.
+            let is_hyperdrive_accel = shuttle.autopilot_mode == AutopilotMode::Hyperdrive
+                && shuttle.autopilot_phase == AutopilotPhase::Accelerating
+                && shuttle.flight_plan.valid
+                && shuttle.flight_plan.planned_peak_rapidity > 1e-4;
+            if is_hyperdrive_accel {
+                let rel_rap = if rel_state.gamma > 1.0 && nav.relative_speed > 0.5 * config.c {
+                    rel_state.rapidity.length()
+                } else {
+                    crate::relativity::rapidity_from_velocity(nav.relative_velocity, config.c).length()
+                };
+                let remaining_rap = (shuttle.flight_plan.planned_peak_rapidity - rel_rap).max(0.0);
+                delta_rapidity = delta_rapidity.min(remaining_rap);
             }
 
             rel_state.rapidity += thrust_dir * delta_rapidity;
@@ -7477,5 +7521,171 @@ mod tests {
                 mode
             );
         }
+    }
+
+    #[test]
+    fn test_hyperdrive_peak_gamma_honors_plan_and_cruising_cuts_engines() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(RelativisticConfig {
+            c: crate::relativity::REAL_C,
+            time_scale: 1.0,
+        });
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+        app.insert_resource(SimulationPause(false));
+        app.insert_resource(SimulationStepState::default());
+        app.insert_resource(crate::celestial::CanopyVisorState::default());
+        app.insert_resource(crate::world::ShipFlashlightState::default());
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.add_event::<bevy::input::mouse::MouseMotion>();
+        app.add_event::<bevy::input::mouse::MouseWheel>();
+
+        app.world_mut().spawn((Window::default(), bevy::window::PrimaryWindow));
+        app.world_mut().spawn((
+            SpaceCamera::default(),
+            Camera::default(),
+            Transform::default(),
+            GlobalTransform::default(),
+        ));
+
+        // 5.2 AU Sol -> Jupiter Hyperdrive flight (~778M km, real Kepler orbit, Peak γ ≈ 216×)
+        let jup_dist = 5.204 * 149_597_870_700.0;
+        let jup_radius = 69_911_000.0;
+        let jup_orbit = crate::celestial::KeplerOrbit::circular(
+            None,
+            jup_dist,
+            0.0,
+            11.862 * 365.25 * 86_400.0,
+            0.0,
+        );
+        let (jup_pos0, jup_vel0) = jup_orbit.evaluate_state_at_time(0.0);
+        let jup_ent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(jup_pos0),
+                crate::celestial::CelestialBody {
+                    physical_radius: jup_radius,
+                    mass_kg: 1.8982e27,
+                },
+                crate::celestial::BodyVelocity(jup_vel0),
+                jup_orbit,
+                crate::celestial::NavTarget {
+                    name: "Jupiter",
+                    classification: "Gas Giant",
+                    radius_m: jup_radius,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        let mut nav = crate::navigation::NavigationComputer::default();
+        nav.pending_target_entity = Some(jup_ent);
+        app.insert_resource(nav);
+
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                Shuttle::default(),
+                RelativisticState::default(),
+                UniversalPosition(DVec3::new(0.0, 0.0, 5_000_000_000.0)), // Near Sol (~16 ls out)
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        app.add_systems(
+            Update,
+            (
+                shuttle_time_system,
+                crate::celestial::planet_orbit_system,
+                crate::celestial::satellite_orbit_system,
+                shuttle_input_system,
+                crate::navigation::navigation_targeting_system,
+            )
+                .chain(),
+        );
+
+        // Engage Hyperdrive with real 'H' keypress
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyH);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(KeyCode::KeyH);
+            kb.clear_just_pressed(KeyCode::KeyH);
+            kb.clear_just_released(KeyCode::KeyH);
+        }
+
+        let mut planned_peak_gamma = 0.0_f64;
+        let mut saw_high_beta_accelerating = false;
+        let mut saw_coasting_cruise = false;
+        let mut max_gamma_seen = 1.0_f64;
+        let mut arrived = false;
+
+        for _ in 0..12_000 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(20));
+            app.update();
+
+            let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+            let rel = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+            if s.flight_plan.valid && planned_peak_gamma <= 1.0 {
+                planned_peak_gamma = s.flight_plan.planned_peak_gamma;
+            }
+            max_gamma_seen = max_gamma_seen.max(rel.gamma);
+
+            // While still climbing past β = 0.85 toward Peak γ, must stay in Accelerating (never lie as Cruising)
+            if planned_peak_gamma > 10.0
+                && rel.beta > 0.85
+                && rel.gamma < planned_peak_gamma - 1.0
+                && s.autopilot_phase != AutopilotPhase::EmergencyBraking
+            {
+                assert_eq!(
+                    s.autopilot_phase,
+                    AutopilotPhase::Accelerating,
+                    "Hyperdrive must stay in Accelerating while burning engines past β=0.85 (γ={:.2} < Peak {:.2})",
+                    rel.gamma,
+                    planned_peak_gamma
+                );
+                assert!(s.thruster_forward > 0.0 && s.boost_active);
+                saw_high_beta_accelerating = true;
+            }
+
+            // Whenever in Cruising, main thrusters MUST be genuinely OFF (true coast, zero afterburner glow)
+            if s.autopilot_phase == AutopilotPhase::Cruising {
+                assert_eq!(
+                    s.thruster_forward, 0.0,
+                    "Hyperdrive Cruising must cut main thrusters to 0.0 (not keep firing!)"
+                );
+                assert!(!s.boost_active, "Hyperdrive Cruising must disable boost_active");
+                assert!(!s.braking_active, "Hyperdrive Cruising must not fire brakes");
+                saw_coasting_cruise = true;
+            }
+
+            if s.autopilot_mode == AutopilotMode::Off {
+                arrived = true;
+                break;
+            }
+        }
+
+        assert!(arrived, "5.2 AU Sol -> Jupiter Hyperdrive must complete cleanly");
+        assert!(planned_peak_gamma > 200.0, "Expected planned Peak γ > 200 for Sol -> Jupiter");
+        assert!(saw_high_beta_accelerating, "Must accelerate through β > 0.85 in Accelerating phase");
+        assert!(saw_coasting_cruise, "Must enter genuine coasting Cruising phase at Peak γ");
+        assert!(
+            max_gamma_seen <= planned_peak_gamma + 1e-2,
+            "Live γ ({:.4}) must NEVER exceed planned Peak γ ({:.4})",
+            max_gamma_seen,
+            planned_peak_gamma
+        );
     }
 }

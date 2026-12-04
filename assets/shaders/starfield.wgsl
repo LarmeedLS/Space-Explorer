@@ -82,10 +82,17 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
                 beta_hat = uniforms.beta_vec / bv_len;
             }
         }
-        let doppler = clamp(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001, 20.0);
+        let raw_doppler = max(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001);
+        let doppler = min(raw_doppler, 20.0);
         let shifted_temp = doppler * rest_temp;
         shifted_col = spectral_star_rgb(shifted_temp, 2.0);
-        beaming = clamp(doppler * doppler * doppler, 0.0, 10.0);
+        // Exact relativistic point-source visible flux:
+        // - Moderate blueshift (D = 1..10): Planck radiance climbs steeply -> stars brighten & turn blue.
+        // - Extreme blueshift (D > 15, Rayleigh-Jeans UV/X-ray): B_vis ~ D while apparent star solid
+        //   angle shrinks as 1/D^2 -> total visible flux fades as 1/D! Prevents 12,000 additive stars
+        //   from piling onto one center pixel and drowning out the CMB & Synchrotron Radio at high gamma.
+        let rj_xray_fade = 1.0 / (1.0 + pow(max(raw_doppler - 12.0, 0.0) / 35.0, 1.4));
+        beaming = clamp(doppler * doppler * doppler, 0.0, 10.0) * rj_xray_fade;
     }
 
     var visor_tint = 1.0;

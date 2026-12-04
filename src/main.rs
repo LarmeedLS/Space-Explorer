@@ -1,3 +1,4 @@
+mod bvh;
 mod camera;
 mod celestial;
 mod coords;
@@ -5,6 +6,7 @@ mod ephemeris;
 mod flight;
 mod navigation;
 mod radar;
+mod raytrace;
 mod relativity;
 mod stars;
 mod ui;
@@ -108,6 +110,9 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::celestial::EarthSurfaceMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial>::default())
+        // Unified Layer 0 ray-tracing scene registry (Step 4 -> Step 5 General Relativity ready)
+        .init_resource::<crate::raytrace::UnifiedRayScene>()
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light
@@ -241,6 +246,7 @@ fn main() {
             PostUpdate,
             (
                 floating_origin_system,
+                crate::raytrace::sync_unified_ray_scene_system,
                 camera_follow_system,
                 starfield_tracking_system,
                 starfield_optics_system,

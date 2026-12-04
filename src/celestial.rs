@@ -2818,12 +2818,15 @@ pub struct CelestialModelScene {
 #[derive(Component)]
 pub struct CelestialModelMaterialConfigured;
 
-/// Configures materials and exact surface collision heightmaps on loaded 3D celestial models
-/// (such as NASA's Phobos & Deimos `.glb` meshes):
-/// - Replaces overly metallic glTF defaults (`metallic: 0.5`) with realistic matte carbonaceous regolith PBR
-/// - Attaches `RelativisticOpticsBody` so the 3D models receive real-time relativistic Doppler shifts & beaming
+/// Configures materials, exact surface collision heightmaps, AND Step 4 software SAH BVH2
+/// ray-tracing storage buffers on loaded 3D celestial models (such as NASA's Phobos & Deimos `.glb`):
 /// - Builds a 256x128 `IrregularSurfaceGrid` from the actual mesh triangles and binds it to the parent body's
 ///   `EllipsoidRadii` so ship collision & landing skids touch real crater floors and ridges flush
+/// - Builds a flat Jacco Bikker SAH BVH2 (`MeshBvh`), uploads nodes & precomputed Möller–Trumbore
+///   triangles to GPU `ShaderStorageBuffer`s (~3.7 MB VRAM, zero RTX required!), attaches a 320-triangle
+///   Penrose bounding proxy with `BvhMeshRaytraceMaterial` to the parent body, and hides the legacy
+///   rasterized child mesh so Phobos & Deimos render with full per-pixel relativistic ray-tracing,
+///   crater self-shadowing, CIE 1931 spectral Doppler, and D² ship spotlights!
 pub fn configure_celestial_model_materials_system(
     mut commands: Commands,
     model_roots: Query<(Entity, &CelestialModelScene, Option<&Parent>)>,
@@ -2833,7 +2836,9 @@ pub fn configure_celestial_model_materials_system(
         Without<CelestialModelMaterialConfigured>,
     >,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    meshes: Option<Res<Assets<Mesh>>>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut bvh_materials: Option<ResMut<Assets<crate::bvh::BvhMeshRaytraceMaterial>>>,
+    mut storage_buffers: Option<ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>>,
     mut ellipsoids: Query<&mut EllipsoidRadii>,
 ) {
     for (root, scene_cfg, parent_opt) in model_roots.iter() {
@@ -2846,37 +2851,126 @@ pub fn configure_celestial_model_materials_system(
             }
 
             if let Ok((mesh_entity, mat_handle, mesh3d_opt)) = unconfigured_meshes.get(entity) {
+                let mut extracted_tex: Option<Handle<Image>> = None;
                 if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                    extracted_tex = mat.base_color_texture.clone();
                     mat.base_color = Color::LinearRgba(scene_cfg.base_color);
                     mat.metallic = 0.02;
                     mat.perceptual_roughness = 0.94;
                     mat.reflectance = 0.12;
                     mat.emissive = LinearRgba::BLACK;
                 }
-                if let (Some(parent), Some(mesh3d), Some(ref mesh_assets)) =
-                    (parent_opt, mesh3d_opt, meshes.as_ref())
+
+                let mut built_bvh_raytraced = false;
+                if let (Some(parent), Some(mesh3d), Some(ref mut mesh_assets)) =
+                    (parent_opt, mesh3d_opt, meshes.as_mut())
                 {
-                    if let (Ok(mut ellipsoid), Some(mesh)) =
-                        (ellipsoids.get_mut(parent.get()), mesh_assets.get(&mesh3d.0))
-                    {
-                        if ellipsoid.surface_grid.is_none() {
-                            if let Some(grid) =
-                                IrregularSurfaceGrid::from_mesh(mesh, scene_cfg.unit_scale_m)
+                    let parent_ent = parent.get();
+                    if let Some(mesh_cloned) = mesh_assets.get(&mesh3d.0).cloned() {
+                        if let Ok(mut ellipsoid) = ellipsoids.get_mut(parent_ent) {
+                            if ellipsoid.surface_grid.is_none() {
+                                if let Some(grid) = IrregularSurfaceGrid::from_mesh(
+                                    &mesh_cloned,
+                                    scene_cfg.unit_scale_m,
+                                ) {
+                                    ellipsoid.surface_grid = Some(std::sync::Arc::new(grid));
+                                }
+                            }
+                        }
+
+                        // Step 4: Build flat SAH BVH2 on CPU and attach GPU software-BVH ray-tracer!
+                        if let (Some(ref mut bvh_mats), Some(ref mut bufs)) =
+                            (bvh_materials.as_mut(), storage_buffers.as_mut())
+                        {
+                            if let Some(bvh) =
+                                crate::bvh::MeshBvh::from_bevy_mesh(&mesh_cloned, scene_cfg.unit_scale_m)
                             {
-                                ellipsoid.surface_grid = Some(std::sync::Arc::new(grid));
+                                let tri_count = bvh.tris.len();
+                                let node_count = bvh.nodes.len();
+                                let bound_r = bvh.bounding_radius_m;
+                                let max_d = bvh.max_depth;
+                                info!(
+                                    "[BVH] Built flat SAH BVH2 for irregular celestial mesh: {} tris, {} nodes, depth {}, r_bound={:.1} m",
+                                    tri_count, node_count, max_d, bound_r
+                                );
+                                let nodes_handle =
+                                    bufs.add(bevy::render::storage::ShaderStorageBuffer::from(bvh.nodes));
+                                let tris_handle =
+                                    bufs.add(bevy::render::storage::ShaderStorageBuffer::from(bvh.tris));
+                                let has_texture = extracted_tex.is_some();
+                                let albedo_texture = extracted_tex.unwrap_or_default();
+                                let bvh_mat = bvh_mats.add(crate::bvh::BvhMeshRaytraceMaterial {
+                                    uniform_data: crate::bvh::BvhRaytraceUniformData {
+                                        sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+                                        base_color_and_roughness: Vec4::new(
+                                            scene_cfg.base_color.red,
+                                            scene_cfg.base_color.green,
+                                            scene_cfg.base_color.blue,
+                                            0.92,
+                                        ),
+                                        inv_rot_quat: Vec4::W,
+                                        rot_quat: Vec4::W,
+                                        doppler_params: Vec4::new(
+                                            1.0,
+                                            scene_cfg.rest_temperature_k,
+                                            1.0,
+                                            0.0045,
+                                        ),
+                                        retarded_and_flags: Vec4::new(
+                                            0.0,
+                                            0.0,
+                                            if has_texture { 1.0 } else { 0.0 },
+                                            0.82,
+                                        ),
+                                        ..default()
+                                    },
+                                    bvh_nodes: nodes_handle,
+                                    bvh_tris: tris_handle,
+                                    albedo_texture,
+                                });
+                                let proxy_mesh = generate_raytrace_proxy_mesh(mesh_assets);
+                                commands.entity(parent_ent).insert((
+                                    Mesh3d(proxy_mesh),
+                                    MeshMaterial3d(bvh_mat),
+                                    crate::bvh::RayTracedBvhBody {
+                                        bounding_radius_m: bound_r,
+                                        tri_count,
+                                        node_count,
+                                        has_texture,
+                                    },
+                                    RayTracedCelestialBody {
+                                        envelope_multiplier: 1.05,
+                                    },
+                                    RelativisticOpticsBody {
+                                        base_color: scene_cfg.base_color,
+                                        base_emissive: LinearRgba::BLACK,
+                                        is_emissive_star: false,
+                                        rest_temperature_k: scene_cfg.rest_temperature_k,
+                                    },
+                                ));
+                                // Hide raw rasterized glTF mesh now that the BVH ray-tracer renders it!
+                                commands.entity(mesh_entity).insert(Visibility::Hidden);
+                                built_bvh_raytraced = true;
                             }
                         }
                     }
                 }
-                commands.entity(mesh_entity).insert((
-                    CelestialModelMaterialConfigured,
-                    RelativisticOpticsBody {
-                        base_color: scene_cfg.base_color,
-                        base_emissive: LinearRgba::BLACK,
-                        is_emissive_star: false,
-                        rest_temperature_k: scene_cfg.rest_temperature_k,
-                    },
-                ));
+
+                if built_bvh_raytraced {
+                    commands
+                        .entity(mesh_entity)
+                        .insert(CelestialModelMaterialConfigured);
+                } else {
+                    commands.entity(mesh_entity).insert((
+                        CelestialModelMaterialConfigured,
+                        RelativisticOpticsBody {
+                            base_color: scene_cfg.base_color,
+                            base_emissive: LinearRgba::BLACK,
+                            is_emissive_star: false,
+                            rest_temperature_k: scene_cfg.rest_temperature_k,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -5822,6 +5916,7 @@ pub struct OptionalCelestialMaterials<'w> {
     pub atmosphere: Option<ResMut<'w, Assets<AtmosphereShellMaterial>>>,
     pub planet: Option<ResMut<'w, Assets<RelativisticPlanetMaterial>>>,
     pub ring: Option<ResMut<'w, Assets<RelativisticRingMaterial>>>,
+    pub bvh: Option<ResMut<'w, Assets<crate::bvh::BvhMeshRaytraceMaterial>>>,
 }
 
 /// Bundled ship bow & belly spotlight queries shared by `celestial_optics_system` and `earth_optics_system`.
@@ -5940,7 +6035,25 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static CelestialBody,
             Option<&'static BodyVelocity>,
             Option<&'static EllipsoidRadii>,
+            Option<&'static AxialRotation>,
             &'static MeshMaterial3d<RelativisticPlanetMaterial>,
+            &'static RelativisticOpticsBody,
+        ),
+        Without<PrimaryStar>,
+    >,
+    pub bvh: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static UniversalPosition,
+            Option<&'static Transform>,
+            &'static CelestialBody,
+            Option<&'static BodyVelocity>,
+            Option<&'static EllipsoidRadii>,
+            Option<&'static AxialRotation>,
+            &'static crate::bvh::RayTracedBvhBody,
+            &'static MeshMaterial3d<crate::bvh::BvhMeshRaytraceMaterial>,
             &'static RelativisticOpticsBody,
         ),
         Without<PrimaryStar>,
@@ -6311,7 +6424,7 @@ pub fn celestial_optics_system(
 
     // 3. Update All Per-Pixel Relativistic Ray-Traced Planets, Moons & Triaxial Ellipsoids (`assets/shaders/planet_raytrace.wgsl`)
     if let Some(ref mut planet_mats) = mats.planet {
-        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, mat_handle, body_optics) in
+        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, axial_opt, mat_handle, body_optics) in
             queries.planet.iter()
         {
             let Some(mat) = planet_mats.get_mut(&mat_handle.0) else {
@@ -6373,10 +6486,15 @@ pub fn celestial_optics_system(
                 0.0_f32
             };
 
-            // Preserve per-planet roughness, starlight ambient floor, and optional host-planet ring shadow
+            // Preserve per-planet roughness, starlight ambient floor, and optional host-planet ring shadow,
+            // and feed exact Terrell-Penrose retarded-time spin rate `omega / c` into ring_shadow_params.w!
             let roughness = mat.uniform_data.base_color_and_roughness.w;
             let ambient_floor = mat.uniform_data.doppler_params.w;
-            let ring_shadow_params = mat.uniform_data.ring_shadow_params;
+            let omega_over_c = axial_opt
+                .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
+                .unwrap_or(0.0);
+            let mut ring_shadow_params = mat.uniform_data.ring_shadow_params;
+            ring_shadow_params.w = omega_over_c;
 
             // Feed ship spotlights dynamically up to their true active range (e.g. 45 km Flood,
             // 8,000+ km orbital High Beam on Luna, up to 2.5M km on gas giants) while skipping
@@ -6435,6 +6553,142 @@ pub fn celestial_optics_system(
                     ambient_floor,
                 ),
                 ring_shadow_params,
+                bow_spot_pos_inv_range_sq: spots.bow_pos_inv_range_sq,
+                bow_spot_dir_cos_outer: spots.bow_dir_cos_outer,
+                bow_spot_power_cos_inner: spots.bow_power_cos_inner,
+                belly_spot_pos_inv_range_sq: spots.belly_pos_inv_range_sq,
+                belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
+                belly_spot_power_cos_inner: spots.belly_power_cos_inner,
+            };
+        }
+    }
+
+    // 3b. Update Software-BVH Ray-Traced Irregular 3D Meshes (`assets/shaders/bvh_mesh_raytrace.wgsl` — Phobos & Deimos)
+    if let Some(ref mut bvh_mats) = mats.bvh {
+        for (
+            entity,
+            upos,
+            tf_opt,
+            body,
+            vel_opt,
+            ellipsoid_opt,
+            axial_opt,
+            bvh_body,
+            mat_handle,
+            body_optics,
+        ) in queries.bvh.iter()
+        {
+            let Some(mat) = bvh_mats.get_mut(&mat_handle.0) else {
+                continue;
+            };
+            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let is_landed = shuttle.landed_body == Some(entity);
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel);
+
+            let raw_rel = upos.0 - shuttle_upos.0;
+            let raw_dist = raw_rel.length();
+            let raw_dir = if raw_dist > 1e-6 {
+                raw_rel / raw_dist
+            } else {
+                DVec3::NEG_Y
+            };
+            let belly_shift = crate::coords::compute_raytraced_belly_shift(
+                body.physical_radius,
+                raw_dist,
+                raw_dir,
+                body_tf.rotation,
+                ellipsoid_opt,
+                is_landed,
+            );
+            let true_rel = raw_rel + belly_shift;
+            let ro_f64 = cam_pos.as_dvec3() - true_rel;
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+
+            let rot_q = body_tf.rotation.normalize();
+            let inv_rot_q = rot_q.inverse().normalize();
+            let inv_rot_f64 = inv_rot_q.as_dquat();
+            let ro_local_f64 = inv_rot_f64 * ro_f64;
+            let c_unit_local_f64 = (-ro_local_f64) / cam_dist_f64;
+
+            let to_sol_rest = (-upos.0).normalize_or_zero();
+            let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
+                Vec3::NEG_X
+            } else {
+                to_sol_rest.as_vec3()
+            };
+            let sun_scale = crate::world::solar_proximity_illuminance_factor(
+                upos.0.length() / ASTRONOMICAL_UNIT,
+            );
+            let inside_proxy = if (cam_pos - body_tf.translation).length() < body_tf.scale.x {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+
+            let r_bound_f64 = bvh_body.bounding_radius_m.max(body.physical_radius);
+            let h_approx = (cam_dist_f64 - r_bound_f64).max(0.0);
+            let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
+            let spots = if ship_spots.max_range_m > 0.0 && h_approx < max_spot_alt {
+                ship_spots
+            } else {
+                ShipSpotlightsUniforms::ZERO
+            };
+
+            let omega_over_c = axial_opt
+                .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
+                .unwrap_or(0.0);
+            let roughness = mat.uniform_data.base_color_and_roughness.w;
+            let ambient_floor = mat.uniform_data.doppler_params.w;
+            let shadow_strength = mat.uniform_data.retarded_and_flags.w;
+
+            mat.uniform_data = crate::bvh::BvhRaytraceUniformData {
+                sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
+                base_color_and_roughness: Vec4::new(
+                    body_optics.base_color.red,
+                    body_optics.base_color.green,
+                    body_optics.base_color.blue,
+                    roughness,
+                ),
+                cam_local_and_dist: Vec4::new(
+                    ro_local_f64.x as f32,
+                    ro_local_f64.y as f32,
+                    ro_local_f64.z as f32,
+                    cam_dist_f64 as f32,
+                ),
+                center_unit_local_and_bound: Vec4::new(
+                    c_unit_local_f64.x as f32,
+                    c_unit_local_f64.y as f32,
+                    c_unit_local_f64.z as f32,
+                    r_bound_f64 as f32,
+                ),
+                inv_rot_quat: Vec4::new(inv_rot_q.x, inv_rot_q.y, inv_rot_q.z, inv_rot_q.w),
+                rot_quat: Vec4::new(rot_q.x, rot_q.y, rot_q.z, rot_q.w),
+                aber_rapidity_and_inside: Vec4::new(
+                    aber_rapidity.x,
+                    aber_rapidity.y,
+                    aber_rapidity.z,
+                    inside_proxy,
+                ),
+                flight_dir_and_beta: Vec4::new(
+                    flight_dir.x,
+                    flight_dir.y,
+                    flight_dir.z,
+                    doppler_beta,
+                ),
+                doppler_params: Vec4::new(
+                    doppler_gamma,
+                    body_optics.rest_temperature_k,
+                    planet_visor_tint,
+                    ambient_floor,
+                ),
+                retarded_and_flags: Vec4::new(
+                    omega_over_c,
+                    h_approx as f32,
+                    if bvh_body.has_texture { 1.0 } else { 0.0 },
+                    shadow_strength,
+                ),
                 bow_spot_pos_inv_range_sq: spots.bow_pos_inv_range_sq,
                 bow_spot_dir_cos_outer: spots.bow_dir_cos_outer,
                 bow_spot_power_cos_inner: spots.bow_power_cos_inner,
@@ -6889,6 +7143,7 @@ pub fn earth_optics_system(
             &RelativisticOpticsBody,
             Option<&CelestialBody>,
             Option<&BodyVelocity>,
+            Option<&AxialRotation>,
         ),
         (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
     >,
@@ -6914,6 +7169,7 @@ pub fn earth_optics_system(
         body_optics,
         celestial_opt,
         body_vel_opt,
+        axial_opt,
     )) = earth_query.get_single()
     else {
         return;
@@ -7188,7 +7444,9 @@ pub fn earth_optics_system(
                     doppler_gamma,
                     body_optics.rest_temperature_k,
                     visor_tint,
-                    0.0,
+                    axial_opt
+                        .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
+                        .unwrap_or(0.0),
                 ),
             };
         }
@@ -9358,5 +9616,133 @@ mod tests {
             assert!(src.contains("space_explorer::spectral"), "{path} must import spectral");
             assert!(src.contains("unaberrate_ray_from_rapidity"), "{path} must un-aberrate rays per pixel");
         }
+    }
+
+    #[test]
+    fn test_step4_bvh_mesh_raytracing_and_cosmic_sky_continuum() {
+        let mut app = App::new();
+        app.insert_resource(crate::relativity::RelativisticConfig::default());
+        app.insert_resource(crate::relativity::RelativisticOpticsConfig {
+            aberration_enabled: true,
+            doppler_enabled: true,
+            ..default()
+        });
+        app.insert_resource(CanopyVisorState::default());
+        app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<Mesh>>();
+        app.init_resource::<Assets<crate::bvh::BvhMeshRaytraceMaterial>>();
+        app.init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>();
+
+        // Spawn a Phobos-scale irregular glTF-style mesh hierarchy (unit_scale_m = 1000.0)
+        let phobos_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(12.0).mesh().ico(2).expect("ico2"));
+        let gltf_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+
+        let phobos_parent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(DVec3::new(2.2e11, 0.0, 0.0)),
+                Transform::from_rotation(Quat::from_rotation_y(0.3)),
+                CelestialBody {
+                    physical_radius: 11_267.0,
+                    mass_kg: 1.0659e16,
+                },
+                EllipsoidRadii::new(12_186.0, 10_260.0, 13_519.0),
+                AxialRotation {
+                    speed_rad_per_sec: 2.28e-4,
+                },
+            ))
+            .id();
+        let scene_root = app
+            .world_mut()
+            .spawn((
+                CelestialModelScene {
+                    rest_temperature_k: 233.0,
+                    base_color: LinearRgba::WHITE,
+                    unit_scale_m: 1_000.0,
+                },
+                Transform::IDENTITY,
+            ))
+            .id();
+        let mesh_child = app
+            .world_mut()
+            .spawn((
+                Mesh3d(phobos_mesh),
+                MeshMaterial3d(gltf_mat),
+                Visibility::Inherited,
+            ))
+            .id();
+        app.world_mut().entity_mut(phobos_parent).add_child(scene_root);
+        app.world_mut().entity_mut(scene_root).add_child(mesh_child);
+
+        // Shuttle flying at 0.88c
+        let mut rel_state = crate::relativity::RelativisticState::default();
+        rel_state.rapidity = DVec3::new(0.0, 0.0, -(0.88_f64.atanh()));
+        rel_state.update_from_rapidity(crate::relativity::REAL_C);
+        app.world_mut().spawn((
+            crate::flight::Shuttle::default(),
+            rel_state,
+            UniversalPosition(DVec3::new(2.2e11, 0.0, 100_000.0)),
+            Transform::IDENTITY,
+        ));
+        app.world_mut().spawn((
+            crate::camera::SpaceCamera::default(),
+            Transform::from_xyz(0.0, 0.0, 20.0),
+        ));
+
+        app.add_systems(
+            Update,
+            (
+                configure_celestial_model_materials_system,
+                celestial_optics_system,
+            )
+                .chain(),
+        );
+        // Frame 1 builds BVH + attaches BvhMeshRaytraceMaterial; Frame 2 populates its uniforms
+        app.update();
+        app.update();
+
+        // 1. Verify parent Phobos received RayTracedBvhBody + RayTracedCelestialBody + BvhMeshRaytraceMaterial
+        let bvh_body = app
+            .world()
+            .get::<crate::bvh::RayTracedBvhBody>(phobos_parent)
+            .expect("Phobos parent must have RayTracedBvhBody attached");
+        assert_eq!(bvh_body.tri_count, 180);
+        assert!(bvh_body.node_count > 1);
+        assert!((bvh_body.bounding_radius_m - 12_000.0).abs() < 50.0);
+
+        // Legacy rasterized glTF child mesh must be hidden so only the BVH ray-tracer draws it
+        assert_eq!(
+            *app.world().get::<Visibility>(mesh_child).unwrap(),
+            Visibility::Hidden
+        );
+
+        // 2. Verify celestial_optics_system populated BVH ray-trace uniforms + retarded-time omega/c
+        let bvh_mat_handle = app
+            .world()
+            .get::<MeshMaterial3d<crate::bvh::BvhMeshRaytraceMaterial>>(phobos_parent)
+            .expect("Phobos parent must hold BvhMeshRaytraceMaterial");
+        let bvh_u = app
+            .world()
+            .resource::<Assets<crate::bvh::BvhMeshRaytraceMaterial>>()
+            .get(&bvh_mat_handle.0)
+            .unwrap()
+            .uniform_data;
+        assert!(bvh_u.aber_rapidity_and_inside.z < -1.3);
+        assert!((bvh_u.flight_dir_and_beta.w - 0.88).abs() < 0.01);
+        assert!(bvh_u.retarded_and_flags.x > 0.0, "Retarded-time omega/c must be populated");
+
+        // 3. Verify Step 4 WGSL shaders exist and link into shared libraries
+        let bvh_wgsl = std::fs::read_to_string("assets/shaders/bvh_mesh_raytrace.wgsl").unwrap();
+        assert!(bvh_wgsl.contains("trace_bvh_closest") && bvh_wgsl.contains("trace_bvh_shadow_any"));
+        let sky_wgsl = std::fs::read_to_string("assets/shaders/cosmic_sky.wgsl").unwrap();
+        assert!(sky_wgsl.contains("space_explorer::cosmic_sky") && sky_wgsl.contains("eval_cosmic_continuum"));
+        let cmb_wgsl = std::fs::read_to_string("assets/shaders/cmb.wgsl").unwrap();
+        assert!(cmb_wgsl.contains("space_explorer::cosmic_sky"));
     }
 }

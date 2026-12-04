@@ -1,0 +1,107 @@
+#define_import_path space_explorer::cosmic_sky
+
+#import space_explorer::spectral::spectral_blackbody_rgb
+
+// =============================================================================
+// SPACE-EXPLORER — UNIFIED COSMIC ELECTROMAGNETIC SKY CONTINUUM (STEP 4 & 5)
+// =============================================================================
+// Shared between the full-sky dome (`cmb.wgsl`) AND Step 5's curved-spacetime
+// General Relativity geodesic ray-marcher (Black Holes, Neutron Stars, Wormholes).
+//
+// Evaluates three real physical cosmological/galactic radiation bands shifted by
+// any local relativistic Doppler + gravitational redshift factor `d_local`:
+//   1. ~20 K Warm Galactic Dust (Cosmic Infrared Background — CIB), concentrated
+//      along the Milky Way galactic plane: emerges first at gamma ~ 15..120!
+//   2. 2.7255 K Cosmic Microwave Background (CMB) exact Planckian blackbody:
+//      ignites at gamma ~ 150..2,000 into crimson -> orange -> solar white -> blue!
+//   3. Milky Way Synchrotron Radio Continuum (free relativistic electrons spiraling
+//      in the galactic magnetic field, power-law I(nu) ~ nu^-0.7, lambda ~ 10cm..10m):
+//      emerges at gamma ~ 10,000..1,000,000+ after the CMB shrinks to an X-ray
+//      pinpoint, producing an authentic glowing relativistic disk/halo dead ahead!
+// =============================================================================
+
+// J2000 Galactic North Pole unit vector (aligned with Milky Way plane)
+const GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, -0.198076, 0.455984);
+
+// True 16-band CIE 1931 Planck blackbody color with ACES-preserving sapphire blue above 6,500 K
+// so ultra-hot CMB (> 8,000 K) retains vivid electric-blue chromaticity under HDR Bloom.
+fn cmb_spectral_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
+    var rgb = spectral_blackbody_rgb(temp_kelvin);
+    if (temp_kelvin > 6500.0) {
+        let log_t = clamp((log(temp_kelvin) - log(6500.0)) / (log(16000.0) - log(6500.0)), 0.0, 1.0);
+        let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
+        let sapphire = vec3<f32>(0.0, 0.16, 1.0);
+        rgb = mix(rgb, sapphire, blue_t);
+    }
+    return rgb;
+}
+
+// Solar-calibrated HDR radiance curve for CMB blackbody temperature
+// (matches src/stars.rs::cmb_blackbody_hdr_radiance):
+fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
+    if (temp_kelvin <= 500.0) {
+        return 0.0;
+    }
+
+    let onset_t = clamp((temp_kelvin - 500.0) / 400.0, 0.0, 1.0);
+    let onset = onset_t * onset_t * (3.0 - 2.0 * onset_t);
+
+    let u = (temp_kelvin - 500.0) / 5278.0;
+    var raw: f32 = 0.0;
+    if (u <= 1.0) {
+        raw = 0.45 + 21.55 * u * u;
+    } else {
+        let log_t = clamp((log(temp_kelvin) - log(5778.0)) / (log(16000.0) - log(5778.0)), 0.0, 1.0);
+        let smooth_t = log_t * log_t * (3.0 - 2.0 * log_t);
+        raw = mix(22.0, 18.0, smooth_t);
+    }
+
+    return onset * raw;
+}
+
+// Evaluates the unified 3-band cosmic electromagnetic continuum (20 K Galactic Dust CIB +
+// 2.7255 K CMB + Milky Way Synchrotron Radio) for a ray arriving from rest direction `rest_dir`
+// with total frequency shift `d_local = nu_obs / nu_emit`.
+fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) -> vec3<f32> {
+    var total_hdr = vec3<f32>(0.0);
+
+    // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus faint halo)
+    let gal_sin_b = abs(dot(normalize(rest_dir), GALACTIC_NORTH));
+    let gal_plane = 0.18 + 0.82 * exp(-gal_sin_b * gal_sin_b * 18.0);
+
+    // 1. 20 K Warm Galactic Dust (Cosmic Infrared Background — CIB, lambda ~ 140 um)
+    //    Emerges at d_local ~ 25..180 (gamma ~ 15..100) before the 2.7255 K CMB ignites,
+    //    and naturally fades once the 140 um peak shifts past visible into far UV (d > 600).
+    let dust_temp_k = d_local * 20.0;
+    if (dust_temp_k > 480.0 && d_local < 1800.0) {
+        let dust_on = smoothstep(480.0, 1100.0, dust_temp_k);
+        let dust_uv_fade = 1.0 - smoothstep(450.0, 1600.0, d_local);
+        let dust_rgb = spectral_blackbody_rgb(min(dust_temp_k, 12000.0));
+        // Optically thin dust emissivity is ~50x dimmer than the optically thick CMB blackbody
+        total_hdr += dust_rgb * (0.42 * gal_plane * dust_on * dust_uv_fade * visor_scale);
+    }
+
+    // 2. 2.7255 K Cosmic Microwave Background (CMB, lambda ~ 1.06 mm)
+    //    Optically thick isotropic blackbody — dominates at gamma ~ 100..5,000, then smoothly
+    //    dims in visible light as its Planck peak shifts past EUV into X-rays (T > 40,000 K).
+    let cmb_temp_k = d_local * 2.7255;
+    if (cmb_temp_k > 500.0) {
+        let bb_rgb = cmb_spectral_linear_rgb(cmb_temp_k);
+        let cmb_xray_fade = 1.0 - 0.88 * smoothstep(log(40000.0), log(800000.0), log(cmb_temp_k));
+        let radiance = cmb_blackbody_hdr_radiance(cmb_temp_k) * cmb_xray_fade * visor_scale;
+        total_hdr += bb_rgb * radiance;
+    }
+
+    // 3. Milky Way Synchrotron Radio Continuum (free relativistic electrons in galactic B-field,
+    //    equivalent Wien temperature T_rest = 0.08 K for ~18 cm radio band).
+    //    Ignites smoothly at T_eq = d_local * 0.08 K >= 500 K (gamma >= 3,125) from deep crimson
+    //    ember (500 K) -> fiery orange (2,000 K) -> white-gold (5,800 K) -> sapphire blue (15,000 K+)!
+    let synch_temp_k = d_local * 0.08;
+    if (synch_temp_k > 500.0) {
+        let synch_rgb = cmb_spectral_linear_rgb(synch_temp_k);
+        let synch_rad = cmb_blackbody_hdr_radiance(synch_temp_k) * 0.45 * (0.35 + 0.65 * gal_plane) * visor_scale;
+        total_hdr += synch_rgb * synch_rad;
+    }
+
+    return total_hdr;
+}

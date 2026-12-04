@@ -11,9 +11,13 @@ pub const SPECTRAL_SHADER_HANDLE: Handle<Shader> =
 /// Internal asset handle for `assets/shaders/relativity_ray.wgsl` (`#import space_explorer::relativity_ray`)
 pub const RELATIVITY_RAY_SHADER_HANDLE: Handle<Shader> =
     Handle::weak_from_u128(0x5A3C_7E11_A001_0002_5E1C_72A1_0000_0002);
+/// Internal asset handle for `assets/shaders/cosmic_sky.wgsl` (`#import space_explorer::cosmic_sky`)
+pub const COSMIC_SKY_SHADER_HANDLE: Handle<Shader> =
+    Handle::weak_from_u128(0x5A3C_7E11_A001_0003_5E1C_72A1_0000_0003);
 
-/// Registers shared Special/General Relativity WGSL shader libraries (`space_explorer::spectral`
-/// and `space_explorer::relativity_ray`) into Bevy's shader pipeline before materials compile.
+/// Registers shared Special/General Relativity WGSL shader libraries (`space_explorer::spectral`,
+/// `space_explorer::relativity_ray`, and `space_explorer::cosmic_sky`) into Bevy's shader pipeline
+/// before materials compile.
 pub struct RelativisticShadersPlugin;
 
 impl Plugin for RelativisticShadersPlugin {
@@ -28,6 +32,12 @@ impl Plugin for RelativisticShadersPlugin {
             app,
             RELATIVITY_RAY_SHADER_HANDLE,
             "../assets/shaders/relativity_ray.wgsl",
+            Shader::from_wgsl
+        );
+        bevy::asset::load_internal_asset!(
+            app,
+            COSMIC_SKY_SHADER_HANDLE,
+            "../assets/shaders/cosmic_sky.wgsl",
             Shader::from_wgsl
         );
     }
@@ -197,7 +207,7 @@ impl RelativisticState {
 
 /// System to toggle speed of light presets or continuously adjust c while holding O/P.
 /// Single canonical list of simulation time-scale presets (F6 / '[' slows down, F7 / ']' speeds up, F8 / '\' resets to 1.0x)
-pub const TIME_SCALE_PRESETS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+pub const TIME_SCALE_PRESETS: &[f64] = &[0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
 /// Returns the next slower time scale preset below `current` (clamped to the minimum preset)
 pub fn step_time_scale_down(current: f64) -> f64 {

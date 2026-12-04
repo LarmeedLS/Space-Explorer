@@ -100,12 +100,14 @@ fn fragment(
     let beta_r = vec3<f32>(0.22, 0.56, 1.35);
     let beta_m = vec3<f32>(0.30, 0.34, 0.42);
 
-    // Phase functions in Terra's rest frame
+    // Phase functions in Terra's rest frame (clamped forward Mie lobe & attenuated over ground so
+    // looking across Earth's terminator toward Sol never washes the ocean in an opaque white veil)
     let mu = dot(rd, sun_dir);
     let phase_r = 0.75 * (1.0 + mu * mu);
     let g = 0.72;
     let g2 = g * g;
-    let phase_m = 0.55 * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * mu, 0.02), 1.5);
+    let phase_m = min(0.55 * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * mu, 0.02), 1.5), 4.5);
+    let mie_ground_atten = select(1.0, 0.20, hits_ground && h_atmo >= 0.0);
 
     var accum_r = vec3<f32>(0.0);
     var accum_m = vec3<f32>(0.0);
@@ -122,8 +124,8 @@ fn fragment(
         let sample_r = length(sample_p);
         let h = clamp((sample_r - r_earth) / atmo_thickness, 0.0, 1.0);
 
-        let dens_r = exp(-h * 5.2) * step_norm;
-        let dens_m = exp(-h * 13.5) * step_norm;
+        let dens_r = exp(-h * 5.2) * smoothstep(1.0, 0.72, h) * step_norm;
+        let dens_m = exp(-h * 13.5) * smoothstep(1.0, 0.78, h) * step_norm;
         view_opt_r += dens_r;
         view_opt_m += dens_m;
 
@@ -131,9 +133,10 @@ fn fragment(
         let up = sample_p / max(sample_r, 1.0);
         let sun_dot = dot(up, sun_dir);
 
-        // Smooth shadow cutoff below the horizon (accounts for geometric horizon dip at altitude h)
+        // Smooth shadow cutoff below the horizon (tightened so tenuous night-side exosphere
+        // doesn't inflate into a thick white fog ring under 6x relativistic beaming!)
         let horizon_cos = -sqrt(max(1.0 - (r_earth * r_earth) / max(sample_r * sample_r, r_earth * r_earth), 0.0));
-        let sun_vis = smoothstep(horizon_cos - 0.10, horizon_cos + 0.16, sun_dot);
+        let sun_vis = smoothstep(horizon_cos - 0.04, horizon_cos + 0.16, sun_dot);
 
         // Approximate solar airmass through the spherical atmosphere (Chapman-like curve)
         let airmass = 1.0 / max(sun_dot + 0.22, 0.075);
@@ -171,7 +174,7 @@ fn fragment(
     }
 
     let scatter_r = accum_r * beta_r * phase_r;
-    let scatter_m = accum_m * beta_m * phase_m * 0.45;
+    let scatter_m = accum_m * beta_m * (phase_m * 0.45 * mie_ground_atten);
     let raw_scatter = (scatter_r + scatter_m) * (1.25 * intensity);
 
     // 3. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler (preserves HDR peak!)
@@ -185,7 +188,12 @@ fn fragment(
     var color = vec3<f32>(0.0);
     if scatter_peak > 1e-6 {
         let shifted_chroma = spectral_reflected_sunlight_rgb(raw_scatter / scatter_peak, d_pixel);
-        color = shifted_chroma * (scatter_peak * visor_tint);
+        // Cap thin-atmosphere relativistic beaming over Earth's disk so blueshifted twilight air
+        // stays translucent & colorful instead of turning into an opaque white fog veil
+        let shifted_peak = max(shifted_chroma.r, max(shifted_chroma.g, shifted_chroma.b));
+        let disk_beam_cap = select(3.0, 1.55, hits_ground && h_atmo >= 0.0);
+        let beam_scale = min(shifted_peak, disk_beam_cap) / max(shifted_peak, 1e-5);
+        color = shifted_chroma * (beam_scale * scatter_peak * visor_tint);
     }
 
     // Add ship spotlight Rayleigh + Mie scatter shifted by exact round-trip double-Doppler (D^2)

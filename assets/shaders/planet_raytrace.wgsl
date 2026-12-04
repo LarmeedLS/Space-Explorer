@@ -6,6 +6,7 @@
     intersect_ray_planet_exact,
     quat_rotate,
     sphere_dir_to_uv,
+    apply_retarded_spin_twist,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -134,8 +135,12 @@ fn fragment(
     let hit_valid = (is_front == expect_front) && (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute equirectangular UV & seam-free mipmap gradients in 100% uniform control flow BEFORE discard
+    // Includes exact Terrell-Penrose differential retarded-time spin lag `d_phi = -(omega/c) * (t_hit - t_ref)`
+    let t_hit_est = max(hit.t_range.x, 0.0) / d_s_len;
+    let t_ref_est = max(h_s, 0.0) / d_s_len;
     let u_hit = hit.normal_near;
-    let uv = sphere_dir_to_uv(u_hit);
+    let u_hit_ret = apply_retarded_spin_twist(u_hit, planet.ring_shadow_params.w, t_hit_est - t_ref_est);
+    let uv = sphere_dir_to_uv(u_hit_ret);
     let u_shifted = fract(uv.x + 0.5);
 
     let du_x_raw = dpdx(uv.x);

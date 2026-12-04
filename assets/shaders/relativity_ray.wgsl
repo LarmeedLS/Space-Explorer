@@ -335,3 +335,23 @@ fn intersect_ray_ring_plane(
 
     return vec2<f32>(t_hit, radial_u);
 }
+
+// Exact Terrell-Penrose differential retarded-time axial spin twist:
+// A photon hitting a spinning body at distance `t_hit` left the surface earlier than the
+// closest-surface reference `t_ref` by `dt_ret = (t_hit - t_ref) / c`, lagging in longitude
+// by `d_phi = -(omega_rad_s / c) * (t_hit - t_ref)` around the body-local +Y polar axis.
+// Zero cost when `abs(omega_over_c) < 1e-18` (slow rotators at real c); dramatic physical
+// meridian warping on ultra-fast rotators (Haumea, Jupiter at low c, Step 5 millisecond pulsars!).
+fn apply_retarded_spin_twist(v_local: vec3<f32>, omega_over_c: f32, dt_dist_m: f32) -> vec3<f32> {
+    let d_phi = clamp(-omega_over_c * max(dt_dist_m, 0.0), -6.2831853, 6.2831853);
+    if abs(d_phi) < 1e-6 {
+        return v_local;
+    }
+    let s = sin(d_phi);
+    let c = cos(d_phi);
+    return vec3<f32>(
+        v_local.x * c + v_local.z * s,
+        v_local.y,
+        -v_local.x * s + v_local.z * c,
+    );
+}

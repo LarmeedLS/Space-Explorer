@@ -185,6 +185,7 @@ pub fn floating_origin_system(
             Option<&crate::celestial::EarthSurfaceBody>,
             Option<&crate::celestial::RayTracedCelestialBody>,
             Option<&MeshMaterial3d<crate::celestial::RelativisticPlanetMaterial>>,
+            Option<&crate::bvh::RayTracedBvhBody>,
         ),
         Without<Shuttle>,
     >,
@@ -206,6 +207,7 @@ pub fn floating_origin_system(
         earth_surface_opt,
         raytraced_opt,
         rt_planet_opt,
+        bvh_opt,
     ) in world_query.iter_mut()
     {
         let relative_pos = upos.0 - origin;
@@ -254,8 +256,9 @@ pub fn floating_origin_system(
                     is_landed_on_this_body,
                 );
 
-                let max_r = ellipsoid_opt
-                    .map(|e| e.radii.max_element())
+                let max_r = bvh_opt
+                    .map(|b| b.bounding_radius_m)
+                    .or_else(|| ellipsoid_opt.map(|e| e.radii.max_element()))
                     .unwrap_or(body.physical_radius);
                 let r_envelope = max_r * envelope_mult;
                 // Aim transform.translation dead-center on the ACTUAL solid body's Penrose disk

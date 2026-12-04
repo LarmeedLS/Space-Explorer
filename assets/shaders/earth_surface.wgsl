@@ -6,6 +6,7 @@
     intersect_ray_planet_exact,
     quat_rotate,
     sphere_dir_to_uv,
+    apply_retarded_spin_twist,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -163,8 +164,14 @@ fn fragment(
 
     // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow
     // BEFORE discarding so Naga validates cleanly and antimeridian/limb mipmaps stay artifact-free!
+    // Includes exact Terrell-Penrose differential retarded-time spin lag `d_phi = -(omega/c) * (t_hit - t_ref)`
     let N_geom = hit.normal_near;
-    let n_local = normalize(quat_rotate(earth.inv_rot_quat, N_geom));
+    let n_local_raw = normalize(quat_rotate(earth.inv_rot_quat, N_geom));
+    let n_local = apply_retarded_spin_twist(
+        n_local_raw,
+        earth.doppler_params.w,
+        max(hit.t_range.x, 0.0) - max(h_cam, 0.0),
+    );
     let uv = sphere_dir_to_uv(n_local);
     let u_shifted = fract(uv.x + 0.5);
 
@@ -254,15 +261,20 @@ fn fragment(
         * (ocean_mask * ocean_sun_level * cloud_shadow)
         * doppler_visor * sun_scale;
 
+    // Softly bound relativistic beaming on secondary diffuse sky-reflection & aerial haze so
+    // oceans and coastlines stay razor-sharp under 6x high-gamma beaming (zero white terminator fog!)
+    let haze_peak = max(doppler_visor.r, max(doppler_visor.g, doppler_visor.b));
+    let haze_doppler = doppler_visor * (min(haze_peak, 1.65) / max(haze_peak, 1e-5));
+
     let fresnel_water = 0.045 + 0.955 * pow(1.0 - ndotv, 4.0);
     let sky_reflect_col = mix(vec3<f32>(0.16, 0.42, 0.88), vec3<f32>(0.92, 0.48, 0.24), twilight * 0.65);
     let ocean_sky_reflect = sky_reflect_col
         * (fresnel_water * 0.46 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
-        * doppler_visor * sun_scale;
+        * haze_doppler * sun_scale;
 
     // 6. Subtle Aerial Perspective Rayleigh Blue Haze across the sunlit disk
     let limb_haze = pow(1.0 - ndotv, 2.8) * smoothstep(-0.08, 0.35, ndotl_geom);
-    let aerial_blue = vec3<f32>(0.16, 0.42, 0.95) * doppler_visor * sun_scale * (limb_haze * 0.42);
+    let aerial_blue = vec3<f32>(0.16, 0.42, 0.95) * haze_doppler * sun_scale * (limb_haze * 0.42);
 
     // Tiny isotropic starlight ambient so unlit oceans aren't harsh digital zero
     let ambient = day_albedo_shifted * vec3<f32>(0.0025, 0.0032, 0.0048) * visor_tint;

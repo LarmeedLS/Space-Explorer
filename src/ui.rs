@@ -1535,7 +1535,7 @@ pub fn update_ui_system(
                 crate::flight::AutopilotPhase::PreBraking => "PRE-STOPPING (X-BRAKE)",
                 crate::flight::AutopilotPhase::Aligning => "ALIGNING TO VECTOR",
                 crate::flight::AutopilotPhase::Accelerating => "WARP PROPULSION (BOOST)",
-                crate::flight::AutopilotPhase::Cruising => "RELATIVISTIC CRUISE (0.99c)",
+                crate::flight::AutopilotPhase::Cruising => "RELATIVISTIC CRUISE (COAST)",
                 crate::flight::AutopilotPhase::EmergencyBraking => "BRAKING (WARP DROP)",
                 crate::flight::AutopilotPhase::TerminalApproach => "FINAL APPROACH",
                 crate::flight::AutopilotPhase::Arrived => "ARRIVED (ORBIT INSERTED)",
@@ -2990,22 +2990,44 @@ pub fn update_settings_overlay_system(
         "DYNAMIC PROXIMITY LOD (Shift+F12)".to_string()
     };
 
+    let d_apex = rel_state.gamma * (1.0 + rel_state.beta);
+
     let dust_str = if !optics.doppler_enabled {
         "DISABLED (F5)".to_string()
-    } else if rel_state.beta >= 0.55 {
-        format!("ACTIVE [40° RAINBOW HALO @ {:.1}% c]", rel_state.beta * 100.0)
     } else {
-        "BELOW 0.55c THRESHOLD".to_string()
+        let dust_temp_k = d_apex * 20.0;
+        if dust_temp_k >= 480.0 && d_apex < 1_800.0 {
+            format!("VISIBLE [20 K GALACTIC DUST CIB → {:.0} K]", dust_temp_k)
+        } else if d_apex >= 1_800.0 {
+            format!("UV-SHIFTED PAST VISIBLE [D = {:.1e}×]", d_apex)
+        } else {
+            format!("INVISIBLE FAR-IR [{:.0} K @ γ = {:.2} | ON AT γ ≥ 12]", dust_temp_k, rel_state.gamma)
+        }
     };
 
     let cmb_str = if !optics.doppler_enabled {
         "DISABLED (F5)".to_string()
     } else {
         let (temp_k, _, _) = crate::relativity::cmb_dipole_forward_optics(rel_state.gamma as f32, rel_state.beta as f32);
-        if temp_k >= 500.0 {
-            format!("VISIBLE [{:.0} K FORWARD THERMAL DOME]", temp_k)
+        if temp_k >= 100_000.0 {
+            format!("X-RAY / UV PINPOINT [{:.2e} K]", temp_k)
+        } else if temp_k >= 500.0 {
+            format!("VISIBLE [{:.0} K FORWARD THERMAL DISK]", temp_k)
         } else {
             format!("INVISIBLE MICROWAVES [{:.1} K @ γ = {:.2}]", temp_k, rel_state.gamma)
+        }
+    };
+
+    let synch_str = if !optics.doppler_enabled {
+        "DISABLED (F5)".to_string()
+    } else {
+        let synch_temp_k = d_apex * 0.08;
+        if synch_temp_k >= 100_000.0 {
+            format!("X-RAY / UV PINPOINT [{:.2e} K]", synch_temp_k)
+        } else if synch_temp_k >= 500.0 {
+            format!("VISIBLE [{:.0} K FORWARD RADIO DISK]", synch_temp_k)
+        } else {
+            format!("INVISIBLE RADIO WAVES [{:.1} K @ γ = {:.2}]", synch_temp_k, rel_state.gamma)
         }
     };
 
@@ -3042,6 +3064,7 @@ pub fn update_settings_overlay_system(
              DOPPLER FREQUENCY:    {}\n\
              INTERSTELLAR DUST:    {}\n\
              COSMIC MICROWAVE:     {}\n\
+             SYNCHROTRON RADIO:    {}\n\
              BEAMING FACTOR:       {}\n\
              CANOPY VISOR FILTER:  {}\n\n\
              ROTATIONAL SAS:       {}\n\
@@ -3070,6 +3093,7 @@ pub fn update_settings_overlay_system(
             if optics.doppler_enabled { "ENABLED (F5)" } else { "BYPASSED (F5)" },
             dust_str,
             cmb_str,
+            synch_str,
             if optics.beaming_enabled { "ENABLED" } else { "DISABLED" },
             visor.mode.label(),
             if shuttle.flight_assist { "ACTIVE [DAMPED] (W)" } else { "INERTIAL [TUMBLING] (W)" },

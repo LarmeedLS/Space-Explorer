@@ -900,10 +900,9 @@ pub fn real_cmb_system(
 
     // Forward peak Doppler factor: D_apex = gamma * (1 + beta)
     let d_apex = (rel_state.gamma * (1.0 + rel_state.beta)) as f32;
-    let t_apex = d_apex * 2.7255;
-
-    // Faint ember threshold is ~500 K. Below this, peak is deep in infrared / microwaves
-    if t_apex < 500.0 {
+    // Cosmic sky continuum activates once 20 K Warm Galactic Dust (CIB) crosses ~480 K (gamma >= 12),
+    // followed by 2.7255 K CMB (gamma >= 92) and Milky Way Synchrotron Radio (gamma >= 2,000+).
+    if d_apex * 20.0 < 480.0 {
         if *visibility != Visibility::Hidden {
             *visibility = Visibility::Hidden;
         }
