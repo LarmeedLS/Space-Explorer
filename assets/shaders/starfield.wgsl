@@ -73,18 +73,22 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let rest_temp = in.color.a;
     let brightness = in.position.z;
 
-    if (uniforms.doppler_enabled != 0u && uniforms.beta > 1e-5) {
-        let rap_len = length(uniforms.rapidity);
-        var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
-        if (rap_len > 1e-6) {
-            beta_hat = uniforms.rapidity / rap_len;
-        } else {
-            let bv_len = length(uniforms.beta_vec);
-            if (bv_len > 1e-6) {
-                beta_hat = uniforms.beta_vec / bv_len;
+    let grav_blueshift = max(uniforms.sky_exposure.y, 1.0);
+    if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1e-5 || grav_blueshift > 1.001)) {
+        var raw_doppler = grav_blueshift;
+        if (uniforms.beta > 1e-5) {
+            let rap_len = length(uniforms.rapidity);
+            var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
+            if (rap_len > 1e-6) {
+                beta_hat = uniforms.rapidity / rap_len;
+            } else {
+                let bv_len = length(uniforms.beta_vec);
+                if (bv_len > 1e-6) {
+                    beta_hat = uniforms.beta_vec / bv_len;
+                }
             }
+            raw_doppler *= max(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001);
         }
-        let raw_doppler = max(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001);
         let doppler = min(raw_doppler, 20.0);
         let shifted_temp = doppler * rest_temp;
         shifted_col = spectral_star_rgb(shifted_temp, 2.0);

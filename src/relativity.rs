@@ -16,10 +16,12 @@ pub const COSMIC_SKY_SHADER_HANDLE: Handle<Shader> =
     Handle::weak_from_u128(0x5A3C_7E11_A001_0003_5E1C_72A1_0000_0003);
 pub const ATMOSPHERE_COMMON_SHADER_HANDLE: Handle<Shader> =
     Handle::weak_from_u128(0x5A3C_7E11_A001_0004_5E1C_72A1_0000_0004);
+pub const GR_GEODESIC_SHADER_HANDLE: Handle<Shader> =
+    Handle::weak_from_u128(0x5A3C_7E11_A001_0005_5E1C_72A1_0000_0005);
 
 /// Registers shared Special/General Relativity WGSL shader libraries (`space_explorer::spectral`,
-/// `space_explorer::relativity_ray`, `space_explorer::cosmic_sky`, and `space_explorer::atmosphere_common`)
-/// into Bevy's shader pipeline before materials compile.
+/// `space_explorer::relativity_ray`, `space_explorer::cosmic_sky`, `space_explorer::atmosphere_common`,
+/// and `space_explorer::gr_geodesic`) into Bevy's shader pipeline before materials compile.
 pub struct RelativisticShadersPlugin;
 
 impl Plugin for RelativisticShadersPlugin {
@@ -46,6 +48,12 @@ impl Plugin for RelativisticShadersPlugin {
             app,
             ATMOSPHERE_COMMON_SHADER_HANDLE,
             "../assets/shaders/atmosphere_common.wgsl",
+            Shader::from_wgsl
+        );
+        bevy::asset::load_internal_asset!(
+            app,
+            GR_GEODESIC_SHADER_HANDLE,
+            "../assets/shaders/gr_geodesic.wgsl",
             Shader::from_wgsl
         );
     }

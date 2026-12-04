@@ -1301,6 +1301,14 @@ pub fn setup_ui(
         });
 }
 
+/// Grouped optional UI telemetry resources (keeps `update_ui_system` cleanly within Bevy's 16-param limit).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct UiGrContext<'w> {
+    pub epoch: Option<Res<'w, crate::ephemeris::RealTimeEpoch>>,
+    pub grav_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
+    pub wormhole_cd: Option<Res<'w, crate::gr::WormholeTraversalCooldown>>,
+}
+
 pub fn update_ui_system(
     shuttle_query: Query<(&Shuttle, &RelativisticState, &UniversalPosition, &Transform)>,
     camera_query: Query<&SpaceCamera>,
@@ -1317,7 +1325,7 @@ pub fn update_ui_system(
     mut clocks_query: Query<&mut Text, (With<SpacetimeClocksText>, Without<TelemetryText>, Without<FlightModeText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_query: Query<&mut Text, (With<NavTelemetryText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
+    gr_ctx: UiGrContext,
 ) {
     let Ok((shuttle, rel_state, upos, transform)) = shuttle_query.get_single() else {
         return;
@@ -1494,7 +1502,7 @@ pub fn update_ui_system(
 
         let grav_mag = shuttle.current_grav_accel;
         let grav_g = grav_mag / 9.80665;
-        let grav_str = if grav_mag >= 1_000_000.0 {
+        let mut grav_str = if grav_mag >= 1_000_000.0 {
             format!("{:.1}M m/s² ({:.2}M g)", grav_mag / 1_000_000.0, grav_g / 1_000_000.0)
         } else if grav_mag >= 1_000.0 {
             format!("{:.1} km/s² ({:.1} g)", grav_mag / 1_000.0, grav_g)
@@ -1503,6 +1511,18 @@ pub fn update_ui_system(
         } else {
             "0.00 m/s² [FREE-FALL]".to_string()
         };
+        if let Some(ref gf) = gr_ctx.grav_field {
+            if gf.inside_event_horizon {
+                grav_str.push_str("  [EVENT HORIZON CROSSED • R to Reset]");
+            } else if gf.tidal_accel_m_s2 >= 0.05 {
+                let tg = gf.tidal_accel_m_s2 / 9.80665;
+                if gf.tidal_accel_m_s2 >= 1_000.0 {
+                    grav_str.push_str(&format!(" | TIDAL: {:.1} km/s² ({:.0} g)", gf.tidal_accel_m_s2 / 1_000.0, tg));
+                } else {
+                    grav_str.push_str(&format!(" | TIDAL: {:.2} m/s² ({:.2} g)", gf.tidal_accel_m_s2, tg));
+                }
+            }
+        }
 
         let sector_label = format!("{} [U/F10]", universe_config.active_mode.label());
 
@@ -1525,6 +1545,12 @@ pub fn update_ui_system(
         if pause.0 {
             **text = "SIMULATION: [PAUSED - Move Mouse to Orbit Camera • F1 to Resume]".to_string();
             *color = TextColor(Color::srgb(1.0, 0.85, 0.1));
+        } else if let Some(msg) = gr_ctx.wormhole_cd.as_ref().and_then(|cd| cd.last_portal_message.as_ref()) {
+            **text = msg.clone();
+            *color = TextColor(Color::srgb(0.45, 0.92, 1.0));
+        } else if gr_ctx.grav_field.as_ref().map_or(false, |gf| gf.inside_event_horizon) {
+            **text = "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [R] to Reset to Terra)".to_string();
+            *color = TextColor(Color::srgb(1.0, 0.25, 0.25));
         } else if shuttle.occlusion_warning_timer > 0.0 {
             let obs_name = nav.occluded_by_name.as_deref().unwrap_or("OBSTACLE");
             **text = format!("AUTOPILOT INHIBITED: LINE OF SIGHT BLOCKED BY [{}]! CLEAR OBSTACLE TO ENGAGE", obs_name.to_uppercase());
@@ -1620,7 +1646,8 @@ pub fn update_ui_system(
 
         let ship_time = format_timestamp_aligned(rel_state.proper_time);
         let universe_time = format_timestamp_aligned(rel_state.coordinate_time);
-        let utc_epoch_str = epoch
+        let utc_epoch_str = gr_ctx
+            .epoch
             .as_ref()
             .map(|e| crate::ephemeris::format_utc_timestamp(e.simulated_unix_secs(rel_state.coordinate_time)))
             .unwrap_or_else(|| "J2000.0".to_string());
@@ -1674,15 +1701,27 @@ pub fn update_ui_system(
             format!("{} [FAST-FWD] (F6/F7/F8)", format_time_scale(config.time_scale))
         };
 
+        let grav_gamma = gr_ctx
+            .grav_field
+            .as_ref()
+            .map(|gf| gf.grav_gamma.max(1.0))
+            .unwrap_or(1.0);
+        let total_gamma = rel_state.gamma * grav_gamma;
+        let dilation_str = if grav_gamma > 1.001 {
+            format!("{:>8.3} : 1 [GR {:.2}x]", total_gamma, grav_gamma)
+        } else {
+            format!("{:>8.3} : 1", total_gamma)
+        };
+
         **text = format!(
-            "FPS: {:>5.1} ({:>4.1} ms) | {}\nSIMULATED UTC:       {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {:>8.3} : 1\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
+            "FPS: {:>5.1} ({:>4.1} ms) | {}\nSIMULATED UTC:       {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {}\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
             fps_tracker.smoothed_fps,
             fps_tracker.smoothed_frame_time_ms,
             vsync_str,
             utc_epoch_str,
             ship_time,
             universe_time,
-            rel_state.gamma,
+            dilation_str,
             time_scale_str,
             c_str,
             aberr_str,

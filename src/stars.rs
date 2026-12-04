@@ -773,6 +773,7 @@ pub fn starfield_optics_system(
     terra_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::EarthSurfaceBody>>,
     atmo_shells_query: Query<(&Parent, &crate::celestial::PlanetaryAtmosphere)>,
     body_pos_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::CelestialBody>>,
+    grav_field: Option<Res<crate::gr::GravitationalFieldState>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
     starfield_query: Query<&MeshMaterial3d<RelativisticStarMaterial>, With<ProceduralStarfield>>,
@@ -823,6 +824,11 @@ pub fn starfield_optics_system(
         }
     }
 
+    let grav_blueshift = grav_field
+        .as_ref()
+        .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
+        .unwrap_or(1.0);
+
     mat.uniform_data = StarfieldUniformData {
         rapidity,
         beta: rel_state.beta as f32,
@@ -832,7 +838,7 @@ pub fn starfield_optics_system(
         aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
         doppler_enabled: if optics.doppler_enabled { 1 } else { 0 },
         visor_mode,
-        sky_exposure: Vec4::new(star_vis, 0.0, 0.0, 0.0),
+        sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
     };
 }
 

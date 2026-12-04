@@ -43,7 +43,9 @@ pub enum RayBodyKind {
 #[derive(Component, Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct GravitatingCompactObject {
-    /// Physical mass in kg (defines Schwarzschild radius `r_s = 2 G M / c^2`)
+    /// Compact object class (Black Hole, Neutron Star, or Ellis-Morris-Thorne Wormhole)
+    pub kind: crate::gr::CompactObjectKind,
+    /// Physical mass in kg (defines Schwarzschild radius `r_s = 2 G M / c^2`; `0.0` for Ellis wormhole)
     pub mass_kg: f64,
     /// Dimensionless Kerr spin parameter `a* = Jc / (GM^2)` in `[-0.998, 0.998]`
     pub kerr_spin: f64,
@@ -264,6 +266,7 @@ mod tests {
         // 2. Spawning a 10-solar-mass Schwarzschild Black Hole at 10,000 km activates GR lensing!
         let ten_solar_kg = 10.0 * 1.9885e30;
         let bh = GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
             mass_kg: ten_solar_kg,
             kerr_spin: 0.90,
             accretion_inner_m: 90_000.0,

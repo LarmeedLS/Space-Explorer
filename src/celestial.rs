@@ -2813,6 +2813,8 @@ pub struct CelestialMaterialAssets<'w> {
     pub atmosphere: ResMut<'w, Assets<AtmosphereShellMaterial>>,
     pub planet: ResMut<'w, Assets<RelativisticPlanetMaterial>>,
     pub ring: ResMut<'w, Assets<RelativisticRingMaterial>>,
+    #[allow(dead_code)]
+    pub gr_compact: ResMut<'w, Assets<crate::gr::GrCompactObjectMaterial>>,
 }
 
 /// Marker component on Earth's surface entity (uses `EarthSurfaceMaterial`)

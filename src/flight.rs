@@ -63,6 +63,7 @@ pub fn shuttle_time_system(
     config: Res<RelativisticConfig>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
     loading_tracker: Option<Res<crate::ui::StartupLoadingTracker>>,
+    grav_field: Option<Res<crate::gr::GravitationalFieldState>>,
     mut step_state: Option<ResMut<SimulationStepState>>,
     mut query: Query<(&Shuttle, &mut RelativisticState)>,
 ) {
@@ -212,7 +213,11 @@ pub fn shuttle_time_system(
         }
 
         rel_state.proper_time += d_tau;
-        let dt_coordinate = rel_state.gamma * d_tau;
+        let grav_gamma = grav_field
+            .as_ref()
+            .map(|gf| gf.grav_gamma.max(1.0))
+            .unwrap_or(1.0);
+        let dt_coordinate = rel_state.gamma * grav_gamma * d_tau;
         rel_state.coordinate_time += dt_coordinate;
 
         if let Some(ref mut st) = step_state {
@@ -572,7 +577,10 @@ pub fn align_shuttle_to_surface(current_rot: Quat, surface_normal: Vec3) -> Quat
 /// For Moons and Minor Bodies (Luna): ~0.1 ls
 /// For Artificial Stations / Probes (< 1 km radius, e.g. Station Alpha, ISS): 100 km standoff
 pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
-    if body_radius > 500_000_000.0 {
+    if body_radius > 2_000_000_000.0 {
+        // Supermassive Black Hole (e.g. Sagittarius A*, r_s ~12.7M km): safe 16 r_s orbit outside the accretion disk
+        body_radius * 16.0
+    } else if body_radius > 500_000_000.0 {
         // Sol (Sun, radius ~696,340 km): ~5.5 light-seconds (~1.65 million km)
         body_radius * 2.4
     } else if body_radius > 40_000_000.0 {
@@ -1132,6 +1140,7 @@ pub fn shuttle_input_system(
             Option<&Transform>,
             Option<&crate::celestial::EllipsoidRadii>,
             Option<&crate::celestial::KeplerOrbit>,
+            Option<&crate::raytrace::GravitatingCompactObject>,
         ),
         Without<Shuttle>,
     >,
@@ -1364,7 +1373,7 @@ pub fn shuttle_input_system(
 
             // If resting / landed on a celestial body, solidly maintain surface lock even while paused
             if let Some(landed_ent) = shuttle.landed_body {
-                for (b_ent, b_upos, b_body, _b_vel_opt, _b_rot_opt, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
+                for (b_ent, b_upos, b_body, _b_vel_opt, _b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
                     if b_ent == landed_ent {
                         let effective_r = if let (Some(ellipsoid), Some(_b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
                             ellipsoid.surface_radius_in_local_dir(shuttle.landed_local_normal)
@@ -1473,7 +1482,7 @@ pub fn shuttle_input_system(
                     } else {
                         let mut closest_dist = f64::MAX;
                         let mut closest_vel = DVec3::ZERO;
-                        for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _) in celestial_query.iter() {
                             let d = (upos.0 - b_upos.0).length();
                             if d < closest_dist {
                                 closest_dist = d;
@@ -1495,7 +1504,7 @@ pub fn shuttle_input_system(
                             celestial_query
                                 .get(ent)
                                 .ok()
-                                .map(|(_, p, _, v, _, _, _, orb)| {
+                                .map(|(_, p, _, v, _, _, _, orb, _)| {
                                     (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                                 })
                         };
@@ -1573,7 +1582,7 @@ pub fn shuttle_input_system(
                     } else {
                         let mut closest_dist = f64::MAX;
                         let mut closest_vel = DVec3::ZERO;
-                        for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _) in celestial_query.iter() {
                             let d = (upos.0 - b_upos.0).length();
                             if d < closest_dist {
                                 closest_dist = d;
@@ -1595,7 +1604,7 @@ pub fn shuttle_input_system(
                             celestial_query
                                 .get(ent)
                                 .ok()
-                                .map(|(_, p, _, v, _, _, _, orb)| {
+                                .map(|(_, p, _, v, _, _, _, orb, _)| {
                                     (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                                 })
                         };
@@ -1722,7 +1731,7 @@ pub fn shuttle_input_system(
                         celestial_query
                             .get(ent)
                             .ok()
-                            .map(|(_, p, _, v, _, _, _, orb)| {
+                            .map(|(_, p, _, v, _, _, _, orb, _)| {
                                 (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                             })
                     };
@@ -1804,7 +1813,7 @@ pub fn shuttle_input_system(
                         } else {
                             let mut closest_dist = f64::MAX;
                             let mut closest_vel = DVec3::ZERO;
-                            for (_, b_upos, _, b_vel_opt, _, _, _, _) in celestial_query.iter() {
+                            for (_, b_upos, _, b_vel_opt, _, _, _, _, _) in celestial_query.iter() {
                                 let d = (upos.0 - b_upos.0).length();
                                 if d < closest_dist {
                                     closest_dist = d;
@@ -2797,8 +2806,15 @@ pub fn shuttle_input_system(
         } else {
             // Check closest celestial body altitude for fine landing RCS throttle
             let mut min_surface_alt = f64::MAX;
-            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
-                if b_body.physical_radius > 0.0 {
+            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt) in celestial_query.iter() {
+                if b_body.physical_radius <= 0.0
+                    || matches!(
+                        compact_opt.map(|co| co.kind),
+                        Some(crate::gr::CompactObjectKind::BlackHole | crate::gr::CompactObjectKind::Wormhole)
+                    )
+                {
+                    continue;
+                }
                     let rel = upos.0 - b_upos.0;
                     let d = rel.length();
                     let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
@@ -2812,7 +2828,6 @@ pub fn shuttle_input_system(
                     if alt < min_surface_alt {
                         min_surface_alt = alt;
                     }
-                }
             }
 
             // If within 200 km of a planetary surface, scale smoothly down to fine landing thrust (30 m/s² ~ 3 Gs)
@@ -2846,8 +2861,13 @@ pub fn shuttle_input_system(
         // - W (forward thruster) when launching from the surface adds a gentle VTOL takeoff lift
         //   along the surface normal so either Space or W lifts off cleanly without requiring Shift.
         if vertical_input > 0.0 || (forward_input > 0.0 && was_landed) || forward_input > 0.0 {
-            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
-                if b_body.physical_radius <= 0.0 {
+            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt) in celestial_query.iter() {
+                if b_body.physical_radius <= 0.0
+                    || matches!(
+                        compact_opt.map(|co| co.kind),
+                        Some(crate::gr::CompactObjectKind::BlackHole | crate::gr::CompactObjectKind::Wormhole)
+                    )
+                {
                     continue;
                 }
                 let rel = upos.0 - b_upos.0;
@@ -2950,7 +2970,7 @@ pub fn shuttle_input_system(
                 // the ship so you can hover still over the ground and touch down effortlessly.
                 let mut closest_dist = f64::MAX;
                 let mut closest_v = DVec3::ZERO;
-                for (_, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
+                for (_, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
                     let rel = upos.0 - b_upos.0;
                     let d = rel.length();
                     if d < closest_dist {
@@ -3029,7 +3049,7 @@ pub fn shuttle_input_system(
             (upos.0, dt_coordinate)
         };
         let mut total_grav_accel = DVec3::ZERO;
-        for (_, body_upos, body, body_vel_opt, _, _, _, _) in celestial_query.iter() {
+        for (_, body_upos, body, body_vel_opt, _, _, _, _, _) in celestial_query.iter() {
             let b_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
             let body_pos_sync = body_upos.0 - b_vel * body_back_dt;
             total_grav_accel += crate::relativity::paczynski_wiita_gravity(
@@ -3072,7 +3092,7 @@ pub fn shuttle_input_system(
         // If resting / landed on a celestial body, solidly lock position and velocity to surface
         if let Some(landed_ent) = shuttle.landed_body {
             let mut found = false;
-            for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
+            for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
                 if b_ent == landed_ent {
                     found = true;
                     let b_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
@@ -3152,9 +3172,30 @@ pub fn shuttle_input_system(
         }
 
         // Terrain collision resolution & surface contact (inherits body orbital motion & normal contact force)
-        for (body_ent, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _) in celestial_query.iter() {
+        for (body_ent, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, compact_opt) in celestial_query.iter() {
             if body.physical_radius <= 0.0 {
                 continue;
+            }
+            // Event Horizons and Wormhole throats are NOT solid surfaces!
+            // - Wormholes allow seamless traversal into `wormhole_traversal_system`.
+            // - Black Holes allow crossing inside `r < r_s` (Event Horizon!) while gently clamping
+            //   the central singularity core (`r >= 0.04 r_s`) to prevent division-by-zero NaNs.
+            if let Some(compact) = compact_opt {
+                if compact.kind == crate::gr::CompactObjectKind::Wormhole {
+                    continue;
+                }
+                if compact.kind == crate::gr::CompactObjectKind::BlackHole {
+                    let rel_bh = upos.0 - body_upos.0;
+                    let dist_bh = rel_bh.length();
+                    let sing_core_r = (body.physical_radius * 0.04).max(1_000.0);
+                    if dist_bh < sing_core_r {
+                        let out_n = if dist_bh > 1e-3 { rel_bh / dist_bh } else { DVec3::Y };
+                        upos.0 = body_upos.0 + out_n * sing_core_r;
+                        rel_state.rapidity = DVec3::ZERO;
+                        rel_state.update_from_rapidity(config.c);
+                    }
+                    continue;
+                }
             }
             let rel_to_body = upos.0 - body_upos.0;
             let dist = rel_to_body.length();

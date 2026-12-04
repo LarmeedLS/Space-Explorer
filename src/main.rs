@@ -5,6 +5,7 @@ mod celestial;
 mod coords;
 mod ephemeris;
 mod flight;
+mod gr;
 mod navigation;
 mod radar;
 mod raytrace;
@@ -112,8 +113,12 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial>::default())
         .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial>::default())
+        .add_plugins(MaterialPlugin::<crate::gr::GrCompactObjectMaterial>::default())
         // Unified Layer 0 ray-tracing scene registry (Step 4 -> Step 5 General Relativity ready)
         .init_resource::<crate::raytrace::UnifiedRayScene>()
+        // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state
+        .init_resource::<crate::gr::GravitationalFieldState>()
+        .init_resource::<crate::gr::WormholeTraversalCooldown>()
         // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
         .init_resource::<crate::atmosphere::AtmosphereLutBank>()
         // Space vacuum background color
@@ -229,11 +234,13 @@ fn main() {
                 (
                     pause_toggle_system,
                     relativistic_config_system,
+                    crate::gr::gravitational_field_system,
                     shuttle_time_system,
                     axial_rotation_system,
                     planet_orbit_system,
                     satellite_orbit_system,
                     shuttle_input_system,
+                    crate::gr::wormhole_traversal_system,
                     navigation_targeting_system,
                     update_ui_system,
                     hud_display_update_system,
@@ -257,6 +264,7 @@ fn main() {
                 real_cmb_system,
                 celestial_optics_system,
                 earth_optics_system,
+                crate::gr::gr_compact_optics_system,
                 update_target_screen_position_system,
                 update_navigation_reticle_system,
                 crosshair_hover_system,
