@@ -2381,12 +2381,12 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for per-pixel relativistic ray-traced planetary atmosphere shells (`assets/shaders/atmosphere.wgsl`)
+    /// GPU Uniform data for per-pixel relativistic ray-traced physical planetary atmospheres (`assets/shaders/atmosphere.wgsl`)
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct AtmosphereUniformData {
-        /// RGB = linear rest-frame atmospheric scatter color (visor-scaled), A = peak limb opacity
+        /// RGB = linear rest-frame reference tint (visor-scaled), A = solar proximity intensity scale
         pub color_and_alpha: Vec4,
-        /// XYZ = unit direction from planet toward Sol, W = twilight sunset scatter factor (0..1)
+        /// XYZ = unit direction from planet toward Sol, W = canopy visor tint
         pub sun_dir_and_twilight: Vec4,
         /// X = inner planet radius (m), Y = outer atmosphere radius (m), Z = exact f64 h_planet, W = exact f64 h_atmo
         pub radii_and_heights: Vec4,
@@ -2402,13 +2402,25 @@ mod solar_materials {
         pub bow_spot_pos_inv_range_sq: Vec4,
         pub bow_spot_dir_cos_outer: Vec4,
         pub bow_spot_power_cos_inner: Vec4,
+        /// Physical SI Bruneton/Hillaire atmosphere profile (Rayleigh + Mie + Absorption)
+        pub rayleigh_beta_and_h: Vec4,
+        pub mie_scatter_and_h: Vec4,
+        pub mie_ext_and_g: Vec4,
+        pub abs_beta_and_center: Vec4,
+        pub abs_width_sun_rad_scale: Vec4,
     }
 
-    /// Custom Bevy Material for per-pixel relativistic ray-traced planetary Rayleigh/haze atmosphere shells
+    /// Custom Bevy Material for per-pixel relativistic ray-traced physical planetary atmospheres
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct AtmosphereShellMaterial {
         #[uniform(0)]
         pub uniform_data: AtmosphereUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub transmittance_lut: Handle<Image>,
+        #[texture(3)]
+        #[sampler(4)]
+        pub multiscatter_lut: Handle<Image>,
     }
 
     impl Material for AtmosphereShellMaterial {
@@ -2427,8 +2439,26 @@ mod solar_materials {
             _key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
             descriptor.primitive.cull_mode = None;
+            // Physical premultiplied transmittance compositing: `dst_new = inscatter + dst_old * T_view`
+            if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+                if let Some(target) = target {
+                    target.blend = Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        },
+                    });
+                }
+            }
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = false;
+                ds.depth_compare = CompareFunction::GreaterEqual;
             }
             Ok(())
         }
@@ -2587,6 +2617,9 @@ mod solar_materials {
         #[texture(7)]
         #[sampler(8)]
         pub clouds_texture: Handle<Image>,
+        #[texture(9)]
+        #[sampler(10)]
+        pub transmittance_lut: Handle<Image>,
     }
 
     impl Material for EarthSurfaceMaterial {
@@ -2669,7 +2702,7 @@ mod solar_materials {
         }
     }
 
-    /// GPU Uniform data for Earth's per-pixel ray-traced volumetric Rayleigh + Mie atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
+    /// GPU Uniform data for Earth's per-pixel ray-traced physical Bruneton/Hillaire atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
     #[derive(Clone, Copy, Debug, Default, ShaderType)]
     pub struct EarthAtmosphereUniformData {
         pub planet_center_and_radius: Vec4,
@@ -2685,17 +2718,29 @@ mod solar_materials {
         pub flight_dir_and_beta: Vec4,
         /// X = relative gamma (>= 1.0), Y = exact f64 `|ro| - R_atmo`, Z = canopy visor tint, W = reserved
         pub doppler_gamma_h_atmo: Vec4,
-        /// Ship bow spotlight for dark-side Rayleigh blue atmospheric scatter & limb glow
+        /// Ship bow spotlight for dark-side Rayleigh + Mie volumetric atmospheric scatter
         pub bow_spot_pos_inv_range_sq: Vec4,
         pub bow_spot_dir_cos_outer: Vec4,
         pub bow_spot_power_cos_inner: Vec4,
+        /// Physical SI Bruneton/Hillaire atmosphere profile (Rayleigh + Mie + Ozone)
+        pub rayleigh_beta_and_h: Vec4,
+        pub mie_scatter_and_h: Vec4,
+        pub mie_ext_and_g: Vec4,
+        pub abs_beta_and_center: Vec4,
+        pub abs_width_sun_rad_scale: Vec4,
     }
 
-    /// Custom Bevy Material for Earth's volumetric Rayleigh + Mie scattering atmosphere (space + surface sky)
+    /// Custom Bevy Material for Earth's physical Rayleigh + Mie + Ozone scattering atmosphere (space + surface sky)
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct EarthAtmosphereMaterial {
         #[uniform(0)]
         pub uniform_data: EarthAtmosphereUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub transmittance_lut: Handle<Image>,
+        #[texture(3)]
+        #[sampler(4)]
+        pub multiscatter_lut: Handle<Image>,
     }
 
     impl Material for EarthAtmosphereMaterial {
@@ -2704,7 +2749,7 @@ mod solar_materials {
         }
 
         fn alpha_mode(&self) -> AlphaMode {
-            AlphaMode::Add
+            AlphaMode::Blend
         }
 
         fn specialize(
@@ -2715,18 +2760,19 @@ mod solar_materials {
         ) -> Result<(), SpecializedMeshPipelineError> {
             // Double-sided: shader uses @builtin(front_facing) to render front faces from space
             // and back faces from inside the atmosphere dome with exact Z-depth occlusion!
+            // Physical premultiplied transmittance compositing: `dst_new = inscatter + dst_old * T_view`.
             descriptor.primitive.cull_mode = None;
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
                         color: BlendComponent {
                             src_factor: BlendFactor::One,
-                            dst_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
                             operation: BlendOperation::Add,
                         },
                         alpha: BlendComponent {
                             src_factor: BlendFactor::One,
-                            dst_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
                             operation: BlendOperation::Add,
                         },
                     });
@@ -2781,12 +2827,10 @@ pub struct EarthCloudLayer;
 #[derive(Component)]
 pub struct EarthVolumetricAtmosphere;
 
-/// Marker component on planetary atmosphere shell child meshes (Venus, Mars, Titan, Uranus, Neptune)
+/// Marker component on physical planetary atmosphere shell child meshes (Venus, Mars, Titan, Uranus, Neptune)
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PlanetaryAtmosphere {
-    pub twilight_strength: f32,
-    /// Outer atmosphere radius multiple relative to host planet's physical radius (e.g. 1.025)
-    pub shell_scale: f32,
+    pub profile: crate::atmosphere::AtmosphereProfile,
 }
 
 /// Marker & geometry bounds for per-pixel ray-traced planetary ring systems (e.g. Saturn)
@@ -3155,6 +3199,7 @@ pub fn spawn_realistic_solar_system(
     earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
     earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
     earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
+    atmo_luts: &crate::atmosphere::AtmosphereLutBank,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
@@ -3461,19 +3506,27 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(venus_init_rot)
             .with_scale(Vec3::splat(venus_radius as f32)),
     )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let venus_gpu = crate::atmosphere::AtmosphereGpuProfile::from(atmo_luts.venus.profile);
         let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.95, 0.84, 0.55, 0.38),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.35),
+                color_and_alpha: Vec4::new(0.95, 0.84, 0.55, 1.0),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                rayleigh_beta_and_h: venus_gpu.rayleigh_beta_and_h,
+                mie_scatter_and_h: venus_gpu.mie_scatter_and_h,
+                mie_ext_and_g: venus_gpu.mie_ext_and_g,
+                abs_beta_and_center: venus_gpu.abs_beta_and_center,
+                abs_width_sun_rad_scale: venus_gpu.abs_width_sun_rad_scale,
                 ..default()
             },
+            transmittance_lut: atmo_luts.venus.transmittance_lut.clone(),
+            multiscatter_lut: atmo_luts.venus.multiscatter_lut.clone(),
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.35, shell_scale: 1.025 },
+            PlanetaryAtmosphere { profile: atmo_luts.venus.profile },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.95, 0.84, 0.55, 0.38),
+                base_color: LinearRgba::new(0.95, 0.84, 0.55, 1.0),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 737.0,
@@ -3482,8 +3535,10 @@ pub fn spawn_realistic_solar_system(
         ));
     });
 
-    // 4. TERRA (Home World — Multi-Layer Day/Night City Lights, Ocean Glint, Topography, Clouds & Volumetric Rayleigh Atmosphere)
+    // 4. TERRA (Home World — Multi-Layer Day/Night City Lights, Ocean Glint, Topography, Clouds & Physical Bruneton/Hillaire Atmosphere)
     let earth_radius = 6_371_000.0;
+    let terra_profile = atmo_luts.terra.profile;
+    let terra_gpu = crate::atmosphere::AtmosphereGpuProfile::from(terra_profile);
     let earth_mat = earth_surface_materials.add(EarthSurfaceMaterial {
         uniform_data: EarthSurfaceUniformData {
             sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
@@ -3497,6 +3552,7 @@ pub fn spawn_realistic_solar_system(
         night_texture: earth_night_texture.clone(),
         surface_texture: earth_surface_texture,
         clouds_texture: earth_clouds_texture.clone(),
+        transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
     });
     let earth_clouds_mat = earth_clouds_materials.add(EarthCloudsMaterial {
         uniform_data: EarthCloudsUniformData {
@@ -3513,11 +3569,18 @@ pub fn spawn_realistic_solar_system(
     let earth_atmo_mat = earth_atmo_materials.add(EarthAtmosphereMaterial {
         uniform_data: EarthAtmosphereUniformData {
             planet_center_and_radius: Vec4::new(0.0, 0.0, 0.0, earth_radius as f32),
-            sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, (earth_radius * 1.022) as f32),
+            sun_dir_and_atmo_radius: Vec4::new(-1.0, 0.0, 0.0, terra_profile.outer_radius_m() as f32),
             doppler_tint_and_intensity: Vec4::new(1.0, 1.0, 1.0, 1.0),
             doppler_gamma_h_atmo: Vec4::new(1.0, 0.0, 1.0, 0.0),
+            rayleigh_beta_and_h: terra_gpu.rayleigh_beta_and_h,
+            mie_scatter_and_h: terra_gpu.mie_scatter_and_h,
+            mie_ext_and_g: terra_gpu.mie_ext_and_g,
+            abs_beta_and_center: terra_gpu.abs_beta_and_center,
+            abs_width_sun_rad_scale: terra_gpu.abs_width_sun_rad_scale,
             ..default()
         },
+        transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        multiscatter_lut: atmo_luts.terra.multiscatter_lut.clone(),
     });
     let earth_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
     let (earth_pos, earth_vel) = earth_orbit.evaluate_state_at_time(0.0);
@@ -3674,19 +3737,27 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(mars_init_rot)
             .with_scale(Vec3::splat(mars_radius as f32)),
     )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let mars_gpu = crate::atmosphere::AtmosphereGpuProfile::from(atmo_luts.mars.profile);
         let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.88, 0.55, 0.36, 0.30),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.55),
+                color_and_alpha: Vec4::new(0.88, 0.55, 0.36, 1.0),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                rayleigh_beta_and_h: mars_gpu.rayleigh_beta_and_h,
+                mie_scatter_and_h: mars_gpu.mie_scatter_and_h,
+                mie_ext_and_g: mars_gpu.mie_ext_and_g,
+                abs_beta_and_center: mars_gpu.abs_beta_and_center,
+                abs_width_sun_rad_scale: mars_gpu.abs_width_sun_rad_scale,
                 ..default()
             },
+            transmittance_lut: atmo_luts.mars.transmittance_lut.clone(),
+            multiscatter_lut: atmo_luts.mars.multiscatter_lut.clone(),
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.55, shell_scale: 1.02 },
+            PlanetaryAtmosphere { profile: atmo_luts.mars.profile },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.88, 0.55, 0.36, 0.30),
+                base_color: LinearRgba::new(0.88, 0.55, 0.36, 1.0),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 210.0,
@@ -4516,20 +4587,28 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(titan_pos.x as f32, titan_pos.y as f32, titan_pos.z as f32)
             .with_rotation(Quat::IDENTITY)
             .with_scale(Vec3::splat(titan_radius as f32)),
-    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 1.09 }).with_children(|parent| {
+        let titan_gpu = crate::atmosphere::AtmosphereGpuProfile::from(atmo_luts.titan.profile);
         let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.95, 0.65, 0.22, 0.48),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.50),
+                color_and_alpha: Vec4::new(0.95, 0.65, 0.22, 1.0),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                rayleigh_beta_and_h: titan_gpu.rayleigh_beta_and_h,
+                mie_scatter_and_h: titan_gpu.mie_scatter_and_h,
+                mie_ext_and_g: titan_gpu.mie_ext_and_g,
+                abs_beta_and_center: titan_gpu.abs_beta_and_center,
+                abs_width_sun_rad_scale: titan_gpu.abs_width_sun_rad_scale,
                 ..default()
             },
+            transmittance_lut: atmo_luts.titan.transmittance_lut.clone(),
+            multiscatter_lut: atmo_luts.titan.multiscatter_lut.clone(),
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.50, shell_scale: 1.035 },
+            PlanetaryAtmosphere { profile: atmo_luts.titan.profile },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.95, 0.65, 0.22, 0.48),
+                base_color: LinearRgba::new(0.95, 0.65, 0.22, 1.0),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 94.0,
@@ -4631,19 +4710,27 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(ur_init_rot)
             .with_scale(Vec3::splat(uranus_radius as f32)),
     )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let uranus_gpu = crate::atmosphere::AtmosphereGpuProfile::from(atmo_luts.uranus.profile);
         let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.50, 0.85, 0.95, 0.36),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+                color_and_alpha: Vec4::new(0.50, 0.85, 0.95, 1.0),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                rayleigh_beta_and_h: uranus_gpu.rayleigh_beta_and_h,
+                mie_scatter_and_h: uranus_gpu.mie_scatter_and_h,
+                mie_ext_and_g: uranus_gpu.mie_ext_and_g,
+                abs_beta_and_center: uranus_gpu.abs_beta_and_center,
+                abs_width_sun_rad_scale: uranus_gpu.abs_width_sun_rad_scale,
                 ..default()
             },
+            transmittance_lut: atmo_luts.uranus.transmittance_lut.clone(),
+            multiscatter_lut: atmo_luts.uranus.multiscatter_lut.clone(),
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.15, shell_scale: 1.025 },
+            PlanetaryAtmosphere { profile: atmo_luts.uranus.profile },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.50, 0.85, 0.95, 0.36),
+                base_color: LinearRgba::new(0.50, 0.85, 0.95, 1.0),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 76.0,
@@ -4949,19 +5036,27 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(nep_init_rot)
             .with_scale(Vec3::splat(neptune_radius as f32)),
     )).insert(RayTracedCelestialBody { envelope_multiplier: 1.05 }).with_children(|parent| {
+        let neptune_gpu = crate::atmosphere::AtmosphereGpuProfile::from(atmo_luts.neptune.profile);
         let atmo_mat = celestial_mats.atmosphere.add(AtmosphereShellMaterial {
             uniform_data: AtmosphereUniformData {
-                color_and_alpha: Vec4::new(0.20, 0.45, 1.0, 0.40),
-                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 0.15),
+                color_and_alpha: Vec4::new(0.20, 0.45, 1.0, 1.0),
+                sun_dir_and_twilight: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                rayleigh_beta_and_h: neptune_gpu.rayleigh_beta_and_h,
+                mie_scatter_and_h: neptune_gpu.mie_scatter_and_h,
+                mie_ext_and_g: neptune_gpu.mie_ext_and_g,
+                abs_beta_and_center: neptune_gpu.abs_beta_and_center,
+                abs_width_sun_rad_scale: neptune_gpu.abs_width_sun_rad_scale,
                 ..default()
             },
+            transmittance_lut: atmo_luts.neptune.transmittance_lut.clone(),
+            multiscatter_lut: atmo_luts.neptune.multiscatter_lut.clone(),
         });
         parent.spawn((
-            PlanetaryAtmosphere { twilight_strength: 0.15, shell_scale: 1.025 },
+            PlanetaryAtmosphere { profile: atmo_luts.neptune.profile },
             Mesh3d(sphere_mesh.clone()),
             MeshMaterial3d(atmo_mat),
             RelativisticOpticsBody {
-                base_color: LinearRgba::new(0.20, 0.45, 1.0, 0.40),
+                base_color: LinearRgba::new(0.20, 0.45, 1.0, 1.0),
                 base_emissive: LinearRgba::BLACK,
                 is_emissive_star: false,
                 rest_temperature_k: 72.0,
@@ -5614,6 +5709,7 @@ pub fn universe_switch_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut celestial_mats: CelestialMaterialAssets,
     mut earth_mats: EarthMaterialAssets,
+    atmo_luts: Res<crate::atmosphere::AtmosphereLutBank>,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -5693,6 +5789,7 @@ pub fn universe_switch_system(
                 &mut earth_mats.surface,
                 &mut earth_mats.clouds,
                 &mut earth_mats.atmosphere,
+                &atmo_luts,
                 &asset_server,
                 None,
                 j2000_days,
@@ -6817,8 +6914,8 @@ pub fn celestial_optics_system(
             let (parent_ent, ancestor_pos, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
-            let r_planet_f64 = p_r_opt.unwrap_or(6_051_800.0).max(1.0);
-            let r_atmo_f64 = r_planet_f64 * (atmo_cfg.shell_scale as f64);
+            let r_planet_f64 = p_r_opt.unwrap_or(atmo_cfg.profile.planet_radius_m).max(1.0);
+            let r_atmo_f64 = r_planet_f64 + atmo_cfg.profile.atmosphere_height_m;
 
             let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
             let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
@@ -6866,19 +6963,24 @@ pub fn celestial_optics_system(
                 ShipSpotlightsUniforms::ZERO
             };
 
-            // Rest-frame visor-scaled tint — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler!
+            let sun_scale = crate::world::solar_proximity_illuminance_factor(
+                body_pos.length() / ASTRONOMICAL_UNIT,
+            );
+            let gpu_profile = crate::atmosphere::AtmosphereGpuProfile::from(atmo_cfg.profile);
+
+            // Rest-frame physical SI profile + LUTs — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler!
             mat.uniform_data = AtmosphereUniformData {
                 color_and_alpha: Vec4::new(
                     body_optics.base_color.red * planet_visor_tint,
                     body_optics.base_color.green * planet_visor_tint,
                     body_optics.base_color.blue * planet_visor_tint,
-                    body_optics.base_color.alpha,
+                    sun_scale,
                 ),
                 sun_dir_and_twilight: Vec4::new(
                     sun_dir.x,
                     sun_dir.y,
                     sun_dir.z,
-                    atmo_cfg.twilight_strength,
+                    planet_visor_tint,
                 ),
                 radii_and_heights: Vec4::new(
                     r_planet_f64 as f32,
@@ -6913,6 +7015,11 @@ pub fn celestial_optics_system(
                 bow_spot_pos_inv_range_sq: spots.bow_pos_inv_range_sq,
                 bow_spot_dir_cos_outer: spots.bow_dir_cos_outer,
                 bow_spot_power_cos_inner: spots.bow_power_cos_inner,
+                rayleigh_beta_and_h: gpu_profile.rayleigh_beta_and_h,
+                mie_scatter_and_h: gpu_profile.mie_scatter_and_h,
+                mie_ext_and_g: gpu_profile.mie_ext_and_g,
+                abs_beta_and_center: gpu_profile.abs_beta_and_center,
+                abs_width_sun_rad_scale: gpu_profile.abs_width_sun_rad_scale,
             };
         }
     }
@@ -7235,7 +7342,8 @@ pub fn earth_optics_system(
         .map(|cb| cb.physical_radius)
         .unwrap_or_else(|| (earth_tf.scale.x as f64).max(1.0));
     let r_clouds_f64 = r_earth_f64 * 1.0022;
-    let r_atmo_f64 = r_earth_f64 * 1.022;
+    let terra_atmo_profile = crate::atmosphere::AtmosphereProfile::terra();
+    let r_atmo_f64 = r_earth_f64 + terra_atmo_profile.atmosphere_height_m;
 
     let raw_rel_shuttle = earth_upos.0 - shuttle_upos.0;
     let shuttle_dist_f64 = raw_rel_shuttle.length();
@@ -7519,8 +7627,9 @@ pub fn earth_optics_system(
         }
     }
 
-    // 3. Update Earth Volumetric Rayleigh + Mie Atmosphere Shader
+    // 3. Update Earth Physical Bruneton/Hillaire Atmosphere Shader
     if let Some(ref mut mats) = atmo_mats {
+        let terra_gpu = crate::atmosphere::AtmosphereGpuProfile::from(terra_atmo_profile);
         for (mat_handle, _parent) in atmo_query.iter() {
             if let Some(mat) = mats.get_mut(&mat_handle.0) {
                 mat.uniform_data = EarthAtmosphereUniformData {
@@ -7580,6 +7689,11 @@ pub fn earth_optics_system(
                         bow_power.z,
                         bow_cos_inner,
                     ),
+                    rayleigh_beta_and_h: terra_gpu.rayleigh_beta_and_h,
+                    mie_scatter_and_h: terra_gpu.mie_scatter_and_h,
+                    mie_ext_and_g: terra_gpu.mie_ext_and_g,
+                    abs_beta_and_center: terra_gpu.abs_beta_and_center,
+                    abs_width_sun_rad_scale: terra_gpu.abs_width_sun_rad_scale,
                 };
             }
         }
@@ -9017,6 +9131,7 @@ mod tests {
                 night_texture: Handle::default(),
                 surface_texture: Handle::default(),
                 clouds_texture: Handle::default(),
+                transmittance_lut: Handle::default(),
             });
         let cloud_handle = app
             .world_mut()
@@ -9031,6 +9146,8 @@ mod tests {
             .resource_mut::<Assets<EarthAtmosphereMaterial>>()
             .add(EarthAtmosphereMaterial {
                 uniform_data: EarthAtmosphereUniformData::default(),
+                transmittance_lut: Handle::default(),
+                multiscatter_lut: Handle::default(),
             });
 
         // Earth at +1 AU along +X (so direction from Earth toward Sol is -X)
@@ -9094,7 +9211,8 @@ mod tests {
 
         let atmo = app.world().resource::<Assets<EarthAtmosphereMaterial>>().get(&atmo_handle).unwrap();
         assert!((atmo.uniform_data.planet_center_and_radius.w - earth_r).abs() < 1.0);
-        assert!((atmo.uniform_data.sun_dir_and_atmo_radius.w - earth_r * 1.022).abs() < 10.0);
+        assert!((atmo.uniform_data.sun_dir_and_atmo_radius.w - (earth_r + 100_000.0)).abs() < 10.0);
+        assert!(atmo.uniform_data.rayleigh_beta_and_h.w > 7_500.0 && atmo.uniform_data.rayleigh_beta_and_h.w < 8_500.0);
         assert!(atmo.uniform_data.sun_dir_and_atmo_radius.x < -0.99);
 
         let clouds = app.world().resource::<Assets<EarthCloudsMaterial>>().get(&cloud_handle).unwrap();
@@ -9157,6 +9275,7 @@ mod tests {
                 night_texture: Handle::default(),
                 surface_texture: Handle::default(),
                 clouds_texture: Handle::default(),
+                transmittance_lut: Handle::default(),
             });
         let cloud_handle = app
             .world_mut()
@@ -9171,6 +9290,8 @@ mod tests {
             .resource_mut::<Assets<EarthAtmosphereMaterial>>()
             .add(EarthAtmosphereMaterial {
                 uniform_data: EarthAtmosphereUniformData::default(),
+                transmittance_lut: Handle::default(),
+                multiscatter_lut: Handle::default(),
             });
 
         let r_earth = 6_371_000.0_f64;
@@ -9446,18 +9567,20 @@ mod tests {
 
         // 4. Venus + Venus Atmosphere child
         let r_venus = 6_051_800.0_f64;
+        let venus_profile = crate::atmosphere::AtmosphereProfile::venus();
         let venus_atmo_mat = app
             .world_mut()
             .resource_mut::<Assets<AtmosphereShellMaterial>>()
             .add(AtmosphereShellMaterial {
                 uniform_data: AtmosphereUniformData::default(),
+                transmittance_lut: Handle::default(),
+                multiscatter_lut: Handle::default(),
             });
         let venus_atmo_child = app
             .world_mut()
             .spawn((
                 PlanetaryAtmosphere {
-                    twilight_strength: 0.40,
-                    shell_scale: 1.042,
+                    profile: venus_profile,
                 },
                 MeshMaterial3d(venus_atmo_mat.clone()),
                 RelativisticOpticsBody {
@@ -9538,7 +9661,8 @@ mod tests {
         // Verify Venus Atmosphere shell ray-trace uniforms
         let ven_u = app.world().resource::<Assets<AtmosphereShellMaterial>>().get(&venus_atmo_mat).unwrap().uniform_data;
         assert!((ven_u.radii_and_heights.x - r_venus as f32).abs() < 10.0);
-        assert!((ven_u.radii_and_heights.y - (r_venus * 1.042) as f32).abs() < 10.0);
+        assert!((ven_u.radii_and_heights.y - (r_venus + venus_profile.atmosphere_height_m) as f32).abs() < 10.0);
+        assert!(ven_u.rayleigh_beta_and_h.w > 10_000.0);
         assert!(ven_u.aber_rapidity_and_beta.z < -1.4);
         assert!((ven_u.aber_rapidity_and_beta.w - 0.90).abs() < 0.01);
 

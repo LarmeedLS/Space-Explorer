@@ -254,6 +254,9 @@ pub struct StarfieldUniformData {
     pub doppler_enabled: u32,
     #[allow(dead_code)]
     pub visor_mode: u32,
+    /// X = physical eye/camera star visibility `[0, 1]` (fades smoothly in bright daytime planetary skies)
+    #[allow(dead_code)]
+    pub sky_exposure: Vec4,
 }
 
 impl Material for RelativisticStarMaterial {
@@ -482,6 +485,7 @@ pub fn spawn_procedural_starfield(
     let star_mat = star_materials.add(RelativisticStarMaterial {
         uniform_data: StarfieldUniformData {
             sphere_radius,
+            sky_exposure: Vec4::new(1.0, 0.0, 0.0, 0.0),
             ..default()
         },
     });
@@ -707,15 +711,74 @@ pub fn starfield_tracking_system(
 /// 3. Relativistic Beaming (radiance boost D^3 forward, dimming aft)
 ///
 /// Sends only a 48-byte uniform buffer to the GPU via queue.write_buffer.
+/// Computes physical eye/camera star exposure visibility `[0, 1]` given the ship's position
+/// inside a planetary atmosphere:
+/// - In vacuum (`alt >= atmosphere_height`) or night side (`mu_sun <= -0.14`): returns `1.0` (100% stars).
+/// - Descending into a sunlit atmosphere (`50 km -> 20 km -> 0 m` on Terra): local Rayleigh+Mie sky
+///   luminance increases exponentially (`exp(-alt / H_R)`), smoothly drowning out faint stars first
+///   (real twilight) and extinguishing all stars in broad daytime sea-level sky while keeping Sol & Luna visible!
+pub fn compute_daytime_sky_star_visibility(
+    ship_pos: DVec3,
+    planet_pos: DVec3,
+    profile: &crate::atmosphere::AtmosphereProfile,
+) -> f32 {
+    let rel = ship_pos - planet_pos;
+    let dist = rel.length();
+    let r_outer = profile.outer_radius_m();
+    if dist >= r_outer || dist <= 1.0 {
+        return 1.0;
+    }
+
+    let alt_m = (dist - profile.planet_radius_m).max(0.0);
+    let up = rel / dist;
+    let to_sol = (-planet_pos).normalize_or_zero();
+    if to_sol.length_squared() < 1e-12 {
+        return 1.0;
+    }
+    let mu_sun = up.dot(to_sol);
+
+    // Smooth civil/nautical twilight ramp: full night below -8° (-0.14), full daytime above +7° (+0.12)
+    let t_sun = ((mu_sun - (-0.14)) / (0.12 - (-0.14))).clamp(0.0, 1.0);
+    let sun_day = t_sun * t_sun * (3.0 - 2.0 * t_sun);
+    if sun_day <= 1e-6 {
+        return 1.0;
+    }
+
+    let d_r = (-alt_m / profile.rayleigh_scale_height_m.max(1.0)).exp();
+    let d_m = (-alt_m / profile.mie_scale_height_m.max(1.0)).exp();
+    // Weighted air + aerosol density (Mars/Venus/Titan haze dims stars via Mie too!)
+    let air_density = (d_r + 0.55 * d_m).min(1.5);
+
+    let solar_prox = crate::world::solar_proximity_illuminance_factor(
+        planet_pos.length() / crate::celestial::ASTRONOMICAL_UNIT,
+    ) as f64;
+    let sky_luminance = air_density * sun_day * (profile.solar_irradiance_scale as f64 / 13.5) * solar_prox;
+
+    // Exponential eye/camera contrast masking:
+    // Terra daytime: 80km -> 1.0, 40km -> 0.89, 25km -> 0.45, 15km -> 0.06, 8km -> 0.001, 0m -> 0.0
+    let vis = (-sky_luminance * 18.0).exp() as f32;
+    if vis < 0.002 {
+        0.0
+    } else {
+        vis.clamp(0.0, 1.0)
+    }
+}
+
 /// Completely eliminates CPU per-vertex mutation and GPU buffer churn (zero memory leaks, flat 1.1GB VRAM).
 pub fn starfield_optics_system(
-    shuttle_query: Query<&crate::relativity::RelativisticState, With<crate::flight::Shuttle>>,
+    shuttle_query: Query<
+        (&crate::relativity::RelativisticState, Option<&crate::coords::UniversalPosition>),
+        With<crate::flight::Shuttle>,
+    >,
+    terra_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::EarthSurfaceBody>>,
+    atmo_shells_query: Query<(&Parent, &crate::celestial::PlanetaryAtmosphere)>,
+    body_pos_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::CelestialBody>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
     starfield_query: Query<&MeshMaterial3d<RelativisticStarMaterial>, With<ProceduralStarfield>>,
     mut star_materials: ResMut<Assets<RelativisticStarMaterial>>,
 ) {
-    let Ok(rel_state) = shuttle_query.get_single() else {
+    let Ok((rel_state, shuttle_upos_opt)) = shuttle_query.get_single() else {
         return;
     };
     let Ok(mat_handle) = starfield_query.get_single() else {
@@ -737,6 +800,29 @@ pub fn starfield_optics_system(
         crate::celestial::CanopyVisorMode::SolarFilter => 2,
     };
 
+    // Physical daytime sky exposure adaptation: fade stars out naturally inside bright sunlit atmospheres
+    let mut star_vis = 1.0_f32;
+    if let Some(shuttle_upos) = shuttle_upos_opt {
+        let ship_pos = shuttle_upos.0;
+        let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
+        for terra_upos in terra_query.iter() {
+            star_vis = star_vis.min(compute_daytime_sky_star_visibility(
+                ship_pos,
+                terra_upos.0,
+                &terra_profile,
+            ));
+        }
+        for (parent, atmo) in atmo_shells_query.iter() {
+            if let Ok(planet_upos) = body_pos_query.get(parent.get()) {
+                star_vis = star_vis.min(compute_daytime_sky_star_visibility(
+                    ship_pos,
+                    planet_upos.0,
+                    &atmo.profile,
+                ));
+            }
+        }
+    }
+
     mat.uniform_data = StarfieldUniformData {
         rapidity,
         beta: rel_state.beta as f32,
@@ -746,6 +832,7 @@ pub fn starfield_optics_system(
         aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
         doppler_enabled: if optics.doppler_enabled { 1 } else { 0 },
         visor_mode,
+        sky_exposure: Vec4::new(star_vis, 0.0, 0.0, 0.0),
     };
 }
 
@@ -1002,10 +1089,41 @@ mod tests {
             aberration_enabled: 1,
             doppler_enabled: 1,
             visor_mode: 0,
+            sky_exposure: Vec4::new(1.0, 0.0, 0.0, 0.0),
         };
         assert_eq!(uniform.aberration_enabled, 1);
         assert_eq!(uniform.doppler_enabled, 1);
         assert_eq!(uniform.sphere_radius, 400_000.0);
+        assert_eq!(uniform.sky_exposure.x, 1.0);
+
+        // Verify physical daytime sky exposure adaptation on Terra:
+        let terra = crate::atmosphere::AtmosphereProfile::terra();
+        let terra_pos = DVec3::new(crate::celestial::ASTRONOMICAL_UNIT, 0.0, 0.0);
+        // Sunlit side of Terra points toward -X (Sol at origin):
+        let vis_space = compute_daytime_sky_star_visibility(
+            terra_pos + DVec3::new(-(terra.planet_radius_m + 150_000.0), 0.0, 0.0),
+            terra_pos,
+            &terra,
+        );
+        let vis_strat = compute_daytime_sky_star_visibility(
+            terra_pos + DVec3::new(-(terra.planet_radius_m + 35_000.0), 0.0, 0.0),
+            terra_pos,
+            &terra,
+        );
+        let vis_sea_day = compute_daytime_sky_star_visibility(
+            terra_pos + DVec3::new(-(terra.planet_radius_m + 10.0), 0.0, 0.0),
+            terra_pos,
+            &terra,
+        );
+        let vis_sea_night = compute_daytime_sky_star_visibility(
+            terra_pos + DVec3::new(terra.planet_radius_m + 10.0, 0.0, 0.0),
+            terra_pos,
+            &terra,
+        );
+        assert_eq!(vis_space, 1.0, "Stars must be 100% visible in space above 100 km");
+        assert!(vis_strat > 0.3 && vis_strat < 0.98, "Stars must partially dim in sunlit 35 km stratosphere, got {}", vis_strat);
+        assert_eq!(vis_sea_day, 0.0, "Stars must vanish completely in bright noon sea-level sky");
+        assert_eq!(vis_sea_night, 1.0, "Stars must remain 100% visible on Terra's night side");
     }
 
     #[test]

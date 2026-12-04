@@ -175,9 +175,14 @@ fn fragment(
 
     // Night clouds remain softly translucent dark silhouettes so bright cities shine through,
     // and become opaque white banks wherever sunlight OR the ship's High Beam hits them!
+    // Smooth vertical cloud-deck thickness fade (±2.5 km around 14 km) & horizon grazing taper
+    // eliminates any sudden pop when descending through the cloud layer!
+    let alt_clear = smoothstep(0.0, 2500.0, abs(h_clouds));
+    let view_grazing = abs(dot(N, rest_dir));
+    let grazing_fade = mix(smoothstep(0.0, 0.16, view_grazing), 1.0, smoothstep(2500.0, 15000.0, abs(h_clouds)));
     let lit_presence = max(smoothstep(-0.20, 0.15, ndotl), spot_boost);
     let night_alpha_scale = mix(0.45, 0.92, lit_presence);
-    let alpha = clamp(pow(density, 0.82) * night_alpha_scale, 0.0, 0.94);
+    let alpha = clamp(pow(density, 0.82) * night_alpha_scale * alt_clear * grazing_fade, 0.0, 0.94);
 
     let final_rgb = day_rgb + spot_cloud_rgb + city_glow + thermal_pixel;
 

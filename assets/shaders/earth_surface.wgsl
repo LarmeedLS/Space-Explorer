@@ -12,6 +12,10 @@
     spectral_reflected_sunlight_rgb,
     spectral_planet_thermal_rgb,
 }
+#import space_explorer::atmosphere_common::{
+    sample_transmittance_lut,
+    solar_horizon_visibility,
+}
 
 struct EarthSurfaceUniformData {
     // XYZ = unit direction from Earth toward Sol (world space), W = solar illuminance scale
@@ -70,6 +74,10 @@ var surface_sampler: sampler;
 var clouds_tex: texture_2d<f32>;
 @group(2) @binding(8)
 var clouds_sampler: sampler;
+@group(2) @binding(9)
+var transmittance_tex: texture_2d<f32>;
+@group(2) @binding(10)
+var transmittance_sampler: sampler;
 
 fn eval_spotlight(
     P: vec3<f32>,
@@ -230,57 +238,55 @@ fn fragment(
     let shadow_uv = vec2<f32>(cloud_uv.x - 0.0012, clamp(cloud_uv.y + 0.0004, 0.001, 0.999));
     let cloud_shadow_density = textureSampleGrad(clouds_tex, clouds_sampler, shadow_uv, grad_x, grad_y).r;
 
-    // 4. Solar Day Illumination & Atmospheric Civil Twilight Terminator (Lorentz-invariant rest geometry)
+    // 4. Physical Solar Day Illumination & Precomputed Bruneton Atmospheric Transmittance
+    let r_atmo = r_earth + 100000.0;
     let ndotl_geom = dot(N_geom, sun_dir);
     let ndotl_relief = max(dot(N_surf, sun_dir), 0.0);
-    let terminator_smooth = smoothstep(-0.11, 0.14, ndotl_geom);
-    let solar_grazing = max(ndotl_geom + 0.025, 0.0);
-    let twilight_sky_bounce = smoothstep(-0.11, 0.05, ndotl_geom) * smoothstep(0.24, -0.02, ndotl_geom) * 0.095;
-    let diffuse_lit = terminator_smooth * mix(solar_grazing, max(ndotl_relief, solar_grazing * 0.65), 0.80)
-        + twilight_sky_bounce;
+    let sun_vis = solar_horizon_visibility(r_earth, ndotl_geom, r_earth, 0.00465);
+    let solar_grazing = max(ndotl_geom, 0.0);
+    // Subtle civil-twilight diffuse sky illumination from the sunlit stratosphere above the terminator
+    let twilight_sky_bounce = smoothstep(-0.10, 0.04, ndotl_geom) * smoothstep(0.20, -0.02, ndotl_geom) * 0.065;
+    let diffuse_lit = sun_vis * mix(solar_grazing, max(ndotl_relief, solar_grazing * 0.65), 0.80);
 
     // Cloud shadow dims sunlight hitting oceans & continents beneath thick cloud banks
     let cloud_shadow_floor = mix(0.38, 0.56, ocean_mask);
     let cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density * smoothstep(-0.02, 0.25, ndotl_geom));
 
-    // Rayleigh-filtered warm sunset/sunrise tint right along the solar terminator
-    let twilight = exp(-pow((ndotl_geom + 0.01) / 0.13, 2.0));
-    let twilight_sun = mix(vec3<f32>(1.0, 0.98, 0.95), vec3<f32>(1.0, 0.52, 0.24), twilight * 0.65);
+    // Exact physical Rayleigh + Mie + Ozone solar transmittance normalized to noon white-balance:
+    // preserves vivid Blue Marble colors at midday and naturally turns sunlight gold -> crimson at sunset!
+    let t_noon = max(sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, 1.0, r_earth, r_atmo), vec3<f32>(0.05));
+    let t_sun_raw = sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, max(ndotl_geom, 0.0), r_earth, r_atmo);
+    let sun_trans_col = clamp(t_sun_raw / t_noon, vec3<f32>(0.0), vec3<f32>(1.15));
 
     // 5. Physical Ocean Lighting: Sun-Glint + Subsurface Marine Scatter + Fresnel Daytime Sky Reflection
     let H = normalize(sun_dir + V);
     let ndoth = max(dot(N_surf, H), 0.0);
     let glint_core = pow(ndoth, 72.0) * 0.90;
     let glint_sheen = pow(ndoth, 14.0) * 0.14;
-    let ocean_spec = (glint_core + glint_sheen) * ocean_mask * cloud_shadow * smoothstep(0.0, 0.18, ndotl_geom);
+    let ocean_spec = (glint_core + glint_sheen) * ocean_mask * cloud_shadow * sun_vis * smoothstep(0.0, 0.15, ndotl_geom);
 
     let ndotv = clamp(dot(N_geom, V), 0.0, 1.0);
-    let day_sky_vis = smoothstep(-0.10, 0.22, ndotl_geom);
-    let ocean_sun_level = day_sky_vis * mix(0.32, 1.0, max(ndotl_geom, 0.0));
-    let ocean_subsurface = vec3<f32>(0.016, 0.072, 0.175)
+    let day_sky_vis = smoothstep(-0.08, 0.20, ndotl_geom);
+    let ocean_sun_level = day_sky_vis * mix(0.35, 1.0, solar_grazing);
+    let ocean_subsurface = vec3<f32>(0.026, 0.105, 0.245)
         * (ocean_mask * ocean_sun_level * cloud_shadow)
         * doppler_visor * sun_scale;
 
-    // Softly bound relativistic beaming on secondary diffuse sky-reflection & aerial haze so
-    // oceans and coastlines stay razor-sharp under 6x high-gamma beaming (zero white terminator fog!)
-    let haze_peak = max(doppler_visor.r, max(doppler_visor.g, doppler_visor.b));
-    let haze_doppler = doppler_visor * (min(haze_peak, 1.65) / max(haze_peak, 1e-5));
-
-    let fresnel_water = 0.045 + 0.955 * pow(1.0 - ndotv, 4.0);
-    let sky_reflect_col = mix(vec3<f32>(0.16, 0.42, 0.88), vec3<f32>(0.92, 0.48, 0.24), twilight * 0.65);
+    // Physical Fresnel ocean sky reflection tinted by real solar transmittance (aerial perspective is now
+    // computed purely in `earth_atmosphere.wgsl` via physical optical depth — zero duplicate fake haze!)
+    let one_minus_ndotv = max(1.0 - ndotv, 0.0);
+    let om2 = one_minus_ndotv * one_minus_ndotv;
+    let fresnel_water = 0.045 + 0.955 * (om2 * om2);
+    let sky_reflect_col = mix(vec3<f32>(0.18, 0.44, 0.90), sun_trans_col * vec3<f32>(0.85, 0.48, 0.26), 1.0 - clamp(t_sun_raw.b / max(t_noon.b, 0.05), 0.0, 1.0));
     let ocean_sky_reflect = sky_reflect_col
-        * (fresnel_water * 0.46 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
-        * haze_doppler * sun_scale;
+        * (fresnel_water * 0.56 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
+        * doppler_visor * sun_scale;
 
-    // 6. Subtle Aerial Perspective Rayleigh Blue Haze across the sunlit disk
-    let limb_haze = pow(1.0 - ndotv, 2.8) * smoothstep(-0.08, 0.35, ndotl_geom);
-    let aerial_blue = vec3<f32>(0.16, 0.42, 0.95) * haze_doppler * sun_scale * (limb_haze * 0.42);
-
-    // Tiny isotropic starlight ambient so unlit oceans aren't harsh digital zero
-    let ambient = day_albedo_shifted * vec3<f32>(0.0025, 0.0032, 0.0048) * visor_tint;
-    let land_lit = twilight_sun * day_albedo_shifted * (diffuse_lit * cloud_shadow * 1.15 * sun_scale * visor_tint);
-    let spec_lit = twilight_sun * doppler_visor * (ocean_spec * sun_scale);
-    let day_contrib = land_lit + spec_lit + ocean_subsurface + ocean_sky_reflect + aerial_blue + ambient;
+    // Tiny isotropic starlight ambient + soft blue-violet civil-twilight sky bounce
+    let ambient = day_albedo_shifted * (vec3<f32>(0.0025, 0.0032, 0.0048) + vec3<f32>(0.18, 0.28, 0.55) * twilight_sky_bounce * sun_scale) * visor_tint;
+    let land_lit = sun_trans_col * day_albedo_shifted * (diffuse_lit * cloud_shadow * 1.32 * sun_scale * visor_tint);
+    let spec_lit = sun_trans_col * doppler_visor * (ocean_spec * sun_scale);
+    let day_contrib = land_lit + spec_lit + ocean_subsurface + ocean_sky_reflect + ambient;
 
     // 7. Night-Side City Lights
     let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);

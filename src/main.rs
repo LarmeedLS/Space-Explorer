@@ -1,3 +1,4 @@
+mod atmosphere;
 mod bvh;
 mod camera;
 mod celestial;
@@ -113,6 +114,8 @@ fn main() {
         .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial>::default())
         // Unified Layer 0 ray-tracing scene registry (Step 4 -> Step 5 General Relativity ready)
         .init_resource::<crate::raytrace::UnifiedRayScene>()
+        // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
+        .init_resource::<crate::atmosphere::AtmosphereLutBank>()
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light

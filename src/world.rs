@@ -327,6 +327,7 @@ pub fn spawn_world(
     mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
     mut earth_clouds_materials: ResMut<Assets<crate::celestial::EarthCloudsMaterial>>,
     mut earth_atmo_materials: ResMut<Assets<crate::celestial::EarthAtmosphereMaterial>>,
+    atmo_luts: Res<crate::atmosphere::AtmosphereLutBank>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
     epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
@@ -408,6 +409,7 @@ pub fn spawn_world(
         &mut earth_surface_materials,
         &mut earth_clouds_materials,
         &mut earth_atmo_materials,
+        &atmo_luts,
         &asset_server,
         loading_tracker.as_deref_mut(),
         j2000_days,
@@ -1075,7 +1077,16 @@ pub fn solar_proximity_illuminance_factor(dist_au: f64) -> f32 {
 pub fn sun_light_tracking_system(
     sol_query: Query<&UniversalPosition, (With<crate::celestial::CelestialBody>, Without<crate::celestial::KeplerOrbit>)>,
     shuttle_query: Query<(&UniversalPosition, Option<&RelativisticState>), With<Shuttle>>,
-    occluders_query: Query<(&UniversalPosition, &crate::celestial::CelestialBody), (With<crate::celestial::KeplerOrbit>, Without<Shuttle>)>,
+    occluders_query: Query<
+        (
+            Entity,
+            &UniversalPosition,
+            &crate::celestial::CelestialBody,
+            Option<&crate::celestial::EarthSurfaceBody>,
+        ),
+        (With<crate::celestial::KeplerOrbit>, Without<Shuttle>),
+    >,
+    atmo_shells_query: Query<&Parent, With<crate::celestial::PlanetaryAtmosphere>>,
     visor: Res<crate::celestial::CanopyVisorState>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
     mut light_query: Query<
@@ -1167,14 +1178,17 @@ pub fn sun_light_tracking_system(
             1.0
         };
 
-        // 3. Planetary Solar Eclipse / Shadow Occlusion:
-        // When the shuttle is on the night side of a planet or moon, that body eclipses Sol.
-        // Direct sunlight and specular hull reflections fade smoothly to zero in the planetary umbra.
+        // 3. Planetary Solar Eclipse / Shadow Occlusion + Atmospheric Refraction ("Blood Moon" Reddening):
+        // - Airless bodies (Luna, Mercury, etc.) cast a crisp dark shadow (`occlusion_factor -> 0`).
+        // - Atmospheric worlds (Terra, Mars, Venus, Titan) refract grazing sunlight through their
+        //   limb while Rayleigh scattering strips blue/green light, bathing ships inside the umbra
+        //   in a dim copper-red sunset glow (the same physics that turns the Moon red during a lunar eclipse!).
         let mut occlusion_factor = 1.0f32;
+        let mut atmospheric_eclipse_red = 0.0f32;
         let ray_origin = shuttle_upos.0;
         let ray_dir = sun_dir_rest; // Unit vector from shuttle towards Sol
 
-        for (body_upos, body) in occluders_query.iter() {
+        for (body_ent, body_upos, body, earth_opt) in occluders_query.iter() {
             let to_body = body_upos.0 - ray_origin;
             let proj = to_body.dot(ray_dir);
 
@@ -1201,8 +1215,30 @@ pub fn sun_light_tracking_system(
                         let t = ((perp_dist - r) / penumbra).clamp(0.0, 1.0) as f32;
                         t * t * (3.0 - 2.0 * t)
                     };
+                    let has_atmosphere = earth_opt.is_some()
+                        || atmo_shells_query.iter().any(|p| p.get() == body_ent);
+                    if has_atmosphere && shadow < 1.0 {
+                        // Exact physical Snell horizontal refraction cone:
+                        // Earth's double horizontal refraction is 2 * 34 arcmin ≈ 1.13° (0.0198 rad).
+                        // A solar ray grazing the planet's limb `(perp = r)` can only reach `(proj, perp_dist)`
+                        // if the required inward bend angle `atan((r - perp_dist) / proj) < 1.13°`.
+                        // - Close behind Earth (e.g. LEO / 2,871 km deep in night): θ_bend >> 1.13° -> 0.0 (pitch-black umbra!)
+                        // - Right at orbital sunset (grazing within 1.13° of limb): warm copper-red sunset!
+                        // - Beyond ~321,000 km (Luna's 384,400 km orbit): opposite refraction cones cross -> Blood Moon!
+                        const MAX_REFRACT_RAD: f64 = 0.0198; // ~1.13 deg physical double horizontal refraction
+                        let inward_offset = (r - perp_dist).max(0.0);
+                        let bend_angle = (inward_offset / proj.max(1.0)).atan();
+                        if bend_angle < MAX_REFRACT_RAD {
+                            let u = (bend_angle / MAX_REFRACT_RAD).clamp(0.0, 1.0) as f32;
+                            // Rays bending closer to 1.13° pass deeper through dense sea-level air (higher extinction)
+                            let refract_trans = (1.0 - u) * (1.0 - u);
+                            let umbra_depth = 1.0 - shadow;
+                            let red_glow = 0.075 * umbra_depth * refract_trans;
+                            atmospheric_eclipse_red = atmospheric_eclipse_red.max(red_glow);
+                        }
+                    }
                     occlusion_factor = occlusion_factor.min(shadow);
-                    if occlusion_factor <= 0.0 {
+                    if occlusion_factor <= 0.0 && !has_atmosphere {
                         break;
                     }
                 }
@@ -1220,12 +1256,28 @@ pub fn sun_light_tracking_system(
         light.illuminance = world_illuminance;
 
         // Layer 1 (Player Ship): receives Sol's direct relativistic Doppler color, beaming, aberration,
-        // and planetary eclipse umbra shadow (photons traveling directly from Sol to the ship hull).
+        // planetary eclipse shadow, AND copper-red refracted sunset glow inside an atmospheric umbra!
         if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
             ship_tf.translation = -ship_sun_ray_dir * 150.0;
             *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
-            ship_light.color = Color::LinearRgba(light_col);
-            ship_light.illuminance = world_illuminance * beaming * occlusion_factor;
+            let eff_factor = (occlusion_factor + atmospheric_eclipse_red).clamp(0.0, 1.0);
+            let eclipse_col = if atmospheric_eclipse_red > 1e-4 && eff_factor > 1e-5 {
+                let red_weight = (atmospheric_eclipse_red / eff_factor).clamp(0.0, 1.0);
+                // Deep copper-red Rayleigh-filtered refracted sunset (Blood Moon spectrum)
+                let copper_r = light_col.red * 1.0;
+                let copper_g = light_col.green * 0.22;
+                let copper_b = light_col.blue * 0.05;
+                LinearRgba::new(
+                    light_col.red * (1.0 - red_weight) + copper_r * red_weight,
+                    light_col.green * (1.0 - red_weight) + copper_g * red_weight,
+                    light_col.blue * (1.0 - red_weight) + copper_b * red_weight,
+                    1.0,
+                )
+            } else {
+                light_col
+            };
+            ship_light.color = Color::LinearRgba(eclipse_col);
+            ship_light.illuminance = world_illuminance * beaming * eff_factor;
         }
 
         // 4. Relativistic Cosmic Searchlight Directional Light & Ambient Illumination:
@@ -1592,6 +1644,45 @@ mod tests {
 
         let ship_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
         assert!(ship_light.illuminance > 0.0, "Ship sunlight illuminance must be positive when line of sight to Sol is clear");
+        let full_sun_lux = ship_light.illuminance;
+
+        // Now mark the occluding planet as an atmospheric world (Terra):
+        // 1. Close behind Earth's solid bulk (10,000 km behind center -> required bend = 32.5° >> 1.13°):
+        //    ZERO light may pass through solid Earth!
+        let occluder_ent = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::celestial::KeplerOrbit>>()
+            .single(app.world());
+        app.world_mut().entity_mut(occluder_ent).insert(crate::celestial::EarthSurfaceBody);
+        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 = DVec3::new(20_000_000.0, 0.0, 0.0);
+        app.update();
+
+        let deep_umbra_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        assert_eq!(
+            deep_umbra_light.illuminance, 0.0,
+            "Light must NOT pass through solid Earth when Sol is >1.13° behind limb (got {} lux)",
+            deep_umbra_light.illuminance
+        );
+
+        // 2. Out at Lunar Eclipse distance (384,400 km behind Earth's center -> bend = 0.95° < 1.13°):
+        //    Earth's refracted sunset cones cross and cast dim copper-red Blood-Moon light!
+        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 =
+            DVec3::new(10_000_000.0 + 384_400_000.0, 0.0, 0.0);
+        app.update();
+
+        let eclipse_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        let eclipse_col = eclipse_light.color.to_linear();
+        assert!(
+            eclipse_light.illuminance > 0.0 && eclipse_light.illuminance < full_sun_lux * 0.15,
+            "Atmospheric refraction at Lunar Eclipse distance must cast dim copper-red light (0 < {} < {})",
+            eclipse_light.illuminance,
+            full_sun_lux * 0.15
+        );
+        assert!(
+            eclipse_col.red > eclipse_col.green * 3.0 && eclipse_col.red > eclipse_col.blue * 10.0,
+            "Atmospheric eclipse light must be deep copper-red, got {:?}",
+            eclipse_col
+        );
     }
 
     #[test]

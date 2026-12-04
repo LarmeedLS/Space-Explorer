@@ -6,11 +6,15 @@
     intersect_ray_planet_exact,
 }
 #import space_explorer::spectral::spectral_reflected_sunlight_rgb
+#import space_explorer::atmosphere_common::{
+    PhysicalAtmoParams,
+    integrate_physical_atmosphere,
+}
 
 struct AtmosphereUniformData {
-    // RGB = rest-frame linear atmospheric scatter tint (visor-scaled), A = peak limb opacity
+    // RGB = rest-frame visor-scaled reference tint, A = solar intensity scale
     color_and_alpha: vec4<f32>,
-    // XYZ = unit direction FROM planet TOWARDS Sol, W = twilight sunset scatter intensity (0..1)
+    // XYZ = unit direction FROM planet TOWARDS Sol, W = canopy visor tint
     sun_dir_and_twilight: vec4<f32>,
     // X = inner planet radius (m), Y = outer atmosphere radius (m), Z = exact f64 h_planet, W = exact f64 h_atmo
     radii_and_heights: vec4<f32>,
@@ -22,10 +26,16 @@ struct AtmosphereUniformData {
     aber_rapidity_and_beta: vec4<f32>,
     // XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
     flight_dir_and_gamma: vec4<f32>,
-    // Ship bow spotlight for realistic atmospheric scatter on dark hemispheres (Venus, Mars, Titan, Uranus, Neptune)
+    // Ship bow spotlight for realistic dark-side volumetric atmospheric scattering
     bow_spot_pos_inv_range_sq: vec4<f32>,
     bow_spot_dir_cos_outer: vec4<f32>,
     bow_spot_power_cos_inner: vec4<f32>,
+    // Physical SI Bruneton/Hillaire atmosphere profile (Mars, Venus, Titan, Uranus, Neptune)
+    rayleigh_beta_and_h: vec4<f32>,
+    mie_scatter_and_h: vec4<f32>,
+    mie_ext_and_g: vec4<f32>,
+    abs_beta_and_center: vec4<f32>,
+    abs_width_sun_rad_scale: vec4<f32>,
 }
 
 struct AtmoShellFragOut {
@@ -35,6 +45,14 @@ struct AtmoShellFragOut {
 
 @group(2) @binding(0)
 var<uniform> atmo: AtmosphereUniformData;
+@group(2) @binding(1)
+var transmittance_tex: texture_2d<f32>;
+@group(2) @binding(2)
+var transmittance_sampler: sampler;
+@group(2) @binding(3)
+var multiscatter_tex: texture_2d<f32>;
+@group(2) @binding(4)
+var multiscatter_sampler: sampler;
 
 @fragment
 fn fragment(
@@ -53,6 +71,9 @@ fn fragment(
     let ro = atmo.cam_rel_center_and_dist.xyz;
     let dist_m = atmo.cam_rel_center_and_dist.w;
     let c_unit = atmo.center_unit_and_inside.xyz;
+    let sun_dir = normalize(atmo.sun_dir_and_twilight.xyz);
+    let visor_tint = atmo.sun_dir_and_twilight.w;
+    let sun_intensity = atmo.color_and_alpha.a;
 
     // 1. Per-pixel camera ray un-aberration into the planet's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -75,86 +96,88 @@ fn fragment(
         discard;
     }
 
-    // Representative shell normal & Fresnel limb rim (works from space AND from inside the atmosphere!)
+    let is_far_field = dist_m >= 50.0 * r_atmo;
+    let t_ca_u = dot(c_unit, rd);
+    let t_ca_m = t_ca_u * dist_m;
+    let p_ca = (rd * t_ca_u - c_unit) * dist_m;
     let outside_atmo = h_atmo >= 0.0;
-    let N = select(hit_atmo.normal_far, hit_atmo.normal_near, outside_atmo);
-    let V = -rd;
-    let sun_dir = normalize(atmo.sun_dir_and_twilight.xyz);
 
-    let ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
-    let rim = pow(1.0 - ndotv, 2.4);
-    let path_norm = clamp((t_end - t_start) / max((r_atmo - r_planet) * 4.0, 1.0), 0.0, 1.5);
-    let density = select(clamp(path_norm * 0.75, 0.12, 1.0), mix(0.14, 1.0, rim), outside_atmo);
+    // 3. Exact physical Bruneton/Hillaire Rayleigh + Mie + Absorption + Multi-Scattering integration
+    var params: PhysicalAtmoParams;
+    params.r_planet = r_planet;
+    params.r_atmo = r_atmo;
+    params.rayleigh_beta = atmo.rayleigh_beta_and_h.xyz;
+    params.rayleigh_h = atmo.rayleigh_beta_and_h.w;
+    params.mie_scatter = atmo.mie_scatter_and_h.xyz;
+    params.mie_h = atmo.mie_scatter_and_h.w;
+    params.mie_extinction = atmo.mie_ext_and_g.xyz;
+    params.mie_g = atmo.mie_ext_and_g.w;
+    params.abs_beta = atmo.abs_beta_and_center.xyz;
+    params.abs_center = atmo.abs_beta_and_center.w;
+    params.abs_half_width = atmo.abs_width_sun_rad_scale.x;
+    params.sun_angular_radius = atmo.abs_width_sun_rad_scale.y;
+    params.solar_irradiance_scale = atmo.abs_width_sun_rad_scale.z;
 
-    // Observer-independent solar day / twilight / night terminator
-    let ndotl = dot(N, sun_dir);
-    let day_factor = smoothstep(-0.18, 0.45, ndotl);
-    let twilight_band = exp(-pow((ndotl + 0.02) / 0.16, 2.0)) * atmo.sun_dir_and_twilight.w;
+    let phys = integrate_physical_atmosphere(
+        params,
+        transmittance_tex,
+        transmittance_sampler,
+        multiscatter_tex,
+        multiscatter_sampler,
+        ro,
+        rd,
+        sun_dir,
+        t_start,
+        t_end,
+        is_far_field,
+        p_ca,
+        t_ca_m,
+        outside_atmo,
+        hits_ground,
+        sun_intensity,
+        12,
+        view.world_position.xyz,
+        atmo.bow_spot_pos_inv_range_sq,
+        atmo.bow_spot_dir_cos_outer,
+        atmo.bow_spot_power_cos_inner,
+    );
 
-    let base_col = atmo.color_and_alpha.rgb;
-    let sunset_col = vec3<f32>(1.0, 0.42, 0.14);
-    let raw_scatter = base_col * day_factor + sunset_col * twilight_band * (0.40 + 0.60 * rim);
-
-    // 3. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler
+    // 4. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler
     let d_pixel = doppler_from_rest_dir(
         rd,
         atmo.flight_dir_and_gamma.xyz,
         atmo.aber_rapidity_and_beta.w,
         atmo.flight_dir_and_gamma.w,
     );
-    let peak = max(raw_scatter.r, max(raw_scatter.g, raw_scatter.b));
-    var scatter_col = vec3<f32>(0.0);
+    var color = vec3<f32>(0.0);
+    let peak = max(phys.inscatter.r, max(phys.inscatter.g, phys.inscatter.b));
     if peak > 1e-6 {
-        scatter_col = spectral_reflected_sunlight_rgb(raw_scatter / peak, d_pixel) * peak;
+        color = spectral_reflected_sunlight_rgb(phys.inscatter / peak, d_pixel) * (peak * visor_tint);
     }
 
-    // Ship bow spotlight scattering across dark planetary atmospheres (with exact round-trip D^2 Doppler)
-    var spot_alpha_boost = 0.0;
-    if dot(atmo.bow_spot_power_cos_inner.rgb, atmo.bow_spot_power_cos_inner.rgb) > 1e-8 {
-        let t_mid = 0.5 * (t_start + t_end);
-        let P_w = view.world_position.xyz + rd * t_mid;
-        let to_light = atmo.bow_spot_pos_inv_range_sq.xyz - P_w;
-        let dist_sq = dot(to_light, to_light);
-        let factor = dist_sq * atmo.bow_spot_pos_inv_range_sq.w;
-        if dist_sq > 1e-4 && factor < 1.0 {
-            let L = to_light * inverseSqrt(dist_sq);
-            let ndotl_s = smoothstep(-0.15, 0.45, dot(N, L));
-            let cd = dot(-atmo.bow_spot_dir_cos_outer.xyz, L);
-            let cos_outer = atmo.bow_spot_dir_cos_outer.w;
-            let cos_inner = atmo.bow_spot_power_cos_inner.w;
-            let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-            if ndotl_s > 0.0 && cone_t > 0.0 {
-                let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-                let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-                let irrad = (atmo.bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2800.0;
-                let spot_raw = base_col * irrad * ndotl_s;
-                let sp = max(spot_raw.r, max(spot_raw.g, spot_raw.b));
-                if sp > 1e-6 {
-                    let d_spot = d_pixel * d_pixel;
-                    scatter_col += spectral_reflected_sunlight_rgb(spot_raw / sp, d_spot) * sp;
-                    spot_alpha_boost = clamp(sp * 1.4, 0.0, 1.0);
-                }
-            }
-        }
+    // Ship bow spotlight volumetric scatter shifted by exact round-trip double-Doppler (D^2)
+    let spot_peak = max(phys.spot_inscatter.r, max(phys.spot_inscatter.g, phys.spot_inscatter.b));
+    if spot_peak > 1e-6 {
+        let d_spot = d_pixel * d_pixel;
+        color += spectral_reflected_sunlight_rgb(phys.spot_inscatter / spot_peak, d_spot) * (spot_peak * visor_tint);
     }
 
-    let alpha = clamp(
-        atmo.color_and_alpha.a * density * max(max(day_factor, twilight_band * 0.65), spot_alpha_boost),
-        0.0,
-        0.85,
-    );
-    if alpha < 0.002 {
+    // 5. Premultiplied physical transmittance compositing: `dst_new = color + dst_old * T_view`
+    let t_view_lum = dot(phys.transmittance, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let opacity = clamp(1.0 - t_view_lum, 0.0, 1.0);
+    let out_peak = max(color.r, max(color.g, color.b));
+    if opacity < 0.0005 && out_peak < 0.0005 {
         discard;
     }
 
-    // 4. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres
+    // 6. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres
     let t_depth_raw = select(t_end * 0.995, t_start, outside_atmo);
     let t_depth = clamp(t_depth_raw, 0.101, 1.0e15);
     let p_vis = view.world_position.xyz + obs_dir * t_depth;
     let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
 
     var out: AtmoShellFragOut;
-    out.color = vec4<f32>(scatter_col, alpha);
+    out.color = vec4<f32>(color, opacity);
     out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
     return out;
 }

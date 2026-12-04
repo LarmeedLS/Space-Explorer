@@ -17,6 +17,8 @@ struct StarfieldUniform {
     aberration_enabled: u32,
     doppler_enabled: u32,
     visor_mode: u32,
+    /// X = physical eye/camera star exposure visibility in `[0, 1]` (fades smoothly to 0 in bright sunlit atmospheres), YZW = reserved
+    sky_exposure: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> uniforms: StarfieldUniform;
@@ -102,7 +104,8 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
         visor_tint = 0.50;
     }
 
-    let rgb = min(shifted_col * (beaming * brightness * visor_tint), vec3<f32>(60.0));
+    let star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
+    let rgb = min(shifted_col * (beaming * brightness * visor_tint * star_exposure), vec3<f32>(60.0));
     out.color = vec4<f32>(rgb, 1.0);
 
     return out;
