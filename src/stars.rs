@@ -10,6 +10,7 @@ use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction,
     RenderPipelineDescriptor, ShaderRef, ShaderType, SpecializedMeshPipelineError,
 };
+use bevy::render::storage::ShaderStorageBuffer;
 use bevy::render::view::NoFrustumCulling;
 use std::f32::consts::PI;
 
@@ -269,7 +270,11 @@ impl Material for RelativisticStarMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Add
+        // Queue the 12,000-star skybox in `Opaque3d` (with additive BlendState & `depth_write = false`
+        // below!) so it ALWAYS renders BEFORE `Transparent3d` (`GrCompactObjectMaterial`). That allows
+        // Black Hole & Neutron Star gravitational lenses (`One, OneMinusSrcAlpha`) to cross-fade
+        // smoothly over the real background starfield with ZERO hard depth-buffer cutout!
+        AlphaMode::Opaque
     }
 
     fn specialize(
@@ -304,6 +309,7 @@ impl Material for RelativisticStarMaterial {
 }
 
 /// Morgan-Keenan spectral classification with astrophysically realistic temperatures
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub enum SpectralClass {
     O, // Deep Electric Blue (~35,000 K)
@@ -365,32 +371,109 @@ impl SpectralClass {
     }
 }
 
-/// Spawns 12,000 procedural stars batched into a single static GPU geometry.
-/// Formatted as a realistic galactic disk (Milky Way belt) and spherical halo.
-/// Relativistic aberration and Doppler shift are computed entirely in the GPU vertex shader.
-pub fn spawn_procedural_starfield(
-    commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
-    dust_halo_materials: &mut ResMut<Assets<InterstellarDustHaloMaterial>>,
-    cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
-) {
-    let star_count = 12_000;
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
-    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(star_count * 4);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(star_count * 4);
-    let mut indices: Vec<u32> = Vec::with_capacity(star_count * 6);
+/// Cube-map spatial bucket grid resolution per face (`6 * 32 * 32 = 6,144` cells)
+pub const STAR_GRID_RES: usize = 32;
 
-    let mut rng_state: u64 = 0x5A8E_B9A1_9E37_79B9;
-    let mut rand_f32 = || {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((rng_state >> 32) as u32 as f32) / (u32::MAX as f32)
+/// Single star in the unified 12,000-star catalog shared 1:1 between the open-sky billboard mesh
+/// (`starfield.wgsl`) and the curved-spacetime GR gravitational lensing shader (`gr_compact.wgsl`).
+#[derive(Clone, Copy, Debug)]
+pub struct CatalogStar {
+    pub dir: Vec3,
+    pub ang_rad: f32,
+    pub color: Vec3,
+    pub temp_k: f32,
+    pub brightness: f32,
+}
+
+/// GPU spatial bucket header (`8 bytes`, read-only storage buffer for `gr_compact.wgsl`)
+#[derive(ShaderType, Clone, Copy, Debug, Default)]
+pub struct GpuStarCell {
+    pub start: u32,
+    pub count: u32,
+}
+
+/// GPU star entry (`32 bytes`, read-only storage buffer for `gr_compact.wgsl`):
+/// - `dir_bright_and_rad.xyz = dir * brightness` (`length = brightness`, `normalize = n_0`)
+/// - `dir_bright_and_rad.w = ang_rad` (exact billboard angular half-size `star_radius / sphere_radius`)
+/// - `color_and_temp = (r, g, b, rest_temp_k)`
+#[derive(ShaderType, Clone, Copy, Debug, Default)]
+pub struct GpuCatalogStar {
+    pub dir_bright_and_rad: Vec4,
+    pub color_and_temp: Vec4,
+}
+
+/// Shared GPU read-only storage buffers (~0.5 MB total VRAM) containing the exact same 12,000 stars
+/// as `ProceduralStarfield`, enabling Black Holes & Neutron Stars (`gr_compact.wgsl`) to bend the
+/// REAL background stars seamlessly into Einstein rings with ZERO two-layer fade or seam!
+#[derive(Resource, Clone, Debug)]
+pub struct StarCatalogGpuBuffers {
+    pub star_cells: Handle<ShaderStorageBuffer>,
+    pub star_entries: Handle<ShaderStorageBuffer>,
+}
+
+/// Maps any unit sky direction to its exact `(face, ix, iy)` cube-map spatial cell (`6 x 32 x 32`).
+/// Mirrors `star_dir_to_cube_cell_idx` in `assets/shaders/gr_compact.wgsl` bit-for-bit!
+#[inline]
+pub fn star_dir_to_cube_cell(d: Vec3) -> (usize, usize, usize) {
+    let ax = d.x.abs();
+    let ay = d.y.abs();
+    let az = d.z.abs();
+    let (face, uc, vc) = if ax >= ay && ax >= az {
+        let inv = 1.0 / ax.max(1e-8);
+        if d.x >= 0.0 {
+            (0usize, -d.z * inv, -d.y * inv)
+        } else {
+            (1usize, d.z * inv, -d.y * inv)
+        }
+    } else if ay >= az {
+        let inv = 1.0 / ay.max(1e-8);
+        if d.y >= 0.0 {
+            (2usize, d.x * inv, d.z * inv)
+        } else {
+            (3usize, d.x * inv, -d.z * inv)
+        }
+    } else {
+        let inv = 1.0 / az.max(1e-8);
+        if d.z >= 0.0 {
+            (4usize, d.x * inv, -d.y * inv)
+        } else {
+            (5usize, -d.x * inv, -d.y * inv)
+        }
+    };
+    let u = (0.5 * (uc + 1.0)).clamp(0.0, 0.999_999);
+    let v = (0.5 * (vc + 1.0)).clamp(0.0, 0.999_999);
+    let ix = ((u * STAR_GRID_RES as f32) as usize).min(STAR_GRID_RES - 1);
+    let iy = ((v * STAR_GRID_RES as f32) as usize).min(STAR_GRID_RES - 1);
+    (face, ix, iy)
+}
+
+#[inline]
+pub fn star_dir_to_cube_cell_idx(d: Vec3) -> usize {
+    let (face, ix, iy) = star_dir_to_cube_cell(d);
+    (face * STAR_GRID_RES + iy) * STAR_GRID_RES + ix
+}
+
+/// Generates the deterministic 12,000-star Milky Way + halo catalog (Morgan-Keenan OBAFGKM spectra).
+pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
+    let star_count = 12_000usize;
+    let mut stars = Vec::with_capacity(star_count);
+
+    // Deterministic xorshift64* PRNG for consistent, rich starfield across runs
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rand_f32 = || -> f32 {
+        rng_state ^= rng_state >> 12;
+        rng_state ^= rng_state << 25;
+        rng_state ^= rng_state >> 27;
+        let out = rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((out >> 32) as u32 as f32) / (u32::MAX as f32)
     };
 
     let sphere_radius = 400_000.0f32;
+    // Finer, crisper star radii (~0.70x original) so distant Sol's realistic pinpoint stands out
+    // cleanly above background stars from Saturn/Sedna while staying >= 1.3 px (zero flicker!)
+    let star_base_scale = 400_000.0 / 55_000.0 * 4.2;
 
-    for i in 0..star_count {
+    for _ in 0..star_count {
         // Galactic distribution: 65% concentrated along galactic plane, 35% spherical halo
         let is_galactic_plane = rand_f32() < 0.65;
         let (theta, phi) = if is_galactic_plane {
@@ -410,63 +493,154 @@ pub fn spawn_procedural_starfield(
             phi.sin() * theta.cos(),
             phi.cos(),
             phi.sin() * theta.sin(),
-        ).normalize();
+        )
+        .normalize();
 
-        // Spectral class & Planck blackbody temperature
         let spec_class = SpectralClass::sample_realistic(rand_f32());
-        let star_temp = spec_class.temperature_kelvin() * (0.95 + rand_f32() * 0.10);
+        let temp_k = spec_class.temperature_kelvin() * (0.95 + rand_f32() * 0.10);
         let base_col = spec_class.blackbody_color();
 
         let mag_rnd = rand_f32();
         let brightness = if mag_rnd < 0.02 {
-            // Bright navigational anchor star (Vega, Sirius, Rigel, Betelgeuse-like)
             9.0 + rand_f32() * 5.0
         } else if mag_rnd < 0.15 {
-            // Conspicuous constellation star
             4.2 + rand_f32() * 2.8
         } else {
-            // Faint field star
             2.0 + rand_f32() * 1.5
         };
 
-        // Angular size calibrated so stars span at least 1.6 - 2.0 screen pixels,
-        // completely preventing sub-pixel rasterization scintillation / sparkling during rotation.
-        let star_base_scale = 400_000.0 / 55_000.0 * 6.0;
         let star_radius = if mag_rnd < 0.02 {
-            (14.0 + rand_f32() * 6.0) * star_base_scale
+            (13.0 + rand_f32() * 5.5) * star_base_scale
         } else if mag_rnd < 0.15 {
-            (8.0 + rand_f32() * 3.5) * star_base_scale
+            (7.6 + rand_f32() * 3.2) * star_base_scale
         } else {
-            (4.8 + rand_f32() * 1.5) * star_base_scale
+            (4.5 + rand_f32() * 1.4) * star_base_scale
         };
 
+        stars.push(CatalogStar {
+            dir,
+            ang_rad: star_radius / sphere_radius,
+            color: Vec3::new(base_col.red, base_col.green, base_col.blue),
+            temp_k,
+            brightness,
+        });
+    }
+    stars
+}
+
+/// Packs the 12,000-star catalog into border-safe cube-map spatial buckets (~0.5 MB VRAM) so
+/// `gr_compact.wgsl` can evaluate the EXACT same 12,000 stars in O(2-4) single-bucket lookups!
+pub fn build_star_catalog_gpu_buffers(
+    stars: &[CatalogStar],
+    storage_buffers: &mut Assets<ShaderStorageBuffer>,
+) -> StarCatalogGpuBuffers {
+    let total_cells = 6 * STAR_GRID_RES * STAR_GRID_RES;
+    let mut buckets: Vec<Vec<GpuCatalogStar>> = vec![Vec::new(); total_cells];
+
+    for star in stars {
+        let gpu_entry = GpuCatalogStar {
+            dir_bright_and_rad: (star.dir * star.brightness).extend(star.ang_rad),
+            color_and_temp: star.color.extend(star.temp_k),
+        };
+        let up_hint = if star.dir.y.abs() > 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let t1 = star.dir.cross(up_hint).normalize();
+        let t2 = star.dir.cross(t1).normalize();
+        // Border-safe padding (matches max 4.0x relativistic radius scaling across any cell/face seam!)
+        let pad = (star.ang_rad * 4.2).max(0.0025);
+
+        let mut touched: [usize; 9] = [0; 9];
+        let mut touched_len = 0usize;
+        let center_idx = star_dir_to_cube_cell_idx(star.dir);
+        touched[touched_len] = center_idx;
+        touched_len += 1;
+
+        for k in 0..8 {
+            let a = (k as f32) * (std::f32::consts::TAU / 8.0);
+            let sample_dir = (star.dir + (t1 * a.cos() + t2 * a.sin()) * pad).normalize();
+            let idx = star_dir_to_cube_cell_idx(sample_dir);
+            if !touched[..touched_len].contains(&idx) {
+                touched[touched_len] = idx;
+                touched_len += 1;
+            }
+        }
+        for &cell_idx in &touched[..touched_len] {
+            buckets[cell_idx].push(gpu_entry);
+        }
+    }
+
+    let mut cells = Vec::with_capacity(total_cells);
+    let mut entries = Vec::with_capacity(stars.len() + stars.len() / 4);
+    for bucket in buckets {
+        let start = entries.len() as u32;
+        let count = bucket.len() as u32;
+        cells.push(GpuStarCell { start, count });
+        entries.extend(bucket);
+    }
+
+    let star_cells = storage_buffers.add(ShaderStorageBuffer::from(cells));
+    let star_entries = storage_buffers.add(ShaderStorageBuffer::from(entries));
+    StarCatalogGpuBuffers {
+        star_cells,
+        star_entries,
+    }
+}
+
+/// Spawns the 12,000-star GPU-accelerated relativistic celestial starfield (`starfield.wgsl`)
+/// along with its shared GPU spatial catalog (`StarCatalogGpuBuffers`) for 1:1 gravitational
+/// lensing in `gr_compact.wgsl`, plus the interstellar dust halo and real CMB dome.
+pub fn spawn_procedural_starfield(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
+    dust_halo_materials: &mut ResMut<Assets<InterstellarDustHaloMaterial>>,
+    cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
+    storage_buffers: &mut ResMut<Assets<ShaderStorageBuffer>>,
+) -> StarCatalogGpuBuffers {
+    let catalog = generate_12k_star_catalog();
+    let gpu_buffers = build_star_catalog_gpu_buffers(&catalog, storage_buffers);
+    commands.insert_resource(gpu_buffers.clone());
+
+    let star_count = catalog.len();
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(star_count * 4);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(star_count * 4);
+    let mut indices: Vec<u32> = Vec::with_capacity(star_count * 6);
+
+    let sphere_radius = 400_000.0f32;
+
+    for (i, star) in catalog.iter().enumerate() {
+        let star_radius = star.ang_rad * sphere_radius;
         let base_idx = (i * 4) as u32;
 
         // Position: stores [offset_x, offset_y, brightness]
-        positions.push([-star_radius, -star_radius, brightness]);
-        positions.push([ star_radius, -star_radius, brightness]);
-        positions.push([ star_radius,  star_radius, brightness]);
-        positions.push([-star_radius,  star_radius, brightness]);
+        positions.push([-star_radius, -star_radius, star.brightness]);
+        positions.push([star_radius, -star_radius, star.brightness]);
+        positions.push([star_radius, star_radius, star.brightness]);
+        positions.push([-star_radius, star_radius, star.brightness]);
 
         // Normal: stores unit rest direction n_0
-        let dir_arr = dir.to_array();
+        let dir_arr = star.dir.to_array();
         for _ in 0..4 {
             normals.push(dir_arr);
         }
 
         // Color: stores [r, g, b, rest_temp_kelvin]
-        let col_arr = [base_col.red, base_col.green, base_col.blue, star_temp];
+        let col_arr = [star.color.x, star.color.y, star.color.z, star.temp_k];
         for _ in 0..4 {
             colors.push(col_arr);
         }
 
         // UV: [-1, 1] for circular point-spread function
         uvs.push([-1.0, -1.0]);
-        uvs.push([ 1.0, -1.0]);
-        uvs.push([ 1.0,  1.0]);
-        uvs.push([-1.0,  1.0]);
+        uvs.push([1.0, -1.0]);
+        uvs.push([1.0, 1.0]);
+        uvs.push([-1.0, 1.0]);
 
-        // Two triangles forming diamond/quad
         indices.push(base_idx);
         indices.push(base_idx + 1);
         indices.push(base_idx + 2);
@@ -556,6 +730,8 @@ pub fn spawn_procedural_starfield(
         },
         NoFrustumCulling,
     ));
+
+    gpu_buffers
 }
 
 /// Constructs a 3D full-sky celestial sphere mesh (16 latitudinal rings x 64 sectors) for the
@@ -1265,5 +1441,49 @@ mod tests {
             },
         };
         assert_eq!(mat.alpha_mode(), AlphaMode::Add);
+    }
+
+    #[test]
+    fn test_shared_12k_star_catalog_cube_buckets_and_recovery() {
+        let catalog = generate_12k_star_catalog();
+        assert_eq!(catalog.len(), 12_000);
+        let mut storage_buffers = Assets::<ShaderStorageBuffer>::default();
+        let gpu = build_star_catalog_gpu_buffers(&catalog, &mut storage_buffers);
+
+        let cells_buf = storage_buffers
+            .get(&gpu.star_cells)
+            .expect("star_cells storage buffer must exist");
+        let entries_buf = storage_buffers
+            .get(&gpu.star_entries)
+            .expect("star_entries storage buffer must exist");
+
+        let expected_cell_bytes = 6 * STAR_GRID_RES * STAR_GRID_RES * std::mem::size_of::<GpuStarCell>();
+        assert_eq!(
+            cells_buf.data.as_ref().map(|d| d.len()).unwrap_or(0),
+            expected_cell_bytes,
+            "star_cells buffer must hold exact 6 * 32 * 32 spatial buckets"
+        );
+        let entry_bytes = entries_buf.data.as_ref().map(|d| d.len()).unwrap_or(0);
+        let entry_count = entry_bytes / std::mem::size_of::<GpuCatalogStar>();
+        assert!(
+            entry_count >= 12_000 && entry_count < 25_000,
+            "Border-padded star entries must be compact (< 0.8 MB VRAM), got {} entries",
+            entry_count
+        );
+
+        // Verify cube-face mapping covers all 6 cardinal directions distinctly & stays in bounds
+        let cardinals = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        for (expected_face, dir) in cardinals.iter().enumerate() {
+            let (face, ix, iy) = star_dir_to_cube_cell(*dir);
+            assert_eq!(face, expected_face);
+            assert!(ix < STAR_GRID_RES && iy < STAR_GRID_RES);
+        }
     }
 }

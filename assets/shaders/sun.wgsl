@@ -112,13 +112,14 @@ fn fragment(
     let expect_front = uniforms.aber_rapidity_and_inside.w < 0.5;
     let hit_disk = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
-    // Smooth transition from resolved close-up disk (>= 0.0045 rad) to flicker-free Gaussian star PSF (<= 0.0012 rad)
-    let far_t = 1.0 - smoothstep(0.0012, 0.0045, apparent_rad);
+    // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
+    // pinpoint star PSF (<= 0.0009 rad, ~5 AU and beyond) so Sol shrinks naturally as you leave the inner system!
+    let far_t = 1.0 - smoothstep(0.0009, 0.0028, apparent_rad);
     let obs_center = normalize(uniforms.obs_center_and_gamma.xyz);
     let obs_cos = dot(obs_dir, obs_center);
     let obs_perp = length(obs_dir - obs_center * obs_cos);
     let psf_u = obs_perp / max(psf_rad, 1e-4);
-    let psf = select(0.0, exp(-2.8 * psf_u * psf_u) * smoothstep(1.35, 0.25, psf_u), obs_cos > 0.0 && psf_u < 1.35);
+    let psf = select(0.0, exp(-2.6 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
 
     let hit_valid = (is_front == expect_front) && (hit_disk || (far_t > 0.01 && psf > 0.01));
 
@@ -168,20 +169,30 @@ fn fragment(
     );
     let sol_hdr = eval_sol_spectral_hdr(uniforms.hdr_color.rgb, visor_mode, rest_temp_k, d_pixel);
 
-    let detail = mix(disk_detail, psf, far_t);
-    let alpha = mix(select(0.0, 1.0, hit_disk), smoothstep(0.0, 0.25, psf), far_t);
-    if alpha < 0.005 {
+    // Premultiplied compositing (`final = out.rgb + dst * (1 - out.a)`):
+    // - On the true physical 696,340 km solar disk (`hit_disk == true`): `alpha = 1.0` (100% opaque
+    //   star occluding background sky/CMB, writing exact Reversed-Z depth so planets eclipse Sol!).
+    // - On the far-field optical diffraction PSF halo (`hit_disk == false`): `alpha = 0.0` (100% pure
+    //   additive starlight!) and `out.depth = 0.0` (NEVER punches a black depth hole out of the bright
+    //   CMB behind it, while foreground planets in Opaque3d still cleanly eclipse it via GreaterEqual!).
+    let psf_contrib = psf * far_t;
+    let detail = select(psf_contrib, max(disk_detail, psf_contrib), hit_disk);
+    let alpha = select(0.0, 1.0, hit_disk);
+    let peak_hdr = max(sol_hdr.r, max(sol_hdr.g, sol_hdr.b)) * detail;
+    if !hit_disk && peak_hdr < 0.002 {
         discard;
     }
 
-    // 4. Write exact Reversed-Z depth along obs_dir so Mercury/Venus/Terra/Luna cleanly eclipse Sol!
-    let t_raw = select(dist_m, hit.t_range.x, hit_disk);
-    let t_depth = clamp(t_raw, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
+    // 4. Write exact Reversed-Z depth ONLY on physical disk hits; far-field optical glare stays at far plane `0.0`
     var out: SunFragOut;
     out.color = vec4<f32>(sol_hdr * detail, alpha);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    if hit_disk {
+        let t_depth = clamp(hit.t_range.x, 0.101, 1.0e15);
+        let p_vis = view.world_position.xyz + obs_dir * t_depth;
+        let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
+        out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    } else {
+        out.depth = 0.0;
+    }
     return out;
 }

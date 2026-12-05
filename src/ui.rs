@@ -448,7 +448,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [R / Num .]             Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F]                     Auto-Aim Target Align\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -1288,7 +1288,7 @@ pub fn setup_ui(
             .with_children(|bar| {
                 bar.spawn((
                     Text::new(
-                        "[Z/L-Click] Thrust • [S/R-Click] Retro • [T/Y/G] Target • [F] Aim • [H] Warp AP • [L] Lorentz AP • [N] Radar • [B] Lights • [I] HUD • [K] Visor • [M] Mute • [W] SAS • [R] Reset • [U] Universe • [F1] Pause • [F4] Aberr • [F5] Doppler • [F6-F8] Time • [F9] Menu • [F11] Fullscreen • [F12] Quality",
+                        "[Z/L-Click] Thrust • [S/R-Click] Retro • [T/Y/G] Target • [F] Aim • [H] Warp AP • [L] Lorentz AP • [J] Orbit • [N] Radar • [B] Lights • [I] HUD • [K] Visor • [M] Mute • [W] SAS • [Shift+R] Reset • [U] Universe • [F1] Pause • [F4] Aberr • [F5] Doppler • [F6-F8] Time • [F9] Menu • [F11] Fullscreen • [F12] Quality",
                     ),
                     TextFont {
                         font: font_sans.clone(),
@@ -1500,26 +1500,55 @@ pub fn update_ui_system(
             }
         };
 
+        let format_compact_accel = |a: f64| -> String {
+            let g = a / 9.80665;
+            let a_str = if a >= 1.0e9 {
+                format!("{:.2} Gm/s²", a / 1.0e9)
+            } else if a >= 1.0e6 {
+                format!("{:.1} Mm/s²", a / 1.0e6)
+            } else if a >= 1.0e3 {
+                format!("{:.1} km/s²", a / 1.0e3)
+            } else {
+                format!("{:.2} m/s²", a)
+            };
+            let g_str = if g >= 1.0e9 {
+                format!("{:.2} Gg", g / 1.0e9)
+            } else if g >= 1.0e6 {
+                format!("{:.2} Mg", g / 1.0e6)
+            } else if g >= 1.0e3 {
+                format!("{:.1} kg", g / 1.0e3)
+            } else {
+                format!("{:.2} g", g)
+            };
+            format!("{} ({})", a_str, g_str)
+        };
+
         let grav_mag = shuttle.current_grav_accel;
-        let grav_g = grav_mag / 9.80665;
-        let mut grav_str = if grav_mag >= 1_000_000.0 {
-            format!("{:.1}M m/s² ({:.2}M g)", grav_mag / 1_000_000.0, grav_g / 1_000_000.0)
-        } else if grav_mag >= 1_000.0 {
-            format!("{:.1} km/s² ({:.1} g)", grav_mag / 1_000.0, grav_g)
-        } else if grav_mag >= 0.01 {
-            format!("{:.2} m/s² ({:.2} g)", grav_mag, grav_g)
+        let mut grav_str = if grav_mag >= 0.01 {
+            format_compact_accel(grav_mag)
         } else {
             "0.00 m/s² [FREE-FALL]".to_string()
         };
         if let Some(ref gf) = gr_ctx.grav_field {
             if gf.inside_event_horizon {
-                grav_str.push_str("  [EVENT HORIZON CROSSED • R to Reset]");
-            } else if gf.tidal_accel_m_s2 >= 0.05 {
-                let tg = gf.tidal_accel_m_s2 / 9.80665;
-                if gf.tidal_accel_m_s2 >= 1_000.0 {
-                    grav_str.push_str(&format!(" | TIDAL: {:.1} km/s² ({:.0} g)", gf.tidal_accel_m_s2 / 1_000.0, tg));
+                grav_str.push_str(&format!(
+                    "\nGR FIELD:  r={:.2} r_s • EVENT HORIZON CROSSED [Shift+R Reset]",
+                    gf.nearest_r_over_rs
+                ));
+            } else if gf.nearest_r_over_rs < 250.0 {
+                let v_esc_pct = gf.escape_vel_beta * 100.0;
+                if gf.tidal_accel_m_s2 >= 0.05 {
+                    grav_str.push_str(&format!(
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c • TIDAL: {}",
+                        gf.nearest_r_over_rs,
+                        v_esc_pct,
+                        format_compact_accel(gf.tidal_accel_m_s2),
+                    ));
                 } else {
-                    grav_str.push_str(&format!(" | TIDAL: {:.2} m/s² ({:.2} g)", gf.tidal_accel_m_s2, tg));
+                    grav_str.push_str(&format!(
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c",
+                        gf.nearest_r_over_rs, v_esc_pct
+                    ));
                 }
             }
         }
@@ -1549,12 +1578,27 @@ pub fn update_ui_system(
             **text = msg.clone();
             *color = TextColor(Color::srgb(0.45, 0.92, 1.0));
         } else if gr_ctx.grav_field.as_ref().map_or(false, |gf| gf.inside_event_horizon) {
-            **text = "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [R] to Reset to Terra)".to_string();
+            **text = "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [Shift+R] to Reset to Terra)".to_string();
             *color = TextColor(Color::srgb(1.0, 0.25, 0.25));
         } else if shuttle.occlusion_warning_timer > 0.0 {
             let obs_name = nav.occluded_by_name.as_deref().unwrap_or("OBSTACLE");
             **text = format!("AUTOPILOT INHIBITED: LINE OF SIGHT BLOCKED BY [{}]! CLEAR OBSTACLE TO ENGAGE", obs_name.to_uppercase());
             *color = TextColor(Color::srgb(1.0, 0.40, 0.1)); // Bright Warning Orange
+        } else if shuttle.orbit_warning_timer > 0.0 && !shuttle.orbit_warning_msg.is_empty() {
+            **text = format!("ORBIT INSERT INHIBITED: {}", shuttle.orbit_warning_msg);
+            *color = TextColor(Color::srgb(1.0, 0.42, 0.15)); // Bright Warning Orange
+        } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::OrbitInsert {
+            let phase_str = match shuttle.autopilot_phase {
+                crate::flight::AutopilotPhase::Aligning => "ALIGNING TO ORBITAL BURN",
+                crate::flight::AutopilotPhase::Accelerating => "CIRCULARIZING ORBIT BURN",
+                _ => "ORBIT INSERTION",
+            };
+            **text = format!(
+                "AUTOPILOT [ORBIT/J]: {} (Δv {:.1} km/s) [J to disengage]",
+                phase_str,
+                shuttle.orbit_remaining_dv_m_s / 1_000.0
+            );
+            *color = TextColor(Color::srgb(0.32, 0.98, 0.65)); // Emerald Mint
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive {
             let phase_str = match shuttle.autopilot_phase {
                 crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING INTERCEPT",
@@ -1589,8 +1633,11 @@ pub fn update_ui_system(
             };
             **text = format!("AUTOPILOT [LORENTZ/L]: {} [L to disengage]", phase_str);
             *color = TextColor(Color::srgb(0.25, 0.90, 1.0)); // Cyan
+        } else if shuttle.force_align {
+            **text = format!("AUTOPILOT [FORCE AIM/Ctrl+F]: [LOCKED ON {} • F stop / Shift+F free-spin]", nav.target_name);
+            *color = TextColor(Color::srgb(1.0, 0.84, 0.25)); // Bright Gold
         } else if shuttle.align_to_target || shuttle.autopilot_mode == crate::flight::AutopilotMode::AlignOnly {
-            **text = format!("AUTOPILOT [AIM/F]: [TRACKING {} • F to disengage]", nav.target_name);
+            **text = format!("AUTOPILOT [AIM/F]: [TRACKING {} • F stop / Shift+F free-spin]", nav.target_name);
             *color = TextColor(Color::srgb(0.2, 0.95, 1.0));
         } else if shuttle.flight_assist {
             let free_str = if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 || camera.free_look_active {
@@ -1707,8 +1754,11 @@ pub fn update_ui_system(
             .map(|gf| gf.grav_gamma.max(1.0))
             .unwrap_or(1.0);
         let total_gamma = rel_state.gamma * grav_gamma;
-        let dilation_str = if grav_gamma > 1.001 {
-            format!("{:>8.3} : 1 [GR {:.2}x]", total_gamma, grav_gamma)
+        let dilation_str = if grav_gamma > 1.0005 {
+            format!(
+                "{:>8.3} : 1 [SR {:.2}× • GR {:.2}×]",
+                total_gamma, rel_state.gamma, grav_gamma
+            )
         } else {
             format!("{:>8.3} : 1", total_gamma)
         };
@@ -2367,6 +2417,10 @@ pub fn hud_display_update_system(
         status_tags.push("[WARP AP]".to_string());
     } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz {
         status_tags.push("[LORENTZ AP]".to_string());
+    } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::OrbitInsert {
+        status_tags.push("[ORBIT AP]".to_string());
+    } else if shuttle.force_align {
+        status_tags.push("[FORCE AIM]".to_string());
     } else if shuttle.braking_active {
         status_tags.push("[BRAKE]".to_string());
     }
@@ -2622,23 +2676,29 @@ pub fn update_autopilot_banner_system(
 
     let is_active_ap = matches!(
         shuttle.autopilot_mode,
-        crate::flight::AutopilotMode::Hyperdrive | crate::flight::AutopilotMode::Lorentz
+        crate::flight::AutopilotMode::Hyperdrive
+            | crate::flight::AutopilotMode::Lorentz
+            | crate::flight::AutopilotMode::OrbitInsert
     );
-    // In Full HUD, the left telemetry panel already displays the orange occlusion warning.
+    // In Full HUD, the left telemetry panel already displays the orange occlusion/orbit warning.
     // In Minimal (simplified) HUD, show a compact pill docked directly below the top-center target pill.
     let show_minimal_occlusion_alert = !is_active_ap
-        && shuttle.occlusion_warning_timer > 0.0
+        && (shuttle.occlusion_warning_timer > 0.0 || shuttle.orbit_warning_timer > 0.0)
         && hud_state.mode == HudDisplayMode::Minimal;
 
     if show_minimal_occlusion_alert {
-        let obs_upper = nav
-            .occluded_by_name
-            .as_deref()
-            .unwrap_or("OBSTACLE")
-            .to_uppercase();
         let warn_color = Color::srgb(1.0, 0.45, 0.12);
         let warn_border = warn_color.with_alpha(0.85);
-        let title_str = format!("AUTOPILOT BLOCKED BY [{}]", obs_upper);
+        let title_str = if shuttle.orbit_warning_timer > 0.0 && !shuttle.orbit_warning_msg.is_empty() {
+            format!("ORBIT: {}", shuttle.orbit_warning_msg)
+        } else {
+            let obs_upper = nav
+                .occluded_by_name
+                .as_deref()
+                .unwrap_or("OBSTACLE")
+                .to_uppercase();
+            format!("AUTOPILOT BLOCKED BY [{}]", obs_upper)
+        };
         for (mut node, _) in root_query.iter_mut() {
             if node.display != Display::None {
                 node.display = Display::None;
@@ -2672,21 +2732,38 @@ pub fn update_autopilot_banner_system(
     }
 
     let is_hyperdrive = shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive;
-    let mode_short = if is_hyperdrive { "HYPERDRIVE" } else { "LORENTZ" };
-    let disengage_key = if is_hyperdrive { "H" } else { "L" };
+    let is_orbit_insert = shuttle.autopilot_mode == crate::flight::AutopilotMode::OrbitInsert;
+    let mode_short = if is_orbit_insert {
+        "ORBIT INSERT"
+    } else if is_hyperdrive {
+        "HYPERDRIVE"
+    } else {
+        "LORENTZ"
+    };
+    let disengage_key = if is_orbit_insert {
+        "J"
+    } else if is_hyperdrive {
+        "H"
+    } else {
+        "L"
+    };
     let target_upper = if nav.target_name.is_empty() {
         "TARGET".to_string()
     } else {
         nav.target_name.to_uppercase()
     };
 
-    let accent_color = match shuttle.autopilot_phase {
-        crate::flight::AutopilotPhase::Calculating => Color::srgb(0.25, 0.98, 1.0),
-        crate::flight::AutopilotPhase::Flipping
-        | crate::flight::AutopilotPhase::Decelerating
-        | crate::flight::AutopilotPhase::EmergencyBraking => Color::srgb(1.0, 0.78, 0.25),
-        _ if is_hyperdrive => Color::srgb(0.92, 0.48, 1.0),
-        _ => Color::srgb(0.28, 0.90, 1.0),
+    let accent_color = if is_orbit_insert {
+        Color::srgb(0.32, 0.98, 0.65)
+    } else {
+        match shuttle.autopilot_phase {
+            crate::flight::AutopilotPhase::Calculating => Color::srgb(0.25, 0.98, 1.0),
+            crate::flight::AutopilotPhase::Flipping
+            | crate::flight::AutopilotPhase::Decelerating
+            | crate::flight::AutopilotPhase::EmergencyBraking => Color::srgb(1.0, 0.78, 0.25),
+            _ if is_hyperdrive => Color::srgb(0.92, 0.48, 1.0),
+            _ => Color::srgb(0.28, 0.90, 1.0),
+        }
     };
     let border_color = accent_color.with_alpha(0.72);
 
@@ -2735,9 +2812,17 @@ pub fn update_autopilot_banner_system(
     let full_phase_label = match shuttle.autopilot_phase {
         crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING ORBITAL INTERCEPT",
         crate::flight::AutopilotPhase::PreBraking => "PRE-LAUNCH VELOCITY CANCEL",
-        crate::flight::AutopilotPhase::Aligning => "INTERCEPT VECTOR ALIGNMENT",
+        crate::flight::AutopilotPhase::Aligning => {
+            if is_orbit_insert {
+                "ALIGNING TO ORBITAL BURN VECTOR"
+            } else {
+                "INTERCEPT VECTOR ALIGNMENT"
+            }
+        }
         crate::flight::AutopilotPhase::Accelerating => {
-            if is_hyperdrive {
+            if is_orbit_insert {
+                "RELATIVISTIC CIRCULARIZATION BURN"
+            } else if is_hyperdrive {
                 "RELATIVISTIC WARP ACCELERATION"
             } else {
                 "BRACHISTOCHRONE ACCELERATION (HALF 1)"
@@ -2762,64 +2847,83 @@ pub fn update_autopilot_banner_system(
         .as_ref()
         .map_or(false, |s| s.throttled_for_autopilot);
 
-    let explanation = match shuttle.autopilot_phase {
-        crate::flight::AutopilotPhase::Calculating => {
-            if plan.valid && plan.intercept_drift_m >= 1.0 {
-                let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
-                let tgt_vel_km_s = plan.predicted_intercept_vel.length() / 1_000.0;
-                format!(
-                    "Predicting moving target's future orbit (orbital speed {:.1} km/s, intercept lead +{}). Trajectory is locked independent of slow-mo / fast-forward.",
-                    tgt_vel_km_s, drift_str
-                )
-            } else {
-                "Solving relativistic acceleration curve and braking trigger ahead of launch. Trajectory is locked independent of slow-mo / fast-forward.".to_string()
+    let explanation = if is_orbit_insert {
+        match shuttle.autopilot_phase {
+            crate::flight::AutopilotPhase::Aligning => {
+                "Slewing nose onto the relativistic circular orbital burn vector while RCS holds radial altitude.".to_string()
+            }
+            _ => {
+                "Firing main engines to match exact Paczyński–Wiita relativistic circular velocity for hands-free free-fall orbit.".to_string()
             }
         }
-        crate::flight::AutopilotPhase::PreBraking => {
-            "Canceling local relative drift before aligning onto the predicted orbital intercept vector.".to_string()
-        }
-        crate::flight::AutopilotPhase::Aligning => {
-            if plan.valid && plan.intercept_drift_m >= 1_000.0 {
-                let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
-                format!(
-                    "Aligning nose toward predicted future position (+{} ahead of current orbit) before ignition.",
-                    drift_str
-                )
-            } else {
-                "Aligning nose onto target intercept vector before main engine ignition.".to_string()
+    } else {
+        match shuttle.autopilot_phase {
+            crate::flight::AutopilotPhase::Calculating => {
+                if plan.valid && plan.intercept_drift_m >= 1.0 {
+                    let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
+                    let tgt_vel_km_s = plan.predicted_intercept_vel.length() / 1_000.0;
+                    format!(
+                        "Predicting moving target's future orbit (orbital speed {:.1} km/s, intercept lead +{}). Trajectory is locked independent of slow-mo / fast-forward.",
+                        tgt_vel_km_s, drift_str
+                    )
+                } else {
+                    "Solving relativistic acceleration curve and braking trigger ahead of launch. Trajectory is locked independent of slow-mo / fast-forward.".to_string()
+                }
             }
-        }
-        crate::flight::AutopilotPhase::Accelerating => {
-            if is_hyperdrive {
-                "Accelerating into relativistic warp toward the predicted intercept while tracking exact warp-drop distance.".to_string()
-            } else {
-                "Burning toward midpoint along the brachistochrone curve — solving the exact 180° turnover point automatically.".to_string()
+            crate::flight::AutopilotPhase::PreBraking => {
+                "Canceling local relative drift before aligning onto the predicted orbital intercept vector.".to_string()
             }
-        }
-        crate::flight::AutopilotPhase::Cruising => {
-            "Coasting at relativistic cruise velocity and monitoring real-time stopping distance for warp drop.".to_string()
-        }
-        crate::flight::AutopilotPhase::Flipping => {
-            "Executing midcourse 180° flip — swinging main engines forward to cancel relativistic momentum cleanly.".to_string()
-        }
-        crate::flight::AutopilotPhase::Decelerating => {
-            "Firing full relativistic retro-burn to shed velocity along the exact braking profile without overshoot.".to_string()
-        }
-        crate::flight::AutopilotPhase::EmergencyBraking => {
-            "Warp drop active — exponential kinetic damping bleeding speed for zero-overshoot orbital arrival.".to_string()
-        }
-        crate::flight::AutopilotPhase::TerminalApproach => {
-            "Fine-tuning close approach and matching target orbital velocity for safe parking.".to_string()
-        }
-        crate::flight::AutopilotPhase::Arrived => {
-            "Arrived at target orbit and matched local orbital velocity.".to_string()
-        }
-        crate::flight::AutopilotPhase::Idle => {
-            "Relativistic autopilot engaged.".to_string()
+            crate::flight::AutopilotPhase::Aligning => {
+                if plan.valid && plan.intercept_drift_m >= 1_000.0 {
+                    let drift_str = crate::navigation::format_nav_distance(plan.intercept_drift_m);
+                    format!(
+                        "Aligning nose toward predicted future position (+{} ahead of current orbit) before ignition.",
+                        drift_str
+                    )
+                } else {
+                    "Aligning nose onto target intercept vector before main engine ignition.".to_string()
+                }
+            }
+            crate::flight::AutopilotPhase::Accelerating => {
+                if is_hyperdrive {
+                    "Accelerating into relativistic warp toward the predicted intercept while tracking exact warp-drop distance.".to_string()
+                } else {
+                    "Burning toward midpoint along the brachistochrone curve — solving the exact 180° turnover point automatically.".to_string()
+                }
+            }
+            crate::flight::AutopilotPhase::Cruising => {
+                "Coasting at relativistic cruise velocity and monitoring real-time stopping distance for warp drop.".to_string()
+            }
+            crate::flight::AutopilotPhase::Flipping => {
+                "Executing midcourse 180° flip — swinging main engines forward to cancel relativistic momentum cleanly.".to_string()
+            }
+            crate::flight::AutopilotPhase::Decelerating => {
+                "Firing full relativistic retro-burn to shed velocity along the exact braking profile without overshoot.".to_string()
+            }
+            crate::flight::AutopilotPhase::EmergencyBraking => {
+                "Warp drop active — exponential kinetic damping bleeding speed for zero-overshoot orbital arrival.".to_string()
+            }
+            crate::flight::AutopilotPhase::TerminalApproach => {
+                "Fine-tuning close approach and matching target orbital velocity for safe parking.".to_string()
+            }
+            crate::flight::AutopilotPhase::Arrived => {
+                "Arrived at target orbit and matched local orbital velocity.".to_string()
+            }
+            crate::flight::AutopilotPhase::Idle => {
+                "Relativistic autopilot engaged.".to_string()
+            }
         }
     };
 
-    let plan_line = if plan.valid {
+    let plan_line = if is_orbit_insert {
+        format!(
+            "Target v_circ: {:.2} km/s ({:.2}% c) • Remaining Δv: {:.2} km/s • [{}] Disengage",
+            shuttle.orbit_target_speed_m_s / 1_000.0,
+            (shuttle.orbit_target_speed_m_s / crate::relativity::REAL_C) * 100.0,
+            shuttle.orbit_remaining_dv_m_s / 1_000.0,
+            disengage_key,
+        )
+    } else if plan.valid {
         let peak_beta_pct = plan.planned_peak_rapidity.tanh() * 100.0;
         let peak_gamma_str = if plan.planned_peak_gamma >= 10_000.0 {
             format!("{:.2e}×", plan.planned_peak_gamma)
@@ -3474,7 +3578,7 @@ pub fn crosshair_hover_system(
     hud_state: Option<Res<HudDisplayState>>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
+    shuttle_query: Query<(&UniversalPosition, &Shuttle), With<Shuttle>>,
     targets_query: Query<(Entity, &crate::celestial::NavTarget, &UniversalPosition, &Transform)>,
     mut crosshair_query: Query<&mut Node, With<FlightCrosshairUi>>,
     mut hover_text_query: Query<&mut Text, With<CrosshairHoverText>>,
@@ -3516,7 +3620,7 @@ pub fn crosshair_hover_system(
     let Ok(window) = windows.get_single() else {
         return;
     };
-    let Ok(shuttle_upos) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, shuttle)) = shuttle_query.get_single() else {
         return;
     };
 
@@ -3551,7 +3655,12 @@ pub fn crosshair_hover_system(
 
             if pixel_dist <= hover_tolerance && pixel_dist < min_pixel_dist {
                 min_pixel_dist = pixel_dist;
-                let true_dist = (target_upos.0 - shuttle_upos.0).length();
+                let true_dist = crate::coords::relative_pos_compensated(
+                    target_upos.0,
+                    shuttle_upos.0,
+                    shuttle.position_residual,
+                )
+                .length();
                 closest_target = Some((ent, target.name, true_dist));
             }
         }

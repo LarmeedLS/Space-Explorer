@@ -301,8 +301,9 @@ pub fn relativistic_config_system(
 
     // TIME SCALE / BULLET-TIME CONTROLS (driven by single canonical TIME_SCALE_PRESETS):
     // F6 or [ / BracketLeft: Slow down simulation (down to 0.005x)
-    // F7 or ] / BracketRight: Speed up simulation (up to 5.0x)
+    // F7 or ] / BracketRight: Speed up simulation (up to 1000.0x)
     // F8 or \ / Backslash: Reset time scale to 1.0 (realtime)
+    let prev_ts = config.time_scale;
     if keyboard.just_pressed(KeyCode::F6) || keyboard.just_pressed(KeyCode::BracketLeft) {
         config.time_scale = step_time_scale_down(config.time_scale);
     }
@@ -311,6 +312,12 @@ pub fn relativistic_config_system(
     }
     if keyboard.just_pressed(KeyCode::F8) || keyboard.just_pressed(KeyCode::Backslash) {
         config.time_scale = 1.0;
+    }
+    if (config.time_scale - prev_ts).abs() > 1e-9 {
+        info!(
+            "[TIME] Simulation speed changed: {:.4}x -> {:.4}x",
+            prev_ts, config.time_scale
+        );
     }
 
     if config_changed {

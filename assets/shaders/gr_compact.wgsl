@@ -11,6 +11,7 @@
     gr_fbm3,
     gr_rk4_step,
     sample_lensed_deep_sky,
+    sample_unified_starfield,
 }
 
 struct GrCompactUniformData {
@@ -31,6 +32,8 @@ struct GrCompactUniformData {
     flight_dir_and_gamma: vec4<f32>,
     // X = coordinate time (s), Y = visor tint, Z = observer grav blueshift, W = axial spin rad/s
     time_visor_gr_spin: vec4<f32>,
+    // XYZ = ship bow headlight world forward dir, W = close-range photon-ring boomerang strength (0 = OFF)
+    headlight_dir_and_intensity: vec4<f32>,
 }
 
 struct GrFragOut {
@@ -38,8 +41,131 @@ struct GrFragOut {
     @builtin(frag_depth) depth: f32,
 }
 
+struct GpuStarCell {
+    start: u32,
+    count: u32,
+}
+
+struct GpuCatalogStar {
+    // xyz = unit rest dir * brightness (`length = brightness`, `normalize = n0`), w = ang_rad
+    dir_bright_and_rad: vec4<f32>,
+    // rgb = rest linear color, a = rest temperature in Kelvin
+    color_and_temp: vec4<f32>,
+}
+
 @group(2) @binding(0)
 var<uniform> gr: GrCompactUniformData;
+@group(2) @binding(1)
+var<storage, read> star_cells: array<GpuStarCell>;
+@group(2) @binding(2)
+var<storage, read> star_entries: array<GpuCatalogStar>;
+
+/// Maps any unit sky direction into the exact same `6 x 32 x 32` cube-map cell as `src/stars.rs`.
+fn star_dir_to_cube_cell_idx(d: vec3<f32>) -> u32 {
+    let ax = abs(d.x);
+    let ay = abs(d.y);
+    let az = abs(d.z);
+    var face = 0u;
+    var uc = 0.0;
+    var vc = 0.0;
+    if ax >= ay && ax >= az {
+        let inv = 1.0 / max(ax, 1e-8);
+        if d.x >= 0.0 {
+            face = 0u;
+            uc = -d.z * inv;
+            vc = -d.y * inv;
+        } else {
+            face = 1u;
+            uc = d.z * inv;
+            vc = -d.y * inv;
+        }
+    } else if ay >= az {
+        let inv = 1.0 / max(ay, 1e-8);
+        if d.y >= 0.0 {
+            face = 2u;
+            uc = d.x * inv;
+            vc = d.z * inv;
+        } else {
+            face = 3u;
+            uc = d.x * inv;
+            vc = -d.z * inv;
+        }
+    } else {
+        let inv = 1.0 / max(az, 1e-8);
+        if d.z >= 0.0 {
+            face = 4u;
+            uc = d.x * inv;
+            vc = -d.y * inv;
+        } else {
+            face = 5u;
+            uc = -d.x * inv;
+            vc = -d.y * inv;
+        }
+    }
+    let u = clamp(0.5 * (uc + 1.0), 0.0, 0.999999);
+    let v = clamp(0.5 * (vc + 1.0), 0.0, 0.999999);
+    let ix = min(u32(u * 32.0), 31u);
+    let iy = min(u32(v * 32.0), 31u);
+    return (face * 32u + iy) * 32u + ix;
+}
+
+/// Evaluates the EXACT SAME 12,000-star catalog as `starfield.wgsl` along a curved RK4 geodesic
+/// direction `lensed_world`! Matches position, size, spectral color, Doppler beaming, and Airy PSF
+/// 1:1 so real background stars bend seamlessly into Einstein rings with ZERO two-layer fade!
+fn sample_exact_12k_catalog(
+    lensed_world: vec3<f32>,
+    d_sky_sr: f32,
+    g_obs: f32,
+    gamma: f32,
+    beta: f32,
+    star_visor_tint: f32,
+) -> vec3<f32> {
+    let d = normalize(lensed_world);
+    let cell_idx = star_dir_to_cube_cell_idx(d);
+    let cell = star_cells[cell_idx];
+    if cell.count == 0u {
+        return vec3<f32>(0.0);
+    }
+
+    let gamma_safe = max(gamma, 1.0);
+    let size_comp = clamp(1.0 / (1.0 + 0.085 * log(gamma_safe)), 0.58, 1.0);
+    let sr_rad_scale = select(1.0, clamp(d_sky_sr, 0.25, 4.0), beta > 1e-5);
+    let has_shift = beta > 1e-5 || g_obs > 1.001;
+    let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.001), has_shift);
+    let doppler = min(raw_doppler, 24.0);
+
+    var beaming = 1.0;
+    if has_shift {
+        if raw_doppler < 1.0 {
+            beaming = raw_doppler * raw_doppler * raw_doppler;
+        } else {
+            let low_beam = min(raw_doppler * raw_doppler * raw_doppler, 12.0);
+            let high_boost = 1.0 + 1.45 * smoothstep(2.2, 50.0, raw_doppler);
+            let ultra_uv_ease = 1.0 / (1.0 + pow(max(raw_doppler - 1200.0, 0.0) / 2500.0, 1.2));
+            beaming = low_beam * high_boost * ultra_uv_ease;
+        }
+    }
+
+    var acc = vec3<f32>(0.0);
+    for (var k = 0u; k < cell.count; k = k + 1u) {
+        let s = star_entries[cell.start + k];
+        let brightness = length(s.dir_bright_and_rad.xyz);
+        let n0 = s.dir_bright_and_rad.xyz / max(brightness, 1e-6);
+        let ang_rad_eff = max(s.dir_bright_and_rad.w * size_comp * sr_rad_scale, 1e-5);
+        let diff = d - n0;
+        let dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
+        if dist_sq < 1.0 {
+            var col = s.color_and_temp.rgb;
+            if has_shift {
+                col = spectral_star_rgb(doppler * s.color_and_temp.a, 2.0);
+            }
+            let falloff = exp(-1.85 * dist_sq) * (1.0 - dist_sq);
+            let star_hdr = min(col * (beaming * brightness * star_visor_tint), vec3<f32>(120.0));
+            acc += star_hdr * falloff;
+        }
+    }
+    return acc;
+}
 
 /// Evaluates relativistic Novikov-Thorne accretion disk plasma emission at local crossing point `p_rs`
 /// (in `r_s = 1` units), including Keplerian orbital Doppler beaming + gravitational redshift!
@@ -103,11 +229,66 @@ fn eval_accretion_disk(
     return vec4<f32>(emissive, alpha);
 }
 
+/// Evaluates physical optical emission for a luminous Neutron Star (`RX J1856.5-3754`, M_V = +20.1):
+/// 1. Far-field unresolved pinpoint PSF: drops physically to `0.0` beyond 30 AU (naked-eye limit m_V = +6.5,
+///    so at 401 ly it is 100% invisible instead of an artificial glowing circle!) and scales with real Doppler beaming.
+/// 2. Close-range CIE corneal/lens optical veiling glare (`L_veil ~ E / (theta^2 + theta_0^2)`): ONLY activates
+///    when flux exceeds ~4x midday Sun (< 66,000 km) — ZERO flat fog ball, ZERO hard edge, blazing blinding
+///    white-blue glare at 1,600 km (8,100x Sun!) that [K] Solar Filter immediately cuts by 67x!
+fn eval_ns_optical_glare(ang_from_center: f32, dist_m: f32, r_solid_u: f32, dist_u: f32, g_total: f32) -> f32 {
+    // Real naked-eye visibility cutoff (~30 AU = 4.5e12 m); completely invisible at 401 ly!
+    let vis_fade = smoothstep(4.5e12, 3.0e11, dist_m);
+    if vis_fade <= 1e-4 {
+        return 0.0;
+    }
+    let doppler_beam = clamp(g_total * g_total * g_total, 0.0, 12.0);
+    let solar_flux = pow(132000000.0 / max(dist_m, 11500.0), 2.0);
+    var total_lum = 0.0;
+
+    // A) Unresolved pinpoint star PSF (fades cleanly to 0 once solid 11.5 km disk resolves)
+    let ang_disk = r_solid_u / max(dist_u, 1.0);
+    let far_t = smoothstep(0.0035, 0.0007, ang_disk);
+    if far_t > 1e-4 {
+        let psf_rad = 0.0016;
+        let psf_u = ang_from_center / psf_rad;
+        if psf_u < 1.35 {
+            let psf = exp(-3.0 * psf_u * psf_u) * smoothstep(1.35, 0.20, psf_u);
+            let intensity = clamp(120.0 * pow(max(solar_flux, 1e-10), 0.28), 0.0, 340.0);
+            total_lum += psf * intensity * far_t;
+        }
+    }
+
+    // B) Close-range CIE 1/(theta^2 + theta_0^2) optical diffraction & corneal veiling glare
+    //    (only active within < 40,000 km where illuminance > 11x midday Earth Sun!)
+    if dist_m < 40000000.0 && dist_u > r_solid_u * 2.5 {
+        let close_t = clamp(1.0 - dist_m / 40000000.0, 0.0, 1.0);
+        let glare_bound = 0.0052 + 0.14 * close_t * close_t;
+        let edge_fade = smoothstep(glare_bound, glare_bound * 0.15, ang_from_center);
+        if edge_fade > 1e-4 {
+            // Steep physical inverse-square CIE glare falloff (blinding core, smooth whisper tail, ZERO flat fog!)
+            let theta0 = max(ang_disk * 1.15, 0.006);
+            let u = ang_from_center / theta0;
+            let cie_profile = 1.0 / (1.0 + u * u * 1.65);
+            let glare_power = clamp(1.8 * pow(max(solar_flux / 10.0, 0.0), 0.34), 0.0, 26.0);
+            let surf_guard = smoothstep(r_solid_u * 2.5, r_solid_u * 8.0, dist_u);
+            total_lum += cie_profile * cie_profile * glare_power * edge_fade * surf_guard;
+        }
+    }
+
+    return total_lum * vis_fade * doppler_beam;
+}
+
 @fragment
 fn fragment(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> GrFragOut {
+    // 1. Per-pixel Special Relativity ray un-aberration into the compact object's rest frame
+    //    (evaluated in 100% uniform control flow BEFORE any discard so hardware dpdx/dpdy are exact!)
+    let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
+    let rd_world = unaberrate_ray_from_rapidity(obs_dir, gr.aber_rapidity_and_beta.xyz);
+    let px_rest_rad = max(0.5 * (length(dpdx(rd_world)) + length(dpdy(rd_world))), 1e-5);
+
     let expect_front = gr.center_unit_and_inside.w < 0.5;
     if is_front != expect_front {
         discard;
@@ -122,13 +303,13 @@ fn fragment(
     let dist_m = max(gr.cam_rel_center_and_dist.w, 1.0);
     let c_unit_world = gr.center_unit_and_inside.xyz;
     let visor_tint = gr.time_visor_gr_spin.y;
+    // Match `starfield.wgsl`'s exact visor tint (1.0 Clear / 0.85 Polarized / 0.50 SolarFilter)
+    // so unified ray-traced background stars stay 100% seam-free across every [K] visor mode!
+    let star_visor_tint = select(select(1.0, 0.85, visor_tint < 0.9), 0.50, visor_tint < 0.1);
     let sim_time = gr.time_visor_gr_spin.x;
     let g_obs = max(gr.time_visor_gr_spin.z, 1.0);
     let axial_spin = gr.time_visor_gr_spin.w;
 
-    // 1. Per-pixel Special Relativity ray un-aberration into the compact object's rest frame
-    let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rd_world = unaberrate_ray_from_rapidity(obs_dir, gr.aber_rapidity_and_beta.xyz);
     let d_sr = doppler_from_rest_dir(
         rd_world,
         gr.flight_dir_and_gamma.xyz,
@@ -148,7 +329,25 @@ fn fragment(
     let p_ca_u = (rd_local * dot(c_unit_local, rd_local) - c_unit_local) * dist_u;
     let b2 = dot(p_ca_u, p_ca_u);
 
+    // Far-field & close-range optical star glare for luminous Neutron Stars (evaluated BEFORE the `r_bound_u`
+    // discard using the exact same continuous `eval_ns_optical_glare` function as the inner region ->
+    // ZERO circular seam, purely additive `alpha = 0`, NEVER dims background stars!)
+    let is_ns = kind >= 0.5 && kind < 1.5;
     if dist_u > r_bound_u && b2 >= r_bound_u * r_bound_u {
+        if is_ns && t_ca_u > 0.0 {
+            let ang_from_center = sqrt(max(b2, 0.0)) / max(dist_u, 1.0);
+            let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.05), 0.05));
+            let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.02, 15.0);
+            let psf_lum = eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total);
+            if psf_lum > 0.001 {
+                let star_tint = spectral_star_rgb(clamp(gr.disk_and_spin.w * g_total, 2000.0, 80000.0), 1.45);
+                var psf_out: GrFragOut;
+                // Premultiplied additive emission (`alpha = 0.0`, `depth = 0.0` -> NEVER dims/occludes stars!)
+                psf_out.color = vec4<f32>(star_tint * psf_lum * visor_tint, 0.0);
+                psf_out.depth = 0.0;
+                return psf_out;
+            }
+        }
         discard;
     }
 
@@ -170,9 +369,10 @@ fn fragment(
     var t_depth_m = max(t_entry_m, 0.25);
 
     // =========================================================================
-    // MODE 0: SPINNING KERR / SCHWARZSCHILD BLACK HOLE + ACCRETION DISK
+    // MODE 0: SPINNING KERR / SCHWARZSCHILD BLACK HOLE (DORMANT OR ACCRETING)
     // =========================================================================
     if kind < 0.5 {
+        let has_disk = gr.disk_and_spin.y > gr.disk_and_spin.x && gr.disk_and_spin.y > metric_r;
         let r_in_rs = max(gr.disk_and_spin.x / metric_r, 1.02);
         let r_out_rs = max(gr.disk_and_spin.y / metric_r, r_in_rs + 0.5);
         let spin = gr.disk_and_spin.z;
@@ -181,7 +381,7 @@ fn fragment(
         // Special case: Observer has crossed INSIDE the Event Horizon (`dist_u < 1.0`)!
         // In Gullstrand-Painlevé free-fall coordinates, outgoing directions inside `r < r_s`
         // compress the entire external universe into a shrinking, intensely blueshifted circular
-        // aperture directly overhead (`-c_unit_local`), ringed by the warped accretion disk!
+        // aperture directly overhead (`-c_unit_local`)!
         if dist_u < 1.0 {
             let outward = -c_unit_local;
             let cos_zenith = dot(rd_local, outward);
@@ -203,9 +403,10 @@ fn fragment(
             let sky_raw = sample_lensed_deep_sky(ext_dir_world, 0.0);
             let sky_blue = sky_raw * vec3<f32>(0.45, 0.78, 1.45) * (blue_boost * 1.35);
 
-            // Blazing blueshifted accretion-ring rim hugging the shrinking horizon aperture!
-            let rim = exp(-pow((cos_zenith - cos_edge - 0.02) / 0.045, 2.0));
-            let rim_col = spectral_star_rgb(clamp(12000.0 * blue_boost, 6000.0, 45000.0), 1.8) * (rim * 3.5);
+            // Thin blueshifted photon-sphere / accretion rim hugging the shrinking horizon aperture
+            let rim = exp(-pow((cos_zenith - cos_edge - 0.02) / 0.038, 2.0));
+            let rim_strength = select(0.55, 3.5, has_disk);
+            let rim_col = spectral_star_rgb(clamp(12000.0 * blue_boost, 6000.0, 45000.0), 1.8) * (rim * rim_strength);
 
             out_rgb = (sky_blue * sky_mask + rim_col) * visor_tint;
             out_alpha = 1.0;
@@ -224,7 +425,7 @@ fn fragment(
             var total_deflect = 0.0;
             var min_r = dist_u;
 
-            for (var step = 0; step < 84; step = step + 1) {
+            for (var step = 0; step < 120; step = step + 1) {
                 let prev_pos = state.pos;
                 let r_cur = length(prev_pos);
                 min_r = min(min_r, r_cur);
@@ -237,15 +438,16 @@ fn fragment(
                     break;
                 }
 
-                // Adaptive RK4 step: razor-fine near photon sphere (`1.5 r_s`), brisk far out
-                let dt = clamp(0.065 * (r_cur - 0.85), 0.025, 1.15);
+                // Adaptive RK4 step: fine enough near photon sphere (`1.5 r_s`) to resolve full 180°
+                // boomerang U-turns, brisk in the outer weak-field halo for 165Hz iGPU speed!
+                let dt = clamp(0.092 * (r_cur - 0.88), 0.032, 1.45);
                 state = gr_rk4_step(state, dt, h2, spin);
                 let v_len = max(length(state.vel), 1e-6);
                 let prev_dir = normalize(state.vel);
                 state.vel = state.vel / v_len;
 
-                // Exact equatorial accretion disk plane crossing check (`y = 0` in local frame)
-                if (prev_pos.y > 0.0 && state.pos.y <= 0.0) || (prev_pos.y < 0.0 && state.pos.y >= 0.0) {
+                // Exact equatorial accretion disk plane crossing check (only if object has an active disk!)
+                if has_disk && ((prev_pos.y > 0.0 && state.pos.y <= 0.0) || (prev_pos.y < 0.0 && state.pos.y >= 0.0)) {
                     let frac = abs(prev_pos.y) / max(abs(prev_pos.y - state.pos.y), 1e-6);
                     let cross_p = mix(prev_pos, state.pos, frac);
                     let d_sample = eval_accretion_disk(
@@ -273,36 +475,91 @@ fn fragment(
             let cos_deflect = clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0);
             total_deflect = acos(cos_deflect);
 
-            // Razor-thin glowing photon ring right around the critical photon sphere (`min_r ~ 1.5 r_s`)
-            let photon_ring = exp(-pow((min_r - 1.52) / 0.14, 2.0)) * select(0.55, 0.25, hit_horizon);
-            let ring_col = spectral_star_rgb(clamp(14000.0 * d_sr * g_obs, 2000.0, 50000.0), 1.8) * photon_ring;
+            // Subtle photon-sphere starlight concentration (brighter when an active accretion disk feeds it,
+            // whisper-subtle lensed starlight shimmer for a dormant black hole like Gaia BH1!)
+            let photon_ring_scale = select(0.035, 0.55, has_disk);
+            let photon_ring = exp(-pow((min_r - 1.52) / 0.085, 2.0)) * select(photon_ring_scale, photon_ring_scale * 0.4, hit_horizon);
+            let ring_col = spectral_star_rgb(clamp(12000.0 * d_sr * g_obs, 2000.0, 50000.0), 1.8) * photon_ring;
 
             if hit_horizon {
-                // True Black Hole Event Horizon shadow: pitch-black core with front accretion disk in front!
+                // True Black Hole Event Horizon shadow: pitch-black core with any front disk in front!
                 out_rgb = (disk_accum + ring_col) * visor_tint;
                 out_alpha = 1.0;
                 t_depth_m = max(dist_m - metric_r, 0.5);
             } else {
-                // Escaped gravitationally-lensed ray: sample lensed deep sky & blend seamlessly at outer edge
+                // Escaped gravitationally-lensed ray: sample the EXACT SAME unified ray-traced starfield
+                // as `starfield.wgsl`, tapering geodesic bending smoothly to `rd_world` at `r_bound_u`
+                // so real background stars bend continuously with ZERO two-layer overlap and ZERO seam!
                 let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
-                let lensed_sky = sample_lensed_deep_sky(escaped_world, 0.0) * clamp(g_obs, 1.0, 4.0);
-                // Smooth outer alpha fade based on true gravitational deflection angle + disk opacity
-                let edge_fade = smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, sqrt(max(b2, 0.0)));
-                let lens_alpha = clamp(smoothstep(0.015, 0.14, total_deflect) * edge_fade, 0.0, 1.0);
+                let b_u = sqrt(max(b2, 0.0));
+                let inside_env = dist_u <= r_bound_u;
+                let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
+                let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
+                let d_sky_sr = select(
+                    1.0,
+                    doppler_from_rest_dir(
+                        lensed_world,
+                        gr.flight_dir_and_gamma.xyz,
+                        gr.aber_rapidity_and_beta.w,
+                        gr.flight_dir_and_gamma.w,
+                    ),
+                    gr.aber_rapidity_and_beta.w > 1e-5,
+                );
+                let lensed_sky = sample_exact_12k_catalog(
+                    lensed_world,
+                    d_sky_sr,
+                    g_obs,
+                    gr.flight_dir_and_gamma.w,
+                    gr.aber_rapidity_and_beta.w,
+                    star_visor_tint,
+                );
+
+                // Exact Schwarzschild 360° photon-ring headlight boomerang (Helmholtz reciprocity):
+                // A headlight photon emitted from the ship along `launch_dir` into the opposite limb
+                // of the photon sphere (`r ≈ 1.5 r_s`, `b = 2.598 r_s`) whips 180° around the back of
+                // the black hole and arrives back at your camera along `rd_world`!
+                // - Aiming dead-center at the BH illuminates ALL 360° -> complete circular white ring!
+                // - Aiming off to one side illuminates the OPPOSITE limb of the photon ring!
+                var hl_boomerang = vec3<f32>(0.0);
+                let hl_strength = gr.headlight_dir_and_intensity.w;
+                if hl_strength > 1e-4 {
+                    let ship_fwd = normalize(gr.headlight_dir_and_intensity.xyz);
+                    // Opposite-limb launch vector for a 180° Schwarzschild retro-reflection around BH center
+                    let perp_view = rd_world - c_unit_world * dot(rd_world, c_unit_world);
+                    let opposite_launch = normalize(c_unit_world - perp_view);
+                    let beam_on_opposite = pow(smoothstep(0.86, 0.992, dot(opposite_launch, ship_fwd)), 1.8);
+
+                    // 1) Anti-aliased critical n=1 photon-sphere boomerang ring (`min_r ≈ 1.51 r_s`)
+                    let ring_psf = exp(-pow((min_r - 1.51) / 0.075, 2.0));
+                    let ring_glow = ring_psf * beam_on_opposite * 1.95;
+
+                    // 2) Resolved wide-deflection 180° geodesic return (`escaped_world ≈ -c_unit_world`)
+                    let retro_return = smoothstep(0.55, 0.98, dot(escaped_world, -c_unit_world));
+                    let emit_align = pow(smoothstep(0.86, 0.995, dot(-escaped_world, ship_fwd)), 2.0);
+                    let loop_gate = smoothstep(2.05, 3.02, total_deflect);
+                    let resolved_glow = retro_return * emit_align * loop_gate * 1.45;
+
+                    hl_boomerang = vec3<f32>(0.92, 0.97, 1.0) * ((ring_glow + resolved_glow) * hl_strength);
+                }
+
+                // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
+                let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
                 let disk_opacity = 1.0 - disk_trans;
                 out_alpha = max(lens_alpha, disk_opacity);
-                if out_alpha < 0.002 {
+                let add_peak = max(ring_col.r + hl_boomerang.r, max(ring_col.g + hl_boomerang.g, ring_col.b + hl_boomerang.b));
+                if out_alpha < 0.002 && add_peak < 0.001 {
                     discard;
                 }
                 let bg_contrib = lensed_sky * (disk_trans * lens_alpha);
-                out_rgb = (disk_accum + ring_col + bg_contrib) * visor_tint;
+                // Premultiplied output (`BlendFactor::One, OneMinusSrcAlpha`)
+                out_rgb = (disk_accum + ring_col + hl_boomerang) * visor_tint + bg_contrib;
                 // Write far depth for pure lensing halo so foreground planets/ships stay in front
                 t_depth_m = select(1.0e14, max(dist_m - r_out_rs * metric_r, 0.5), disk_opacity > 0.25);
             }
         }
     }
     // =========================================================================
-    // MODE 1: NEUTRON STAR / MILLISECOND MAGNETAR (>180° GR SURFACE VISIBILITY)
+    // MODE 1: NEUTRON STAR / PULSAR (>210° GR SURFACE VISIBILITY + SWEEPING POLAR BEAMS)
     // =========================================================================
     else if kind < 1.5 {
         var state: GeodesicState;
@@ -315,20 +572,22 @@ fn fragment(
 
         var hit_surface = false;
         var hit_pos = state.pos;
+        var min_r = length(start_pos_u);
+        var travel_u = 0.0;
         var beam_accum = vec3<f32>(0.0);
 
-        // Tilted magnetic dipole axis rotating with the pulsar!
-        let rot_phase = sim_time * axial_spin;
-        let mag_tilt = 0.58; // ~33 deg magnetic inclination -> dramatic sweeping pulsar lighthouse!
-        let mag_axis = normalize(vec3<f32>(
-            sin(mag_tilt) * cos(rot_phase),
-            cos(mag_tilt),
-            sin(mag_tilt) * sin(rot_phase),
-        ));
+        // Tilted magnetic dipole axis FIXED in the co-rotating body-local frame!
+        // `axial_rotation_system` already rotates `tf.rotation` (`inv_rot_quat` / `rot_quat`)
+        // around local +Y at `axial_spin` rad/s (e.g. RX J1856.5-3754 real 7.055 s period).
+        // Keeping `mag_axis` tilted ~39 deg off the +Y spin pole in local space makes BOTH
+        // polar hotspots and twin polar beams visibly sweep in true 3D around the rotation pole!
+        let mag_tilt = 0.68;
+        let mag_axis = normalize(vec3<f32>(sin(mag_tilt), cos(mag_tilt), 0.0));
 
-        for (var step = 0; step < 68; step = step + 1) {
+        for (var step = 0; step < 96; step = step + 1) {
             let prev_pos = state.pos;
             let r_cur = length(prev_pos);
+            min_r = min(min_r, r_cur);
 
             if r_cur <= r_solid_u {
                 hit_surface = true;
@@ -339,62 +598,120 @@ fn fragment(
                 break;
             }
 
-            let dt = clamp(0.08 * max(r_cur - 0.8, 0.35), 0.03, 1.1);
+            // Surface-adaptive RK4 step: shrinks cleanly down to ~2.5 m when standing on the 11.5 km
+            // neutron star crust so the curved horizon renders razor-sharp from landed Chase/Cockpit cams!
+            let alt_u = max(r_cur - r_solid_u, 0.0);
+            let dt = clamp(min(0.08 * max(r_cur - 0.8, 0.35), 0.40 * alt_u + 0.0005), 0.0006, 1.1);
             state = gr_rk4_step(state, dt, h2, spin);
             state.vel = normalize(state.vel);
+            let r_next = length(state.pos);
+            if r_next <= r_solid_u {
+                let t_hit = clamp((r_cur - r_solid_u) / max(r_cur - r_next, 1e-6), 0.0, 1.0);
+                hit_surface = true;
+                hit_pos = normalize(mix(prev_pos, state.pos, t_hit)) * r_solid_u;
+                travel_u += dt * t_hit;
+                min_r = r_solid_u;
+                break;
+            }
+            travel_u += dt;
 
-            // Volumetric relativistic synchrotron pulsar lighthouse beams emerging from BOTH magnetic poles!
+            // Sweeping magnetospheric polar synchrotron beams anchored to the tilted magnetic poles
+            // Smooth radial taper reaches 0.0 well inside `r_bound_u` so beams NEVER clip flat!
             let p_mid = 0.5 * (prev_pos + state.pos);
             let r_mid = length(p_mid);
-            if r_mid > r_solid_u * 1.02 && r_mid < r_bound_u * 0.92 {
+            if r_mid > r_solid_u * 1.01 && r_mid < r_bound_u * 0.86 {
                 let p_dir = p_mid / r_mid;
                 let pole_align = abs(dot(p_dir, mag_axis));
-                let cone = smoothstep(0.955, 0.996, pole_align);
+                let outer_cone = smoothstep(0.935, 0.992, pole_align);
+                let inner_core = smoothstep(0.982, 0.998, pole_align);
+                let cone = outer_cone * 0.42 + inner_core * 1.35;
                 if cone > 1e-4 {
-                    let radial_falloff = exp(-(r_mid - r_solid_u) / (r_solid_u * 4.5));
-                    beam_accum += vec3<f32>(0.42, 0.74, 1.35) * (cone * radial_falloff * dt * 0.45);
+                    let radial_falloff = exp(-(r_mid - r_solid_u) / (r_solid_u * 3.2));
+                    let edge_taper = smoothstep(r_bound_u * 0.86, r_bound_u * 0.28, r_mid);
+                    let beam_strength = clamp(0.65 + spin * 1.2, 0.65, 1.75);
+                    let beam_col = vec3<f32>(0.55, 0.82, 1.65) + vec3<f32>(0.65, 0.80, 1.15) * inner_core;
+                    beam_accum += beam_col * (cone * radial_falloff * edge_taper * dt * beam_strength);
                 }
             }
         }
 
+        // Exact surface gravitational redshift: g_grav = sqrt(1 - r_s / R_ns) ≈ 0.80!
+        let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.05), 0.05));
+        let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.1, 15.0);
+
         if hit_surface {
-            // Because R_ns ≈ 2.02 r_s, curved geodesics wrap ALL THE WAY around to the back hemisphere
-            // (>230° total surface visible simultaneously — BOTH magnetic polar caps visible at once!)
+            // Because R_ns ≈ 2.78 r_s, curved geodesics wrap past the limb (>210° total surface
+            // visible simultaneously — BOTH tilted magnetic polar caps can be seen sweeping!).
             let n_surf = normalize(hit_pos);
             let pole_dot = abs(dot(n_surf, mag_axis));
-            let polar_cap = smoothstep(0.80, 0.97, pole_dot);
+            let polar_cap = smoothstep(0.76, 0.96, pole_dot);
 
-            // Spinning iron-crust thermal bands + glowing magnetic cracks
-            let phi_s = atan2(n_surf.z, n_surf.x) - rot_phase;
-            let crust_n = gr_fbm3(vec3<f32>(cos(phi_s) * 4.0, n_surf.y * 5.0, sin(phi_s) * 4.0));
+            // Co-rotating iron-crust thermal bands & glowing magnetic field lines (anchored in local frame!)
+            let phi_s = atan2(n_surf.z, n_surf.x);
+            let crust_n = gr_fbm3(vec3<f32>(cos(phi_s) * 4.2, n_surf.y * 5.0, sin(phi_s) * 4.2));
+            let meridian_stripes = 0.5 + 0.5 * sin(phi_s * 3.0 + crust_n * 2.4);
 
-            // Exact surface gravitational redshift: g_grav = sqrt(1 - r_s / R_ns) ≈ 0.71!
-            let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.05), 0.05));
-            let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.1, 15.0);
+            // 700,000 K blue-white thermal crust -> >2 MK incandescent magnetic polar hotspots!
+            let t_local = mix(surf_temp * (0.68 + 0.42 * crust_n + 0.18 * meridian_stripes), surf_temp * 3.5, polar_cap);
+            let surf_col = spectral_star_rgb(clamp(t_local * g_total, 2000.0, 80000.0), 1.45);
+            let limb = 0.62 + 0.38 * abs(dot(n_surf, -state.vel));
+            // Blazing 700,000 K stellar HDR radiance (at 1,465 km RX J1856 delivers ~8,100x midday Sun!):
+            // In Clear 100% visor it genuinely blinds via real GPU Bloom; under [K] 1.5% Solar Filter
+            // (`visor_tint = 0.015`) `70..190 * 0.015 = 1.05..2.85` reveals crisp spinning iron crust!
+            let surf_lum = mix(72.0, 190.0, polar_cap) * (0.78 + 0.34 * crust_n) * limb;
 
-            // Crust (~650 kK) -> Magnetic polar hotspots (~2.2 MK) shifted via CIE 1931 spectrum
-            let t_local = mix(surf_temp * (0.72 + 0.50 * crust_n), surf_temp * 3.4, polar_cap);
-            let surf_col = spectral_star_rgb(clamp(t_local * g_total, 2000.0, 80000.0), 1.6);
-            let limb = 0.65 + 0.35 * abs(dot(n_surf, -state.vel));
-            let surf_lum = mix(1.5, 5.2, polar_cap) * limb;
-
-            out_rgb = (surf_col * surf_lum + beam_accum) * visor_tint;
+            out_rgb = (surf_col * surf_lum + beam_accum * 1.4) * visor_tint;
             out_alpha = 1.0;
-            t_depth_m = max(dist_m - solid_r, 0.5);
+            t_depth_m = max(t_entry_m + travel_u * metric_r, 0.25);
         } else {
             let escaped_dir_local = normalize(state.vel);
-            let total_deflect = acos(clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0));
             let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
-            let lensed_sky = sample_lensed_deep_sky(escaped_world, 0.0) * clamp(g_obs, 1.0, 3.0);
+            let b_u = sqrt(max(b2, 0.0));
+            let inside_env = dist_u <= r_bound_u;
+            let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
+            let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
+            let d_sky_sr = select(
+                1.0,
+                doppler_from_rest_dir(
+                    lensed_world,
+                    gr.flight_dir_and_gamma.xyz,
+                    gr.aber_rapidity_and_beta.w,
+                    gr.flight_dir_and_gamma.w,
+                ),
+                gr.aber_rapidity_and_beta.w > 1e-5,
+            );
+            let lensed_sky = sample_exact_12k_catalog(
+                lensed_world,
+                d_sky_sr,
+                g_obs,
+                gr.flight_dir_and_gamma.w,
+                gr.aber_rapidity_and_beta.w,
+                star_visor_tint,
+            );
 
-            let edge_fade = smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, sqrt(max(b2, 0.0)));
-            let lens_alpha = clamp(smoothstep(0.015, 0.14, total_deflect) * edge_fade, 0.0, 1.0);
-            let beam_peak = max(beam_accum.r, max(beam_accum.g, beam_accum.b));
-            out_alpha = clamp(max(lens_alpha, beam_peak), 0.0, 1.0);
-            if out_alpha < 0.002 {
+            // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
+            let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
+
+            // Razor-tight blazing limb magnetospheric corona ONLY (zero thick outer fog; drives real GPU Bloom!)
+            let halo_r = max(min_r - r_solid_u, 0.0) / max(r_solid_u, 1.0);
+            let inner_corona = exp(-halo_r * 4.8) * 14.0;
+
+            // Unresolved far-field pinpoint PSF + close-range CIE optical glare (100% continuous across r_bound_u!)
+            let ang_from_center = b_u / max(dist_u, 1.0);
+            let psf_lum = select(0.0, eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total), t_ca_u > 0.0);
+
+            let star_tint = spectral_star_rgb(clamp(surf_temp * g_total, 14000.0, 80000.0), 1.45);
+            let corona_col = star_tint * (inner_corona + psf_lum);
+
+            let glow_rgb = corona_col + beam_accum * 1.4;
+            let glow_peak = max(glow_rgb.r, max(glow_rgb.g, glow_rgb.b));
+            if lens_alpha < 0.002 && glow_peak < 0.001 {
                 discard;
             }
-            out_rgb = (lensed_sky * lens_alpha + beam_accum) * visor_tint;
+            // Premultiplied blend (`One, OneMinusSrcAlpha`): replaces unbent stars with the exact
+            // gravitationally-bent unified starfield + adds pure stellar corona & beams!
+            out_alpha = lens_alpha;
+            out_rgb = lensed_sky * lens_alpha + glow_rgb * visor_tint;
             t_depth_m = 1.0e14;
         }
     }
@@ -495,13 +812,18 @@ fn fragment(
         }
     }
 
-    // Reversed-Z exact depth along observed ray
-    let t_depth = clamp(t_depth_m, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
+    // Reversed-Z exact depth along observed ray:
+    // ONLY opaque horizons, solid neutron star crusts, wormhole throats, and dense accretion disks
+    // (`t_depth_m < 1.0e13`) write foreground depth; transparent lensing halo pixels write `0.0`!
     var out: GrFragOut;
     out.color = vec4<f32>(out_rgb, out_alpha);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    if t_depth_m < 1.0e13 {
+        let t_depth = clamp(t_depth_m, 0.101, 1.0e15);
+        let p_vis = view.world_position.xyz + obs_dir * t_depth;
+        let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
+        out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    } else {
+        out.depth = 0.0;
+    }
     return out;
 }

@@ -2297,7 +2297,7 @@ mod solar_materials {
         }
 
         fn alpha_mode(&self) -> AlphaMode {
-            AlphaMode::Blend
+            AlphaMode::Premultiplied
         }
 
         fn specialize(
@@ -2813,7 +2813,6 @@ pub struct CelestialMaterialAssets<'w> {
     pub atmosphere: ResMut<'w, Assets<AtmosphereShellMaterial>>,
     pub planet: ResMut<'w, Assets<RelativisticPlanetMaterial>>,
     pub ring: ResMut<'w, Assets<RelativisticRingMaterial>>,
-    #[allow(dead_code)]
     pub gr_compact: ResMut<'w, Assets<crate::gr::GrCompactObjectMaterial>>,
 }
 
@@ -3202,6 +3201,7 @@ pub fn spawn_realistic_solar_system(
     earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
     earth_atmo_materials: &mut ResMut<Assets<EarthAtmosphereMaterial>>,
     atmo_luts: &crate::atmosphere::AtmosphereLutBank,
+    star_catalog_gpu: &crate::stars::StarCatalogGpuBuffers,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
@@ -5686,6 +5686,97 @@ pub fn spawn_realistic_solar_system(
             .with_rotation(Quat::IDENTITY)
             .with_scale(Vec3::splat(planet9_radius as f32)),
     ));
+
+    // =========================================================================
+    // NEAREST CONFIRMED REAL COMPACT OBJECTS (ICRS J2000 -> J2000 ECLIPTIC)
+    // Positioned at their authentic real-world astronomical coordinates & distances
+    // relative to the Solar System (Sol at origin, +X Vernal Equinox, +Y North Ecliptic Pole).
+    // =========================================================================
+    let ly = crate::gr::LIGHT_YEAR_METERS;
+
+    // 18. RX J1856.5-3754 — Closest Confirmed Neutron Star (~401.2 ly / 123 pc, Corona Australis)
+    //     ICRS J2000: RA 18h 56m 35.41s (284.14754°), Dec -37° 54' 35.8" (-37.90994°)
+    //     Walter et al. (2010) HST parallax; Tiengo & Mereghetti (2007) XMM-Newton period P = 7.055 s
+    //     Mass ~1.40 M_sun (r_s = 4.13 km), R = 11.5 km (r_s/R = 0.360 -> >210° bent crust visibility!)
+    let rxj_pos = crate::ephemeris::icrs_j2000_to_bevy_position(284.14754, -37.90994, 401.17 * ly);
+    let rxj_mass = 1.40 * crate::gr::SOLAR_MASS_KG;
+    let rxj_radius = 11_500.0; // 11.5 km
+    let rxj_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
+        uniform_data: crate::gr::GrCompactUniformData::default(),
+        star_cells: star_catalog_gpu.star_cells.clone(),
+        star_entries: star_catalog_gpu.star_entries.clone(),
+    });
+    commands.spawn((
+        UniverseEntity,
+        UniversalPosition(rxj_pos),
+        BodyVelocity(DVec3::ZERO),
+        CelestialBody {
+            physical_radius: rxj_radius,
+            mass_kg: rxj_mass,
+        },
+        AxialRotation {
+            speed_rad_per_sec: (std::f64::consts::TAU / 7.055) as f32, // Real 7.055 s rotation period
+        },
+        crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::NeutronStar,
+            mass_kg: rxj_mass,
+            kerr_spin: 0.08, // Isolated cooling thermal neutron star (subtle polar glow, 700,000 K crust)
+            accretion_inner_m: 0.0,
+            accretion_outer_m: 0.0,
+        },
+        RayTracedCelestialBody {
+            envelope_multiplier: 16.5,
+        },
+        NavTarget {
+            name: "RX J1856.5-3754",
+            classification: "Closest Neutron Star (1.40 M☉ • 401 ly)",
+            radius_m: rxj_radius,
+        },
+        Mesh3d(sphere_mesh.clone()),
+        MeshMaterial3d(rxj_mat),
+        Transform::from_rotation(Quat::from_rotation_z(0.24)).with_scale(Vec3::splat(rxj_radius as f32)),
+    ));
+
+    // 19. GAIA BH1 — Closest Confirmed Black Hole (~1,558 ly / 477.6 pc, Ophiuchus)
+    //     ICRS J2000: RA 17h 28m 41.09s (262.17121°), Dec -00° 34' 51.5" (-0.58097°)
+    //     El-Badry et al. (2023) Gaia DR3 astrometry: M = 9.62 M_sun -> r_s = 28.41 km, shadow = 73.8 km.
+    //     Truly dormant stellar-mass black hole (no luminous accretion disk): pure Event Horizon shadow,
+    //     Einstein gravitational lensing ring, extreme tidal gradient, & real horizon crossing!
+    let gaia_bh1_pos = crate::ephemeris::icrs_j2000_to_bevy_position(262.17121, -0.58097, 1_558.0 * ly);
+    let gaia_bh1_mass = 9.62 * crate::gr::SOLAR_MASS_KG;
+    let gaia_bh1_rs = crate::gr::schwarzschild_radius_m(gaia_bh1_mass, REAL_C); // 28.41 km
+    let gaia_bh1_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
+        uniform_data: crate::gr::GrCompactUniformData::default(),
+        star_cells: star_catalog_gpu.star_cells.clone(),
+        star_entries: star_catalog_gpu.star_entries.clone(),
+    });
+    commands.spawn((
+        UniverseEntity,
+        UniversalPosition(gaia_bh1_pos),
+        BodyVelocity(DVec3::ZERO),
+        CelestialBody {
+            physical_radius: gaia_bh1_rs,
+            mass_kg: gaia_bh1_mass,
+        },
+        crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
+            mass_kg: gaia_bh1_mass,
+            kerr_spin: 0.15,
+            accretion_inner_m: 0.0, // Dormant detached binary black hole (no active accretion disk)
+            accretion_outer_m: 0.0,
+        },
+        RayTracedCelestialBody {
+            envelope_multiplier: 24.5,
+        },
+        NavTarget {
+            name: "Gaia BH1",
+            classification: "Closest Black Hole (9.62 M☉ • 1,558 ly)",
+            radius_m: gaia_bh1_rs,
+        },
+        Mesh3d(sphere_mesh.clone()),
+        MeshMaterial3d(gaia_bh1_mat),
+        Transform::from_scale(Vec3::splat(gaia_bh1_rs as f32)),
+    ));
 }
 
 /// Grouped Terra custom material assets for systems approaching Bevy's 16-parameter limit.
@@ -5712,6 +5803,7 @@ pub fn universe_switch_system(
     mut celestial_mats: CelestialMaterialAssets,
     mut earth_mats: EarthMaterialAssets,
     atmo_luts: Res<crate::atmosphere::AtmosphereLutBank>,
+    star_catalog_gpu: Res<crate::stars::StarCatalogGpuBuffers>,
     asset_server: Res<AssetServer>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
@@ -5776,6 +5868,7 @@ pub fn universe_switch_system(
             rel_config.c = REAL_C;
             let (spawn_pos, spawn_rot, spawn_vel) = realistic_earth_orbital_spawn_at_epoch(j2000_days);
             upos.0 = spawn_pos;
+            shuttle.position_residual = DVec3::ZERO;
             transform.rotation = spawn_rot;
             rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, rel_config.c);
             rel_state.update_from_rapidity(rel_config.c);
@@ -5792,6 +5885,7 @@ pub fn universe_switch_system(
                 &mut earth_mats.clouds,
                 &mut earth_mats.atmosphere,
                 &atmo_luts,
+                &star_catalog_gpu,
                 &asset_server,
                 None,
                 j2000_days,
@@ -6321,18 +6415,30 @@ pub fn celestial_optics_system(
     let dist_to_sol = shuttle_upos.0.length();
 
     // Smooth visual brightness scaling across Solar System -> Interstellar space:
+    // Real Sol absolute magnitude M_V = +4.83 -> naked-eye visibility limit (m_V ~ +6.5) is ~70 ly!
     // - Inside 1 AU: 1.0x (full blazing photosphere)
-    // - Outer Solar System (5..500 AU): 0.72..0.45x (brightest stellar beacon in the sky)
-    // - Interstellar space (>= 1 ly): smoothly settles to ~0.20x foreground-star radiance
+    // - Outer Solar System (5..500 AU) & nearest stars (<= 5 ly): bright star beacon
+    // - Interstellar fade (5 ly -> 75 ly): smoothly drops to 0.0 (at 401 ly m_V=+10.3, at 1.56 kly m_V=+13.2 -> invisible!)
+    const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
+    let dist_ly = dist_to_sol / LIGHT_YEAR_M;
+    let sol_interstellar_vis = if dist_ly <= 5.0 {
+        1.0_f32
+    } else if dist_ly >= 75.0 {
+        0.0_f32
+    } else {
+        let t = ((75.0 - dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
+        t * t * (3.0 - 2.0 * t)
+    };
+
     let star_dist_au = (dist_to_sol / ASTRONOMICAL_UNIT).max(0.1);
     let star_lum_scale = if star_dist_au > 1.0 {
-        (1.0 / star_dist_au.powf(0.18) as f32).clamp(0.20, 1.0)
+        (1.0 / star_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * sol_interstellar_vis
     } else {
         1.0
     };
 
     // Smooth corona distance attenuation: full close-up corona (< 4 AU), soft outer-system halo (0.35),
-    // tapering gently down to subtle star-halo level (0.04) at interstellar light-year distances.
+    // fading physically to 0.0 beyond naked-eye interstellar visibility (~75 ly).
     let corona_dist_fade = if dist_to_sol < 4.0 * ASTRONOMICAL_UNIT {
         1.0_f32
     } else if dist_to_sol <= 8.0 * ASTRONOMICAL_UNIT {
@@ -6341,7 +6447,7 @@ pub fn celestial_optics_system(
         0.35 + 0.65 * smooth_t
     } else {
         let outer_ratio = (star_dist_au / 8.0).max(1.0);
-        (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35)
+        (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35) * sol_interstellar_vis
     };
 
     let visor_mode_f32 = match visor.mode {
@@ -6412,7 +6518,7 @@ pub fn celestial_optics_system(
                     r_sol_f64 as f32,
                     alpha_prime_sol as f32,
                     body_optics.rest_temperature_k,
-                    0.0045_f32,
+                    0.00145_f32,
                 ),
                 cam_rel_center_and_h: Vec4::new(
                     ro_f64.x as f32,

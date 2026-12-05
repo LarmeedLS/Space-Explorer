@@ -65,9 +65,9 @@ fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
 fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) -> vec3<f32> {
     var total_hdr = vec3<f32>(0.0);
 
-    // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus faint halo)
+    // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus diffuse CIB halo)
     let gal_sin_b = abs(dot(normalize(rest_dir), GALACTIC_NORTH));
-    let gal_plane = 0.18 + 0.82 * exp(-gal_sin_b * gal_sin_b * 18.0);
+    let gal_plane = 0.28 + 0.72 * exp(-gal_sin_b * gal_sin_b * 18.0);
 
     // 1. 20 K Warm Galactic Dust (Cosmic Infrared Background — CIB, lambda ~ 140 um)
     //    Emerges at d_local ~ 25..180 (gamma ~ 15..100) before the 2.7255 K CMB ignites,
@@ -77,29 +77,34 @@ fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) ->
         let dust_on = smoothstep(480.0, 1100.0, dust_temp_k);
         let dust_uv_fade = 1.0 - smoothstep(450.0, 1600.0, d_local);
         let dust_rgb = spectral_blackbody_rgb(min(dust_temp_k, 12000.0));
-        // Optically thin dust emissivity is ~50x dimmer than the optically thick CMB blackbody
-        total_hdr += dust_rgb * (0.42 * gal_plane * dust_on * dust_uv_fade * visor_scale);
+        // Optically thin dust emissivity is ~30x dimmer than the optically thick CMB blackbody
+        total_hdr += dust_rgb * (0.78 * gal_plane * dust_on * dust_uv_fade * visor_scale);
     }
 
     // 2. 2.7255 K Cosmic Microwave Background (CMB, lambda ~ 1.06 mm)
-    //    Optically thick isotropic blackbody — dominates at gamma ~ 100..5,000, then smoothly
-    //    dims in visible light as its Planck peak shifts past EUV into X-rays (T > 40,000 K).
-    let cmb_temp_k = d_local * 2.7255;
+    //    Optically thick isotropic blackbody — dominates at gamma ~ 100..5,000 (crimson -> white -> blue).
+    //    Above T > 40,000 K its peak enters EUV/X-ray, while its real Rayleigh-Jeans tail (I_nu ~ nu^2 T)
+    //    keeps contributing a luminous sapphire-blue visible component (overflow-safe up to gamma = 10^12!).
+    let safe_d = min(max(d_local, 1e-6), 2.0e12);
+    let cmb_temp_k = safe_d * 2.7255;
     if (cmb_temp_k > 500.0) {
-        let bb_rgb = cmb_spectral_linear_rgb(cmb_temp_k);
-        let cmb_xray_fade = 1.0 - 0.88 * smoothstep(log(40000.0), log(800000.0), log(cmb_temp_k));
-        let radiance = cmb_blackbody_hdr_radiance(cmb_temp_k) * cmb_xray_fade * visor_scale;
+        let bb_rgb = cmb_spectral_linear_rgb(min(cmb_temp_k, 1.0e6));
+        let cmb_rj_floor = 1.0 - 0.72 * smoothstep(log(40000.0), log(1200000.0), log(max(cmb_temp_k, 1.0)));
+        let radiance = cmb_blackbody_hdr_radiance(min(cmb_temp_k, 1.0e6)) * cmb_rj_floor * visor_scale;
         total_hdr += bb_rgb * radiance;
     }
 
-    // 3. Milky Way Synchrotron Radio Continuum (free relativistic electrons in galactic B-field,
-    //    equivalent Wien temperature T_rest = 0.08 K for ~18 cm radio band).
-    //    Ignites smoothly at T_eq = d_local * 0.08 K >= 500 K (gamma >= 3,125) from deep crimson
-    //    ember (500 K) -> fiery orange (2,000 K) -> white-gold (5,800 K) -> sapphire blue (15,000 K+)!
-    let synch_temp_k = d_local * 0.08;
-    if (synch_temp_k > 500.0) {
-        let synch_rgb = cmb_spectral_linear_rgb(synch_temp_k);
-        let synch_rad = cmb_blackbody_hdr_radiance(synch_temp_k) * 0.45 * (0.35 + 0.65 * gal_plane) * visor_scale;
+    // 3. Milky Way Synchrotron Radio Continuum (free relativistic electrons spiraling in galactic B-field):
+    //    Broadband power-law spectrum `I_nu ~ nu^-0.7` spanning 10+ decades of radio (100 kHz .. 100 GHz)!
+    //    Unlike a single-temperature blackbody, a flat power-law shifted across visible wavelengths stays
+    //    brilliant broadband INCANDESCENT WHITE all the way from gamma ~ 3,000 to gamma = 10^10+!
+    let synch_onset_k = safe_d * 0.08;
+    if (synch_onset_k > 450.0) {
+        let synch_on = smoothstep(log(450.0), log(4500.0), log(max(synch_onset_k, 1.0)));
+        let warm_to_white = smoothstep(log(450.0), log(8000.0), log(max(synch_onset_k, 1.0)));
+        // Transitions from deep warm amber onset into true flat-spectrum broadband diamond white!
+        let synch_rgb = mix(vec3<f32>(1.0, 0.52, 0.18), vec3<f32>(1.0, 0.97, 0.93), warm_to_white);
+        let synch_rad = 18.0 * synch_on * (0.45 + 0.55 * gal_plane) * visor_scale;
         total_hdr += synch_rgb * synch_rad;
     }
 

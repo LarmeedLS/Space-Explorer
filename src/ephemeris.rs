@@ -30,6 +30,28 @@ pub const SECONDS_PER_DAY: f64 = 86_400.0;
 /// Days per Julian century.
 pub const DAYS_PER_CENTURY: f64 = 36_525.0;
 
+/// Converts ICRS J2000.0 Equatorial spherical coordinates (`ra_deg`, `dec_deg`, `distance_m`)
+/// into exact Space-Explorer heliocentric J2000 Ecliptic Bevy world coordinates (`UniversalPosition`):
+/// - `+X` : J2000 Vernal Equinox (RA 0h, Dec 0°)
+/// - `+Y` : North Ecliptic Pole (RA 18h, Dec +66.56°)
+/// - `-Z` : 90° East in the J2000 Ecliptic (RA 6h, Dec +23.44°, Summer Solstice)
+pub fn icrs_j2000_to_bevy_position(ra_deg: f64, dec_deg: f64, distance_m: f64) -> DVec3 {
+    let alpha = ra_deg.to_radians();
+    let delta = dec_deg.to_radians();
+
+    let x_eq = delta.cos() * alpha.cos();
+    let y_eq = delta.cos() * alpha.sin();
+    let z_eq = delta.sin();
+
+    let cos_e = J2000_OBLIQUITY_RAD.cos();
+    let sin_e = J2000_OBLIQUITY_RAD.sin();
+    let x_ecl = x_eq;
+    let y_ecl = y_eq * cos_e + z_eq * sin_e;
+    let z_ecl = -y_eq * sin_e + z_eq * cos_e;
+
+    DVec3::new(x_ecl, z_ecl, -y_ecl) * distance_m
+}
+
 /// Mean obliquity of the J2000.0 ecliptic in radians (23.4392911°).
 pub const J2000_OBLIQUITY_RAD: f64 = 23.439_291_1 * PI / 180.0;
 
@@ -581,6 +603,42 @@ mod tests {
         assert!(
             err_deg < 7.0,
             "Luna near side must face Terra within orbital inclination libration (<7°), got {err_deg:.2}°"
+        );
+    }
+
+    #[test]
+    fn test_icrs_j2000_to_bevy_position_landmarks_and_compact_objects() {
+        // 1. Vernal Equinox (RA 0°, Dec 0°) -> +X
+        let vernal = icrs_j2000_to_bevy_position(0.0, 0.0, 1.0);
+        assert!((vernal - DVec3::X).length() < 1e-12);
+
+        // 2. North Ecliptic Pole (RA 270°, Dec +90° - ε) -> +Y
+        let nep = icrs_j2000_to_bevy_position(270.0, 90.0 - 23.439_291_1, 1.0);
+        assert!((nep - DVec3::Y).length() < 1e-10, "NEP must map to +Y, got {:?}", nep);
+
+        // 3. Summer Solstice (RA 90°, Dec +ε) -> -Z (90° East in J2000 Ecliptic)
+        let solstice = icrs_j2000_to_bevy_position(90.0, 23.439_291_1, 1.0);
+        assert!((solstice - DVec3::NEG_Z).length() < 1e-10, "Summer solstice must map to -Z, got {:?}", solstice);
+
+        // 4. RX J1856.5-3754 (Corona Australis, 401.17 ly): ecliptic lat ≈ -15.3°, lon ≈ 281.5°
+        let ly = crate::gr::LIGHT_YEAR_METERS;
+        let rxj = icrs_j2000_to_bevy_position(284.14754, -37.90994, 401.17 * ly);
+        assert!((rxj.length() / ly - 401.17).abs() < 1e-6);
+        let rxj_lat_deg = (rxj.y / rxj.length()).asin().to_degrees();
+        assert!(
+            (-16.0..=-14.5).contains(&rxj_lat_deg),
+            "RX J1856.5-3754 ecliptic latitude must be ~-15.3°, got {:.2}°",
+            rxj_lat_deg
+        );
+
+        // 5. Gaia BH1 (Ophiuchus, 1,558 ly): ecliptic lat ≈ +22.7°, lon ≈ 261.6°
+        let gaia = icrs_j2000_to_bevy_position(262.17121, -0.58097, 1_558.0 * ly);
+        assert!((gaia.length() / ly - 1_558.0).abs() < 1e-6);
+        let gaia_lat_deg = (gaia.y / gaia.length()).asin().to_degrees();
+        assert!(
+            (22.0..=23.4).contains(&gaia_lat_deg),
+            "Gaia BH1 ecliptic latitude must be ~+22.7°, got {:.2}°",
+            gaia_lat_deg
         );
     }
 }

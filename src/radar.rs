@@ -413,8 +413,12 @@ pub fn update_orbital_radar_system(
         return;
     };
 
-    let in_autonomous_flight = shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive
-        || shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz;
+    let in_autonomous_flight = matches!(
+        shuttle.autopilot_mode,
+        crate::flight::AutopilotMode::Hyperdrive
+            | crate::flight::AutopilotMode::Lorentz
+            | crate::flight::AutopilotMode::OrbitInsert
+    );
 
     // Find universal position of locked destination target (if any)
     let targeted_pos: Option<DVec3> = nav.target_entity.and_then(|ent| {
@@ -477,9 +481,16 @@ pub fn update_orbital_radar_system(
 
     if cursor_unlocked && scroll_delta.abs() > 0.0 {
         radar.zoom_mode = RadarZoomMode::Manual;
-        let zoom_factor = (1.18f64).powf(-scroll_delta as f64);
+        // Smooth logarithmic scroll zoom: brisker steps past 1,000 AU so zooming out to interstellar
+        // targets (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly) takes only a few scroll ticks!
+        let step_base = if radar.target_radius_m > 1_000.0 * ASTRONOMICAL_UNIT {
+            1.48f64
+        } else {
+            1.18f64
+        };
+        let zoom_factor = step_base.powf(-scroll_delta as f64);
         let min_radius = 0.15 * ASTRONOMICAL_UNIT;
-        let max_radius = 1000.0 * ASTRONOMICAL_UNIT;
+        let max_radius = 3_000.0 * crate::navigation::LIGHT_YEAR_METERS;
         radar.target_radius_m = (radar.target_radius_m * zoom_factor).clamp(min_radius, max_radius);
     }
 
@@ -568,8 +579,12 @@ pub fn update_orbital_radar_system(
                 "MANUAL (KUIPER BELT)"
             } else if r_au <= 110.0 {
                 "MANUAL (SCATTERED DISC)"
-            } else {
+            } else if r_au <= 2_000.0 {
                 "MANUAL (TRANS-NEPTUNIAN)"
+            } else if radar.target_radius_m < crate::navigation::LIGHT_YEAR_METERS {
+                "MANUAL (OORT CLOUD)"
+            } else {
+                "MANUAL (INTERSTELLAR)"
             };
             radar.tier_name = name.to_string();
         }

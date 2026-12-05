@@ -17,6 +17,7 @@ use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction,
     RenderPipelineDescriptor, ShaderRef, ShaderType, SpecializedMeshPipelineError,
 };
+use bevy::render::storage::ShaderStorageBuffer;
 
 use crate::camera::SpaceCamera;
 use crate::celestial::{CanopyVisorState, CelestialBody, NavTarget};
@@ -36,7 +37,6 @@ pub const SHIP_TIDAL_LENGTH_M: f64 = 167.0;
 
 /// Physical class of a Step 5 General Relativity compact object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CompactObjectKind {
     /// Schwarzschild / Kerr Black Hole with Event Horizon (`r_s = 2GM/c^2`) & optional accretion disk
     BlackHole,
@@ -95,6 +95,8 @@ pub struct GravitationalFieldState {
     pub nearest_r_over_rs: f64,
     /// Schwarzschild radius `r_s` of the dominant compact object (m)
     pub nearest_rs_m: f64,
+    /// Local escape velocity as a fraction of speed of light `v_esc / c = sqrt(r_s / r)` in `[0, 1]`
+    pub escape_vel_beta: f64,
     /// Name of the dominant compact object when close (`r < 100 r_s`), if any
     pub nearest_compact_name: Option<String>,
     /// True if the dominant compact object is a Black Hole
@@ -111,6 +113,7 @@ impl Default for GravitationalFieldState {
             inside_event_horizon: false,
             nearest_r_over_rs: f64::INFINITY,
             nearest_rs_m: 0.0,
+            escape_vel_beta: 0.0,
             nearest_compact_name: None,
             nearest_is_black_hole: false,
         }
@@ -227,14 +230,22 @@ mod gr_gpu_types {
         /// X = coordinate time (s, for disk plasma orbit & pulsar rotation), Y = canopy visor tint,
         /// Z = observer gravitational blueshift `1 / sqrt(1 - r_s/r_obs)`, W = axial spin rate (rad/s)
         pub time_visor_gr_spin: Vec4,
+        /// XYZ = ship bow headlight world forward dir, W = close-range photon-ring boomerang strength (0 = OFF)
+        pub headlight_dir_and_intensity: Vec4,
     }
 
     /// Custom Bevy Material rendering Black Holes, Neutron Stars, and Ellis Wormholes via
     /// per-pixel 4th-order Runge-Kutta null-geodesic ray-marching (`assets/shaders/gr_compact.wgsl`).
+    /// Binds the exact shared 12,000-star spatial GPU catalog (`star_cells` + `star_entries`) so
+    /// real background stars bend 1:1 seamlessly into Einstein rings with ZERO two-layer fade!
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct GrCompactObjectMaterial {
         #[uniform(0)]
         pub uniform_data: GrCompactUniformData,
+        #[storage(1, read_only)]
+        pub star_cells: Handle<ShaderStorageBuffer>,
+        #[storage(2, read_only)]
+        pub star_entries: Handle<ShaderStorageBuffer>,
     }
 
     impl Material for GrCompactObjectMaterial {
@@ -257,7 +268,11 @@ mod gr_gpu_types {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
                         color: BlendComponent {
-                            src_factor: BlendFactor::SrcAlpha,
+                            // Premultiplied alpha (`One, OneMinusSrcAlpha`) so opaque horizons/surfaces
+                            // and strong Einstein-lensed regions cleanly replace the background while
+                            // transparent Neutron Star corona, polar beams, and photon-ring boomerang
+                            // glints add pure starlight without EVER darkening or hiding background stars!
+                            src_factor: BlendFactor::One,
                             dst_factor: BlendFactor::OneMinusSrcAlpha,
                             operation: BlendOperation::Add,
                         },
@@ -283,7 +298,9 @@ pub use gr_gpu_types::{GrCompactObjectMaterial, GrCompactUniformData};
 /// Evaluates the local General Relativity gravitational field (`γ_grav`, tidal spaghettification,
 /// horizon status, and sky blueshift) at the shuttle's position every frame.
 pub fn gravitational_field_system(
-    shuttle_query: Query<(&UniversalPosition, &RelativisticState), With<Shuttle>>,
+    time: Option<Res<Time>>,
+    pause: Option<Res<crate::flight::SimulationPause>>,
+    shuttle_query: Query<(&UniversalPosition, &RelativisticState, &Shuttle), With<Shuttle>>,
     config: Option<Res<RelativisticConfig>>,
     compact_query: Query<
         (
@@ -295,18 +312,22 @@ pub fn gravitational_field_system(
         Without<Shuttle>,
     >,
     mut field: ResMut<GravitationalFieldState>,
+    mut gr_log_timer: Local<f32>,
 ) {
-    let Ok((shuttle_upos, rel_state)) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, rel_state, shuttle)) = shuttle_query.get_single() else {
         return;
     };
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(REAL_C);
+    let time_scale = config.as_ref().map(|cfg| cfg.time_scale).unwrap_or(1.0);
 
     let mut max_grav_gamma = 1.0_f64;
     let mut max_tidal = 0.0_f64;
     let mut inside_horizon = false;
     let mut best_r_over_rs = f64::INFINITY;
     let mut best_rs = 0.0_f64;
+    let mut best_dist_m = f64::INFINITY;
     let mut best_name: Option<String> = None;
+    let mut best_log_name: Option<&'static str> = None;
     let mut best_is_bh = false;
 
     for (upos, compact, nav_opt, wormhole_opt) in compact_query.iter() {
@@ -317,7 +338,13 @@ pub fn gravitational_field_system(
         if r_s <= 1e-6 {
             continue;
         }
-        let dist = (shuttle_upos.0 - upos.0).length().max(1.0);
+        let dist = crate::coords::relative_pos_compensated(
+            upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        )
+        .length()
+        .max(1.0);
         let r_over_rs = dist / r_s;
 
         let g_gamma = gravitational_time_dilation(dist, r_s);
@@ -333,7 +360,9 @@ pub fn gravitational_field_system(
         if r_over_rs < best_r_over_rs {
             best_r_over_rs = r_over_rs;
             best_rs = r_s;
+            best_dist_m = dist;
             best_is_bh = compact.kind == CompactObjectKind::BlackHole;
+            best_log_name = nav_opt.map(|n| n.name);
             if r_over_rs < 150.0 {
                 best_name = nav_opt.map(|n| n.name.to_string());
             }
@@ -351,8 +380,43 @@ pub fn gravitational_field_system(
     field.inside_event_horizon = inside_horizon;
     field.nearest_r_over_rs = best_r_over_rs;
     field.nearest_rs_m = best_rs;
+    field.escape_vel_beta = if best_r_over_rs.is_finite() && best_r_over_rs > 0.0 {
+        (1.0 / best_r_over_rs).min(1.0).sqrt()
+    } else {
+        0.0
+    };
     field.nearest_compact_name = best_name;
     field.nearest_is_black_hole = best_is_bh;
+
+    // Periodic GR proximity telemetry log (every 2.5 s wall-clock when within 2,500 r_s of a
+    // Neutron Star or Black Hole) — strictly suppressed while paused so taking a break never spams logs!
+    let is_paused = pause.as_ref().map_or(false, |p| p.0);
+    if best_r_over_rs <= 2_500.0 && !is_paused {
+        let dt_wall = time.as_ref().map(|t| t.delta_secs()).unwrap_or(0.0);
+        *gr_log_timer += dt_wall;
+        if *gr_log_timer >= 2.5 {
+            *gr_log_timer = 0.0;
+            let obj_name = best_log_name.unwrap_or("Compact Object");
+            info!(
+                "[GR] '{}' | dist={:.2} km ({:.1} r_s) | v={:.2} km/s (β={:.4}) | γ_sr={:.3} γ_grav={:.4} | v_esc={:.2}%c | g={:.1} m/s² | tidal={:.2} g | time={:.4}x | res={:.2} m | AP={:?}",
+                obj_name,
+                best_dist_m / 1_000.0,
+                best_r_over_rs,
+                rel_state.velocity.length() / 1_000.0,
+                rel_state.beta,
+                rel_state.gamma,
+                field.grav_gamma,
+                field.escape_vel_beta * 100.0,
+                shuttle.current_grav_accel,
+                field.tidal_accel_m_s2 / 9.80665,
+                time_scale,
+                shuttle.position_residual.length(),
+                shuttle.autopilot_mode,
+            );
+        }
+    } else {
+        *gr_log_timer = 2.5; // Log immediately upon entering proximity
+    }
 }
 
 /// Seamless Ellis-Morris-Thorne Wormhole traversal system:
@@ -388,7 +452,11 @@ pub fn wormhole_traversal_system(
     };
 
     for (portal_upos, portal, nav_opt) in portals_query.iter() {
-        let rel = shuttle_upos.0 - portal_upos.0;
+        let rel = -crate::coords::relative_pos_compensated(
+            portal_upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        );
         let dist = rel.length();
         if dist < portal.throat_radius_m {
             // Only traverse when entering inward (or hovering right at throat center)
@@ -403,6 +471,7 @@ pub fn wormhole_traversal_system(
                 };
                 let exit_offset = exit_dir * (portal.throat_radius_m * 1.35);
                 shuttle_upos.0 = portal.destination_pos + exit_offset;
+                shuttle.position_residual = DVec3::ZERO;
 
                 // Disengage any autopilot locked onto the entry mouth so it doesn't U-turn back in!
                 if shuttle.autopilot_mode != AutopilotMode::Off {
@@ -431,12 +500,14 @@ pub fn wormhole_traversal_system(
 /// Synchronizes GPU uniforms for all `GrCompactObjectMaterial` entities (Black Holes, Neutron Stars,
 /// and Ellis Wormholes) every frame after `floating_origin_system`.
 pub fn gr_compact_optics_system(
-    shuttle_query: Query<(&RelativisticState, &UniversalPosition), With<Shuttle>>,
+    shuttle_query: Query<(&RelativisticState, &UniversalPosition, &Shuttle, Option<&Transform>), With<Shuttle>>,
     camera_query: Query<&Transform, (With<SpaceCamera>, Without<Shuttle>)>,
     optics: Res<RelativisticOpticsConfig>,
     config: Option<Res<RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
+    flashlight: Option<Res<crate::world::ShipFlashlightState>>,
     compact_query: Query<(
+        Entity,
         &MeshMaterial3d<GrCompactObjectMaterial>,
         &UniversalPosition,
         &Transform,
@@ -450,8 +521,16 @@ pub fn gr_compact_optics_system(
     let Some(ref mut gr_mats) = mats else {
         return;
     };
-    let Ok((rel_state, shuttle_upos)) = shuttle_query.get_single() else {
+    let Ok((rel_state, shuttle_upos, shuttle, shuttle_tf_opt)) = shuttle_query.get_single() else {
         return;
+    };
+    let ship_fwd = shuttle_tf_opt
+        .map(|tf| tf.forward().as_vec3())
+        .unwrap_or(Vec3::NEG_Z);
+    let base_hl_power = match flashlight.as_ref().map(|f| f.mode) {
+        Some(crate::world::FlashlightMode::HighBeam) => 1.0_f32,
+        Some(crate::world::FlashlightMode::Flood) => 0.35_f32,
+        _ => 0.0_f32,
     };
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(REAL_C);
     let cam_pos = camera_query
@@ -476,13 +555,32 @@ pub fn gr_compact_optics_system(
         (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
     };
 
-    for (mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt) in compact_query.iter() {
+    for (compact_ent, mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt) in compact_query.iter() {
         let Some(mat) = gr_mats.get_mut(&mat_handle.0) else {
             continue;
         };
 
-        let raw_rel = upos.0 - shuttle_upos.0;
-        let ro_f64 = cam_pos.as_dvec3() - raw_rel;
+        let raw_rel = crate::coords::relative_pos_compensated(
+            upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        );
+        let raw_dist = raw_rel.length();
+        // Match `floating_origin_system`'s landing-skid belly clearance shift for solid Neutron Stars
+        // so the Corvette's landing gear rests cleanly on top of the iron crust instead of sinking in!
+        let belly_shift = if compact.kind == CompactObjectKind::NeutronStar && raw_dist > 1.0 {
+            crate::coords::compute_raytraced_belly_shift(
+                body.physical_radius,
+                raw_dist,
+                raw_rel / raw_dist,
+                tf.rotation,
+                None,
+                shuttle.landed_body == Some(compact_ent),
+            )
+        } else {
+            DVec3::ZERO
+        };
+        let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
         let cam_dist_f64 = ro_f64.length().max(1.0);
         let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
@@ -492,15 +590,16 @@ pub fn gr_compact_optics_system(
         let (metric_r, solid_r, bound_r, theme_or_temp) = match compact.kind {
             CompactObjectKind::BlackHole => {
                 let r_s = compact.schwarzschild_radius_m(c).max(1.0);
-                // Envelope encloses full 14 r_s accretion disk + wide 24 r_s Einstein lensing halo
-                let r_bound = (compact.accretion_outer_m.max(r_s * 14.0) * 1.65).max(r_s * 24.0);
+                // Dormant BH (no accretion disk) still needs wide 24 r_s lensing envelope for Einstein rings!
+                let disk_bound = compact.accretion_outer_m * 1.65;
+                let r_bound = disk_bound.max(r_s * 24.0);
                 (r_s, r_s, r_bound, 7_500.0_f32)
             }
             CompactObjectKind::NeutronStar => {
                 let r_s = compact.schwarzschild_radius_m(c).max(1.0);
                 let r_solid = body.physical_radius.max(r_s * 1.5);
                 let r_bound = r_solid * 16.0;
-                (r_s, r_solid, r_bound, 650_000.0_f32)
+                (r_s, r_solid, r_bound, 700_000.0_f32)
             }
             CompactObjectKind::Wormhole => {
                 let b0 = wormhole_opt
@@ -519,12 +618,23 @@ pub fn gr_compact_optics_system(
             0.0_f32
         };
 
-        let grav_blueshift = if compact.kind != CompactObjectKind::Wormhole {
-            gravitational_time_dilation(cam_dist_f64, metric_r) as f32
+        let grav_blueshift = if optics.doppler_enabled && compact.kind != CompactObjectKind::Wormhole {
+            gravitational_time_dilation(cam_dist_f64, metric_r).clamp(1.0, 20.0) as f32
         } else {
             1.0_f32
         };
         let spin_rad_s = axial_opt.map(|a| a.speed_rad_per_sec).unwrap_or(0.0);
+
+        // Physically-attenuated photon-ring headlight boomerang return strength for Black Holes:
+        // Inverse-square `(r_s / dist)^2` scaled so aiming High Beam within ~60 r_s (< 1,800 km
+        // of Gaia BH1) reflects a clear, delicate 360° circular boomerang ring around the 1.5 r_s photon sphere!
+        let hl_boomerang_strength = if compact.kind == CompactObjectKind::BlackHole && base_hl_power > 0.0 {
+            let r_over_rs = (cam_dist_f64 / metric_r.max(1.0)).max(1.05);
+            let inv_sq = (38.0 / r_over_rs).powi(2).clamp(0.0, 3.6) as f32;
+            base_hl_power * inv_sq
+        } else {
+            0.0
+        };
 
         mat.uniform_data = GrCompactUniformData {
             cam_rel_center_and_dist: Vec4::new(
@@ -570,6 +680,12 @@ pub fn gr_compact_optics_system(
                 visor_tint,
                 grav_blueshift,
                 spin_rad_s,
+            ),
+            headlight_dir_and_intensity: Vec4::new(
+                ship_fwd.x,
+                ship_fwd.y,
+                ship_fwd.z,
+                hl_boomerang_strength,
             ),
         };
     }

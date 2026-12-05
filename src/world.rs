@@ -323,6 +323,7 @@ pub fn spawn_world(
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
     mut dust_halo_materials: ResMut<Assets<crate::stars::InterstellarDustHaloMaterial>>,
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
+    mut storage_buffers: ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>,
     mut celestial_mats: crate::celestial::CelestialMaterialAssets,
     mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
     mut earth_clouds_materials: ResMut<Assets<crate::celestial::EarthCloudsMaterial>>,
@@ -392,12 +393,14 @@ pub fn spawn_world(
     );
 
     // 3. Spawn Procedural 12,000-star Cosmos & Real GPU CMB Sphere (Morgan-Keenan Blackbody Spectra)
-    crate::stars::spawn_procedural_starfield(
+    //    Also uploads the exact same 12,000 stars to a ~0.5 MB GPU spatial buffer for 1:1 GR lensing!
+    let star_catalog_gpu = crate::stars::spawn_procedural_starfield(
         &mut commands,
         &mut meshes,
         &mut star_materials,
         &mut dust_halo_materials,
         &mut cmb_materials,
+        &mut storage_buffers,
     );
 
     // 4. Spawn 1:1 Scale Authentic Solar System at real-world UTC epoch (Default Universe Mode)
@@ -410,6 +413,7 @@ pub fn spawn_world(
         &mut earth_clouds_materials,
         &mut earth_atmo_materials,
         &atmo_luts,
+        &star_catalog_gpu,
         &asset_server,
         loading_tracker.as_deref_mut(),
         j2000_days,
@@ -1075,8 +1079,19 @@ pub fn solar_proximity_illuminance_factor(dist_au: f64) -> f32 {
 /// Dynamically aligns the primary DirectionalLight to shine from Sol towards the player's shuttle,
 /// taking relativistic aberration, Doppler shift, and canopy visor transmittance into account.
 pub fn sun_light_tracking_system(
-    sol_query: Query<&UniversalPosition, (With<crate::celestial::CelestialBody>, Without<crate::celestial::KeplerOrbit>)>,
-    shuttle_query: Query<(&UniversalPosition, Option<&RelativisticState>), With<Shuttle>>,
+    sol_query: Query<
+        &UniversalPosition,
+        (
+            With<crate::celestial::CelestialBody>,
+            Without<crate::celestial::KeplerOrbit>,
+            Without<crate::raytrace::GravitatingCompactObject>,
+        ),
+    >,
+    compact_stars_query: Query<
+        (&UniversalPosition, &crate::raytrace::GravitatingCompactObject),
+        Without<Shuttle>,
+    >,
+    shuttle_query: Query<(&UniversalPosition, Option<&RelativisticState>, Option<&Shuttle>), With<Shuttle>>,
     occluders_query: Query<
         (
             Entity,
@@ -1106,9 +1121,10 @@ pub fn sun_light_tracking_system(
     let Ok(sol_upos) = sol_query.get_single() else {
         return;
     };
-    let Ok((shuttle_upos, rel_state_opt)) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, rel_state_opt, shuttle_opt)) = shuttle_query.get_single() else {
         return;
     };
+    let shuttle_residual = shuttle_opt.map(|s| s.position_residual).unwrap_or(DVec3::ZERO);
     let Ok((mut light_tf, mut light)) = light_query.get_single_mut() else {
         return;
     };
@@ -1255,29 +1271,107 @@ pub fn sun_light_tracking_system(
         light.color = Color::WHITE;
         light.illuminance = world_illuminance;
 
-        // Layer 1 (Player Ship): receives Sol's direct relativistic Doppler color, beaming, aberration,
-        // planetary eclipse shadow, AND copper-red refracted sunset glow inside an atmospheric umbra!
+        // Layer 1 (Player Ship): receives direct relativistic Doppler color, beaming, aberration,
+        // planetary eclipse shadow, AND copper-red refracted sunset glow from Sol — OR, when near
+        // a luminous Neutron Star (e.g. RX J1856.5-3754 at 401 ly, where 1 AU-equivalent daylight
+        // occurs at d_eq ≈ 132,000 km), dynamically switches to the Neutron Star's intense sapphire-white light!
         if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
-            ship_tf.translation = -ship_sun_ray_dir * 150.0;
-            *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
             let eff_factor = (occlusion_factor + atmospheric_eclipse_red).clamp(0.0, 1.0);
-            let eclipse_col = if atmospheric_eclipse_red > 1e-4 && eff_factor > 1e-5 {
-                let red_weight = (atmospheric_eclipse_red / eff_factor).clamp(0.0, 1.0);
-                // Deep copper-red Rayleigh-filtered refracted sunset (Blood Moon spectrum)
-                let copper_r = light_col.red * 1.0;
-                let copper_g = light_col.green * 0.22;
-                let copper_b = light_col.blue * 0.05;
-                LinearRgba::new(
-                    light_col.red * (1.0 - red_weight) + copper_r * red_weight,
-                    light_col.green * (1.0 - red_weight) + copper_g * red_weight,
-                    light_col.blue * (1.0 - red_weight) + copper_b * red_weight,
-                    1.0,
-                )
+            let sol_ship_lux = world_illuminance * beaming * eff_factor;
+
+            // Check luminous compact stars (Neutron Stars) for stronger local stellar illumination on the hull
+            let mut best_ns: Option<(DVec3, f64, f32)> = None;
+            for (ns_upos, compact) in compact_stars_query.iter() {
+                if compact.kind != crate::gr::CompactObjectKind::NeutronStar {
+                    continue;
+                }
+                let to_ns = crate::coords::relative_pos_compensated(
+                    ns_upos.0,
+                    shuttle_upos.0,
+                    shuttle_residual,
+                );
+                let d_ns = to_ns.length().max(11_500.0);
+                // Real RX J1856.5-3754 optical 1-AU-equivalent distance: d_eq ≈ 132,000 km (0.44 ls).
+                // Keep PBR lux in Sol's physical exposure range (<= 5,800 lux) so metallic hull
+                // reflections preserve the Neutron Star's true sapphire-blue color instead of clipping white!
+                let ns_eq_au = d_ns / 132_000_000.0;
+                let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
+                let ns_lux = (4_500.0 * visor_dim * ns_prox).clamp(0.0, 5_800.0);
+                if ns_lux > sol_ship_lux && ns_lux > 1.0 {
+                    if best_ns.map_or(true, |(_, _, prev)| ns_lux > prev) {
+                        best_ns = Some((to_ns / d_ns, d_ns, ns_lux));
+                    }
+                }
+            }
+
+            if let Some((ns_dir_rest, _d_ns, ns_base_lux)) = best_ns {
+                let apparent_to_ns = if aberration_on {
+                    if let Some(rel) = rel_state_opt {
+                        if rel.rapidity.length_squared() > 1e-10 {
+                            crate::relativity::aberrate_direction_from_rapidity(ns_dir_rest, rel.rapidity)
+                        } else {
+                            ns_dir_rest
+                        }
+                    } else {
+                        ns_dir_rest
+                    }
+                } else {
+                    ns_dir_rest
+                };
+                // True rest-frame sapphire-blue emission color of the 700,000 K Neutron Star crust
+                // (`blackbody_star_doppler` returns a *relative* ratio = (1,1,1) at d=1, so multiplying
+                // by `ns_rest_col` with NO `beta > 0.001` threshold guarantees 100% smooth continuity!)
+                let ns_rest_col = LinearRgba::new(0.40, 0.70, 1.0, 1.0);
+                let (ns_col, ns_beaming) = if doppler_on {
+                    if let Some(rel) = rel_state_opt {
+                        let d = if rel.rapidity.length_squared() > 1e-12 {
+                            crate::relativity::relativistic_doppler_factor_from_rapidity(
+                                ns_dir_rest,
+                                rel.rapidity,
+                            ) as f32
+                        } else {
+                            1.0_f32
+                        };
+                        let (shift_c, b) = crate::relativity::blackbody_star_doppler(28_000.0, d);
+                        let tinted = LinearRgba::new(
+                            ns_rest_col.red * shift_c.red,
+                            ns_rest_col.green * shift_c.green,
+                            ns_rest_col.blue * shift_c.blue,
+                            1.0,
+                        );
+                        (tinted, b.clamp(0.0, 4.0))
+                    } else {
+                        (ns_rest_col, 1.0)
+                    }
+                } else {
+                    (ns_rest_col, 1.0)
+                };
+                let ship_ns_ray_dir = -apparent_to_ns.normalize().as_vec3();
+                ship_tf.translation = -ship_ns_ray_dir * 150.0;
+                *ship_tf = ship_tf.looking_to(ship_ns_ray_dir, Vec3::Y);
+                ship_light.color = Color::LinearRgba(ns_col);
+                ship_light.illuminance = (ns_base_lux * ns_beaming).clamp(0.0, 6_500.0);
             } else {
-                light_col
-            };
-            ship_light.color = Color::LinearRgba(eclipse_col);
-            ship_light.illuminance = world_illuminance * beaming * eff_factor;
+                ship_tf.translation = -ship_sun_ray_dir * 150.0;
+                *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
+                let eclipse_col = if atmospheric_eclipse_red > 1e-4 && eff_factor > 1e-5 {
+                    let red_weight = (atmospheric_eclipse_red / eff_factor).clamp(0.0, 1.0);
+                    // Deep copper-red Rayleigh-filtered refracted sunset (Blood Moon spectrum)
+                    let copper_r = light_col.red * 1.0;
+                    let copper_g = light_col.green * 0.22;
+                    let copper_b = light_col.blue * 0.05;
+                    LinearRgba::new(
+                        light_col.red * (1.0 - red_weight) + copper_r * red_weight,
+                        light_col.green * (1.0 - red_weight) + copper_g * red_weight,
+                        light_col.blue * (1.0 - red_weight) + copper_b * red_weight,
+                        1.0,
+                    )
+                } else {
+                    light_col
+                };
+                ship_light.color = Color::LinearRgba(eclipse_col);
+                ship_light.illuminance = sol_ship_lux;
+            }
         }
 
         // 4. Relativistic Cosmic Searchlight Directional Light & Ambient Illumination:

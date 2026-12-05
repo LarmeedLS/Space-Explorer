@@ -295,7 +295,12 @@ pub fn navigation_targeting_system(
             let mut nearest_idx = None;
             let mut min_dist = f64::MAX;
             for (i, (_ent, _target, upos, ..)) in targets.iter().enumerate() {
-                let dist = (upos.0 - shuttle_upos.0).length();
+                let dist = crate::coords::relative_pos_compensated(
+                    upos.0,
+                    shuttle_upos.0,
+                    shuttle.position_residual,
+                )
+                .length();
                 if dist < min_dist {
                     min_dist = dist;
                     nearest_idx = Some(i);
@@ -322,7 +327,11 @@ pub fn navigation_targeting_system(
                 let mut best_cos = 0.866; // Minimum 30° targeting cone around crosshairs
 
                 for (i, (_ent, _target, upos, ..)) in targets.iter().enumerate() {
-                    let to_target = upos.0 - shuttle_upos.0;
+                    let to_target = crate::coords::relative_pos_compensated(
+                        upos.0,
+                        shuttle_upos.0,
+                        shuttle.position_residual,
+                    );
                     if to_target.length_squared() > 1.0 {
                         let apparent_dir = if aberration_on && rel_state.rapidity.length_squared() > 1e-10 {
                             crate::relativity::aberrate_direction_from_rapidity(to_target, rel_state.rapidity)
@@ -361,7 +370,11 @@ pub fn navigation_targeting_system(
         let target_vel = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
         nav.target_speed = target_vel.length();
 
-        let rel_pos = target_upos.0 - shuttle_upos.0;
+        let rel_pos = crate::coords::relative_pos_compensated(
+            target_upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        );
         let dist = rel_pos.length();
         nav.distance_m = dist;
 
@@ -434,7 +447,11 @@ pub fn navigation_targeting_system(
                     continue;
                 }
 
-                let to_obs = obs_pos.0 - shuttle_upos.0;
+                let to_obs = crate::coords::relative_pos_compensated(
+                    obs_pos.0,
+                    shuttle_upos.0,
+                    shuttle.position_residual,
+                );
                 let t = to_obs.dot(dir_to_target);
 
                 // Line-of-sight ray-sphere intersection with safety corridor.
@@ -516,7 +533,11 @@ pub fn navigation_targeting_system(
 
     for (ent, target, pos, _, _, ellipsoid_opt, tf_opt, _) in targets.iter() {
         if target.radius_m > 0.0 {
-            let rel = shuttle_upos.0 - pos.0;
+            let rel = -crate::coords::relative_pos_compensated(
+                pos.0,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let d = rel.length();
             if d < closest_dist {
                 closest_dist = d;
@@ -551,7 +572,7 @@ pub fn navigation_targeting_system(
 pub fn update_target_screen_position_system(
     camera_query: Query<(&Camera, &Transform), With<crate::camera::SpaceCamera>>,
     targets_query: Query<(&Transform, &UniversalPosition), With<NavTarget>>,
-    shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
+    shuttle_query: Query<(&UniversalPosition, &Shuttle), With<Shuttle>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     mut nav: ResMut<NavigationComputer>,
 ) {
@@ -560,7 +581,7 @@ pub fn update_target_screen_position_system(
     };
     let cam_global = GlobalTransform::from(*cam_tf);
 
-    let Ok(shuttle_upos) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, shuttle)) = shuttle_query.get_single() else {
         return;
     };
 
@@ -601,7 +622,11 @@ pub fn update_target_screen_position_system(
         }
 
         // 2. True geometric target position in universal rest frame (unaberrated)
-        let true_rel_pos = target_upos.0 - shuttle_upos.0;
+        let true_rel_pos = crate::coords::relative_pos_compensated(
+            target_upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        );
         let true_dist = true_rel_pos.length();
         let mut to_true = Vec3::ZERO;
 

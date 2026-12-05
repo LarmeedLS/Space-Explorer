@@ -15,6 +15,41 @@ impl UniversalPosition {
     }
 }
 
+/// Knuth's error-free TwoSum transformation: returns `(s, e)` such that `s + e == a + b` exactly
+/// in IEEE-754 arithmetic, with `s = fl(a + b)` and `|e| <= 0.5 * ULP(s)`.
+#[inline]
+pub fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+/// Error-free double-double displacement accumulation `(hi, lo) += dx`.
+/// Preserves sub-nanometer displacement precision even at kilolight-year coordinates
+/// (e.g. Gaia BH1 at 1,558 ly ≈ 1.474e19 m where raw `f64` ULP is 2,048 meters!),
+/// preventing slow-motion (`0.005x`) position freezing and ULP quantization jumps.
+#[inline]
+pub fn add_compensated_dvec3(hi: &mut DVec3, lo: &mut DVec3, dx: DVec3) {
+    let (sx, ex) = two_sum_f64(hi.x, dx.x);
+    let (sy, ey) = two_sum_f64(hi.y, dx.y);
+    let (sz, ez) = two_sum_f64(hi.z, dx.z);
+    let (hx, lx) = two_sum_f64(sx, lo.x + ex);
+    let (hy, ly) = two_sum_f64(sy, lo.y + ey);
+    let (hz, lz) = two_sum_f64(sz, lo.z + ez);
+    *hi = DVec3::new(hx, hy, hz);
+    *lo = DVec3::new(lx, ly, lz);
+}
+
+/// Computes the exact relative vector `target - (origin_hi + origin_lo)` without catastrophic
+/// ULP cancellation when `target` and `origin_hi` are both at kilolight-year coordinates.
+/// By Sterbenz's Lemma, `target_hi - origin_hi` is bit-exact when near the target, and subtracting
+/// `origin_lo` restores full sub-millimeter continuity across `f64` ULP boundaries.
+#[inline]
+pub fn relative_pos_compensated(target_hi: DVec3, origin_hi: DVec3, origin_lo: DVec3) -> DVec3 {
+    (target_hi - origin_hi) - origin_lo
+}
+
 /// Number of latitude stacks and longitude sectors for equirectangular celestial UV spheres.
 pub const UV_SPHERE_SUBDIVISIONS: usize = 512;
 
@@ -186,6 +221,7 @@ pub fn floating_origin_system(
             Option<&crate::celestial::RayTracedCelestialBody>,
             Option<&MeshMaterial3d<crate::celestial::RelativisticPlanetMaterial>>,
             Option<&crate::bvh::RayTracedBvhBody>,
+            Option<&crate::raytrace::GravitatingCompactObject>,
         ),
         Without<Shuttle>,
     >,
@@ -195,6 +231,7 @@ pub fn floating_origin_system(
     };
 
     let origin = shuttle_upos.0;
+    let origin_lo = shuttle.position_residual;
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(crate::relativity::REAL_C);
 
     for (
@@ -208,9 +245,10 @@ pub fn floating_origin_system(
         raytraced_opt,
         rt_planet_opt,
         bvh_opt,
+        compact_opt,
     ) in world_query.iter_mut()
     {
-        let relative_pos = upos.0 - origin;
+        let relative_pos = relative_pos_compensated(upos.0, origin, origin_lo);
         let dist = relative_pos.length();
 
         if dist < 0.001 {
@@ -285,9 +323,30 @@ pub fn floating_origin_system(
                 let outside_proxy =
                     dist > r_envelope * 1.08 && alpha_bound < 72.0_f64.to_radians();
 
+                let is_luminous_neutron_star = compact_opt
+                    .map_or(false, |co| co.kind == crate::gr::CompactObjectKind::NeutronStar);
+                const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
                 let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
-                    // Sol far-field Gaussian star PSF footprint (~8px) so it never blinks at 30 AU..200 ly
-                    0.0052
+                    // Sol far-field pinpoint diffraction PSF footprint (~1.5px core) ONLY while within
+                    // real naked-eye visibility (< 75 ly, M_V = +4.83 -> m_V = +6.5); invisible at 401-1,558 ly!
+                    if dist < 75.0 * LIGHT_YEAR_M {
+                        0.0028
+                    } else {
+                        0.0004
+                    }
+                } else if is_luminous_neutron_star {
+                    // RX J1856.5-3754 (M_V = +20.1 -> naked-eye limit m_V = +6.5 at ~30 AU):
+                    // - Beyond 30 AU (incl. 401 ly!): physically invisible to naked eyes (NO artificial ball!)
+                    // - Within 30 AU: crisp pinpoint PSF (0.0052 rad)
+                    // - Inside 40,000 km (> 11x Earth midday Sun!): allow room for real CIE 1/theta^2 optical glare!
+                    if dist < 40_000_000.0 {
+                        let glare_t = (1.0 - dist / 40_000_000.0).clamp(0.0, 1.0);
+                        0.0052 + 0.14 * glare_t * glare_t
+                    } else if dist < 4.5e12 {
+                        0.0052
+                    } else {
+                        0.0004
+                    }
                 } else {
                     0.0004
                 };
@@ -879,6 +938,51 @@ mod tests {
             "Landed Haumea must use Case B enclosing proxy, scale={} dist={}",
             haumea_tf.scale.x,
             haumea_tf.translation.length()
+        );
+    }
+
+    #[test]
+    fn test_kilolightyear_compensated_position_precision_no_ulp_freeze() {
+        // At Gaia BH1 (1,558 ly ≈ 1.474e19 m), raw IEEE f64 ULP is 2,048 meters!
+        // A ship drifting at 0.005x slow-mo moves only ~0.05 m .. 300 m per 165 Hz frame.
+        // Without Knuth TwoSum compensation, `hi += dx` rounds completely to ZERO every frame!
+        let gaia_bh1_pos = DVec3::new(1.474e19, -5.2e18, 9.1e18);
+        let initial_offset = DVec3::new(0.0, 0.0, 4_421_600.0); // 4,421.6 km away
+        let mut ship_hi = gaia_bh1_pos + initial_offset;
+        let mut ship_lo = DVec3::ZERO;
+
+        // Verify raw f64 WOULD freeze on a 300 m step at 1.474e19 m
+        assert_eq!(
+            ship_hi.x + 300.0,
+            ship_hi.x,
+            "Sanity check: raw f64 at 1.474e19 m must have ULP > 600 m"
+        );
+
+        let initial_rel = relative_pos_compensated(gaia_bh1_pos, ship_hi, ship_lo);
+        let initial_dist = initial_rel.length();
+
+        // Simulate 1,000 tiny slow-mo frames moving -0.25 m along Z and +12.345 m along X each frame
+        let step = DVec3::new(12.345, -0.05, -0.25);
+        let mut prev_dist = initial_dist;
+        for frame in 1..=1_000 {
+            add_compensated_dvec3(&mut ship_hi, &mut ship_lo, step);
+            let rel = relative_pos_compensated(gaia_bh1_pos, ship_hi, ship_lo);
+            let dist = rel.length();
+            assert!(
+                (dist - prev_dist).abs() > 1e-4,
+                "Distance must update smoothly on every single slow-mo frame (froze at frame {})",
+                frame
+            );
+            prev_dist = dist;
+        }
+
+        let final_rel = relative_pos_compensated(gaia_bh1_pos, ship_hi, ship_lo);
+        let expected_rel = initial_rel - step * 1_000.0;
+        let err_m = (final_rel - expected_rel).length();
+        assert!(
+            err_m < 1e-6,
+            "After 1,000 sub-ULP steps at 1,558 ly, position error must be < 1 micrometer, got {} m",
+            err_m
         );
     }
 }
