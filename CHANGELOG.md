@@ -3,6 +3,47 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.0] - 2026-12-05
+
+> [!NOTE]
+> **Major Physics & Rendering Overhaul — Performance & Stability Notice:**
+> Version **0.7.0** is a massive rewrite of Space-Explorer's rendering and physics pipelines (switching to full per-pixel relativistic ray-tracing, physically precomputed planetary atmospheres, General Relativity curved-spacetime geodesics, and new compact objects).
+> Because of how much changed under the hood:
+> - **Lower uncapped FPS is expected** compared to `v0.6.34` (for example, uncapped framerates around ~500–600 FPS previously now run closer to ~300 FPS on the same hardware) due to per-pixel relativistic ray-tracing and GR geodesic integration. Performance remains tuned to stay playable on lower-tier GPUs and `< 4 GB` VRAM hardware, and further optimizations are planned.
+> - **New undiscovered bugs or edge cases may exist** across the new physics, optics, and autopilot systems. If you spot anything unusual, please report it!
+
+### Features
+- **General Relativity Compact Objects (`RX J1856.5-3754` & `Gaia BH1`)**:
+  - Added the closest confirmed **Neutron Star** (**RX J1856.5-3754**, `1.40 M☉`, `11.5 km` radius, `7.055 s` rotation period, `401.17 ly` in Corona Australis) and the closest confirmed **Black Hole** (**Gaia BH1**, `9.62 M☉`, `r_s = 28.41 km`, `1,558 ly` in Ophiuchus) at real astronomical **ICRS J2000** coordinates.
+  - Added per-pixel 4th-order Runge-Kutta (RK4) Schwarzschild & Kerr curved-spacetime geodesic ray-marching (`gr_compact.wgsl` + `gr_geodesic.wgsl`) featuring exact Event Horizon shadows, photon spheres (`1.5 r_s`), multi-order photon rings, `> 210°` curved Neutron Star crust visibility, tilted sweeping magnetospheric polar beams, close-range CIE optical glare, and a 360° Black Hole bow-headlight boomerang glint around the photon ring.
+  - Added live General Relativity physics and HUD telemetry (`gr.rs`): Paczyński–Wiita strong-field gravity, gravitational time dilation (`γ_grav`), tidal spaghettification gradient (`2GML / r³`), gravitational sky blueshift, and horizon-crossing physics.
+- **Full Per-Pixel Relativistic Ray-Tracing & Wavelength-Spectral Optics**:
+  - Built a shared GPU relativistic ray and 16-band CIE 1931 wavelength-spectral library (`spectral.wgsl` + `relativity_ray.wgsl`) used across the entire universe.
+  - Upgraded **Terra**, **Sol** (photosphere & volumetric corona), all planets, moons, planetary rings, and irregular 3D moon meshes (**Phobos** & **Deimos** via GPU software-BVH ray-tracing in `bvh.rs`) to per-pixel relativistic ray-tracing with exact Penrose apparent geometry, per-pixel Doppler chromaticity, and zero mesh sagitta artifacts.
+- **Physically Precomputed Planetary Atmospheres (`atmosphere.rs`)**:
+  - Replaced simplified atmospheric shells with precomputed 2D transmittance and multi-scattering Rayleigh + Mie scattering LUTs for **Terra**, **Venus**, **Mars**, **Titan**, **Uranus**, and **Neptune**, paired with realistic daytime-sky star visibility masking during atmospheric descent.
+- **Unified 12,000-Star GPU Spatial Catalog & 3-Band Cosmic Continuum**:
+  - Packed the 12,000-star Milky Way + halo catalog into a compact `~0.5 MB` border-safe cube-map GPU buffer shared 1:1 between the open-sky additive starfield (`starfield.wgsl`) and GR lenses (`gr_compact.wgsl`), so real background stars bend seamlessly into Einstein arcs and rings with zero two-layer fade.
+  - Added a unified 3-band relativistic cosmic continuum (`cosmic_sky.wgsl` + `cmb.wgsl`) combining **20 K Warm Galactic Dust (CIB)**, **2.7255 K CMB**, and broadband **Milky Way Synchrotron Radio** (`I_ν ∝ ν^-0.7`) with overflow-safe math up to `γ = 10¹²`, plus forward optical diffraction glare and continuous relativistic star blueshift/beaming.
+- **Physical Circular Orbit Insertion (`J`) & Upgraded Focus Controls (`Ctrl+F` / `Shift+F`)**:
+  - Added **`[J]` Circular Orbit Insertion** autopilot, physically slewing and burning at your current altitude to establish stable circular orbits around planets, moons, Neutron Stars, and Black Holes (with photon-sphere safety warnings inside `1.55 r_s`).
+  - Added **`[Ctrl+F]` Force-Focus** (locks pitch/yaw dead-center onto the target while preserving unbraked manual `A`/`E` roll momentum), **`[Shift+F]` Momentum-Preserving Focus Release**, and orbital-spin preservation when overriding `[F]` with manual arrow keys in `SAS OFF`.
+- **Interstellar Orbital Radar Zoom**:
+  - Expanded manual Orbital Radar scroll zoom (`[Tab]` + scroll wheel) from `1,000 AU` up to **`3,000 ly`** with `OORT CLOUD` and `INTERSTELLAR` manual zoom tiers so you can inspect **RX J1856** and **Gaia BH1** directly on the minimap.
+
+### Bug Fixes
+- **High-Speed Compact-Object Orbit & Autopilot Stability**:
+  - Fixed tight compact-object orbits (e.g., `0.05–0.11 s` periods around `RX J1856` and `Gaia BH1`) destabilizing and ejecting at `20×–50×` fast-forward by computing Leapfrog substep requirements from the true start-of-step gravity/angular rate instead of the straight-line midpoint, raising the substep cap to `2,048` over active gravitating bodies.
+  - Fixed `[J]` Orbit Insertion getting stuck in spin-braking after high-spin `Shift+F` releases or drifting outward when engaged at `100×` fast-forward, and prevented Hyperdrive false-overshoot loops when launching out of compact-object gravity wells.
+  - Fixed `f64::clamp` panics under reduced speed of light (`c`), made `[Shift+R]` reset safe against accidental keypresses, and prevented landed Chase cameras on ultra-compact Neutron Stars from clipping underground.
+- **Focus Tracking, Ship Reflections & Time-Scale Synchronization**:
+  - Fixed HUD angular speed (`°/s`) scaling with simulation speed, eliminated end-of-slew snapping and sluggish tracking during tight orbits in slow-motion or `1000×` fast-forward, and added early spin-braking exit when an orbiting target swings within `< 15°` of the nose.
+  - Moved `sun_light_tracking_system` into the ordered `PostUpdate` chain so Neutron Star / Sol hull reflections stay locked to the exact same-frame light direction at every simulation speed instead of shifting backward at high orbital velocities.
+  - Added Neutron Star sapphire-blue hull illumination with smooth rest-to-motion continuity.
+- **Sol & Distant Compact-Object Visibility**:
+  - Switched `SolarPhotosphereMaterial` to `AlphaMode::Premultiplied` with far-plane depth (`0.0`) on its optical PSF so Sol no longer punches a dark ring out of the bright CMB during high-`γ` maneuvers, and tightened its far-field pinpoint size (`0.00145 rad`) so Sol shrinks naturally into a bright star from Saturn, Planet Nine, and Sedna.
+  - Added physical interstellar naked-eye visibility cutoffs so **Sol** (`M_V = +4.83`) fades out beyond `~75 ly` and **RX J1856** (`M_V = +20.1`) is invisible beyond `~30 AU` instead of rendering as artificial distant spheres.
+
 ## [v0.6.34] - 2026-12-02
 
 ### Features

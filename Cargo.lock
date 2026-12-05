@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "space_explorer"
-version = "0.6.34"
+version = "0.7.0"
 dependencies = [
  "bevy",
  "winit",
