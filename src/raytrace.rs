@@ -29,6 +29,34 @@ use crate::relativity::{RelativisticConfig, REAL_C};
 /// Newton's gravitational constant G (m^3 kg^-1 s^-2)
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11;
 
+/// 1-bit pipeline specialization key enabling hardware face culling on every ray-traced proxy sphere:
+/// - Camera outside proxy (`inside_proxy == false`): `Some(Face::Back)` culls the unseen far hemisphere
+///   in fixed-function GPU hardware BEFORE fragment shading (~2x fewer wasted fragment invocations!).
+/// - Camera inside proxy (`inside_proxy == true`): `Some(Face::Front)` culls the near hemisphere so
+///   the inner back-face dome covers 100% of the viewport cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct RayProxyCullKey {
+    pub inside_proxy: bool,
+}
+
+impl RayProxyCullKey {
+    #[inline]
+    pub const fn from_flag(inside_flag: f32) -> Self {
+        Self {
+            inside_proxy: inside_flag >= 0.5,
+        }
+    }
+
+    #[inline]
+    pub const fn cull_mode(self) -> Option<bevy::render::render_resource::Face> {
+        Some(if self.inside_proxy {
+            bevy::render::render_resource::Face::Front
+        } else {
+            bevy::render::render_resource::Face::Back
+        })
+    }
+}
+
 /// Geometry / physics class of a ray-traced Layer 0 body
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RayBodyKind {
@@ -294,5 +322,17 @@ mod tests {
         //    (omega = 2000 rad/s, R = 12 km -> limb lags center by 80 mrad = ~4.6 deg!)
         let lag = retarded_spin_lag_rad(2_000.0, REAL_C, 112_000.0, 100_000.0);
         assert!((lag + 0.080055).abs() < 1e-3, "Expected ~-80 mrad pulsar retarded spin lag, got {lag}");
+    }
+
+    #[test]
+    fn test_ray_proxy_cull_key_hardware_face_culling() {
+        use bevy::render::render_resource::Face;
+        let outside = RayProxyCullKey::from_flag(0.0);
+        assert!(!outside.inside_proxy);
+        assert_eq!(outside.cull_mode(), Some(Face::Back));
+
+        let inside = RayProxyCullKey::from_flag(1.0);
+        assert!(inside.inside_proxy);
+        assert_eq!(inside.cull_mode(), Some(Face::Front));
     }
 }

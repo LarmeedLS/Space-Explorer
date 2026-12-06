@@ -7,6 +7,7 @@ mod ephemeris;
 mod flight;
 mod gr;
 mod navigation;
+mod perf;
 mod radar;
 mod raytrace;
 mod relativity;
@@ -119,6 +120,8 @@ fn main() {
         // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()
+        // Lightweight FPS & hardware resource benchmark telemetry (`/tmp/space-perf.txt`)
+        .init_resource::<crate::perf::PerfTelemetryState>()
         // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
         .init_resource::<crate::atmosphere::AtmosphereLutBank>()
         // Space vacuum background color
@@ -194,6 +197,7 @@ fn main() {
                 fullscreen_toggle_system,
                 vsync_toggle_system,
                 fps_tracking_system,
+                perf::perf_telemetry_system,
                 update_engine_plumes,
                 camera_toggle_system,
                 cursor_grab_system,

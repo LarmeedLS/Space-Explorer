@@ -202,6 +202,7 @@ pub fn ellis_wormhole_radius_m(proper_l_m: f64, throat_b0_m: f64) -> f64 {
 #[allow(dead_code)]
 mod gr_gpu_types {
     use super::*;
+    use crate::raytrace::RayProxyCullKey;
 
     /// GPU Uniform buffer for per-pixel curved-spacetime General Relativity geodesic ray-marching
     /// (`assets/shaders/gr_compact.wgsl`).
@@ -239,6 +240,7 @@ mod gr_gpu_types {
     /// Binds the exact shared 12,000-star spatial GPU catalog (`star_cells` + `star_entries`) so
     /// real background stars bend 1:1 seamlessly into Einstein rings with ZERO two-layer fade!
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct GrCompactObjectMaterial {
         #[uniform(0)]
         pub uniform_data: GrCompactUniformData,
@@ -246,6 +248,12 @@ mod gr_gpu_types {
         pub star_cells: Handle<ShaderStorageBuffer>,
         #[storage(2, read_only)]
         pub star_entries: Handle<ShaderStorageBuffer>,
+    }
+
+    impl From<&GrCompactObjectMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &GrCompactObjectMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.center_unit_and_inside.w)
+        }
     }
 
     impl Material for GrCompactObjectMaterial {
@@ -261,9 +269,9 @@ mod gr_gpu_types {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
@@ -694,6 +702,7 @@ pub fn gr_compact_optics_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raytrace::RayProxyCullKey;
 
     #[test]
     fn test_gr_schwarzschild_kerr_dilation_redshift_and_tidal_physics() {

@@ -2256,6 +2256,7 @@ pub fn sol_doppler_hdr_color(
 #[allow(dead_code)]
 mod solar_materials {
     use super::*;
+    use crate::raytrace::RayProxyCullKey;
 
     /// GPU uniform for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`)
     #[derive(ShaderType, Debug, Clone, Copy, Default)]
@@ -2283,12 +2284,19 @@ mod solar_materials {
     /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` with per-pixel CIE 1931 Planck Doppler
     /// - Smoothly transitions into an anti-aliased Gaussian star PSF far away, eliminating sub-pixel blinking
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct SolarPhotosphereMaterial {
         #[uniform(0)]
         pub uniform_data: SolarUniformData,
         #[texture(1)]
         #[sampler(2)]
         pub photosphere_texture: Handle<Image>,
+    }
+
+    impl From<&SolarPhotosphereMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &SolarPhotosphereMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+        }
     }
 
     impl Material for SolarPhotosphereMaterial {
@@ -2304,9 +2312,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = true;
                 ds.depth_compare = CompareFunction::GreaterEqual;
@@ -2336,9 +2344,16 @@ mod solar_materials {
 
     /// Custom GPU Material for Sol's per-pixel relativistic volumetric corona (`assets/shaders/solar_corona.wgsl`)
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct SolarCoronaMaterial {
         #[uniform(0)]
         pub uniform_data: SolarCoronaUniformData,
+    }
+
+    impl From<&SolarCoronaMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &SolarCoronaMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+        }
     }
 
     impl Material for SolarCoronaMaterial {
@@ -2354,9 +2369,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
@@ -2412,6 +2427,7 @@ mod solar_materials {
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced physical planetary atmospheres
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct AtmosphereShellMaterial {
         #[uniform(0)]
         pub uniform_data: AtmosphereUniformData,
@@ -2421,6 +2437,12 @@ mod solar_materials {
         #[texture(3)]
         #[sampler(4)]
         pub multiscatter_lut: Handle<Image>,
+    }
+
+    impl From<&AtmosphereShellMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &AtmosphereShellMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.center_unit_and_inside.w)
+        }
     }
 
     impl Material for AtmosphereShellMaterial {
@@ -2436,9 +2458,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             // Physical premultiplied transmittance compositing: `dst_new = inscatter + dst_old * T_view`
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
@@ -2491,12 +2513,19 @@ mod solar_materials {
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct RelativisticPlanetMaterial {
         #[uniform(0)]
         pub uniform_data: PlanetRaytraceUniformData,
         #[texture(1)]
         #[sampler(2)]
         pub albedo_texture: Handle<Image>,
+    }
+
+    impl From<&RelativisticPlanetMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &RelativisticPlanetMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+        }
     }
 
     impl Material for RelativisticPlanetMaterial {
@@ -2512,9 +2541,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             Ok(())
         }
     }
@@ -2535,12 +2564,19 @@ mod solar_materials {
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced planetary ring systems (e.g. Saturn)
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct RelativisticRingMaterial {
         #[uniform(0)]
         pub uniform_data: PlanetRingUniformData,
         #[texture(1)]
         #[sampler(2)]
         pub ring_texture: Handle<Image>,
+    }
+
+    impl From<&RelativisticRingMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &RelativisticRingMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.center_unit_local_and_inside.w)
+        }
     }
 
     impl Material for RelativisticRingMaterial {
@@ -2556,9 +2592,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = false;
             }
@@ -2602,6 +2638,7 @@ mod solar_materials {
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct EarthSurfaceMaterial {
         #[uniform(0)]
         pub uniform_data: EarthSurfaceUniformData,
@@ -2622,6 +2659,12 @@ mod solar_materials {
         pub transmittance_lut: Handle<Image>,
     }
 
+    impl From<&EarthSurfaceMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &EarthSurfaceMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+        }
+    }
+
     impl Material for EarthSurfaceMaterial {
         fn fragment_shader() -> ShaderRef {
             "shaders/earth_surface.wgsl".into()
@@ -2635,9 +2678,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             Ok(())
         }
     }
@@ -2668,6 +2711,7 @@ mod solar_materials {
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct EarthCloudsMaterial {
         #[uniform(0)]
         pub uniform_data: EarthCloudsUniformData,
@@ -2677,6 +2721,12 @@ mod solar_materials {
         #[texture(3)]
         #[sampler(4)]
         pub night_texture: Handle<Image>,
+    }
+
+    impl From<&EarthCloudsMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &EarthCloudsMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.center_unit_and_inside.w)
+        }
     }
 
     impl Material for EarthCloudsMaterial {
@@ -2692,9 +2742,9 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            descriptor.primitive.cull_mode = None;
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.depth_write_enabled = false;
             }
@@ -2732,6 +2782,7 @@ mod solar_materials {
 
     /// Custom Bevy Material for Earth's physical Rayleigh + Mie + Ozone scattering atmosphere (space + surface sky)
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+    #[bind_group_data(RayProxyCullKey)]
     pub struct EarthAtmosphereMaterial {
         #[uniform(0)]
         pub uniform_data: EarthAtmosphereUniformData,
@@ -2741,6 +2792,12 @@ mod solar_materials {
         #[texture(3)]
         #[sampler(4)]
         pub multiscatter_lut: Handle<Image>,
+    }
+
+    impl From<&EarthAtmosphereMaterial> for crate::raytrace::RayProxyCullKey {
+        fn from(mat: &EarthAtmosphereMaterial) -> Self {
+            Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+        }
     }
 
     impl Material for EarthAtmosphereMaterial {
@@ -2756,12 +2813,11 @@ mod solar_materials {
             _pipeline: &MaterialPipeline<Self>,
             descriptor: &mut RenderPipelineDescriptor,
             _layout: &MeshVertexBufferLayoutRef,
-            _key: MaterialPipelineKey<Self>,
+            key: MaterialPipelineKey<Self>,
         ) -> Result<(), SpecializedMeshPipelineError> {
-            // Double-sided: shader uses @builtin(front_facing) to render front faces from space
-            // and back faces from inside the atmosphere dome with exact Z-depth occlusion!
-            // Physical premultiplied transmittance compositing: `dst_new = inscatter + dst_old * T_view`.
-            descriptor.primitive.cull_mode = None;
+            // Hardware face culling (`Face::Back` from space, `Face::Front` from inside the dome):
+            // cuts wasted overdraw by ~50% with 100% identical ray-traced transmittance compositing!
+            descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
             if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
                 if let Some(target) = target {
                     target.blend = Some(BlendState {
@@ -7811,6 +7867,7 @@ pub fn earth_optics_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raytrace::RayProxyCullKey;
 
     #[test]
     fn test_planet_texture_assets_exist() {

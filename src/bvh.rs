@@ -580,8 +580,11 @@ impl MeshBvh {
     }
 }
 
+use crate::raytrace::RayProxyCullKey;
+
 /// Custom Bevy Material for per-pixel software-BVH relativistic ray-tracing of irregular 3D meshes
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[bind_group_data(RayProxyCullKey)]
 pub struct BvhMeshRaytraceMaterial {
     #[uniform(0)]
     pub uniform_data: BvhRaytraceUniformData,
@@ -592,6 +595,12 @@ pub struct BvhMeshRaytraceMaterial {
     #[texture(3)]
     #[sampler(4)]
     pub albedo_texture: Handle<Image>,
+}
+
+impl From<&BvhMeshRaytraceMaterial> for crate::raytrace::RayProxyCullKey {
+    fn from(mat: &BvhMeshRaytraceMaterial) -> Self {
+        Self::from_flag(mat.uniform_data.aber_rapidity_and_inside.w)
+    }
 }
 
 impl Material for BvhMeshRaytraceMaterial {
@@ -607,9 +616,9 @@ impl Material for BvhMeshRaytraceMaterial {
         _pipeline: &MaterialPipeline<Self>,
         descriptor: &mut RenderPipelineDescriptor,
         _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
+        key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
+        descriptor.primitive.cull_mode = key.bind_group_data.cull_mode();
         Ok(())
     }
 }
