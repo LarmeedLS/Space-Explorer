@@ -10,15 +10,30 @@
 // =============================================================================
 
 // Forward Relativistic Aberration (rest photon source direction -> observed sky direction):
-// Uses exact rapidity half-angle formulation: tan(theta' / 2) = exp(-||zeta||) * tan(theta / 2)
+// - Below 15 km/s (`zeta < 5e-5`, < 0.08 px shift): identity fast-out.
+// - For `zeta < 6.0` (gamma < 201, 99.9988% c): exact zero-trig Lorentz algebraic formulation
+//   using `k = exp(-zeta)` and `1 + cos(theta) = 0.5 * |d + beta_hat|^2` (1 exp, 0 trig!).
+// - For extreme `zeta >= 6.0` (gamma >= 201): exact rapidity half-angle formulation
+//   `tan(theta' / 2) = exp(-||zeta||) * tan(theta / 2)` for cancellation-free ultra-gamma precision.
 fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<f32> {
-    let zeta = length(rapidity);
-    if (zeta < 1e-6) {
+    let zeta_sq = dot(rapidity, rapidity);
+    if (zeta_sq < 2.5e-9) {
         return normalize(rest_dir);
     }
-
+    let zeta = sqrt(zeta_sq);
     let beta_hat = rapidity / zeta;
     let d = normalize(rest_dir);
+
+    if (zeta < 6.0) {
+        let k = exp(-zeta);
+        let k2 = k * k;
+        let sum = d + beta_hat;
+        let one_plus_c = 0.5 * dot(sum, sum);
+        let d_perp = sum - beta_hat * one_plus_c;
+        let a = (1.0 + k2) * one_plus_c - 2.0 * k2;
+        return normalize(beta_hat * a + d_perp * (2.0 * k));
+    }
+
     let cos_theta = clamp(dot(d, beta_hat), -1.0, 1.0);
     let theta = acos(cos_theta);
 
@@ -43,17 +58,31 @@ fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<
 }
 
 // Exact Inverse Relativistic Aberration (observed camera screen ray -> rest-frame direction):
-// Uses exact rapidity half-angle inverse: tan(theta / 2) = exp(+||zeta||) * tan(theta' / 2)
+// - Below 15 km/s (`zeta < 5e-5`, < 0.08 px shift): identity fast-out.
+// - For `zeta < 6.0` (gamma < 201): exact zero-trig Lorentz algebraic inverse using `k = exp(-zeta)`
+//   and `1 - cos(theta') = 0.5 * |d - beta_hat|^2` (1 exp, 0 trig!).
+// - For `zeta >= 6.0`: exact rapidity half-angle cotangent inverse `theta = 2 * atan2(tan(theta'/2), exp(-zeta))`
+//   (stable even at gamma > 30,000 without f32 `1 - beta*cos` cancellation).
 // Guarantee: unaberrate_ray_from_rapidity(aberrate_dir_from_rapidity(d, r), r) == d.
-// Stable even at extreme Lorentz factors (gamma > 30,000) without f32 `1 - beta*cos` loss.
 fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<f32> {
-    let zeta = length(rapidity);
-    if (zeta < 1e-6) {
+    let zeta_sq = dot(rapidity, rapidity);
+    if (zeta_sq < 2.5e-9) {
         return normalize(obs_dir);
     }
-
+    let zeta = sqrt(zeta_sq);
     let beta_hat = rapidity / zeta;
     let d = normalize(obs_dir);
+
+    if (zeta < 6.0) {
+        let k = exp(-zeta);
+        let k2 = k * k;
+        let diff = d - beta_hat;
+        let one_minus_c = 0.5 * dot(diff, diff);
+        let d_perp = diff + beta_hat * one_minus_c;
+        let a = 2.0 * k2 - (1.0 + k2) * one_minus_c;
+        return normalize(beta_hat * a + d_perp * (2.0 * k));
+    }
+
     let cos_theta_p = clamp(dot(d, beta_hat), -1.0, 1.0);
     let theta_p = acos(cos_theta_p);
 

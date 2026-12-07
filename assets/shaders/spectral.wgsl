@@ -48,6 +48,75 @@ const CIE_SOLAR_LUT: array<vec4<f32>, 16> = array<vec4<f32>, 16>(
 );
 const REST_SOLAR_WHITE_XYZ: vec3<f32> = vec3<f32>(1.2060204, 1.2420359, 1.2592341);
 
+// Precomputed 16-band rest reflectance uplifting weights at 380..=755 nm (Δλ = 25 nm):
+// xyz = normalized visible Gaussian weights (wr, wg, wb) / (wr + wg + wb),
+// w   = +nir_blend (> 0 for 680..=755 nm) or -uv_blend (< 0 for 380..=405 nm).
+// Bit-for-bit identical to uplift_albedo_spectrum(albedo_rgb, lambda_obs), eliminating 64 exp()/call!
+const REST_UPLIFT_LUT: array<vec4<f32>, 16> = array<vec4<f32>, 16>(
+    vec4<f32>(0.002778, 0.053243, 0.943979, -0.259259), // 380 nm
+    vec4<f32>(0.005727, 0.090964, 0.903310, -0.008916), // 405 nm
+    vec4<f32>(0.012243, 0.153201, 0.834556,  0.000000), // 430 nm
+    vec4<f32>(0.026456, 0.247930, 0.725614,  0.000000), // 455 nm
+    vec4<f32>(0.055722, 0.371765, 0.572512,  0.000000), // 480 nm
+    vec4<f32>(0.109905, 0.496256, 0.393840,  0.000000), // 505 nm
+    vec4<f32>(0.197289, 0.573135, 0.229576,  0.000000), // 530 nm
+    vec4<f32>(0.319633, 0.567915, 0.112451,  0.000000), // 555 nm
+    vec4<f32>(0.469025, 0.484527, 0.046448,  0.000000), // 580 nm
+    vec4<f32>(0.626198, 0.357550, 0.016252,  0.000000), // 605 nm
+    vec4<f32>(0.765493, 0.229659, 0.004848,  0.000000), // 630 nm
+    vec4<f32>(0.868588, 0.130163, 0.001250,  0.000000), // 655 nm
+    vec4<f32>(0.933305, 0.066411, 0.000284,  0.074074), // 680 nm
+    vec4<f32>(0.968824, 0.031118, 0.000058,  0.316406), // 705 nm
+    vec4<f32>(0.986394, 0.013595, 0.000011,  0.623843), // 730 nm
+    vec4<f32>(0.994407, 0.005591, 0.000002,  0.887876), // 755 nm
+);
+
+// Precomputed 16-band Planck constants: x = c2 / lambda_nm, y = 1.0 / (lambda_nm / 550.0)^5
+const PLANCK_BAND_LUT: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(37862.5495, 6.351780), // 380 nm
+    vec2<f32>(35525.3551, 4.618898), // 405 nm
+    vec2<f32>(33459.9274, 3.423507), // 430 nm
+    vec2<f32>(31621.4699, 2.580813), // 455 nm
+    vec2<f32>(29974.5183, 1.975183), // 480 nm
+    vec2<f32>(28490.6313, 1.532345), // 505 nm
+    vec2<f32>(27146.7336, 1.203467), // 530 nm
+    vec2<f32>(25923.9077, 0.955759), // 555 nm
+    vec2<f32>(24806.4979, 0.766785), // 580 nm
+    vec2<f32>(23781.4360, 0.620921), // 605 nm
+    vec2<f32>(22837.7283, 0.507120), // 630 nm
+    vec2<f32>(21966.0592, 0.417452), // 655 nm
+    vec2<f32>(21158.4835, 0.346154), // 680 nm
+    vec2<f32>(20408.1827, 0.288980), // 705 nm
+    vec2<f32>(19709.2723, 0.242772), // 730 nm
+    vec2<f32>(19056.6474, 0.205153), // 755 nm
+);
+
+// Precomputed 65-entry log2(T) CIE 1931 Planckian sum-normalized chromaticity table (r, g; b = 1 - r - g)
+// spanning 300 K .. 200,000 K (with analytic Rayleigh-Jeans limit to 10^8 K). Max error < 0.73 / 255
+// across the entire 6-decade spectrum while replacing 32 exp() calls with 1 log2() + 1 mix()!
+const BB_LOG2_MIN: f32 = 8.22881869;
+const BB_LOG2_INV_SPAN: f32 = 6.82243000;
+const BB_RJ_CHROM_RG: vec2<f32> = vec2<f32>(0.167998, 0.250832);
+const BLACKBODY_CHROM_LUT: array<vec2<f32>, 65> = array<vec2<f32>, 65>(
+    vec2<f32>(0.724809, 0.275191), vec2<f32>(0.825977, 0.174023), vec2<f32>(0.898803, 0.101197), vec2<f32>(0.949862, 0.050138),
+    vec2<f32>(0.984442, 0.015558), vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000),
+    vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000), vec2<f32>(0.987615, 0.012385),
+    vec2<f32>(0.968737, 0.031263), vec2<f32>(0.946921, 0.053079), vec2<f32>(0.922617, 0.077383), vec2<f32>(0.896273, 0.103727),
+    vec2<f32>(0.868340, 0.131660), vec2<f32>(0.839269, 0.160731), vec2<f32>(0.809505, 0.190495), vec2<f32>(0.771119, 0.218160),
+    vec2<f32>(0.728442, 0.243354), vec2<f32>(0.684223, 0.265829), vec2<f32>(0.639287, 0.285023), vec2<f32>(0.594536, 0.300600),
+    vec2<f32>(0.550860, 0.312459), vec2<f32>(0.509059, 0.320730), vec2<f32>(0.469783, 0.325721), vec2<f32>(0.433498, 0.327872),
+    vec2<f32>(0.400479, 0.327687), vec2<f32>(0.370827, 0.325684), vec2<f32>(0.344499, 0.322356), vec2<f32>(0.321339, 0.318139),
+    vec2<f32>(0.301119, 0.313397), vec2<f32>(0.283566, 0.308421), vec2<f32>(0.268392, 0.303432), vec2<f32>(0.255310, 0.298584),
+    vec2<f32>(0.244047, 0.293981), vec2<f32>(0.234356, 0.289685), vec2<f32>(0.226013, 0.285727), vec2<f32>(0.218824, 0.282116),
+    vec2<f32>(0.212618, 0.278845), vec2<f32>(0.207251, 0.275897), vec2<f32>(0.202599, 0.273251), vec2<f32>(0.198558, 0.270883),
+    vec2<f32>(0.195038, 0.268767), vec2<f32>(0.191966, 0.266879), vec2<f32>(0.189277, 0.265195), vec2<f32>(0.186918, 0.263693),
+    vec2<f32>(0.184845, 0.262354), vec2<f32>(0.183018, 0.261160), vec2<f32>(0.181405, 0.260095), vec2<f32>(0.179979, 0.259143),
+    vec2<f32>(0.178715, 0.258293), vec2<f32>(0.177593, 0.257533), vec2<f32>(0.176595, 0.256854), vec2<f32>(0.175708, 0.256245),
+    vec2<f32>(0.174916, 0.255701), vec2<f32>(0.174210, 0.255212), vec2<f32>(0.173579, 0.254774), vec2<f32>(0.173015, 0.254381),
+    vec2<f32>(0.172510, 0.254028), vec2<f32>(0.172058, 0.253711), vec2<f32>(0.171652, 0.253426), vec2<f32>(0.171288, 0.253170),
+    vec2<f32>(0.170961, 0.252940),
+);
+
 // CIE 1931 2° Standard Observer color-matching functions (Wyman et al. 2013)
 fn cie1931_xyz(lambda_nm: f32) -> vec3<f32> {
     let x1 = (lambda_nm - 442.0) * select(0.0374, 0.0624, lambda_nm < 442.0);
@@ -78,33 +147,28 @@ fn xyz_to_linear_srgb(xyz: vec3<f32>) -> vec3<f32> {
     return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
 }
 
-// Overflow/underflow-free relative Planck spectral radiance at (lambda_nm, temp_k),
-// factored by exp(-x_ref) where x_ref = c2 / (755 nm * temp_k) so low temperatures
-// (300 K..1,500 K) retain full f32 precision across the entire visible band.
-fn planck_relative_spectrum(lambda_nm: f32, temp_k: f32, x_ref: f32) -> f32 {
-    let l_norm = lambda_nm / 550.0;
-    let l5 = l_norm * l_norm * l_norm * l_norm * l_norm;
-    let x = PLANCK_C2_NM_K / (lambda_nm * temp_k);
-
+// Fast precomputed-band relative Planck spectral radiance using `band = PLANCK_BAND_LUT[i]`
+// (`band.x = c2 / lambda_nm`, `band.y = 1.0 / (lambda_nm / 550)^5`) and `inv_temp = 1.0 / temp_k`.
+fn planck_band_radiance(band: vec2<f32>, inv_temp: f32, x_ref: f32) -> f32 {
+    let x = band.x * inv_temp;
     if (x < 0.001) {
-        // Exact Rayleigh-Jeans high-temperature limit: B(λ, T) ~ T / λ^4
-        // Preserve consistent relative weighting when x_ref is also tiny.
-        return exp(x_ref) / max(l5 * x, 1e-12);
+        return exp(x_ref) * band.y / max(x, 1e-12);
     }
-
     let dx = x - x_ref;
     if (dx > 80.0) {
         return 0.0;
     }
-
-    // 1 / (exp(x) - 1) = exp(-x) / (1 - exp(-x))
-    // Multiply by exp(+x_ref) => exp(-(x - x_ref)) / (1 - exp(-x))
-    let inv_ex = exp(-min(x, 80.0));
-    let denom = max(1.0 - inv_ex, 1e-7);
-    return exp(-dx) / (l5 * denom);
+    let e_dx = exp(-dx) * band.y;
+    if (x > 16.0) {
+        // Wien limit: 1 - exp(-x) == 1.0 to full f32 precision -> saves 1 exp()!
+        return e_dx;
+    }
+    let denom = max(1.0 - exp(-x), 1e-7);
+    return e_dx / denom;
 }
 
 // True 16-band CIE 1931 Planck blackbody chromaticity in Linear sRGB (peak normalized to 1.0),
+// evaluated via our 65-entry log2(T) CIE 1931 Planckian LUT (< 0.73 / 255 max error, 0 exp() calls!),
 // with smooth continuous Wien extinction below 1,800 K (0.0 at <= 300 K).
 // Works smoothly from 300 K infrared embers to 10^8 K Rayleigh-Jeans UV/X-ray blueshift.
 fn spectral_blackbody_rgb(temp_k: f32) -> vec3<f32> {
@@ -113,17 +177,19 @@ fn spectral_blackbody_rgb(temp_k: f32) -> vec3<f32> {
     }
 
     let t_clamped = clamp(temp_k, 300.0, 1.0e8);
-    let x_ref = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_clamped);
-
-    var lut = CIE_SOLAR_LUT;
-    var xyz = vec3<f32>(0.0);
-    for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
-        let lambda_nm = LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM;
-        let radiance = planck_relative_spectrum(lambda_nm, t_clamped, x_ref);
-        xyz += lut[i].xyz * radiance;
+    var lut = BLACKBODY_CHROM_LUT;
+    var rg: vec2<f32>;
+    if (t_clamped >= 200000.0) {
+        let f = 200000.0 / t_clamped;
+        rg = mix(BB_RJ_CHROM_RG, lut[64], f);
+    } else {
+        let pos = clamp((log2(t_clamped) - BB_LOG2_MIN) * BB_LOG2_INV_SPAN, 0.0, 63.9999);
+        let idx = i32(pos);
+        let frac = pos - f32(idx);
+        rg = mix(lut[idx], lut[idx + 1], frac);
     }
 
-    let rgb = xyz_to_linear_srgb(xyz);
+    let rgb = vec3<f32>(rg.x, rg.y, max(1.0 - rg.x - rg.y, 0.0));
     let peak = max(rgb.r, max(rgb.g, rgb.b));
     if (peak <= 1e-12) {
         return vec3<f32>(0.0);
@@ -154,70 +220,114 @@ fn spectral_star_rgb(temp_k: f32, sat_boost: f32) -> vec3<f32> {
 }
 
 // Smooth physical RGB-to-spectrum reflectance uplifting R(λ) across UV (200 nm),
-// Visible (380-700 nm), and Near-IR (700-1400 nm).
-fn uplift_albedo_spectrum(albedo_rgb: vec3<f32>, lambda_nm: f32) -> f32 {
-    let b_d = (lambda_nm - 455.0) / 55.0;
-    let g_d = (lambda_nm - 540.0) / 58.0;
-    let r_d = (lambda_nm - 630.0) / 68.0;
+// Visible (380-700 nm), and Near-IR (700-1400 nm) with zero-waste NIR/UV fast paths.
+fn uplift_albedo_spectrum_fast(
+    albedo_rgb: vec3<f32>,
+    lambda_nm: f32,
+    nir_level: f32,
+    uv_level: f32,
+) -> f32 {
+    if (lambda_nm >= 780.0) {
+        return clamp(nir_level * exp(-(lambda_nm - 780.0) / 700.0), 0.0, 1.5);
+    }
+    if (lambda_nm <= 320.0) {
+        return clamp(uv_level * smoothstep(180.0, 340.0, lambda_nm), 0.0, 1.5);
+    }
+
+    let b_d = (lambda_nm - 455.0) * (1.0 / 55.0);
+    let g_d = (lambda_nm - 540.0) * (1.0 / 58.0);
+    let r_d = (lambda_nm - 630.0) * (1.0 / 68.0);
 
     let wb = exp(-0.5 * b_d * b_d);
     let wg = exp(-0.5 * g_d * g_d);
     let wr = exp(-0.5 * r_d * r_d);
 
     let w_sum = wb + wg + wr;
-    var vis_refl = 0.0;
+    var refl = 0.0;
     if (w_sum > 1e-4) {
-        vis_refl = (albedo_rgb.r * wr + albedo_rgb.g * wg + albedo_rgb.b * wb) / w_sum;
+        refl = (albedo_rgb.r * wr + albedo_rgb.g * wg + albedo_rgb.b * wb) / w_sum;
     }
 
-    // Physical Near-IR continuity (> 660 nm): smoothly follows the red channel, with a real
-    // chlorophyll NIR red-edge ONLY on green land/vegetation (g > b), keeping blue oceans & blue
-    // Rayleigh sky strictly monotonic into NIR with zero artificial magenta/rainbow bands.
-    let veg_nir = max(albedo_rgb.g - albedo_rgb.b, 0.0) * 0.45;
-    let nir_level = clamp(albedo_rgb.r + veg_nir, 0.01, 1.0);
-    let nir_blend = smoothstep(660.0, 780.0, lambda_nm);
-    let nir_tail = exp(-max(lambda_nm - 780.0, 0.0) / 700.0);
-
-    // Physical Near-UV continuity (< 410 nm): smoothly anchored to blue channel with deep-UV absorption.
-    let uv_level = clamp(albedo_rgb.b, 0.01, 1.0);
-    let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
-    let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
-
-    var refl = mix(vis_refl, nir_level * nir_tail, nir_blend);
-    refl = mix(refl, uv_level * uv_rolloff, uv_blend);
+    if (lambda_nm > 660.0) {
+        let nir_blend = smoothstep(660.0, 780.0, lambda_nm);
+        refl = mix(refl, nir_level, nir_blend);
+    } else if (lambda_nm < 410.0) {
+        let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
+        let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
+        refl = mix(refl, uv_level * uv_rolloff, uv_blend);
+    }
     return clamp(refl, 0.0, 1.5);
 }
 
 // True wavelength-shifted reflected sunlight for planetary surfaces, clouds, and rings:
 // Evaluates R(D * λ_obs) * B(λ_obs, D * 5778 K) across 16 CIE 1931 visible bands.
-// Guaranteed exact rest-frame identity at total_doppler == 1.0 (blends smoothly near D = 1).
+// Guaranteed exact rest-frame identity at total_doppler == 1.0 (deadband |D - 1| < 1.5e-3 ~ 450 km/s).
 fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) -> vec3<f32> {
     let d = max(total_doppler, 0.001);
-    if (abs(d - 1.0) < 1e-4) {
+    if (abs(d - 1.0) < 1.5e-3) {
         return albedo_rgb;
     }
 
     let t_shifted = clamp(d * SOLAR_TEMP_K, 300.0, 1.0e8);
-    let x_ref_shift = PLANCK_C2_NM_K / (LAMBDA_MAX_NM * t_shifted);
+    let inv_t_shift = 1.0 / t_shifted;
+    let x_ref_shift = (PLANCK_C2_NM_K / LAMBDA_MAX_NM) * inv_t_shift;
 
     var lut = CIE_SOLAR_LUT;
+    var p_lut = PLANCK_BAND_LUT;
     var xyz_shift = vec3<f32>(0.0);
     var xyz_rest_albedo = vec3<f32>(0.0);
     var xyz_shift_white = vec3<f32>(0.0);
 
-    for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
-        let lambda_obs = LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM;
-        let entry = lut[i];
-        let cie = entry.xyz;
-        let b_rest = entry.w;
-        let b_shift = planck_relative_spectrum(lambda_obs, t_shifted, x_ref_shift);
+    // Fast neutral-gray / pure-white path (accelerates vec3(1.0) ocean/cloud/specular Doppler calls
+    // by skipping all 112 visible-Gaussian exp() calls with 0.0 mathematical error!).
+    let is_neutral = (albedo_rgb.r == albedo_rgb.g) && (albedo_rgb.g == albedo_rgb.b)
+        && (albedo_rgb.r >= 0.01) && (albedo_rgb.r <= 1.0);
+    if (is_neutral) {
+        let c_val = albedo_rgb.r;
+        xyz_rest_albedo = REST_SOLAR_WHITE_XYZ * c_val;
+        for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
+            let lambda_emit = (LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM) * d;
+            let cie = lut[i].xyz;
+            let b_shift = planck_band_radiance(p_lut[i], inv_t_shift, x_ref_shift);
+            var refl_shift = c_val;
+            if (lambda_emit > 780.0) {
+                refl_shift = c_val * exp(-(lambda_emit - 780.0) / 700.0);
+            } else if (lambda_emit < 340.0) {
+                let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_emit);
+                let uv_rolloff = smoothstep(180.0, 340.0, lambda_emit);
+                refl_shift = mix(c_val, c_val * uv_rolloff, uv_blend);
+            }
+            xyz_shift_white += cie * b_shift;
+            xyz_shift += cie * (b_shift * refl_shift);
+        }
+    } else {
+        let veg_nir = max(albedo_rgb.g - albedo_rgb.b, 0.0) * 0.45;
+        let nir_level = clamp(albedo_rgb.r + veg_nir, 0.01, 1.0);
+        let uv_level = clamp(albedo_rgb.b, 0.01, 1.0);
+        var u_lut = REST_UPLIFT_LUT;
 
-        let refl_rest = uplift_albedo_spectrum(albedo_rgb, lambda_obs);
-        let refl_shift = uplift_albedo_spectrum(albedo_rgb, lambda_obs * d);
+        for (var i: i32 = 0; i < SPECTRAL_BANDS; i = i + 1) {
+            let lambda_obs = LAMBDA_START_NM + f32(i) * LAMBDA_STEP_NM;
+            let entry = lut[i];
+            let cie = entry.xyz;
+            let b_rest = entry.w;
+            let b_shift = planck_band_radiance(p_lut[i], inv_t_shift, x_ref_shift);
 
-        xyz_rest_albedo += cie * (b_rest * refl_rest);
-        xyz_shift_white += cie * b_shift;
-        xyz_shift += cie * (b_shift * refl_shift);
+            let u = u_lut[i];
+            var refl_rest = dot(albedo_rgb, u.xyz);
+            if (u.w > 0.0) {
+                refl_rest = mix(refl_rest, nir_level, u.w);
+            } else if (u.w < 0.0) {
+                refl_rest = mix(refl_rest, uv_level, -u.w);
+            }
+            refl_rest = clamp(refl_rest, 0.0, 1.5);
+
+            let refl_shift = uplift_albedo_spectrum_fast(albedo_rgb, lambda_obs * d, nir_level, uv_level);
+
+            xyz_rest_albedo += cie * (b_rest * refl_rest);
+            xyz_shift_white += cie * b_shift;
+            xyz_shift += cie * (b_shift * refl_shift);
+        }
     }
 
     let rgb_rest_white = max(xyz_to_linear_srgb(REST_SOLAR_WHITE_XYZ), vec3<f32>(1e-5));

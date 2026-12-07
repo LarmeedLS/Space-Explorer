@@ -44,7 +44,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
 
     let n0 = normalize(in.normal);
     var obs_dir = n0;
-    if (uniforms.aberration_enabled != 0u && length(uniforms.rapidity) > 1e-6) {
+    if (uniforms.aberration_enabled != 0u && length(uniforms.rapidity) > 5e-5) {
         obs_dir = aberrate_dir_from_rapidity(n0, uniforms.rapidity);
     }
 
@@ -81,9 +81,9 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let brightness = in.position.z;
 
     let grav_blueshift = max(uniforms.sky_exposure.y, 1.0);
-    if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1e-5 || grav_blueshift > 1.001)) {
+    if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1.5e-3 || grav_blueshift > 1.0015)) {
         var raw_doppler = grav_blueshift;
-        if (uniforms.beta > 1e-5) {
+        if (uniforms.beta > 1.5e-3) {
             let rap_len = length(uniforms.rapidity);
             var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
             if (rap_len > 1e-6) {
