@@ -118,6 +118,16 @@ fn fragment(
     params.sun_angular_radius = atmo.abs_width_sun_rad_scale.y;
     params.solar_irradiance_scale = atmo.abs_width_sun_rad_scale.z;
 
+    // Distance-adaptive ray-march step count (full 12 steps inside/low orbit, 8-10 medium, 6 far)
+    var num_steps: i32 = 12;
+    if outside_atmo {
+        if dist_m >= r_planet * 6.0 {
+            num_steps = 6;
+        } else if dist_m >= r_planet * 1.15 {
+            num_steps = select(10, 8, hits_ground);
+        }
+    }
+
     let phys = integrate_physical_atmosphere(
         params,
         transmittance_tex,
@@ -135,31 +145,35 @@ fn fragment(
         outside_atmo,
         hits_ground,
         sun_intensity,
-        12,
+        num_steps,
         view.world_position.xyz,
         atmo.bow_spot_pos_inv_range_sq,
         atmo.bow_spot_dir_cos_outer,
         atmo.bow_spot_power_cos_inner,
     );
 
-    // 4. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler
-    let d_pixel = doppler_from_rest_dir(
-        rd,
-        atmo.flight_dir_and_gamma.xyz,
-        atmo.aber_rapidity_and_beta.w,
-        atmo.flight_dir_and_gamma.w,
-    );
+    // 4. Per-pixel 16-band CIE 1931 wavelength-shifted spectral Doppler (fast identity below 450 km/s)
     var color = vec3<f32>(0.0);
-    let peak = max(phys.inscatter.r, max(phys.inscatter.g, phys.inscatter.b));
-    if peak > 1e-6 {
-        color = spectral_reflected_sunlight_rgb(phys.inscatter / peak, d_pixel) * (peak * visor_tint);
-    }
+    if atmo.aber_rapidity_and_beta.w <= 1.5e-3 {
+        color = (phys.inscatter + phys.spot_inscatter) * visor_tint;
+    } else {
+        let d_pixel = doppler_from_rest_dir(
+            rd,
+            atmo.flight_dir_and_gamma.xyz,
+            atmo.aber_rapidity_and_beta.w,
+            atmo.flight_dir_and_gamma.w,
+        );
+        let peak = max(phys.inscatter.r, max(phys.inscatter.g, phys.inscatter.b));
+        if peak > 1e-6 {
+            color = spectral_reflected_sunlight_rgb(phys.inscatter / peak, d_pixel) * (peak * visor_tint);
+        }
 
-    // Ship bow spotlight volumetric scatter shifted by exact round-trip double-Doppler (D^2)
-    let spot_peak = max(phys.spot_inscatter.r, max(phys.spot_inscatter.g, phys.spot_inscatter.b));
-    if spot_peak > 1e-6 {
-        let d_spot = d_pixel * d_pixel;
-        color += spectral_reflected_sunlight_rgb(phys.spot_inscatter / spot_peak, d_spot) * (spot_peak * visor_tint);
+        // Ship bow spotlight volumetric scatter shifted by exact round-trip double-Doppler (D^2)
+        let spot_peak = max(phys.spot_inscatter.r, max(phys.spot_inscatter.g, phys.spot_inscatter.b));
+        if spot_peak > 1e-6 {
+            let d_spot = d_pixel * d_pixel;
+            color += spectral_reflected_sunlight_rgb(phys.spot_inscatter / spot_peak, d_spot) * (spot_peak * visor_tint);
+        }
     }
 
     // 5. Premultiplied physical transmittance compositing: `dst_new = color + dst_old * T_view`

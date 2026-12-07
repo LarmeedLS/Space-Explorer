@@ -129,6 +129,26 @@ fn warp_march_coord(u: f32, outside_atmo: bool, hits_ground: bool) -> f32 {
     return 0.5 + 0.5 * s;
 }
 
+fn sample_transmittance_lut_cached(
+    tex: texture_2d<f32>,
+    samp: sampler,
+    r: f32,
+    mu: f32,
+    r_atmo: f32,
+    rho: f32,
+    h_max: f32,
+    inv_h_max: f32,
+) -> vec3<f32> {
+    let v = clamp(rho * inv_h_max, 0.0, 1.0);
+    let d_min = max(r_atmo - r, 0.0);
+    let r_mu = r * mu;
+    let disc = max(d_min * (r_atmo + r) + r_mu * r_mu, 0.0);
+    let d = max(-r_mu + sqrt(disc), 0.0);
+    let d_max = rho + h_max;
+    let u = clamp((d - d_min) / max(d_max - d_min, 1e-4), 0.0, 1.0);
+    return textureSampleLevel(tex, samp, vec2<f32>(u, v), 0.0).rgb;
+}
+
 /// Integrates exact physical single + multi-scattering & transmittance along `[t_start, t_end]`
 /// in the planet's rest frame.
 fn integrate_physical_atmosphere(
@@ -170,17 +190,33 @@ fn integrate_physical_atmosphere(
     let has_bow_spot = dot(bow_spot_power_cos_inner.rgb, bow_spot_power_cos_inner.rgb) > 1e-8;
     let inv_n = 1.0 / f32(num_steps);
 
+    // Hoist all planet-constant reciprocals & Bruneton horizon geometry outside the march loop
+    let inv_h_r = 1.0 / max(p.rayleigh_h, 1.0);
+    let inv_h_m = 1.0 / max(p.mie_h, 1.0);
+    let has_abs = p.abs_half_width > 1.0;
+    let inv_abs_w = select(0.0, 1.0 / max(p.abs_half_width, 1.0), has_abs);
+    let dr_top = max(p.r_atmo - p.r_planet, 1.0);
+    let inv_atmo_h = 1.0 / dr_top;
+    let h_max = sqrt(dr_top * (p.r_atmo + p.r_planet));
+    let inv_h_max = 1.0 / max(h_max, 1.0);
+    let penumbra = max(p.sun_angular_radius * 2.5, 0.008);
+
+    // Exact spherical double-horizon cutoff for multi-scattering on deep anti-solar night side
+    let cos_atmo = clamp(p.r_planet / max(p.r_atmo, p.r_planet), 0.0, 1.0);
+    let sin_2a = 2.0 * cos_atmo * sqrt(max(1.0 - cos_atmo * cos_atmo, 0.0));
+    let ms_min_mu = -sin_2a - 0.05;
+
     var throughput = vec3<f32>(1.0);
     var lum = vec3<f32>(0.0);
     var spot_lum = vec3<f32>(0.0);
+    var s0 = 0.0;
 
     for (var i = 0; i < num_steps; i = i + 1) {
-        let u0 = f32(i) * inv_n;
         let u1 = f32(i + 1) * inv_n;
-        let s0 = warp_march_coord(u0, outside_atmo, hits_ground);
         let s1 = warp_march_coord(u1, outside_atmo, hits_ground);
         let t0 = t_start + s0 * path_len;
         let t1 = t_start + s1 * path_len;
+        s0 = s1;
         let dt = max(t1 - t0, 0.0);
         let t_mid = 0.5 * (t0 + t1);
 
@@ -188,11 +224,11 @@ fn integrate_physical_atmosphere(
         let sample_r = max(length(sample_p), p.r_planet);
         let h_m = max(sample_r - p.r_planet, 0.0);
 
-        let d_r = exp(-h_m / max(p.rayleigh_h, 1.0));
-        let d_m = exp(-h_m / max(p.mie_h, 1.0));
+        let d_r = exp(-h_m * inv_h_r);
+        let d_m = exp(-h_m * inv_h_m);
         var d_a = 0.0;
-        if p.abs_half_width > 1.0 {
-            d_a = max(1.0 - abs(h_m - p.abs_center) / p.abs_half_width, 0.0);
+        if has_abs {
+            d_a = max(1.0 - abs(h_m - p.abs_center) * inv_abs_w, 0.0);
         }
 
         let scat_r = p.rayleigh_beta * d_r;
@@ -208,18 +244,39 @@ fn integrate_physical_atmosphere(
             sigma_t > vec3<f32>(1e-10),
         );
 
-        let up = sample_p / sample_r;
+        let inv_r = 1.0 / sample_r;
+        let up = sample_p * inv_r;
         let mu_s = clamp(dot(up, sun_dir), -1.0, 1.0);
-        let sun_vis = solar_horizon_visibility(sample_r, mu_s, p.r_planet, p.sun_angular_radius);
+        // Reuse `rho = sqrt(h * (r + R_p))` for BOTH horizon visibility and Bruneton LUT UV!
+        let rho = sqrt(h_m * (sample_r + p.r_planet));
+        let horizon_cos = -rho * inv_r;
+        let sun_vis = smoothstep(horizon_cos - penumbra, horizon_cos + penumbra, mu_s);
 
-        // Single scattering attenuated by exact precomputed Transmittance LUT
-        let sun_trans = sample_transmittance_lut(trans_tex, trans_samp, sample_r, mu_s, p.r_planet, p.r_atmo);
-        let single_s = sun_trans * sun_vis * (scat_r * ph_r + scat_m * ph_m);
+        // Single scattering attenuated by exact precomputed Transmittance LUT (skipped on night side!)
+        var step_scat = vec3<f32>(0.0);
+        if sun_vis > 1e-5 {
+            let sun_trans = sample_transmittance_lut_cached(
+                trans_tex,
+                trans_samp,
+                sample_r,
+                mu_s,
+                p.r_atmo,
+                rho,
+                h_max,
+                inv_h_max,
+            );
+            step_scat = sun_trans * sun_vis * (scat_r * ph_r + scat_m * ph_m);
+        }
 
         // Infinite-order isotropic multiple scattering from Hillaire's 32x32 LUT
-        let multi_s = sample_multiscatter_lut(ms_tex, ms_samp, sample_r, mu_s, p.r_planet, p.r_atmo) * sigma_s;
+        // (skipped in deep anti-solar umbral shadow where 2nd-order scatter is strictly zero!)
+        if mu_s > ms_min_mu {
+            let ms_u = clamp(0.5 + 0.5 * mu_s, 0.0, 1.0);
+            let ms_v = sqrt(clamp(h_m * inv_atmo_h, 0.0, 1.0));
+            step_scat += textureSampleLevel(ms_tex, ms_samp, vec2<f32>(ms_u, ms_v), 0.0).rgb * sigma_s;
+        }
 
-        lum += throughput * (single_s + multi_s) * integ;
+        lum += throughput * step_scat * integ;
 
         // Volumetric ship bow spotlight scattering through the real physical atmosphere
         if has_bow_spot {
@@ -239,7 +296,7 @@ fn integrate_physical_atmosphere(
                     let spot_irrad = (bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2400.0;
                     let spot_mu = dot(rd, L);
                     let spot_scat = scat_r * rayleigh_phase(spot_mu) + scat_m * mie_phase_hg(spot_mu, p.mie_g * 0.5);
-                    let spot_vis = solar_horizon_visibility(sample_r, dot(up, L), p.r_planet, 0.04);
+                    let spot_vis = smoothstep(horizon_cos - 0.10, horizon_cos + 0.10, dot(up, L));
                     // Scale by 12.0 to match solar irradiance units so spotlight beams cut cleanly through night air
                     spot_lum += throughput * spot_irrad * spot_scat * (12.0 * spot_vis) * integ;
                 }
@@ -247,6 +304,10 @@ fn integrate_physical_atmosphere(
         }
 
         throughput *= step_trans;
+        // Early-exit inside optically opaque atmospheres (Venus/Titan deep clouds) once throughput < 0.01%
+        if max(throughput.r, max(throughput.g, throughput.b)) < 1e-4 {
+            break;
+        }
     }
 
     res.inscatter = lum * (p.solar_irradiance_scale * sun_intensity);
