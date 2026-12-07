@@ -101,20 +101,74 @@ fn main() {
         )
         // Shared Special/General Relativity WGSL Libraries (`space_explorer::spectral`, `space_explorer::relativity_ray`)
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
-        // Custom GPU Relativistic Starfield, Dust Halo, CMB & Solar Photosphere/Corona Material Plugins
-        .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::stars::InterstellarDustHaloMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::AtmosphereShellMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticPlanetMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticRingMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::EarthSurfaceMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial>::default())
-        .add_plugins(MaterialPlugin::<crate::gr::GrCompactObjectMaterial>::default())
+        // Custom GPU Relativistic Starfield, Dust Halo, CMB & Ray-Traced Celestial Material Plugins
+        // (`prepass_enabled: false` + `shadows_enabled: false`: zero lights cast shadows & no prepass is used,
+        // avoiding 26 unused per-frame render-phase extraction & pipeline hooks!)
+        .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::stars::InterstellarDustHaloMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::SolarPhotosphereMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::SolarCoronaMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::AtmosphereShellMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticPlanetMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::RelativisticRingMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthSurfaceMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthCloudsMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::gr::GrCompactObjectMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
         // Unified Layer 0 ray-tracing scene registry (Step 4 -> Step 5 General Relativity ready)
         .init_resource::<crate::raytrace::UnifiedRayScene>()
         // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state

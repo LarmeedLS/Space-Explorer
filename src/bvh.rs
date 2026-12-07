@@ -56,7 +56,7 @@ mod gpu_bvh_types {
 
     /// GPU Uniform data for per-pixel software-BVH relativistic ray-traced irregular meshes
     /// (`assets/shaders/bvh_mesh_raytrace.wgsl` — Phobos, Deimos, and future `.glb` bodies).
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct BvhRaytraceUniformData {
         /// XYZ = unit world-space direction from body toward Sol, W = solar illuminance scale
         pub sun_dir_and_intensity: Vec4,

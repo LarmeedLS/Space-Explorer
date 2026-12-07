@@ -206,7 +206,7 @@ mod gr_gpu_types {
 
     /// GPU Uniform buffer for per-pixel curved-spacetime General Relativity geodesic ray-marching
     /// (`assets/shaders/gr_compact.wgsl`).
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct GrCompactUniformData {
         /// XYZ = camera offset from compact object center (`ro`) in meters, W = exact f64 `|ro|` (m)
         pub cam_rel_center_and_dist: Vec4,
@@ -514,7 +514,7 @@ pub fn gr_compact_optics_system(
     config: Option<Res<RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
     flashlight: Option<Res<crate::world::ShipFlashlightState>>,
-    compact_query: Query<(
+    mut compact_query: Query<(
         Entity,
         &MeshMaterial3d<GrCompactObjectMaterial>,
         &UniversalPosition,
@@ -523,6 +523,7 @@ pub fn gr_compact_optics_system(
         &GravitatingCompactObject,
         Option<&crate::celestial::AxialRotation>,
         Option<&WormholePortal>,
+        Option<&mut Visibility>,
     )>,
     mut mats: Option<ResMut<Assets<GrCompactObjectMaterial>>>,
 ) {
@@ -541,10 +542,10 @@ pub fn gr_compact_optics_system(
         _ => 0.0_f32,
     };
     let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(REAL_C);
-    let cam_pos = camera_query
+    let (has_camera, cam_pos, cam_fwd) = camera_query
         .get_single()
-        .map(|tf| tf.translation)
-        .unwrap_or(Vec3::ZERO);
+        .map(|tf| (true, tf.translation, tf.forward().as_vec3()))
+        .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z));
     let visor_tint = visor.mode.transmittance();
 
     let rel_zeta = rel_state.rapidity.length();
@@ -563,10 +564,12 @@ pub fn gr_compact_optics_system(
         (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
     };
 
-    for (compact_ent, mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt) in compact_query.iter() {
-        let Some(mat) = gr_mats.get_mut(&mat_handle.0) else {
+    for (compact_ent, mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt, mut vis_opt) in
+        compact_query.iter_mut()
+    {
+        if gr_mats.get(&mat_handle.0).is_none() {
             continue;
-        };
+        }
 
         let raw_rel = crate::coords::relative_pos_compensated(
             upos.0,
@@ -574,26 +577,6 @@ pub fn gr_compact_optics_system(
             shuttle.position_residual,
         );
         let raw_dist = raw_rel.length();
-        // Match `floating_origin_system`'s landing-skid belly clearance shift for solid Neutron Stars
-        // so the Corvette's landing gear rests cleanly on top of the iron crust instead of sinking in!
-        let belly_shift = if compact.kind == CompactObjectKind::NeutronStar && raw_dist > 1.0 {
-            crate::coords::compute_raytraced_belly_shift(
-                body.physical_radius,
-                raw_dist,
-                raw_rel / raw_dist,
-                tf.rotation,
-                None,
-                shuttle.landed_body == Some(compact_ent),
-            )
-        } else {
-            DVec3::ZERO
-        };
-        let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
-        let cam_dist_f64 = ro_f64.length().max(1.0);
-        let c_unit_f64 = (-ro_f64) / cam_dist_f64;
-
-        let rot_q = tf.rotation.normalize();
-        let inv_rot_q = rot_q.inverse().normalize();
 
         let (metric_r, solid_r, bound_r, theme_or_temp) = match compact.kind {
             CompactObjectKind::BlackHole => {
@@ -620,6 +603,58 @@ pub fn gr_compact_optics_system(
             }
         };
 
+        // Hide physically invisible far-field compact objects (sub-pixel BH/Wormhole envelopes or
+        // Neutron Stars > 35 AU beyond naked-eye visibility) so the GPU skips draw calls & RK4 work!
+        let invisible_far = tf.scale.x > 2.0
+            && match compact.kind {
+                CompactObjectKind::NeutronStar => raw_dist > 5.2e12,
+                CompactObjectKind::BlackHole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0002,
+                CompactObjectKind::Wormhole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0001,
+            };
+        if invisible_far {
+            if let Some(ref mut vis) = vis_opt {
+                if **vis != Visibility::Hidden {
+                    **vis = Visibility::Hidden;
+                }
+                continue;
+            }
+        }
+        if let Some(ref mut vis) = vis_opt {
+            if **vis != Visibility::Inherited {
+                **vis = Visibility::Inherited;
+            }
+        }
+        if crate::raytrace::is_proxy_strictly_offscreen(
+            has_camera,
+            cam_pos,
+            cam_fwd,
+            tf.translation,
+            tf.scale.x,
+        ) {
+            continue;
+        }
+
+        // Match `floating_origin_system`'s landing-skid belly clearance shift for solid Neutron Stars
+        // so the Corvette's landing gear rests cleanly on top of the iron crust instead of sinking in!
+        let belly_shift = if compact.kind == CompactObjectKind::NeutronStar && raw_dist > 1.0 {
+            crate::coords::compute_raytraced_belly_shift(
+                body.physical_radius,
+                raw_dist,
+                raw_rel / raw_dist,
+                tf.rotation,
+                None,
+                shuttle.landed_body == Some(compact_ent),
+            )
+        } else {
+            DVec3::ZERO
+        };
+        let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+        let cam_dist_f64 = ro_f64.length().max(1.0);
+        let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+
+        let rot_q = tf.rotation.normalize();
+        let inv_rot_q = rot_q.inverse().normalize();
+
         let inside_proxy = if (cam_pos - tf.translation).length() < tf.scale.x {
             1.0_f32
         } else {
@@ -644,7 +679,7 @@ pub fn gr_compact_optics_system(
             0.0
         };
 
-        mat.uniform_data = GrCompactUniformData {
+        let new_u = GrCompactUniformData {
             cam_rel_center_and_dist: Vec4::new(
                 ro_f64.x as f32,
                 ro_f64.y as f32,
@@ -696,13 +731,19 @@ pub fn gr_compact_optics_system(
                 hl_boomerang_strength,
             ),
         };
+        crate::raytrace::update_material_uniform_if_changed(
+            gr_mats,
+            &mat_handle.0,
+            new_u,
+            |m| &m.uniform_data,
+            |m, u| m.uniform_data = u,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raytrace::RayProxyCullKey;
 
     #[test]
     fn test_gr_schwarzschild_kerr_dilation_redshift_and_tidal_physics() {

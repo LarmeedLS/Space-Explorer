@@ -58,7 +58,7 @@ pub struct RealCmbMaterial {
 }
 
 /// 32-byte 16-byte-aligned uniform buffer for the GPU CMB shader
-#[derive(ShaderType, Debug, Clone, Copy, Default)]
+#[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
 pub struct CmbUniformData {
     pub flight_dir: Vec3,
     pub beta: f32,
@@ -237,7 +237,7 @@ pub struct RelativisticStarMaterial {
 }
 
 /// 48-byte uniform buffer sent to GPU every frame (updated in-place via queue.write_buffer)
-#[derive(ShaderType, Debug, Clone, Copy, Default)]
+#[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
 pub struct StarfieldUniformData {
     #[allow(dead_code)]
     pub rapidity: Vec3,
@@ -961,9 +961,6 @@ pub fn starfield_optics_system(
     let Ok(mat_handle) = starfield_query.get_single() else {
         return;
     };
-    let Some(mat) = star_materials.get_mut(&mat_handle.0) else {
-        return;
-    };
 
     let rapidity = if optics.aberration_enabled || optics.doppler_enabled {
         rel_state.rapidity.as_vec3()
@@ -1005,7 +1002,7 @@ pub fn starfield_optics_system(
         .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
         .unwrap_or(1.0);
 
-    mat.uniform_data = StarfieldUniformData {
+    let new_u = StarfieldUniformData {
         rapidity,
         beta: rel_state.beta as f32,
         beta_vec: rel_state.beta_vec.as_vec3(),
@@ -1016,6 +1013,13 @@ pub fn starfield_optics_system(
         visor_mode,
         sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
     };
+    crate::raytrace::update_material_uniform_if_changed(
+        &mut star_materials,
+        &mat_handle.0,
+        new_u,
+        |m| &m.uniform_data,
+        |m, u| m.uniform_data = u,
+    );
 }
 
 /// Dynamically updates the Relativistic Interstellar Dust & Starlight Rainbow Halo
@@ -1195,16 +1199,21 @@ pub fn real_cmb_system(
         crate::celestial::CanopyVisorMode::SolarFilter => 0.04,
     };
 
-    if let Some(mat) = cmb_materials.get_mut(&mat_handle.0) {
-        mat.uniform_data = CmbUniformData {
-            flight_dir: flight_dir.normalize_or_zero(),
-            beta: rel_state.beta as f32,
-            gamma: rel_state.gamma as f32,
-            d_apex,
-            visor_scale,
-            aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
-        };
-    }
+    let new_u = CmbUniformData {
+        flight_dir: flight_dir.normalize_or_zero(),
+        beta: rel_state.beta as f32,
+        gamma: rel_state.gamma as f32,
+        d_apex,
+        visor_scale,
+        aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
+    };
+    crate::raytrace::update_material_uniform_if_changed(
+        &mut cmb_materials,
+        &mat_handle.0,
+        new_u,
+        |m| &m.uniform_data,
+        |m, u| m.uniform_data = u,
+    );
 }
 
 #[cfg(test)]

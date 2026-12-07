@@ -12,7 +12,9 @@ use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::camera::{CameraViewMode, SpaceCamera};
 use crate::celestial::TextureQualityConfig;
@@ -46,8 +48,11 @@ pub struct HardwareResourceSnapshot {
 }
 
 /// Frame-rate and frame-time statistics tracker + 1 Hz file reporter resource.
+/// Enabled automatically when `SPACE_PERF=1` (set by `./run.sh`) or `--perf` CLI flag is passed;
+/// completely inactive (zero file writes, zero background threads) in public release binaries!
 #[derive(Resource)]
 pub struct PerfTelemetryState {
+    enabled: bool,
     output_path: PathBuf,
     shared_hw: Arc<Mutex<HardwareResourceSnapshot>>,
     warmup_timer_s: f64,
@@ -69,7 +74,12 @@ pub struct PerfTelemetryState {
 
 impl Default for PerfTelemetryState {
     fn default() -> Self {
-        let output_path = resolve_perf_output_path();
+        let enabled = is_perf_telemetry_enabled();
+        let output_path = if enabled {
+            resolve_perf_output_path()
+        } else {
+            PathBuf::new()
+        };
         let shared_hw = Arc::new(Mutex::new(HardwareResourceSnapshot {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -77,11 +87,14 @@ impl Default for PerfTelemetryState {
             ..Default::default()
         }));
 
-        // Spawn 1 Hz background resource sampler (only in runtime app, not unit tests)
+        // Spawn 1 Hz background resource sampler ONLY when explicitly enabled (never in public releases!)
         #[cfg(not(test))]
-        spawn_resource_monitor_thread(Arc::clone(&shared_hw));
+        if enabled {
+            spawn_resource_monitor_thread(Arc::clone(&shared_hw));
+        }
 
         Self {
+            enabled,
             output_path,
             shared_hw,
             warmup_timer_s: 0.0,
@@ -168,6 +181,16 @@ impl PerfTelemetryState {
     }
 }
 
+fn is_perf_telemetry_enabled() -> bool {
+    if let Ok(val) = std::env::var("SPACE_PERF") {
+        let v = val.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+            return true;
+        }
+    }
+    std::env::args().any(|arg| arg == "--perf")
+}
+
 fn resolve_perf_output_path() -> PathBuf {
     let tmp_path = PathBuf::from("/tmp/space-perf.txt");
     if std::fs::OpenOptions::new()
@@ -195,6 +218,9 @@ pub fn perf_telemetry_system(
     hud: Option<Res<HudDisplayState>>,
     tex_quality: Option<Res<TextureQualityConfig>>,
 ) {
+    if !perf.enabled {
+        return;
+    }
     // Wait until startup asset loading completes + 1.0 s GPU pipeline warmup
     if loading_tracker.as_ref().map_or(false, |t| !t.is_loaded) {
         return;
@@ -448,7 +474,7 @@ fn spawn_resource_monitor_thread(shared: Arc<Mutex<HardwareResourceSnapshot>>) {
         });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn read_proc_ram_mib() -> (Option<f64>, Option<f64>) {
     let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return (None, None);
@@ -471,12 +497,12 @@ fn read_proc_ram_mib() -> (Option<f64>, Option<f64>) {
     (rss_kib.map(|k| k / 1024.0), hwm_kib.map(|k| k / 1024.0))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(test), not(target_os = "linux")))]
 fn read_proc_ram_mib() -> (Option<f64>, Option<f64>) {
     (None, None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn read_proc_cpu_ticks() -> Option<(u64, f64)> {
     let text = std::fs::read_to_string("/proc/self/stat").ok()?;
     let rparen = text.rfind(')')?;
@@ -488,14 +514,14 @@ fn read_proc_cpu_ticks() -> Option<(u64, f64)> {
     Some((utime + stime, 100.0))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(test), not(target_os = "linux")))]
 fn read_proc_cpu_ticks() -> Option<(u64, f64)> {
     None
 }
 
 /// Samples GPU utilization %, per-process VRAM, and total GPU VRAM (NVIDIA via `nvidia-smi`,
 /// with AMD/Intel fallback via Linux DRM sysfs + `/proc/self/fdinfo`).
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn sample_gpu_metrics(
     pid: u32,
 ) -> (Option<String>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
@@ -558,7 +584,7 @@ fn sample_gpu_metrics(
     (None, gpu_util, game_vram, vram_used, vram_cap)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn query_nvidia_pid_vram_mib(pid: u32) -> Option<f64> {
     let out = std::process::Command::new("nvidia-smi")
         .args(["pmon", "-c", "1", "-s", "m"])
@@ -592,7 +618,7 @@ fn query_nvidia_pid_vram_mib(pid: u32) -> Option<f64> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn read_drm_fdinfo_vram_mib() -> Option<f64> {
     let entries = std::fs::read_dir("/proc/self/fdinfo").ok()?;
     let mut max_kib = 0.0_f64;
@@ -627,7 +653,7 @@ fn read_drm_fdinfo_vram_mib() -> Option<f64> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(test), not(target_os = "linux")))]
 fn sample_gpu_metrics(
     _pid: u32,
 ) -> (Option<String>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {

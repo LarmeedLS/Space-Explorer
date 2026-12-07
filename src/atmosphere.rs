@@ -649,7 +649,7 @@ impl AtmosphereLutBank {
 }
 
 /// Packs physical SI scattering/absorption coefficients into GPU `Vec4` uniform slots.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtmosphereGpuProfile {
     /// XYZ = Rayleigh `β_R` (m⁻¹), W = Rayleigh scale height `H_R` (m)
     pub rayleigh_beta_and_h: Vec4,

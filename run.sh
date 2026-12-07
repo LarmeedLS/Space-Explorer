@@ -225,7 +225,7 @@ main() {
             fi
             # Default & Run: Single unified maximum-performance release build tailored to the host CPU
             log_info "Building and launching Space-Explorer (Peak Performance: Release -O3 + ThinLTO + Native CPU)..."
-            RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release
+            SPACE_PERF="${SPACE_PERF:-1}" RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release
             ;;
         build|build-release)
             log_info "Compiling peak native release binary (-O3, ThinLTO, Native CPU)..."
@@ -234,7 +234,7 @@ main() {
             ;;
         dev)
             log_info "Building and launching Space-Explorer (fast dev profile for quick iteration)..."
-            cargo run
+            SPACE_PERF="${SPACE_PERF:-1}" cargo run
             ;;
         test)
             log_info "Running test suites..."

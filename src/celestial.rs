@@ -2259,7 +2259,7 @@ mod solar_materials {
     use crate::raytrace::RayProxyCullKey;
 
     /// GPU uniform for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`)
-    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    #[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
     pub struct SolarUniformData {
         /// rgb: rest-frame solar HDR color (visor-scaled), a: visor_mode (0/1/2)
         pub hdr_color: Vec4,
@@ -2324,7 +2324,7 @@ mod solar_materials {
     }
 
     /// GPU uniform for per-pixel relativistic ray-traced Sol corona (`assets/shaders/solar_corona.wgsl`)
-    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    #[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
     pub struct SolarCoronaUniformData {
         /// rgb: rest-frame HDR corona color, a: corona strength (0.0 in SolarFilter mode)
         pub hdr_color: Vec4,
@@ -2397,7 +2397,7 @@ mod solar_materials {
     }
 
     /// GPU Uniform data for per-pixel relativistic ray-traced physical planetary atmospheres (`assets/shaders/atmosphere.wgsl`)
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct AtmosphereUniformData {
         /// RGB = linear rest-frame reference tint (visor-scaled), A = solar proximity intensity scale
         pub color_and_alpha: Vec4,
@@ -2490,7 +2490,7 @@ mod solar_materials {
     /// (`assets/shaders/planet_raytrace.wgsl`): supports all ~38 spherical & triaxial-ellipsoid worlds
     /// (including Haumea, Methone, Proteus) with 0 m polygon sagitta, 16-band CIE 1931 spectral Doppler,
     /// analytical Saturn ring shadows, ship spotlights, and exact Reversed-Z depth writes.
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct PlanetRaytraceUniformData {
         pub sun_dir_and_intensity: Vec4,
         pub base_color_and_roughness: Vec4,
@@ -2549,7 +2549,7 @@ mod solar_materials {
     }
 
     /// GPU Uniform data for per-pixel relativistic ray-traced planetary rings (`assets/shaders/planet_ring.wgsl`)
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct PlanetRingUniformData {
         pub sun_dir_and_intensity: Vec4,
         pub radii_and_planet_r: Vec4,
@@ -2606,7 +2606,7 @@ mod solar_materials {
     /// Un-aberrates every camera ray into Terra's rest frame, intersects Terra's exact 1:1 6,371 km sphere
     /// with millimeter altitude precision, evaluates 16-band CIE 1931 wavelength-shifted spectral Doppler
     /// per pixel, and writes exact Reversed-Z depth.
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct EarthSurfaceUniformData {
         pub sun_dir_and_intensity: Vec4,
         pub doppler_tint_and_cloud_offset: Vec4,
@@ -2686,7 +2686,7 @@ mod solar_materials {
     }
 
     /// GPU Uniform data for Earth's per-pixel ray-traced drifting 3D cloud deck (`assets/shaders/earth_clouds.wgsl`)
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct EarthCloudsUniformData {
         pub sun_dir_and_intensity: Vec4,
         pub doppler_tint_and_cloud_offset: Vec4,
@@ -2753,7 +2753,7 @@ mod solar_materials {
     }
 
     /// GPU Uniform data for Earth's per-pixel ray-traced physical Bruneton/Hillaire atmosphere (`assets/shaders/earth_atmosphere.wgsl`)
-    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
     pub struct EarthAtmosphereUniformData {
         pub planet_center_and_radius: Vec4,
         pub sun_dir_and_atmo_radius: Vec4,
@@ -6271,6 +6271,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static RelativisticOpticsBody,
             Option<&'static UniversalPosition>,
             Option<&'static Parent>,
+            Option<&'static mut Visibility>,
         ),
         With<SolarCorona>,
     >,
@@ -6326,7 +6327,9 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static RelativisticOpticsBody,
             Option<&'static UniversalPosition>,
             Option<&'static Parent>,
+            Option<&'static mut Visibility>,
         ),
+        Without<SolarCorona>,
     >,
     pub standard: Query<
         'w,
@@ -6379,7 +6382,7 @@ pub fn celestial_optics_system(
     config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
     spotlights: ShipSpotlightsParam,
-    queries: CelestialOpticsQueries,
+    mut queries: CelestialOpticsQueries,
     mut mats: OptionalCelestialMaterials,
 ) {
     let Ok((rel_state, shuttle_upos, shuttle_tf_opt, shuttle)) = shuttle_query.get_single() else {
@@ -6390,14 +6393,15 @@ pub fn celestial_optics_system(
         .as_ref()
         .map(|cfg| cfg.c)
         .unwrap_or(crate::relativity::REAL_C);
-    let cam_pos = camera_query
+    let (has_camera, cam_pos, cam_fwd) = camera_query
         .get_single()
-        .map(|tf| tf.translation)
-        .unwrap_or(Vec3::ZERO);
+        .map(|tf| (true, tf.translation, tf.forward().as_vec3()))
+        .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z));
     let shuttle_rot = shuttle_tf_opt.map(|tf| tf.rotation).unwrap_or(Quat::IDENTITY);
     let ship_spots = spotlights.collect(shuttle_rot);
 
     // Resolve ancestor physical body (position, proxy Transform, CelestialBody, BodyVelocity, EllipsoidRadii)
+    let parent_body_q = &queries.parent_body;
     let resolve_ancestor_body = |start_parent: Option<&Parent>| -> (
         Option<Entity>,
         DVec3,
@@ -6412,7 +6416,7 @@ pub fn celestial_optics_system(
                 break;
             };
             if let Ok((u_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p)) =
-                queries.parent_body.get(ent)
+                parent_body_q.get(ent)
             {
                 if let Some(u) = u_opt {
                     return (
@@ -6529,9 +6533,9 @@ pub fn celestial_optics_system(
         for (sol_ent, sol_tf_opt, mat_handle, body_optics, body, upos_opt, vel_opt) in
             queries.sun.iter()
         {
-            let Some(mat) = sun_mats.get_mut(&mat_handle.0) else {
+            if sun_mats.get(&mat_handle.0).is_none() {
                 continue;
-            };
+            }
             let sol_tf = sol_tf_opt.copied().unwrap_or(Transform::IDENTITY);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
@@ -6563,7 +6567,7 @@ pub fn celestial_optics_system(
             };
             let inv_rot = sol_tf.rotation.inverse().normalize();
 
-            mat.uniform_data = SolarUniformData {
+            let new_u = SolarUniformData {
                 hdr_color: Vec4::new(
                     effective_base.red,
                     effective_base.green,
@@ -6608,6 +6612,13 @@ pub fn celestial_optics_system(
                     doppler_gamma,
                 ),
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                sun_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
@@ -6615,20 +6626,46 @@ pub fn celestial_optics_system(
     if let Some(ref mut corona_mats) = mats.corona {
         let base = sol_corona_visor_base_hdr(visor.mode);
         let corona_strength = base.alpha * corona_dist_fade;
-        for (mat_handle, body_optics, upos_opt, parent_opt) in queries.corona.iter() {
-            let Some(mat) = corona_mats.get_mut(&mat_handle.0) else {
+        for (mat_handle, body_optics, upos_opt, parent_opt, mut vis_opt) in queries.corona.iter_mut() {
+            if corona_mats.get(&mat_handle.0).is_none() {
                 continue;
-            };
+            }
             if corona_strength <= 0.001 {
-                mat.uniform_data = SolarCoronaUniformData {
-                    hdr_color: Vec4::ZERO,
-                    ..default()
-                };
+                if let Some(ref mut vis) = vis_opt {
+                    if **vis != Visibility::Hidden {
+                        **vis = Visibility::Hidden;
+                    }
+                } else {
+                    crate::raytrace::update_material_uniform_if_changed(
+                        corona_mats,
+                        &mat_handle.0,
+                        SolarCoronaUniformData {
+                            hdr_color: Vec4::ZERO,
+                            ..default()
+                        },
+                        |m| &m.uniform_data,
+                        |m, u| m.uniform_data = u,
+                    );
+                }
                 continue;
+            }
+            if let Some(ref mut vis) = vis_opt {
+                if **vis != Visibility::Inherited {
+                    **vis = Visibility::Inherited;
+                }
             }
 
             let (parent_ent, ancestor_pos, parent_tf, parent_r_opt, parent_vel, _) =
                 resolve_ancestor_body(parent_opt);
+            if crate::raytrace::is_proxy_strictly_offscreen(
+                has_camera,
+                cam_pos,
+                cam_fwd,
+                parent_tf.translation,
+                parent_tf.scale.x,
+            ) {
+                continue;
+            }
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
             let r_sol_f64 = parent_r_opt.unwrap_or(696_340_000.0).max(1.0);
             let r_corona_f64 = r_sol_f64 * (SOLAR_CORONA_SCALE as f64);
@@ -6646,7 +6683,7 @@ pub fn celestial_optics_system(
                 0.0_f32
             };
 
-            mat.uniform_data = SolarCoronaUniformData {
+            let new_u = SolarCoronaUniformData {
                 hdr_color: Vec4::new(base.red, base.green, base.blue, corona_strength),
                 corona_radii_and_temp: Vec4::new(
                     r_sol_f64 as f32,
@@ -6680,6 +6717,13 @@ pub fn celestial_optics_system(
                 ),
                 doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, 0.0, 0.0),
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                corona_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
@@ -6688,10 +6732,23 @@ pub fn celestial_optics_system(
         for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, axial_opt, mat_handle, body_optics) in
             queries.planet.iter()
         {
-            let Some(mat) = planet_mats.get_mut(&mat_handle.0) else {
+            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            if crate::raytrace::is_proxy_strictly_offscreen(
+                has_camera,
+                cam_pos,
+                cam_fwd,
+                body_tf.translation,
+                body_tf.scale.x,
+            ) {
+                continue;
+            }
+            let Some(existing) = planet_mats.get(&mat_handle.0) else {
                 continue;
             };
-            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            let roughness = existing.uniform_data.base_color_and_roughness.w;
+            let ambient_floor = existing.uniform_data.doppler_params.w;
+            let mut ring_shadow_params = existing.uniform_data.ring_shadow_params;
+
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
@@ -6749,12 +6806,9 @@ pub fn celestial_optics_system(
 
             // Preserve per-planet roughness, starlight ambient floor, and optional host-planet ring shadow,
             // and feed exact Terrell-Penrose retarded-time spin rate `omega / c` into ring_shadow_params.w!
-            let roughness = mat.uniform_data.base_color_and_roughness.w;
-            let ambient_floor = mat.uniform_data.doppler_params.w;
             let omega_over_c = axial_opt
                 .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
                 .unwrap_or(0.0);
-            let mut ring_shadow_params = mat.uniform_data.ring_shadow_params;
             ring_shadow_params.w = omega_over_c;
 
             // Feed ship spotlights dynamically up to their true active range (e.g. 45 km Flood,
@@ -6767,7 +6821,7 @@ pub fn celestial_optics_system(
                 ShipSpotlightsUniforms::ZERO
             };
 
-            mat.uniform_data = PlanetRaytraceUniformData {
+            let new_u = PlanetRaytraceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
                 base_color_and_roughness: Vec4::new(
                     body_optics.base_color.red,
@@ -6821,6 +6875,13 @@ pub fn celestial_optics_system(
                 belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
                 belly_spot_power_cos_inner: spots.belly_power_cos_inner,
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                planet_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
@@ -6839,10 +6900,23 @@ pub fn celestial_optics_system(
             body_optics,
         ) in queries.bvh.iter()
         {
-            let Some(mat) = bvh_mats.get_mut(&mat_handle.0) else {
+            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            if crate::raytrace::is_proxy_strictly_offscreen(
+                has_camera,
+                cam_pos,
+                cam_fwd,
+                body_tf.translation,
+                body_tf.scale.x,
+            ) {
+                continue;
+            }
+            let Some(existing) = bvh_mats.get(&mat_handle.0) else {
                 continue;
             };
-            let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
+            let roughness = existing.uniform_data.base_color_and_roughness.w;
+            let ambient_floor = existing.uniform_data.doppler_params.w;
+            let shadow_strength = existing.uniform_data.retarded_and_flags.w;
+
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
@@ -6900,11 +6974,8 @@ pub fn celestial_optics_system(
             let omega_over_c = axial_opt
                 .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
                 .unwrap_or(0.0);
-            let roughness = mat.uniform_data.base_color_and_roughness.w;
-            let ambient_floor = mat.uniform_data.doppler_params.w;
-            let shadow_strength = mat.uniform_data.retarded_and_flags.w;
 
-            mat.uniform_data = crate::bvh::BvhRaytraceUniformData {
+            let new_u = crate::bvh::BvhRaytraceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
                 base_color_and_roughness: Vec4::new(
                     body_optics.base_color.red,
@@ -6957,17 +7028,33 @@ pub fn celestial_optics_system(
                 belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
                 belly_spot_power_cos_inner: spots.belly_power_cos_inner,
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                bvh_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
     // 4. Update Per-Pixel Relativistic Ray-Traced Planetary Rings (`assets/shaders/planet_ring.wgsl`)
     if let Some(ref mut ring_mats) = mats.ring {
         for (mat_handle, ring_cfg, body_optics, parent_opt) in queries.ring.iter() {
-            let Some(mat) = ring_mats.get_mut(&mat_handle.0) else {
+            if ring_mats.get(&mat_handle.0).is_none() {
                 continue;
-            };
+            }
             let (parent_ent, p_upos, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
+            if crate::raytrace::is_proxy_strictly_offscreen(
+                has_camera,
+                cam_pos,
+                cam_fwd,
+                p_tf.translation,
+                p_tf.scale.x,
+            ) {
+                continue;
+            }
             let r_planet_f64 = p_r_opt.unwrap_or(58_232_000.0).max(1.0);
             let r_inner_f64 = r_planet_f64 * (ring_cfg.inner_mult as f64);
             let r_outer_f64 = r_planet_f64 * (ring_cfg.outer_mult as f64);
@@ -7015,7 +7102,7 @@ pub fn celestial_optics_system(
                 0.0_f32
             };
 
-            mat.uniform_data = PlanetRingUniformData {
+            let new_u = PlanetRingUniformData {
                 sun_dir_and_intensity: Vec4::new(
                     sun_dir_f64.x as f32,
                     sun_dir_f64.y as f32,
@@ -7066,15 +7153,24 @@ pub fn celestial_optics_system(
                     0.0,
                 ),
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                ring_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
     // 5. Update Per-Pixel Relativistic Ray-Traced Planetary Atmosphere Shells (`assets/shaders/atmosphere.wgsl`)
     if let Some(ref mut atmo_mats) = mats.atmosphere {
-        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt) in queries.atmo.iter() {
-            let Some(mat) = atmo_mats.get_mut(&mat_handle.0) else {
+        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt, mut vis_opt) in
+            queries.atmo.iter_mut()
+        {
+            if atmo_mats.get(&mat_handle.0).is_none() {
                 continue;
-            };
+            }
             let (parent_ent, ancestor_pos, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
@@ -7082,9 +7178,6 @@ pub fn celestial_optics_system(
             let r_atmo_f64 = r_planet_f64 + atmo_cfg.profile.atmosphere_height_m;
 
             let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel);
-
             let raw_rel = body_pos - shuttle_upos.0;
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
@@ -7102,6 +7195,34 @@ pub fn celestial_optics_system(
             );
             let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
             let cam_dist_f64 = ro_f64.length().max(1.0);
+
+            // Hide far-field atmosphere shells whose total outer radius is < 2 px (~0.0018 rad),
+            // where the thin atmospheric limb is strictly sub-pixel (< 0.05 px) and adds zero visual detail!
+            if p_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018 {
+                if let Some(ref mut vis) = vis_opt {
+                    if **vis != Visibility::Hidden {
+                        **vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+            }
+            if let Some(ref mut vis) = vis_opt {
+                if **vis != Visibility::Inherited {
+                    **vis = Visibility::Inherited;
+                }
+            }
+            if crate::raytrace::is_proxy_strictly_offscreen(
+                has_camera,
+                cam_pos,
+                cam_fwd,
+                p_tf.translation,
+                p_tf.scale.x,
+            ) {
+                continue;
+            }
+
+            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel);
             let h_planet_f64 = cam_dist_f64 - r_planet_f64;
             let h_atmo_f64 = cam_dist_f64 - r_atmo_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
@@ -7133,7 +7254,7 @@ pub fn celestial_optics_system(
             let gpu_profile = crate::atmosphere::AtmosphereGpuProfile::from(atmo_cfg.profile);
 
             // Rest-frame physical SI profile + LUTs — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler!
-            mat.uniform_data = AtmosphereUniformData {
+            let new_u = AtmosphereUniformData {
                 color_and_alpha: Vec4::new(
                     body_optics.base_color.red * planet_visor_tint,
                     body_optics.base_color.green * planet_visor_tint,
@@ -7185,10 +7306,17 @@ pub fn celestial_optics_system(
                 abs_beta_and_center: gpu_profile.abs_beta_and_center,
                 abs_width_sun_rad_scale: gpu_profile.abs_width_sun_rad_scale,
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                atmo_mats,
+                &mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
-    // 6. Legacy StandardMaterial Doppler loop (Phobos/Deimos `.glb` meshes & Station Alpha until Step 4 BVH)
+    // 6. Legacy StandardMaterial Doppler loop (Station Alpha / fallback meshes — change-gated!)
     let Some(ref mut materials) = mats.standard else {
         return;
     };
@@ -7196,179 +7324,181 @@ pub fn celestial_optics_system(
     for (_gt, mat_handle, body_optics, primary_star, solar_corona, upos_opt, parent_opt) in
         queries.standard.iter()
     {
-        let Some(mat) = materials.get_mut(&mat_handle.0) else {
+        let Some(existing) = materials.get(&mat_handle.0) else {
             continue;
         };
+        let cur_base = existing.base_color;
+        let cur_emissive = existing.emissive;
+        let cur_reflectance = existing.reflectance;
 
         let is_primary_star = primary_star.is_some();
         let is_solar_corona = solar_corona.is_some();
 
-        if is_solar_corona && corona_dist_fade <= 0.001 {
-            mat.emissive = LinearRgba::BLACK;
-            mat.base_color = Color::srgba(0.0, 0.0, 0.0, 0.0);
-            continue;
-        }
-
-        let (effective_base, effective_emissive) = if is_primary_star {
-            let base = match visor.mode {
-                CanopyVisorMode::Clear => body_optics.base_color,
-                CanopyVisorMode::Polarized => LinearRgba::new(25.2, 76.0, 452.1, 1.0),
-                CanopyVisorMode::SolarFilter => {
-                    // 1% H-alpha observatory mode: dimmed orange-red chromospheric tone
-                    LinearRgba::new(2.5, 0.9, 0.35, 1.0)
-                }
-            };
-            (
-                LinearRgba::new(
-                    base.red * star_lum_scale,
-                    base.green * star_lum_scale,
-                    base.blue * star_lum_scale,
-                    base.alpha,
-                ),
-                LinearRgba::BLACK,
-            )
-        } else if is_solar_corona {
-            let (raw_base, _) = match visor.mode {
-                CanopyVisorMode::Clear => (body_optics.base_color, LinearRgba::BLACK),
-                CanopyVisorMode::Polarized => (
+        let (new_base, new_emissive, new_reflectance) = if is_solar_corona && corona_dist_fade <= 0.001 {
+            (Color::srgba(0.0, 0.0, 0.0, 0.0), LinearRgba::BLACK, cur_reflectance)
+        } else {
+            let (effective_base, effective_emissive) = if is_primary_star {
+                let base = match visor.mode {
+                    CanopyVisorMode::Clear => body_optics.base_color,
+                    CanopyVisorMode::Polarized => LinearRgba::new(25.2, 76.0, 452.1, 1.0),
+                    CanopyVisorMode::SolarFilter => LinearRgba::new(2.5, 0.9, 0.35, 1.0),
+                };
+                (
                     LinearRgba::new(
-                        body_optics.base_color.red * 0.25,
-                        body_optics.base_color.green * 0.25,
-                        body_optics.base_color.blue * 0.25,
-                        body_optics.base_color.alpha * 0.25,
+                        base.red * star_lum_scale,
+                        base.green * star_lum_scale,
+                        base.blue * star_lum_scale,
+                        base.alpha,
                     ),
                     LinearRgba::BLACK,
-                ),
-                CanopyVisorMode::SolarFilter => (
-                    // Corona is completely filtered out in 1% H-alpha mode
-                    LinearRgba::new(0.0, 0.0, 0.0, 0.0),
+                )
+            } else if is_solar_corona {
+                let (raw_base, _) = match visor.mode {
+                    CanopyVisorMode::Clear => (body_optics.base_color, LinearRgba::BLACK),
+                    CanopyVisorMode::Polarized => (
+                        LinearRgba::new(
+                            body_optics.base_color.red * 0.25,
+                            body_optics.base_color.green * 0.25,
+                            body_optics.base_color.blue * 0.25,
+                            body_optics.base_color.alpha * 0.25,
+                        ),
+                        LinearRgba::BLACK,
+                    ),
+                    CanopyVisorMode::SolarFilter => (
+                        LinearRgba::new(0.0, 0.0, 0.0, 0.0),
+                        LinearRgba::BLACK,
+                    ),
+                };
+                (
+                    LinearRgba::new(
+                        raw_base.red * corona_dist_fade,
+                        raw_base.green * corona_dist_fade,
+                        raw_base.blue * corona_dist_fade,
+                        raw_base.alpha * corona_dist_fade,
+                    ),
                     LinearRgba::BLACK,
-                ),
+                )
+            } else {
+                (
+                    LinearRgba::new(
+                        body_optics.base_color.red * planet_visor_tint,
+                        body_optics.base_color.green * planet_visor_tint,
+                        body_optics.base_color.blue * planet_visor_tint,
+                        body_optics.base_color.alpha,
+                    ),
+                    LinearRgba::rgb(
+                        body_optics.base_emissive.red * planet_visor_tint,
+                        body_optics.base_emissive.green * planet_visor_tint,
+                        body_optics.base_emissive.blue * planet_visor_tint,
+                    ),
+                )
             };
-            (
-                LinearRgba::new(
-                    raw_base.red * corona_dist_fade,
-                    raw_base.green * corona_dist_fade,
-                    raw_base.blue * corona_dist_fade,
-                    raw_base.alpha * corona_dist_fade,
-                ),
-                LinearRgba::BLACK,
-            )
-        } else {
-            (
-                LinearRgba::new(
-                    body_optics.base_color.red * planet_visor_tint,
-                    body_optics.base_color.green * planet_visor_tint,
-                    body_optics.base_color.blue * planet_visor_tint,
-                    body_optics.base_color.alpha,
-                ),
-                LinearRgba::rgb(
-                    body_optics.base_emissive.red * planet_visor_tint,
-                    body_optics.base_emissive.green * planet_visor_tint,
-                    body_optics.base_emissive.blue * planet_visor_tint,
-                ),
-            )
+
+            if has_doppler {
+                let body_pos = if let Some(upos) = upos_opt {
+                    upos.0
+                } else {
+                    resolve_ancestor_body(parent_opt).1
+                };
+                let rest_rel = body_pos - shuttle_upos.0;
+                let rest_dir = rest_rel.normalize_or_zero();
+                if rest_dir.length_squared() < 1e-12 {
+                    continue;
+                }
+
+                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                    rest_dir,
+                    rel_state.rapidity,
+                ) as f32;
+
+                if body_optics.is_emissive_star {
+                    let (shifted_star_col, beaming) =
+                        crate::relativity::blackbody_star_doppler(body_optics.rest_temperature_k, doppler);
+                    let star_scale = match visor.mode {
+                        CanopyVisorMode::Clear => beaming.clamp(0.0, 180.0),
+                        CanopyVisorMode::Polarized => beaming.clamp(0.0, 180.0),
+                        CanopyVisorMode::SolarFilter => beaming.clamp(0.0, 4.0),
+                    };
+
+                    if is_primary_star {
+                        let mut r = shifted_star_col.red * effective_base.red * star_scale;
+                        let mut g = shifted_star_col.green * effective_base.green * star_scale;
+                        let mut b = shifted_star_col.blue * effective_base.blue * star_scale;
+
+                        let rest_peak = effective_base
+                            .red
+                            .max(effective_base.green)
+                            .max(effective_base.blue);
+                        let max_allowed = rest_peak * 4.0;
+                        let peak = r.max(g).max(b);
+                        if peak > max_allowed {
+                            let scale = max_allowed / peak;
+                            r *= scale;
+                            g *= scale;
+                            b *= scale;
+                        }
+                        (
+                            Color::LinearRgba(LinearRgba::new(r, g, b, 1.0)),
+                            LinearRgba::BLACK,
+                            cur_reflectance,
+                        )
+                    } else {
+                        let corona_lum = effective_base.red;
+                        let mut r = shifted_star_col.red * corona_lum * star_scale;
+                        let mut g = shifted_star_col.green * corona_lum * star_scale;
+                        let mut b = shifted_star_col.blue * corona_lum * star_scale;
+
+                        let rest_peak = corona_lum;
+                        let max_allowed = rest_peak * 4.0;
+                        let peak = r.max(g).max(b);
+                        if peak > max_allowed {
+                            let scale = max_allowed / peak;
+                            r *= scale;
+                            g *= scale;
+                            b *= scale;
+                        }
+                        (
+                            Color::LinearRgba(LinearRgba::new(r, g, b, effective_base.alpha)),
+                            LinearRgba::BLACK,
+                            cur_reflectance,
+                        )
+                    }
+                } else {
+                    let (spectral_tint, _bright_or_dim, reflectance_scale) =
+                        crate::relativity::blackbody_reflected_sunlight_shift(doppler);
+
+                    let thermal_emissive = crate::relativity::planet_blueshifted_thermal_emission(
+                        body_optics.rest_temperature_k,
+                        doppler,
+                    );
+                    (
+                        Color::LinearRgba(LinearRgba::new(
+                            effective_base.red * spectral_tint.red,
+                            effective_base.green * spectral_tint.green,
+                            effective_base.blue * spectral_tint.blue,
+                            effective_base.alpha,
+                        )),
+                        LinearRgba::rgb(
+                            effective_emissive.red + thermal_emissive.red,
+                            effective_emissive.green + thermal_emissive.green,
+                            effective_emissive.blue + thermal_emissive.blue,
+                        ),
+                        (0.5 * reflectance_scale).clamp(0.0, 1.0),
+                    )
+                }
+            } else if is_solar_corona {
+                (Color::LinearRgba(effective_base), LinearRgba::BLACK, 0.5)
+            } else {
+                (Color::LinearRgba(effective_base), effective_emissive, 0.5)
+            }
         };
 
-        if has_doppler {
-            let body_pos = if let Some(upos) = upos_opt {
-                upos.0
-            } else {
-                resolve_ancestor_body(parent_opt).1
-            };
-            let rest_rel = body_pos - shuttle_upos.0;
-            let rest_dir = rest_rel.normalize_or_zero();
-            if rest_dir.length_squared() < 1e-12 {
-                continue;
+        if cur_base != new_base || cur_emissive != new_emissive || cur_reflectance != new_reflectance {
+            if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                mat.base_color = new_base;
+                mat.emissive = new_emissive;
+                mat.reflectance = new_reflectance;
             }
-
-            let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
-                rest_dir,
-                rel_state.rapidity,
-            ) as f32;
-
-            if body_optics.is_emissive_star {
-                let (shifted_star_col, beaming) =
-                    crate::relativity::blackbody_star_doppler(body_optics.rest_temperature_k, doppler);
-                let star_scale = match visor.mode {
-                    CanopyVisorMode::Clear => beaming.clamp(0.0, 180.0),
-                    CanopyVisorMode::Polarized => beaming.clamp(0.0, 180.0),
-                    CanopyVisorMode::SolarFilter => beaming.clamp(0.0, 4.0),
-                };
-
-                if is_primary_star {
-                    let mut r = shifted_star_col.red * effective_base.red * star_scale;
-                    let mut g = shifted_star_col.green * effective_base.green * star_scale;
-                    let mut b = shifted_star_col.blue * effective_base.blue * star_scale;
-
-                    let rest_peak = effective_base
-                        .red
-                        .max(effective_base.green)
-                        .max(effective_base.blue);
-                    let max_allowed = rest_peak * 4.0;
-                    let peak = r.max(g).max(b);
-                    if peak > max_allowed {
-                        let scale = max_allowed / peak;
-                        r *= scale;
-                        g *= scale;
-                        b *= scale;
-                    }
-                    mat.emissive = LinearRgba::BLACK;
-                    mat.base_color = Color::LinearRgba(LinearRgba::new(r, g, b, 1.0));
-                } else {
-                    let corona_lum = effective_base.red;
-                    let mut r = shifted_star_col.red * corona_lum * star_scale;
-                    let mut g = shifted_star_col.green * corona_lum * star_scale;
-                    let mut b = shifted_star_col.blue * corona_lum * star_scale;
-
-                    let rest_peak = corona_lum;
-                    let max_allowed = rest_peak * 4.0;
-                    let peak = r.max(g).max(b);
-                    if peak > max_allowed {
-                        let scale = max_allowed / peak;
-                        r *= scale;
-                        g *= scale;
-                        b *= scale;
-                    }
-                    mat.emissive = LinearRgba::BLACK;
-                    mat.base_color = Color::LinearRgba(LinearRgba::new(
-                        r,
-                        g,
-                        b,
-                        effective_base.alpha,
-                    ));
-                }
-            } else {
-                let (spectral_tint, _bright_or_dim, reflectance_scale) =
-                    crate::relativity::blackbody_reflected_sunlight_shift(doppler);
-
-                mat.base_color = Color::LinearRgba(LinearRgba::new(
-                    effective_base.red * spectral_tint.red,
-                    effective_base.green * spectral_tint.green,
-                    effective_base.blue * spectral_tint.blue,
-                    effective_base.alpha,
-                ));
-                mat.reflectance = (0.5 * reflectance_scale).clamp(0.0, 1.0);
-
-                let thermal_emissive = crate::relativity::planet_blueshifted_thermal_emission(
-                    body_optics.rest_temperature_k,
-                    doppler,
-                );
-                mat.emissive = LinearRgba::rgb(
-                    effective_emissive.red + thermal_emissive.red,
-                    effective_emissive.green + thermal_emissive.green,
-                    effective_emissive.blue + thermal_emissive.blue,
-                );
-            }
-        } else {
-            if is_solar_corona {
-                mat.emissive = LinearRgba::BLACK;
-                mat.base_color = Color::LinearRgba(effective_base);
-            } else {
-                mat.base_color = Color::LinearRgba(effective_base);
-                mat.emissive = effective_emissive;
-            }
-            mat.reflectance = 0.5;
         }
     }
 }
@@ -7419,8 +7549,8 @@ pub fn earth_optics_system(
         (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
     >,
     clouds_query: Query<(&MeshMaterial3d<EarthCloudsMaterial>, &Parent), With<EarthCloudLayer>>,
-    atmo_query: Query<
-        (&MeshMaterial3d<EarthAtmosphereMaterial>, &Parent),
+    mut atmo_query: Query<
+        (&MeshMaterial3d<EarthAtmosphereMaterial>, &Parent, Option<&mut Visibility>),
         With<EarthVolumetricAtmosphere>,
     >,
     bow_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipFloodlight>>,
@@ -7531,10 +7661,19 @@ pub fn earth_optics_system(
     let true_earth_rel_shuttle_f64 = raw_rel_shuttle + belly_shift_f64;
 
     // Exact f64 camera offset from true Terra center (eliminates f32 cancellation from 0.01 m to 100 AU+)
-    let cam_pos = camera_query
+    let (has_camera, cam_pos, cam_fwd) = camera_query
         .get_single()
-        .map(|tf| tf.translation)
-        .unwrap_or(Vec3::ZERO);
+        .map(|tf| (true, tf.translation, tf.forward().as_vec3()))
+        .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z));
+    if crate::raytrace::is_proxy_strictly_offscreen(
+        has_camera,
+        cam_pos,
+        cam_fwd,
+        earth_tf.translation,
+        earth_tf.scale.x,
+    ) {
+        return;
+    }
     let ro_f64 = cam_pos.as_dvec3() - true_earth_rel_shuttle_f64;
     let cam_dist_f64 = ro_f64.length().max(1.0);
     let h_cam_f64 = cam_dist_f64 - r_earth_f64;
@@ -7649,8 +7788,8 @@ pub fn earth_optics_system(
 
     // 1. Update Earth Surface Shader
     if let Some(ref mut mats) = surface_mats {
-        if let Some(mat) = mats.get_mut(&surf_mat_handle.0) {
-            mat.uniform_data = EarthSurfaceUniformData {
+        if mats.get(&surf_mat_handle.0).is_some() {
+            let new_u = EarthSurfaceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, 1.0),
                 doppler_tint_and_cloud_offset: Vec4::new(
                     doppler_rgb.x,
@@ -7721,14 +7860,21 @@ pub fn earth_optics_system(
                         .unwrap_or(0.0),
                 ),
             };
+            crate::raytrace::update_material_uniform_if_changed(
+                mats,
+                &surf_mat_handle.0,
+                new_u,
+                |m| &m.uniform_data,
+                |m, u| m.uniform_data = u,
+            );
         }
     }
 
     // 2. Update Earth Clouds Shader
     if let Some(ref mut mats) = cloud_mats {
         for (mat_handle, _parent) in clouds_query.iter() {
-            if let Some(mat) = mats.get_mut(&mat_handle.0) {
-                mat.uniform_data = EarthCloudsUniformData {
+            if mats.get(&mat_handle.0).is_some() {
+                let new_u = EarthCloudsUniformData {
                     sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, 1.0),
                     doppler_tint_and_cloud_offset: Vec4::new(
                         doppler_rgb.x,
@@ -7787,6 +7933,13 @@ pub fn earth_optics_system(
                         bow_cos_inner,
                     ),
                 };
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &mat_handle.0,
+                    new_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
             }
         }
     }
@@ -7794,9 +7947,23 @@ pub fn earth_optics_system(
     // 3. Update Earth Physical Bruneton/Hillaire Atmosphere Shader
     if let Some(ref mut mats) = atmo_mats {
         let terra_gpu = crate::atmosphere::AtmosphereGpuProfile::from(terra_atmo_profile);
-        for (mat_handle, _parent) in atmo_query.iter() {
-            if let Some(mat) = mats.get_mut(&mat_handle.0) {
-                mat.uniform_data = EarthAtmosphereUniformData {
+        let atmo_subpixel = earth_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018;
+        for (mat_handle, _parent, mut vis_opt) in atmo_query.iter_mut() {
+            if atmo_subpixel {
+                if let Some(ref mut vis) = vis_opt {
+                    if **vis != Visibility::Hidden {
+                        **vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+            }
+            if let Some(ref mut vis) = vis_opt {
+                if **vis != Visibility::Inherited {
+                    **vis = Visibility::Inherited;
+                }
+            }
+            if mats.get(&mat_handle.0).is_some() {
+                let new_u = EarthAtmosphereUniformData {
                     planet_center_and_radius: Vec4::new(
                         earth_true_center_f32.x,
                         earth_true_center_f32.y,
@@ -7859,6 +8026,13 @@ pub fn earth_optics_system(
                     abs_beta_and_center: terra_gpu.abs_beta_and_center,
                     abs_width_sun_rad_scale: terra_gpu.abs_width_sun_rad_scale,
                 };
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &mat_handle.0,
+                    new_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
             }
         }
     }
@@ -7867,7 +8041,6 @@ pub fn earth_optics_system(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raytrace::RayProxyCullKey;
 
     #[test]
     fn test_planet_texture_assets_exist() {
