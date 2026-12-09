@@ -272,7 +272,17 @@ fn main() {
                 ship_flashlight_ui_system,
             ),
         )
-        // World animation, celestial dynamics, synchronized physics pipeline & UI updates
+        // World animation, celestial dynamics, synchronized physics pipeline & parallel HUD updates
+        .configure_sets(
+            Update,
+            (
+                UpdateSimSet::PreSim,
+                UpdateSimSet::CelestialDynamics,
+                UpdateSimSet::FlightAndNav,
+                UpdateSimSet::Hud,
+            )
+                .chain(),
+        )
         .add_systems(
             Update,
             (
@@ -281,31 +291,52 @@ fn main() {
                 pulse_runway_lights_system,
                 configure_ship_materials_system,
                 configure_celestial_model_materials_system,
-                update_relativistic_gauges_system,
                 canopy_visor_ui_system,
                 target_rolling_button_system,
                 update_settings_overlay_system,
                 fade_startup_credits_toast_system,
                 audio_mute_toggle_system,
-                // Synchronized pause & time-scale input -> simulation clock -> celestial rotation & orbits -> shuttle physics -> targeting -> UI:
-                (
-                    pause_toggle_system,
-                    relativistic_config_system,
-                    crate::gr::gravitational_field_system,
-                    shuttle_time_system,
-                    axial_rotation_system,
-                    planet_orbit_system,
-                    satellite_orbit_system,
-                    shuttle_input_system,
-                    crate::gr::wormhole_traversal_system,
-                    navigation_targeting_system,
-                    update_ui_system,
-                    hud_display_update_system,
-                    update_autopilot_banner_system,
-                    update_orbital_radar_system,
-                )
-                    .chain(),
             ),
+        )
+        .add_systems(
+            Update,
+            (
+                pause_toggle_system,
+                relativistic_config_system,
+                crate::gr::gravitational_field_system,
+                shuttle_time_system,
+            )
+                .chain()
+                .in_set(UpdateSimSet::PreSim),
+        )
+        .add_systems(
+            Update,
+            (
+                axial_rotation_system,
+                (planet_orbit_system, satellite_orbit_system).chain(),
+            )
+                .in_set(UpdateSimSet::CelestialDynamics),
+        )
+        .add_systems(
+            Update,
+            (
+                shuttle_input_system,
+                crate::gr::wormhole_traversal_system,
+                navigation_targeting_system,
+            )
+                .chain()
+                .in_set(UpdateSimSet::FlightAndNav),
+        )
+        .add_systems(
+            Update,
+            (
+                update_ui_system,
+                hud_display_update_system,
+                update_autopilot_banner_system,
+                update_orbital_radar_system,
+                update_relativistic_gauges_system,
+            )
+                .in_set(UpdateSimSet::Hud),
         )
         // In PostUpdate: parallel 3-stage DAG ordered before TransformPropagate:
         //   1. PostSimSet::Origin  — floating origin, camera follow, sky dome tracking & sunlight transforms
@@ -352,6 +383,14 @@ fn main() {
                 .in_set(PostSimSet::Reticle),
         )
         .run();
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+enum UpdateSimSet {
+    PreSim,
+    CelestialDynamics,
+    FlightAndNav,
+    Hud,
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
