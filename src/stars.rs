@@ -1102,92 +1102,17 @@ pub fn starfield_optics_system(
 ///   - Aft Hemisphere: Fades smoothly into deep space void
 /// - Relativistic Aberration (F4): When enabled, compresses the rainbow into the forward searchlight cone.
 pub fn interstellar_dust_halo_system(
-    shuttle_query: Query<(&crate::relativity::RelativisticState, &Transform), With<crate::flight::Shuttle>>,
-    camera_query: Query<&Transform, With<crate::camera::SpaceCamera>>,
-    optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    visor: Res<crate::celestial::CanopyVisorState>,
-    mut dipole_query: Query<
-        (&mut Transform, &mut Visibility, &MeshMaterial3d<InterstellarDustHaloMaterial>),
-        (With<InterstellarDustHalo>, Without<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>),
-    >,
-    mut materials: ResMut<Assets<InterstellarDustHaloMaterial>>,
+    dipole_query: Query<(Entity, &Visibility), With<InterstellarDustHalo>>,
+    mut commands: Commands,
 ) {
-    let Ok((rel_state, shuttle_tf)) = shuttle_query.get_single() else {
+    // Disabled: the stylized 40° neon rainbow ring at beta >= 0.55 was an artistic placeholder,
+    // superseded by real 20 K Galactic Dust CIB + 2.7255 K CMB + Milky Way Synchrotron in `RealCmbDome`.
+    // Kept purely read-only (`&Visibility`) so it never blocks parallel PostSimOptics execution!
+    let Ok((ent, visibility)) = dipole_query.get_single() else {
         return;
     };
-    let Ok(cam_tf) = camera_query.get_single() else {
-        return;
-    };
-    let Ok((mut dipole_tf, mut visibility, mat_handle)) = dipole_query.get_single_mut() else {
-        return;
-    };
-
-    // Keep dome centered on the camera to eliminate parallax
-    dipole_tf.translation = cam_tf.translation;
-
-    // Disabled: the stylized 40° neon rainbow ring at beta >= 0.55 is an artistic placeholder,
-    // not real relativistic dust/CMB physics (real 2.7255 K CMB is handled by `RealCmbDome`,
-    // and real ~20 K galactic dust / synchrotron radio emission can replace it cleanly).
-    const ARTIFICIAL_RAINBOW_HALO_ENABLED: bool = false;
-    if !ARTIFICIAL_RAINBOW_HALO_ENABLED || !optics.doppler_enabled || rel_state.beta < 0.55 {
-        if *visibility != Visibility::Hidden {
-            *visibility = Visibility::Hidden;
-        }
-        return;
-    }
-
-    if *visibility != Visibility::Inherited {
-        *visibility = Visibility::Inherited;
-    }
-
-    // Physical direction of flight in world space
-    let flight_dir = if rel_state.velocity.length_squared() > 1e-4 {
-        rel_state.velocity.normalize().as_vec3()
-    } else {
-        shuttle_tf.forward().as_vec3()
-    };
-
-    // Smoothly orient the dome towards the flight vector on the GPU via Transform (0 CPU mesh uploads!)
-    let forward = flight_dir.normalize();
-    let up_hint = if forward.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-    let right = forward.cross(up_hint).normalize();
-    let up = right.cross(forward).normalize();
-    dipole_tf.rotation = Quat::from_mat3(&Mat3::from_cols(right, up, -forward));
-
-    let visor_scale = match visor.mode {
-        crate::celestial::CanopyVisorMode::Clear => 1.0,
-        crate::celestial::CanopyVisorMode::Polarized => 0.40,
-        crate::celestial::CanopyVisorMode::SolarFilter => 0.08,
-    };
-
-    let beta = rel_state.beta as f32;
-    let speed_t = ((beta - 0.55) / 0.25).clamp(0.0, 1.0);
-    let speed_factor = speed_t * speed_t * (3.0 - 2.0 * speed_t);
-    // Delicate, transparent celestial veil (0.10 max radiance) so stars clearly shine through the halo
-    let total_intensity = 0.10 * speed_factor * visor_scale;
-
-    // Relativistic ring angular bounds:
-    // With aberration: crunches forward towards flight_dir into tight searchlight halo
-    // Without aberration: spans widely across observer's sky
-    let zeta = if rel_state.rapidity.length_squared() > 1e-12 {
-        rel_state.rapidity.length()
-    } else {
-        (rel_state.beta as f64).atanh()
-    };
-    let (base_ring, _) = crate::relativity::relativistic_rainbow_ring_params_from_zeta(zeta);
-    let th_ring = if optics.aberration_enabled {
-        base_ring
-    } else {
-        (base_ring * rel_state.gamma as f32).clamp(10.0, 140.0)
-    };
-
-    // Base ring mesh center theta is 40.0 degrees
-    let scale_xy = (th_ring / 40.0).clamp(0.0001, 3.5);
-    dipole_tf.scale = Vec3::new(scale_xy, scale_xy, 1.0);
-
-    // Apply intensity to material uniform without any vertex buffer churn
-    if let Some(mat) = materials.get_mut(&mat_handle.0) {
-        mat.uniform_data.color_and_intensity = Vec4::new(1.0, 1.0, 1.0, total_intensity);
+    if *visibility != Visibility::Hidden {
+        commands.entity(ent).insert(Visibility::Hidden);
     }
 }
 
@@ -1207,32 +1132,25 @@ pub use interstellar_dust_halo_system as cmb_dipole_system;
 /// - gamma >= 600 (T_apex >= 3,270 K): Brilliant stellar white and sapphire blue thermal cap.
 pub fn real_cmb_system(
     shuttle_query: Query<(&crate::relativity::RelativisticState, &Transform), With<crate::flight::Shuttle>>,
-    camera_query: Query<&Transform, With<crate::camera::SpaceCamera>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
-    mut cmb_query: Query<
-        (&mut Transform, &mut Visibility, &MeshMaterial3d<RealCmbMaterial>),
-        (With<RealCmbDome>, Without<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>),
+    cmb_query: Query<
+        (Entity, &Visibility, &MeshMaterial3d<RealCmbMaterial>),
+        With<RealCmbDome>,
     >,
     mut cmb_materials: ResMut<Assets<RealCmbMaterial>>,
+    mut commands: Commands,
 ) {
     let Ok((rel_state, shuttle_tf)) = shuttle_query.get_single() else {
         return;
     };
-    let Ok(cam_tf) = camera_query.get_single() else {
+    let Ok((cmb_ent, visibility, mat_handle)) = cmb_query.get_single() else {
         return;
     };
-    let Ok((mut cmb_tf, mut visibility, mat_handle)) = cmb_query.get_single_mut() else {
-        return;
-    };
-
-    cmb_tf.translation = cam_tf.translation;
-    cmb_tf.rotation = Quat::IDENTITY;
-    cmb_tf.scale = Vec3::ONE;
 
     if !optics.doppler_enabled || rel_state.beta < 0.1 || rel_state.gamma < 1.0 {
         if *visibility != Visibility::Hidden {
-            *visibility = Visibility::Hidden;
+            commands.entity(cmb_ent).insert(Visibility::Hidden);
         }
         return;
     }
@@ -1243,13 +1161,13 @@ pub fn real_cmb_system(
     // followed by 2.7255 K CMB (gamma >= 92) and Milky Way Synchrotron Radio (gamma >= 2,000+).
     if d_apex * 20.0 < 480.0 {
         if *visibility != Visibility::Hidden {
-            *visibility = Visibility::Hidden;
+            commands.entity(cmb_ent).insert(Visibility::Hidden);
         }
         return;
     }
 
     if *visibility != Visibility::Inherited {
-        *visibility = Visibility::Inherited;
+        commands.entity(cmb_ent).insert(Visibility::Inherited);
     }
 
     // Physical direction of flight in world space

@@ -6241,11 +6241,12 @@ pub struct CelestialOpticsQueries<'w, 's> {
         'w,
         's,
         (
+            Entity,
             &'static MeshMaterial3d<SolarCoronaMaterial>,
             &'static RelativisticOpticsBody,
             Option<&'static UniversalPosition>,
             Option<&'static Parent>,
-            Option<&'static mut Visibility>,
+            Option<&'static Visibility>,
         ),
         With<SolarCorona>,
     >,
@@ -6296,12 +6297,13 @@ pub struct CelestialOpticsQueries<'w, 's> {
         'w,
         's,
         (
+            Entity,
             &'static MeshMaterial3d<AtmosphereShellMaterial>,
             &'static PlanetaryAtmosphere,
             &'static RelativisticOpticsBody,
             Option<&'static UniversalPosition>,
             Option<&'static Parent>,
-            Option<&'static mut Visibility>,
+            Option<&'static Visibility>,
         ),
         Without<SolarCorona>,
     >,
@@ -6356,8 +6358,9 @@ pub fn celestial_optics_system(
     config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
     spotlights: ShipSpotlightsParam,
-    mut queries: CelestialOpticsQueries,
+    queries: CelestialOpticsQueries,
     mut mats: OptionalCelestialMaterials,
+    mut commands: Commands,
 ) {
     let Ok((rel_state, shuttle_upos, shuttle_tf_opt, shuttle)) = shuttle_query.get_single() else {
         return;
@@ -6600,14 +6603,14 @@ pub fn celestial_optics_system(
     if let Some(ref mut corona_mats) = mats.corona {
         let base = sol_corona_visor_base_hdr(visor.mode);
         let corona_strength = base.alpha * corona_dist_fade;
-        for (mat_handle, body_optics, upos_opt, parent_opt, mut vis_opt) in queries.corona.iter_mut() {
+        for (corona_ent, mat_handle, body_optics, upos_opt, parent_opt, vis_opt) in queries.corona.iter() {
             if corona_mats.get(&mat_handle.0).is_none() {
                 continue;
             }
             if corona_strength <= 0.001 {
-                if let Some(ref mut vis) = vis_opt {
-                    if **vis != Visibility::Hidden {
-                        **vis = Visibility::Hidden;
+                if let Some(vis) = vis_opt {
+                    if *vis != Visibility::Hidden {
+                        commands.entity(corona_ent).insert(Visibility::Hidden);
                     }
                 } else {
                     crate::raytrace::update_material_uniform_if_changed(
@@ -6623,9 +6626,9 @@ pub fn celestial_optics_system(
                 }
                 continue;
             }
-            if let Some(ref mut vis) = vis_opt {
-                if **vis != Visibility::Inherited {
-                    **vis = Visibility::Inherited;
+            if let Some(vis) = vis_opt {
+                if *vis != Visibility::Inherited {
+                    commands.entity(corona_ent).insert(Visibility::Inherited);
                 }
             }
 
@@ -7139,8 +7142,8 @@ pub fn celestial_optics_system(
 
     // 5. Update Per-Pixel Relativistic Ray-Traced Planetary Atmosphere Shells (`assets/shaders/atmosphere.wgsl`)
     if let Some(ref mut atmo_mats) = mats.atmosphere {
-        for (mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt, mut vis_opt) in
-            queries.atmo.iter_mut()
+        for (atmo_ent, mat_handle, atmo_cfg, body_optics, upos_opt, parent_opt, vis_opt) in
+            queries.atmo.iter()
         {
             if atmo_mats.get(&mat_handle.0).is_none() {
                 continue;
@@ -7173,16 +7176,16 @@ pub fn celestial_optics_system(
             // Hide far-field atmosphere shells whose total outer radius is < 2 px (~0.0018 rad),
             // where the thin atmospheric limb is strictly sub-pixel (< 0.05 px) and adds zero visual detail!
             if p_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018 {
-                if let Some(ref mut vis) = vis_opt {
-                    if **vis != Visibility::Hidden {
-                        **vis = Visibility::Hidden;
+                if let Some(vis) = vis_opt {
+                    if *vis != Visibility::Hidden {
+                        commands.entity(atmo_ent).insert(Visibility::Hidden);
                     }
                     continue;
                 }
             }
-            if let Some(ref mut vis) = vis_opt {
-                if **vis != Visibility::Inherited {
-                    **vis = Visibility::Inherited;
+            if let Some(vis) = vis_opt {
+                if *vis != Visibility::Inherited {
+                    commands.entity(atmo_ent).insert(Visibility::Inherited);
                 }
             }
             if crate::raytrace::is_proxy_strictly_offscreen(
@@ -7523,8 +7526,8 @@ pub fn earth_optics_system(
         (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
     >,
     clouds_query: Query<(&MeshMaterial3d<EarthCloudsMaterial>, &Parent), With<EarthCloudLayer>>,
-    mut atmo_query: Query<
-        (&MeshMaterial3d<EarthAtmosphereMaterial>, &Parent, Option<&mut Visibility>),
+    atmo_query: Query<
+        (Entity, &MeshMaterial3d<EarthAtmosphereMaterial>, &Parent, Option<&Visibility>),
         With<EarthVolumetricAtmosphere>,
     >,
     bow_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipFloodlight>>,
@@ -7532,6 +7535,7 @@ pub fn earth_optics_system(
     mut surface_mats: Option<ResMut<Assets<EarthSurfaceMaterial>>>,
     mut cloud_mats: Option<ResMut<Assets<EarthCloudsMaterial>>>,
     mut atmo_mats: Option<ResMut<Assets<EarthAtmosphereMaterial>>>,
+    mut commands: Commands,
 ) {
     let Ok((rel_state, shuttle_upos, shuttle_tf, shuttle)) = shuttle_query.get_single() else {
         return;
@@ -7932,18 +7936,18 @@ pub fn earth_optics_system(
     if let Some(ref mut mats) = atmo_mats {
         let terra_gpu = crate::atmosphere::AtmosphereGpuProfile::from(terra_atmo_profile);
         let atmo_subpixel = earth_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018;
-        for (mat_handle, _parent, mut vis_opt) in atmo_query.iter_mut() {
+        for (atmo_ent, mat_handle, _parent, vis_opt) in atmo_query.iter() {
             if atmo_subpixel {
-                if let Some(ref mut vis) = vis_opt {
-                    if **vis != Visibility::Hidden {
-                        **vis = Visibility::Hidden;
+                if let Some(vis) = vis_opt {
+                    if *vis != Visibility::Hidden {
+                        commands.entity(atmo_ent).insert(Visibility::Hidden);
                     }
                     continue;
                 }
             }
-            if let Some(ref mut vis) = vis_opt {
-                if **vis != Visibility::Inherited {
-                    **vis = Visibility::Inherited;
+            if let Some(vis) = vis_opt {
+                if *vis != Visibility::Inherited {
+                    commands.entity(atmo_ent).insert(Visibility::Inherited);
                 }
             }
             if mats.get(&mat_handle.0).is_some() {

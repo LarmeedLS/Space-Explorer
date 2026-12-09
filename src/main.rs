@@ -307,16 +307,31 @@ fn main() {
                     .chain(),
             ),
         )
-        // In PostUpdate: compute floating origin first, then align camera, then anchor and optically deform starfield,
-        // and finally compute screen-space HUD targeting projections directly from the updated transforms
+        // In PostUpdate: parallel 3-stage DAG ordered before TransformPropagate:
+        //   1. PostSimSet::Origin  — floating origin, camera follow, sky dome tracking & sunlight transforms
+        //   2. PostSimSet::Optics  — 8 independent optics/projection systems running IN PARALLEL across CPU cores
+        //   3. PostSimSet::Reticle — screen-space HUD targeting reticles & crosshair hover labels
+        .configure_sets(
+            PostUpdate,
+            (PostSimSet::Origin, PostSimSet::Optics, PostSimSet::Reticle)
+                .chain()
+                .before(bevy::transform::TransformSystem::TransformPropagate),
+        )
         .add_systems(
             PostUpdate,
             (
                 floating_origin_system,
-                crate::raytrace::sync_unified_ray_scene_system,
                 camera_follow_system,
-                sun_light_tracking_system,
                 starfield_tracking_system,
+                sun_light_tracking_system,
+            )
+                .chain()
+                .in_set(PostSimSet::Origin),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                crate::raytrace::sync_unified_ray_scene_system,
                 starfield_optics_system,
                 cmb_dipole_system,
                 real_cmb_system,
@@ -324,13 +339,26 @@ fn main() {
                 earth_optics_system,
                 crate::gr::gr_compact_optics_system,
                 update_target_screen_position_system,
+            )
+                .in_set(PostSimSet::Optics),
+        )
+        .add_systems(
+            PostUpdate,
+            (
                 update_navigation_reticle_system,
                 crosshair_hover_system,
             )
                 .chain()
-                .before(bevy::transform::TransformSystem::TransformPropagate),
+                .in_set(PostSimSet::Reticle),
         )
         .run();
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+enum PostSimSet {
+    Origin,
+    Optics,
+    Reticle,
 }
 
 #[derive(Resource, Default)]

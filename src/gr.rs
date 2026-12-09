@@ -506,7 +506,7 @@ pub fn gr_compact_optics_system(
     config: Option<Res<RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
     flashlight: Option<Res<crate::world::ShipFlashlightState>>,
-    mut compact_query: Query<(
+    compact_query: Query<(
         Entity,
         &MeshMaterial3d<GrCompactObjectMaterial>,
         &UniversalPosition,
@@ -515,9 +515,10 @@ pub fn gr_compact_optics_system(
         &GravitatingCompactObject,
         Option<&crate::celestial::AxialRotation>,
         Option<&WormholePortal>,
-        Option<&mut Visibility>,
+        Option<&Visibility>,
     )>,
     mut mats: Option<ResMut<Assets<GrCompactObjectMaterial>>>,
+    mut commands: Commands,
 ) {
     let Some(ref mut gr_mats) = mats else {
         return;
@@ -556,8 +557,8 @@ pub fn gr_compact_optics_system(
         (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
     };
 
-    for (compact_ent, mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt, mut vis_opt) in
-        compact_query.iter_mut()
+    for (compact_ent, mat_handle, upos, tf, body, compact, axial_opt, wormhole_opt, vis_opt) in
+        compact_query.iter()
     {
         if gr_mats.get(&mat_handle.0).is_none() {
             continue;
@@ -604,16 +605,16 @@ pub fn gr_compact_optics_system(
                 CompactObjectKind::Wormhole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0001,
             };
         if invisible_far {
-            if let Some(ref mut vis) = vis_opt {
-                if **vis != Visibility::Hidden {
-                    **vis = Visibility::Hidden;
+            if let Some(vis) = vis_opt {
+                if *vis != Visibility::Hidden {
+                    commands.entity(compact_ent).insert(Visibility::Hidden);
                 }
                 continue;
             }
         }
-        if let Some(ref mut vis) = vis_opt {
-            if **vis != Visibility::Inherited {
-                **vis = Visibility::Inherited;
+        if let Some(vis) = vis_opt {
+            if *vis != Visibility::Inherited {
+                commands.entity(compact_ent).insert(Visibility::Inherited);
             }
         }
         if crate::raytrace::is_proxy_strictly_offscreen(
