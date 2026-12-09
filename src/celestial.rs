@@ -820,6 +820,10 @@ pub struct DynamicTextureStreamingConfig {
     pub pending_timer: f32,
     pub check_timer: Timer,
     pub low_res_dimension: u32,
+    /// Staggered queue of auxiliary high-res maps (e.g. Terra night/surface/clouds) restored 1 per tick
+    /// from CPU RAM cache to avoid uploading ~580 MB to Vulkan in a single hitch frame.
+    pub pending_ram_aux: std::collections::VecDeque<std::borrow::Cow<'static, str>>,
+    pub aux_restore_timer: Timer,
 }
 
 impl Default for DynamicTextureStreamingConfig {
@@ -830,6 +834,8 @@ impl Default for DynamicTextureStreamingConfig {
             pending_timer: 0.0,
             check_timer: Timer::from_seconds(0.5, TimerMode::Repeating),
             low_res_dimension: 2048,
+            pending_ram_aux: std::collections::VecDeque::new(),
+            aux_restore_timer: Timer::from_seconds(0.10, TimerMode::Repeating),
         }
     }
 }
@@ -1924,6 +1930,7 @@ pub fn texture_quality_input_system(
         }
     } else if keyboard.just_pressed(KeyCode::F12) {
         ram_cache.cached_pyramids.clear();
+        streaming.pending_ram_aux.clear();
         let old_cap = config.max_texture_dimension;
         let new_label = config.cycle_quality();
         info!(
@@ -1991,6 +1998,47 @@ pub fn planet_distance_texture_streaming_system(
         }
     }
 
+    // Drain at most ONE staggered auxiliary RAM texture restore per 100 ms tick (e.g. Terra 16K night/surface/clouds)
+    if !streaming.pending_ram_aux.is_empty() {
+        streaming.aux_restore_timer.tick(time.delta());
+        if streaming.aux_restore_timer.just_finished() {
+            if let Some(aux_path) = streaming.pending_ram_aux.pop_front() {
+                if ram_cache.enabled {
+                    if let Some((aux_data, aw, ah, amips)) = ram_cache.cached_pyramids.get(aux_path.as_ref()) {
+                        let aux_id = images.iter().find_map(|(aid, _)| {
+                            let p = asset_server.get_path(aid)?;
+                            if p.path().to_string_lossy().ends_with(aux_path.as_ref()) {
+                                Some(aid)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(aid) = aux_id {
+                            if let Some(aux_img) = images.get_mut(aid) {
+                                let t_aux = std::time::Instant::now();
+                                aux_img.data.clone_from(aux_data);
+                                aux_img.texture_descriptor.size.width = *aw;
+                                aux_img.texture_descriptor.size.height = *ah;
+                                aux_img.texture_descriptor.mip_level_count = *amips;
+                                if aux_img.texture_descriptor.size.width > quality_config.max_texture_dimension {
+                                    demote_image_to_cap(aux_img, quality_config.max_texture_dimension);
+                                }
+                                let elapsed_ms = t_aux.elapsed().as_secs_f64() * 1000.0;
+                                info!(
+                                    "[TextureStreaming] Staggered RAM restore for '{}' in {:.2} ms",
+                                    aux_path, elapsed_ms
+                                );
+                            }
+                        }
+                    } else {
+                        asset_server.reload(aux_path.as_ref());
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     streaming.check_timer.tick(time.delta());
     if !streaming.check_timer.finished() {
         return;
@@ -2041,32 +2089,16 @@ pub fn planet_distance_texture_streaming_system(
                                 if image.texture_descriptor.size.width > quality_config.max_texture_dimension {
                                     demote_image_to_cap(image, quality_config.max_texture_dimension);
                                 }
-                                // Restore any auxiliary high-res maps (e.g. Terra's 16K night/surface + 8K clouds) in lockstep
+                                // Queue auxiliary high-res maps (e.g. Terra's 16K night/surface + 8K clouds) for staggered
+                                // 1-per-100ms RAM restoration so Vulkan doesn't stall uploading ~580 MB in one frame!
                                 for aux_stem in aux_stems {
                                     let aux_path = resolve_planet_texture_path(aux_stem);
-                                    if let Some((aux_data, aw, ah, amips)) = ram_cache.cached_pyramids.get(aux_path.as_ref()) {
-                                        let aux_id = images.iter().find_map(|(aid, _)| {
-                                            let p = asset_server.get_path(aid)?;
-                                            if p.path().to_string_lossy().ends_with(aux_path.as_ref()) {
-                                                Some(aid)
-                                            } else {
-                                                None
-                                            }
-                                        });
-                                        if let Some(aid) = aux_id {
-                                            if let Some(aux_img) = images.get_mut(aid) {
-                                                aux_img.data.clone_from(aux_data);
-                                                aux_img.texture_descriptor.size.width = *aw;
-                                                aux_img.texture_descriptor.size.height = *ah;
-                                                aux_img.texture_descriptor.mip_level_count = *amips;
-                                                if aux_img.texture_descriptor.size.width > quality_config.max_texture_dimension {
-                                                    demote_image_to_cap(aux_img, quality_config.max_texture_dimension);
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        asset_server.reload(aux_path.as_ref());
+                                    if !streaming.pending_ram_aux.iter().any(|p| p == &aux_path) {
+                                        streaming.pending_ram_aux.push_back(aux_path);
                                     }
+                                }
+                                if !aux_stems.is_empty() {
+                                    streaming.aux_restore_timer.reset();
                                 }
                                 streamable.current_tier = PlanetLodTier::HighRes;
                                 let elapsed_ms = t_promo.elapsed().as_secs_f64() * 1000.0;
@@ -2133,6 +2165,7 @@ pub fn planet_distance_texture_streaming_system(
                 // Also demote auxiliary multi-layer maps (e.g. Terra's 16K night/surface + 8K clouds) to reclaim VRAM
                 for aux_stem in aux_stems {
                     let aux_path = resolve_planet_texture_path(aux_stem);
+                    streaming.pending_ram_aux.retain(|p| p != &aux_path);
                     let aux_id = images.iter().find_map(|(aid, _)| {
                         let p = asset_server.get_path(aid)?;
                         if p.path().to_string_lossy().ends_with(aux_path.as_ref()) {

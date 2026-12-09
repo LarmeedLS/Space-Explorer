@@ -606,32 +606,64 @@ impl FromWorld for AtmosphereLutBank {
 
 impl AtmosphereLutBank {
     pub fn build(images: &mut Assets<Image>) -> Self {
-        let mut bake = |profile: AtmosphereProfile| -> BakedAtmosphereLuts {
+        let t_start = std::time::Instant::now();
+        let profiles = [
+            AtmosphereProfile::terra(),
+            AtmosphereProfile::mars(),
+            AtmosphereProfile::venus(),
+            AtmosphereProfile::titan(),
+            AtmosphereProfile::uranus(),
+            AtmosphereProfile::neptune(),
+        ];
+
+        let bake_one = |profile: AtmosphereProfile| -> (AtmosphereProfile, Image, Image) {
             let t_grid = TransmittanceGrid::build(&profile);
             let ms_grid = MultiScatterGrid::build(&profile, &t_grid);
+            (profile, t_grid.to_bevy_image(), ms_grid.to_bevy_image())
+        };
+
+        // Compute all 6 planetary Transmittance + Multi-Scattering LUTs in parallel across CPU cores
+        // via Bevy's built-in ComputeTaskPool (falls back cleanly to sequential in minimal headless tests).
+        let (baked, parallel) = if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
+            let results: Vec<(AtmosphereProfile, Image, Image)> = pool.scope(|scope| {
+                for profile in profiles {
+                    scope.spawn(async move { bake_one(profile) });
+                }
+            });
+            (results, true)
+        } else {
+            (profiles.into_iter().map(bake_one).collect(), false)
+        };
+
+        let mut iter = baked.into_iter().map(|(profile, t_img, ms_img)| {
             debug!(
                 "[Atmosphere] Baked Bruneton/Hillaire LUTs for {} (R_p={:.0} km, H_top={:.0} km)",
                 profile.name,
                 profile.planet_radius_m / 1_000.0,
                 profile.atmosphere_height_m / 1_000.0
             );
-            let transmittance_lut = images.add(t_grid.to_bevy_image());
-            let multiscatter_lut = images.add(ms_grid.to_bevy_image());
             BakedAtmosphereLuts {
                 profile,
-                transmittance_lut,
-                multiscatter_lut,
+                transmittance_lut: images.add(t_img),
+                multiscatter_lut: images.add(ms_img),
             }
+        });
+
+        let bank = Self {
+            terra: iter.next().expect("terra LUT"),
+            mars: iter.next().expect("mars LUT"),
+            venus: iter.next().expect("venus LUT"),
+            titan: iter.next().expect("titan LUT"),
+            uranus: iter.next().expect("uranus LUT"),
+            neptune: iter.next().expect("neptune LUT"),
         };
 
-        Self {
-            terra: bake(AtmosphereProfile::terra()),
-            mars: bake(AtmosphereProfile::mars()),
-            venus: bake(AtmosphereProfile::venus()),
-            titan: bake(AtmosphereProfile::titan()),
-            uranus: bake(AtmosphereProfile::uranus()),
-            neptune: bake(AtmosphereProfile::neptune()),
-        }
+        info!(
+            "[Atmosphere] Baked all 6 Bruneton/Hillaire LUT sets in {:.1} ms (parallel={})",
+            t_start.elapsed().as_secs_f64() * 1000.0,
+            parallel
+        );
+        bank
     }
 
     #[allow(dead_code)]
