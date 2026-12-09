@@ -56,7 +56,6 @@ var night_sampler: sampler;
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> CloudFragOut {
     // 1. Per-pixel ray un-aberration in uniform control flow
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -73,7 +72,6 @@ fn fragment(
     let hit_clouds = intersect_ray_planet_exact(ro, rest_dir, r_clouds, h_clouds, c_unit, dist_m);
     let hit_earth = intersect_ray_planet_exact(ro, rest_dir, r_earth, h_earth, c_unit, dist_m);
 
-    let expect_front = clouds.center_unit_and_inside.w < 0.5;
     let above_clouds = h_clouds >= 0.0;
     let t_cloud = select(hit_clouds.t_range.y, hit_clouds.t_range.x, above_clouds);
     let N = select(hit_clouds.normal_far, hit_clouds.normal_near, above_clouds);
@@ -83,8 +81,7 @@ fn fragment(
         && (hit_earth.t_range.y > 0.0)
         && (hit_earth.t_range.x >= 0.0)
         && (hit_earth.t_range.x < t_cloud);
-    let hit_valid = (is_front == expect_front)
-        && (hit_clouds.t_range.y > 0.0)
+    let hit_valid = (hit_clouds.t_range.y > 0.0)
         && (t_cloud >= 0.0)
         && (!occluded_by_ground);
 

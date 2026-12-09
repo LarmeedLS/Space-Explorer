@@ -290,12 +290,7 @@ fn eval_spotlight(
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> BvhFragOut {
-    let expect_front = mesh_u.aber_rapidity_and_inside.w < 0.5;
-    if is_front != expect_front {
-        discard;
-    }
 
     // 1. Per-pixel camera ray un-aberration into the irregular body's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);

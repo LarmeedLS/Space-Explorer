@@ -775,45 +775,61 @@ pub fn update_navigation_reticle_system(
 ) {
     if hud_state.as_ref().map_or(false, |h| h.mode == crate::ui::HudDisplayMode::Hidden) {
         if let Ok((mut node, _)) = reticle_query.get_single_mut() {
-            node.display = Display::None;
+            if node.as_ref().display != Display::None {
+                node.display = Display::None;
+            }
         }
         if let Ok(mut true_node) = true_reticle_query.get_single_mut() {
-            true_node.display = Display::None;
+            if true_node.as_ref().display != Display::None {
+                true_node.display = Display::None;
+            }
         }
         return;
     }
 
-    // 1. Primary Apparent Reticle
+    // 1. Primary Apparent Reticle (all Node/BorderColor/Text writes change-gated to prevent Taffy/CosmicText churn!)
     if let (Ok((mut node, mut border_color)), Ok(mut label)) = (
         reticle_query.get_single_mut(),
         text_query.get_single_mut(),
     ) {
         if let (Some(pos), true) = (nav.screen_pos, nav.is_in_front) {
-            node.display = Display::Flex;
-            node.left = Val::Px(pos.x - 26.0);
-            node.top = Val::Px(pos.y - 26.0);
+            let target_left = (pos.x - 26.0).round();
+            let target_top = (pos.y - 26.0).round();
+            let pos_changed = match (node.as_ref().left, node.as_ref().top) {
+                (Val::Px(l), Val::Px(t)) => (l - target_left).abs() >= 0.5 || (t - target_top).abs() >= 0.5,
+                _ => true,
+            };
+            if node.as_ref().display != Display::Flex || pos_changed {
+                node.display = Display::Flex;
+                node.left = Val::Px(target_left);
+                node.top = Val::Px(target_top);
+            }
 
             let dist_str = format_nav_distance(nav.distance_m);
-            if nav.is_occluded {
+            let (new_label, new_border) = if nav.is_occluded {
                 let obs_name = nav.occluded_by_name.as_deref().unwrap_or("OBSTACLE");
-                **label = format!("{}\n[{} • BLOCKED BY {}]", nav.target_name, dist_str, obs_name.to_uppercase());
-                *border_color = BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.95)); // Warning Amber
-            } else if nav.show_true_reticle {
-                **label = format!("{}\n[{} • APPARENT]", nav.target_name, dist_str);
-                if nav.closing {
-                    *border_color = BorderColor(Color::srgba(0.2, 1.0, 0.4, 0.9));
-                } else {
-                    *border_color = BorderColor(Color::srgba(0.2, 0.85, 1.0, 0.85));
-                }
+                (
+                    format!("{}\n[{} • BLOCKED BY {}]", nav.target_name, dist_str, obs_name.to_uppercase()),
+                    BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.95)),
+                )
             } else {
-                **label = format!("{}\n[{}]", nav.target_name, dist_str);
-                if nav.closing {
-                    *border_color = BorderColor(Color::srgba(0.2, 1.0, 0.4, 0.9));
+                let border = if nav.closing {
+                    BorderColor(Color::srgba(0.2, 1.0, 0.4, 0.9))
                 } else {
-                    *border_color = BorderColor(Color::srgba(0.2, 0.85, 1.0, 0.85));
-                }
+                    BorderColor(Color::srgba(0.2, 0.85, 1.0, 0.85))
+                };
+                let text = if nav.show_true_reticle {
+                    format!("{}\n[{} • APPARENT]", nav.target_name, dist_str)
+                } else {
+                    format!("{}\n[{}]", nav.target_name, dist_str)
+                };
+                (text, border)
+            };
+            if label.as_ref().0 != new_label {
+                label.0 = new_label;
             }
-        } else {
+            border_color.set_if_neq(new_border);
+        } else if node.as_ref().display != Display::None {
             node.display = Display::None;
         }
     }
@@ -825,16 +841,27 @@ pub fn update_navigation_reticle_system(
     ) {
         if nav.show_true_reticle && nav.true_is_in_front && nav.true_screen_pos.is_some() {
             let pos = nav.true_screen_pos.unwrap();
-            true_node.display = Display::Flex;
-            true_node.left = Val::Px(pos.x - 26.0);
-            true_node.top = Val::Px(pos.y - 26.0);
-
-            if nav.reticle_pixel_offset >= ABERRATION_RETICLE_MIN_PIXEL_OFFSET {
-                **true_label = format!("TRUE POSITION\n[Δ{:.0}px REST FRAME]", nav.reticle_pixel_offset);
-            } else {
-                **true_label = "TRUE POSITION\n[REST FRAME]".to_string();
+            let target_left = (pos.x - 26.0).round();
+            let target_top = (pos.y - 26.0).round();
+            let pos_changed = match (true_node.as_ref().left, true_node.as_ref().top) {
+                (Val::Px(l), Val::Px(t)) => (l - target_left).abs() >= 0.5 || (t - target_top).abs() >= 0.5,
+                _ => true,
+            };
+            if true_node.as_ref().display != Display::Flex || pos_changed {
+                true_node.display = Display::Flex;
+                true_node.left = Val::Px(target_left);
+                true_node.top = Val::Px(target_top);
             }
-        } else {
+
+            let new_true_label = if nav.reticle_pixel_offset >= ABERRATION_RETICLE_MIN_PIXEL_OFFSET {
+                format!("TRUE POSITION\n[Δ{:.0}px REST FRAME]", nav.reticle_pixel_offset)
+            } else {
+                "TRUE POSITION\n[REST FRAME]".to_string()
+            };
+            if true_label.as_ref().0 != new_true_label {
+                true_label.0 = new_true_label;
+            }
+        } else if true_node.as_ref().display != Display::None {
             true_node.display = Display::None;
         }
     }

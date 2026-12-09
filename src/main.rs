@@ -327,7 +327,8 @@ fn main() {
                 update_navigation_reticle_system,
                 crosshair_hover_system,
             )
-                .chain(),
+                .chain()
+                .before(bevy::transform::TransformSystem::TransformPropagate),
         )
         .run();
 }

@@ -153,7 +153,6 @@ fn perturb_normal(N: vec3<f32>, north_axis_raw: vec3<f32>, map_xy: vec2<f32>) ->
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> EarthFragOut {
     // 1. Per-pixel camera ray un-aberration into Terra's rest frame (100% uniform control flow!)
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -167,8 +166,7 @@ fn fragment(
 
     // 2. Millimeter-exact analytical ray-sphere intersection at true 1:1 6,371 km radius
     let hit = intersect_ray_planet_exact(ro, rest_dir, r_earth, h_cam, c_unit, dist_m);
-    let expect_front = earth.aber_rapidity_and_inside.w < 0.5;
-    let hit_valid = (is_front == expect_front) && (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
+    let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow
     // BEFORE discarding so Naga validates cleanly and antimeridian/limb mipmaps stay artifact-free!

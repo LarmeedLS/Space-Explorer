@@ -91,7 +91,6 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> SunFragOut {
     // 1. Per-pixel camera ray un-aberration into Sol's rest frame (100% uniform control flow)
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -109,7 +108,6 @@ fn fragment(
 
     // 2. Exact analytical ray-sphere intersection on 696,340 km Sol
     let hit = intersect_ray_planet_exact(ro, rest_dir, r_sol, h_sol, c_unit, dist_m);
-    let expect_front = uniforms.aber_rapidity_and_inside.w < 0.5;
     let hit_disk = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
@@ -121,7 +119,7 @@ fn fragment(
     let psf_u = obs_perp / max(psf_rad, 1e-4);
     let psf = select(0.0, exp(-2.6 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
 
-    let hit_valid = (is_front == expect_front) && (hit_disk || (far_t > 0.01 && psf > 0.01));
+    let hit_valid = hit_disk || (far_t > 0.01 && psf > 0.01);
 
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;

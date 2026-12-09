@@ -281,18 +281,12 @@ fn eval_ns_optical_glare(ang_from_center: f32, dist_m: f32, r_solid_u: f32, dist
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> GrFragOut {
     // 1. Per-pixel Special Relativity ray un-aberration into the compact object's rest frame
     //    (evaluated in 100% uniform control flow BEFORE any discard so hardware dpdx/dpdy are exact!)
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rd_world = unaberrate_ray_from_rapidity(obs_dir, gr.aber_rapidity_and_beta.xyz);
     let px_rest_rad = max(0.5 * (length(dpdx(rd_world)) + length(dpdy(rd_world))), 1e-5);
-
-    let expect_front = gr.center_unit_and_inside.w < 0.5;
-    if is_front != expect_front {
-        discard;
-    }
 
     let metric_r = max(gr.metric_radii_and_kind.x, 1.0);
     let solid_r = max(gr.metric_radii_and_kind.y, 1.0);

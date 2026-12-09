@@ -57,12 +57,7 @@ var multiscatter_sampler: sampler;
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> AtmoShellFragOut {
-    let expect_front = atmo.center_unit_and_inside.w < 0.5;
-    if is_front != expect_front {
-        discard;
-    }
 
     let r_planet = atmo.radii_and_heights.x;
     let r_atmo = atmo.radii_and_heights.y;

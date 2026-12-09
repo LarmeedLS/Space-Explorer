@@ -34,14 +34,8 @@ struct CoronaFragOut {
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> CoronaFragOut {
     if uniforms.hdr_color.a <= 0.001 {
-        discard;
-    }
-
-    let expect_front = uniforms.aber_rapidity_and_inside.w < 0.5;
-    if is_front != expect_front {
         discard;
     }
 

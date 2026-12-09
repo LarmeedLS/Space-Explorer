@@ -1302,11 +1302,42 @@ pub fn setup_ui(
 }
 
 /// Grouped optional UI telemetry resources (keeps `update_ui_system` cleanly within Bevy's 16-param limit).
+#[inline]
+fn set_text_if_changed(text: &mut Mut<Text>, new_val: String) {
+    if text.as_ref().0 != new_val {
+        text.0 = new_val;
+    }
+}
+
+#[inline]
+fn clear_text_if_nonempty(text: &mut Mut<Text>) {
+    if !text.as_ref().0.is_empty() {
+        text.0.clear();
+    }
+}
+
+#[inline]
+fn set_node_width_if_changed(node: &mut Mut<Node>, new_width: Val) {
+    if node.as_ref().width != new_width {
+        node.width = new_width;
+    }
+}
+
+#[inline]
+fn set_text_color_if_changed(color: &mut Mut<TextColor>, new_color: Color) {
+    if color.as_ref().0 != new_color {
+        color.0 = new_color;
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
-pub struct UiGrContext<'w> {
+pub struct UiGrContext<'w, 's> {
     pub epoch: Option<Res<'w, crate::ephemeris::RealTimeEpoch>>,
     pub grav_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
     pub wormhole_cd: Option<Res<'w, crate::gr::WormholeTraversalCooldown>>,
+    pub hud_state: Option<Res<'w, HudDisplayState>>,
+    pub time: Option<Res<'w, Time>>,
+    pub last_full_update_secs: Local<'s, f64>,
 }
 
 pub fn update_ui_system(
@@ -1325,8 +1356,29 @@ pub fn update_ui_system(
     mut clocks_query: Query<&mut Text, (With<SpacetimeClocksText>, Without<TelemetryText>, Without<FlightModeText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_query: Query<&mut Text, (With<NavTelemetryText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
     mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    gr_ctx: UiGrContext,
+    mut gr_ctx: UiGrContext,
 ) {
+    // Skip ALL Full-HUD formatting & CosmicText layout work when Full HUD is hidden (Minimal / Hidden)!
+    if gr_ctx
+        .hud_state
+        .as_ref()
+        .is_some_and(|h| h.mode != HudDisplayMode::Full)
+    {
+        return;
+    }
+
+    // Throttle Full-HUD numeric telemetry formatting to 30 Hz (0-frame latency on mode/pause/config toggles)
+    let now_secs = gr_ctx.time.as_ref().map_or(0.0, |t| t.elapsed_secs_f64());
+    let immediate = now_secs == 0.0
+        || *gr_ctx.last_full_update_secs <= 0.0
+        || gr_ctx.hud_state.as_ref().is_some_and(|h| h.is_changed())
+        || pause.is_changed()
+        || config.is_changed()
+        || optics.is_changed();
+    if !immediate && (now_secs - *gr_ctx.last_full_update_secs) < (1.0 / 30.0) {
+        return;
+    }
+    *gr_ctx.last_full_update_secs = now_secs;
     let Ok((shuttle, rel_state, upos, transform)) = shuttle_query.get_single() else {
         return;
     };
@@ -1555,50 +1607,62 @@ pub fn update_ui_system(
 
         let sector_label = format!("{} [U/F10]", universe_config.active_mode.label());
 
-        **text = format!(
-            "SECTOR:    {}\n{}{}\n{}\nANGULAR:   {}\nCOORDS:    X: {} | Y: {} | Z: {}\nTHRUST:    {}\nACCEL:     {}\nGRAVITY:   {}",
-            sector_label,
-            speed_line,
-            rel_speed_line,
-            delta_str,
-            ang_str,
-            x_str, y_str, z_str,
-            thrust_state,
-            accel_str,
-            grav_str
+        set_text_if_changed(
+            &mut text,
+            format!(
+                "SECTOR:    {}\n{}{}\n{}\nANGULAR:   {}\nCOORDS:    X: {} | Y: {} | Z: {}\nTHRUST:    {}\nACCEL:     {}\nGRAVITY:   {}",
+                sector_label,
+                speed_line,
+                rel_speed_line,
+                delta_str,
+                ang_str,
+                x_str, y_str, z_str,
+                thrust_state,
+                accel_str,
+                grav_str
+            ),
         );
     }
 
     // 2. Update Flight Assist / Pause Text
     for (mut text, mut color) in flight_mode_query.iter_mut() {
-        if pause.0 {
-            **text = "SIMULATION: [PAUSED - Move Mouse to Orbit Camera • F1 to Resume]".to_string();
-            *color = TextColor(Color::srgb(1.0, 0.85, 0.1));
+        let (new_text, new_color) = if pause.0 {
+            (
+                "SIMULATION: [PAUSED - Move Mouse to Orbit Camera • F1 to Resume]".to_string(),
+                Color::srgb(1.0, 0.85, 0.1),
+            )
         } else if let Some(msg) = gr_ctx.wormhole_cd.as_ref().and_then(|cd| cd.last_portal_message.as_ref()) {
-            **text = msg.clone();
-            *color = TextColor(Color::srgb(0.45, 0.92, 1.0));
+            (msg.clone(), Color::srgb(0.45, 0.92, 1.0))
         } else if gr_ctx.grav_field.as_ref().map_or(false, |gf| gf.inside_event_horizon) {
-            **text = "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [Shift+R] to Reset to Terra)".to_string();
-            *color = TextColor(Color::srgb(1.0, 0.25, 0.25));
+            (
+                "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [Shift+R] to Reset to Terra)".to_string(),
+                Color::srgb(1.0, 0.25, 0.25),
+            )
         } else if shuttle.occlusion_warning_timer > 0.0 {
             let obs_name = nav.occluded_by_name.as_deref().unwrap_or("OBSTACLE");
-            **text = format!("AUTOPILOT INHIBITED: LINE OF SIGHT BLOCKED BY [{}]! CLEAR OBSTACLE TO ENGAGE", obs_name.to_uppercase());
-            *color = TextColor(Color::srgb(1.0, 0.40, 0.1)); // Bright Warning Orange
+            (
+                format!("AUTOPILOT INHIBITED: LINE OF SIGHT BLOCKED BY [{}]! CLEAR OBSTACLE TO ENGAGE", obs_name.to_uppercase()),
+                Color::srgb(1.0, 0.40, 0.1),
+            )
         } else if shuttle.orbit_warning_timer > 0.0 && !shuttle.orbit_warning_msg.is_empty() {
-            **text = format!("ORBIT INSERT INHIBITED: {}", shuttle.orbit_warning_msg);
-            *color = TextColor(Color::srgb(1.0, 0.42, 0.15)); // Bright Warning Orange
+            (
+                format!("ORBIT INSERT INHIBITED: {}", shuttle.orbit_warning_msg),
+                Color::srgb(1.0, 0.42, 0.15),
+            )
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::OrbitInsert {
             let phase_str = match shuttle.autopilot_phase {
                 crate::flight::AutopilotPhase::Aligning => "ALIGNING TO ORBITAL BURN",
                 crate::flight::AutopilotPhase::Accelerating => "CIRCULARIZING ORBIT BURN",
                 _ => "ORBIT INSERTION",
             };
-            **text = format!(
-                "AUTOPILOT [ORBIT/J]: {} (Δv {:.1} km/s) [J to disengage]",
-                phase_str,
-                shuttle.orbit_remaining_dv_m_s / 1_000.0
-            );
-            *color = TextColor(Color::srgb(0.32, 0.98, 0.65)); // Emerald Mint
+            (
+                format!(
+                    "AUTOPILOT [ORBIT/J]: {} (Δv {:.1} km/s) [J to disengage]",
+                    phase_str,
+                    shuttle.orbit_remaining_dv_m_s / 1_000.0
+                ),
+                Color::srgb(0.32, 0.98, 0.65),
+            )
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive {
             let phase_str = match shuttle.autopilot_phase {
                 crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING INTERCEPT",
@@ -1611,8 +1675,10 @@ pub fn update_ui_system(
                 crate::flight::AutopilotPhase::Arrived => "ARRIVED (ORBIT INSERTED)",
                 _ => "CRUISE",
             };
-            **text = format!("AUTOPILOT [WARP/H]: {} [H to disengage]", phase_str);
-            *color = TextColor(Color::srgb(0.92, 0.45, 1.0)); // Violet
+            (
+                format!("AUTOPILOT [WARP/H]: {} [H to disengage]", phase_str),
+                Color::srgb(0.92, 0.45, 1.0),
+            )
         } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz {
             let phase_str = match shuttle.autopilot_phase {
                 crate::flight::AutopilotPhase::Calculating => "PRE-CALCULATING INTERCEPT",
@@ -1631,31 +1697,43 @@ pub fn update_ui_system(
                 crate::flight::AutopilotPhase::Arrived => "ARRIVED (ORBIT INSERTED)",
                 _ => "CRUISE",
             };
-            **text = format!("AUTOPILOT [LORENTZ/L]: {} [L to disengage]", phase_str);
-            *color = TextColor(Color::srgb(0.25, 0.90, 1.0)); // Cyan
+            (
+                format!("AUTOPILOT [LORENTZ/L]: {} [L to disengage]", phase_str),
+                Color::srgb(0.25, 0.90, 1.0),
+            )
         } else if shuttle.force_align {
-            **text = format!("AUTOPILOT [FORCE AIM/Ctrl+F]: [LOCKED ON {} • F stop / Shift+F free-spin]", nav.target_name);
-            *color = TextColor(Color::srgb(1.0, 0.84, 0.25)); // Bright Gold
+            (
+                format!("AUTOPILOT [FORCE AIM/Ctrl+F]: [LOCKED ON {} • F stop / Shift+F free-spin]", nav.target_name),
+                Color::srgb(1.0, 0.84, 0.25),
+            )
         } else if shuttle.align_to_target || shuttle.autopilot_mode == crate::flight::AutopilotMode::AlignOnly {
-            **text = format!("AUTOPILOT [AIM/F]: [TRACKING {} • F stop / Shift+F free-spin]", nav.target_name);
-            *color = TextColor(Color::srgb(0.2, 0.95, 1.0));
+            (
+                format!("AUTOPILOT [AIM/F]: [TRACKING {} • F stop / Shift+F free-spin]", nav.target_name),
+                Color::srgb(0.2, 0.95, 1.0),
+            )
         } else if shuttle.flight_assist {
             let free_str = if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 || camera.free_look_active {
                 " • [FREE-LOOK ACTIVE]"
             } else {
                 ""
             };
-            **text = format!("ROTATIONAL SAS: [ACTIVE (W to toggle)]{}", free_str);
-            *color = TextColor(Color::srgb(0.2, 1.0, 0.4));
+            (
+                format!("ROTATIONAL SAS: [ACTIVE (W to toggle)]{}", free_str),
+                Color::srgb(0.2, 1.0, 0.4),
+            )
         } else {
             let free_str = if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 || camera.free_look_active {
                 " • [FREE-LOOK ACTIVE]"
             } else {
                 ""
             };
-            **text = format!("ROTATIONAL SAS: [OFF - RAW TUMBLE (W to toggle)]{}", free_str);
-            *color = TextColor(Color::srgb(1.0, 0.6, 0.1));
-        }
+            (
+                format!("ROTATIONAL SAS: [OFF - RAW TUMBLE (W to toggle)]{}", free_str),
+                Color::srgb(1.0, 0.6, 0.1),
+            )
+        };
+        set_text_if_changed(&mut text, new_text);
+        set_text_color_if_changed(&mut color, new_color);
     }
 
     // 3. Update Dual Spacetime Clocks & Settings Text
@@ -1763,24 +1841,27 @@ pub fn update_ui_system(
             format!("{:>8.3} : 1", total_gamma)
         };
 
-        **text = format!(
-            "FPS: {:>5.1} ({:>4.1} ms) | {}\nSIMULATED UTC:       {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {}\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
-            fps_tracker.smoothed_fps,
-            fps_tracker.smoothed_frame_time_ms,
-            vsync_str,
-            utc_epoch_str,
-            ship_time,
-            universe_time,
-            dilation_str,
-            time_scale_str,
-            c_str,
-            aberr_str,
-            doppler_status,
-            view_str,
-            cursor_str,
-            pitch.to_degrees(),
-            yaw.to_degrees(),
-            roll.to_degrees(),
+        set_text_if_changed(
+            &mut text,
+            format!(
+                "FPS: {:>5.1} ({:>4.1} ms) | {}\nSIMULATED UTC:       {}\nSHIP CLOCK (τ):      {}\nUNIVERSE CLOCK (t):  {}\nTIME DILATION (γ):   {}\nTIME SCALE:          {}\nSPEED OF LIGHT (c):  {}\nABERRATION: [{} (F4)] | DOPPLER: {}\nVIEW: {} | MOUSE: {}\nPITCH: {:>+4.0}° | YAW: {:>+4.0}° | ROLL: {:>+4.0}°",
+                fps_tracker.smoothed_fps,
+                fps_tracker.smoothed_frame_time_ms,
+                vsync_str,
+                utc_epoch_str,
+                ship_time,
+                universe_time,
+                dilation_str,
+                time_scale_str,
+                c_str,
+                aberr_str,
+                doppler_status,
+                view_str,
+                cursor_str,
+                pitch.to_degrees(),
+                yaw.to_degrees(),
+                roll.to_degrees(),
+            ),
         );
     }
 
@@ -1867,17 +1948,20 @@ pub fn update_ui_system(
                 String::new()
             };
 
-            **text = format!(
-                "RANGE:   {} (BRG: {:>+4.0}°){}\nREL SPD: {:<14} | TGT: {}\nRADIAL:  {}\n{}\n{}{}",
-                dist_str,
-                nav.bearing_deg,
-                alt_str,
-                rel_speed_str,
-                tgt_speed_str,
-                radial_str,
-                temp_str,
-                eta_str,
-                occluded_str
+            set_text_if_changed(
+                &mut text,
+                format!(
+                    "RANGE:   {} (BRG: {:>+4.0}°){}\nREL SPD: {:<14} | TGT: {}\nRADIAL:  {}\n{}\n{}{}",
+                    dist_str,
+                    nav.bearing_deg,
+                    alt_str,
+                    rel_speed_str,
+                    tgt_speed_str,
+                    radial_str,
+                    temp_str,
+                    eta_str,
+                    occluded_str
+                ),
             );
         } else {
             let proximity_str = if let (Some(ref c_name), Some(c_alt)) = (&nav.closest_body_name, nav.closest_altitude_m) {
@@ -1889,17 +1973,21 @@ pub fn update_ui_system(
             } else {
                 String::new()
             };
-            **text = format!("{}RANGE:  N/A\nRADIAL: N/A\n[T Cycle • Y Nearest • F Aim • H Warp • L Lorentz • G Clear]", proximity_str);
+            set_text_if_changed(
+                &mut text,
+                format!("{}RANGE:  N/A\nRADIAL: N/A\n[T Cycle • Y Nearest • F Aim • H Warp • L Lorentz • G Clear]", proximity_str),
+            );
         }
     }
 
     // 4b. Update Rolling Header Target Lock Label
     for mut text in nav_lock_query.iter_mut() {
-        if nav.target_entity.is_some() {
-            **text = format!("LOCK:  {} [{}]", nav.target_name, nav.target_class);
+        let new_lock = if nav.target_entity.is_some() {
+            format!("LOCK:  {} [{}]", nav.target_name, nav.target_class)
         } else {
-            **text = "LOCK:  [NO TARGET]".to_string();
-        }
+            "LOCK:  [NO TARGET]".to_string()
+        };
+        set_text_if_changed(&mut text, new_lock);
     }
 }
 
@@ -1965,6 +2053,8 @@ pub fn calculate_relativistic_beam_alignment(
 /// 3. Direction-aware Relativistic Aberration searchlight cone aperture & cosmic void indicator
 pub fn update_relativistic_gauges_system(
     time: Res<Time>,
+    hud_state: Option<Res<HudDisplayState>>,
+    mut last_gauge_secs: Local<f64>,
     shuttle_query: Query<&RelativisticState, With<Shuttle>>,
     camera_query: Query<&Transform, With<SpaceCamera>>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
@@ -2053,6 +2143,23 @@ pub fn update_relativistic_gauges_system(
         ),
     >,
 ) {
+    // Skip ALL hidden Full-HUD gauge node/text mutations in Minimal & Hidden HUD modes!
+    if hud_state
+        .as_ref()
+        .is_some_and(|h| h.mode != HudDisplayMode::Full)
+    {
+        return;
+    }
+    let now_secs = time.elapsed_secs_f64();
+    let immediate = now_secs == 0.0
+        || *last_gauge_secs <= 0.0
+        || hud_state.as_ref().is_some_and(|h| h.is_changed())
+        || optics.is_changed();
+    if !immediate && (now_secs - *last_gauge_secs) < (1.0 / 30.0) {
+        return;
+    }
+    *last_gauge_secs = now_secs;
+
     let Ok(rel_state) = shuttle_query.get_single() else {
         return;
     };
@@ -2061,110 +2168,91 @@ pub fn update_relativistic_gauges_system(
     let beta_pct = (beta * 100.0) as f32;
 
     // 1. Beta Velocity Progress Bar & Dynamic Color Transitions
-    for (mut node, mut bg) in beta_tape_query.iter_mut() {
-        node.width = Val::Percent(beta_pct);
-        if beta < 0.50 {
-            let t = (beta / 0.50) as f32;
-            *bg = BackgroundColor(Color::srgb(
-                0.2 + 0.3 * t,
-                0.75 - 0.05 * t,
-                1.0 - 0.2 * t,
-            ));
-        } else if beta < 0.85 {
-            let t = ((beta - 0.50) / 0.35) as f32;
-            *bg = BackgroundColor(Color::srgb(
-                0.5 + 0.5 * t,
-                0.7 - 0.3 * t,
-                0.8 - 0.7 * t,
-            ));
+    let beta_bar_col = if beta < 0.50 {
+        let t = (beta / 0.50) as f32;
+        Color::srgb(0.2 + 0.3 * t, 0.75 - 0.05 * t, 1.0 - 0.2 * t)
+    } else if beta < 0.85 {
+        let t = ((beta - 0.50) / 0.35) as f32;
+        Color::srgb(0.5 + 0.5 * t, 0.7 - 0.3 * t, 0.8 - 0.7 * t)
+    } else {
+        let pulse = if beta >= 0.95 {
+            (time.elapsed_secs() * 8.0).sin().abs() * 0.25
         } else {
-            let pulse = if beta >= 0.95 {
-                (time.elapsed_secs() * 8.0).sin().abs() * 0.25
-            } else {
-                0.0
-            };
-            *bg = BackgroundColor(Color::srgb(
-                1.0,
-                0.15 + pulse * 0.3,
-                0.2 + pulse * 0.2,
-            ));
-        }
+            0.0
+        };
+        Color::srgb(1.0, 0.15 + pulse * 0.3, 0.2 + pulse * 0.2)
+    };
+    let beta_pct_q = (beta_pct * 20.0).round() * 0.05;
+    for (mut node, mut bg) in beta_tape_query.iter_mut() {
+        set_node_width_if_changed(&mut node, Val::Percent(beta_pct_q));
+        bg.set_if_neq(BackgroundColor(beta_bar_col));
     }
 
     // 2. Beta Numeric Tape Text
+    let beta_text_col = if beta < 0.50 {
+        Color::srgb(0.3, 0.85, 1.0)
+    } else if beta < 0.85 {
+        Color::srgb(1.0, 0.75, 0.2)
+    } else {
+        Color::srgb(1.0, 0.3, 0.35)
+    };
     for (mut text, mut color) in beta_text_query.iter_mut() {
-        **text = format_beta_tape_readout(beta, rel_state.gamma);
-        if beta < 0.50 {
-            *color = TextColor(Color::srgb(0.3, 0.85, 1.0));
-        } else if beta < 0.85 {
-            *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
-        } else {
-            *color = TextColor(Color::srgb(1.0, 0.3, 0.35));
-        }
+        set_text_if_changed(&mut text, format_beta_tape_readout(beta, rel_state.gamma));
+        set_text_color_if_changed(&mut color, beta_text_col);
     }
 
     // 3. Lorentz Gamma Meter Bar (Logarithmic progression up to 16x+)
     let gamma = rel_state.gamma;
     let gamma_log = if gamma > 1.0 { (gamma - 1.0).log2() } else { 0.0 };
-    let gamma_pct = ((gamma_log / 4.0).clamp(0.0, 1.0) * 100.0) as f32;
-
+    let gamma_pct = ((((gamma_log / 4.0).clamp(0.0, 1.0) * 100.0) as f32) * 20.0).round() * 0.05;
+    let gamma_bar_col = if gamma < 1.25 {
+        Color::srgb(0.25, 0.85, 0.45)
+    } else if gamma < 2.50 {
+        Color::srgb(0.2, 0.80, 1.0)
+    } else if gamma < 5.00 {
+        Color::srgb(1.0, 0.70, 0.15)
+    } else {
+        Color::srgb(1.0, 0.20, 0.30)
+    };
     for (mut node, mut bg) in gamma_tape_query.iter_mut() {
-        node.width = Val::Percent(gamma_pct);
-        if gamma < 1.25 {
-            *bg = BackgroundColor(Color::srgb(0.25, 0.85, 0.45));
-        } else if gamma < 2.50 {
-            *bg = BackgroundColor(Color::srgb(0.2, 0.80, 1.0));
-        } else if gamma < 5.00 {
-            *bg = BackgroundColor(Color::srgb(1.0, 0.70, 0.15));
-        } else {
-            *bg = BackgroundColor(Color::srgb(1.0, 0.20, 0.30));
-        }
+        set_node_width_if_changed(&mut node, Val::Percent(gamma_pct));
+        bg.set_if_neq(BackgroundColor(gamma_bar_col));
     }
 
     // 4. Lorentz Gamma Alert Badge Container
+    let (badge_bg, badge_border) = if gamma < 1.10 {
+        (Color::srgba(0.02, 0.08, 0.04, 0.85), Color::srgba(0.2, 0.8, 0.4, 0.6))
+    } else if gamma < 2.00 {
+        (Color::srgba(0.02, 0.06, 0.12, 0.85), Color::srgba(0.2, 0.6, 1.0, 0.7))
+    } else if gamma < 5.00 {
+        (Color::srgba(0.12, 0.08, 0.02, 0.85), Color::srgba(1.0, 0.7, 0.2, 0.8))
+    } else if gamma < 10.00 {
+        (Color::srgba(0.15, 0.04, 0.02, 0.90), Color::srgba(1.0, 0.4, 0.1, 0.9))
+    } else if (time.elapsed_secs() * 10.0).sin().abs() > 0.5 {
+        (Color::srgba(0.35, 0.05, 0.05, 0.95), Color::srgb(1.0, 0.2, 0.2))
+    } else {
+        (Color::srgba(0.20, 0.02, 0.02, 0.90), Color::srgba(0.9, 0.1, 0.1, 0.8))
+    };
     for (mut bg, mut border) in gamma_badge_query.iter_mut() {
-        if gamma < 1.10 {
-            *bg = BackgroundColor(Color::srgba(0.02, 0.08, 0.04, 0.85));
-            *border = BorderColor(Color::srgba(0.2, 0.8, 0.4, 0.6));
-        } else if gamma < 2.00 {
-            *bg = BackgroundColor(Color::srgba(0.02, 0.06, 0.12, 0.85));
-            *border = BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.7));
-        } else if gamma < 5.00 {
-            *bg = BackgroundColor(Color::srgba(0.12, 0.08, 0.02, 0.85));
-            *border = BorderColor(Color::srgba(1.0, 0.7, 0.2, 0.8));
-        } else if gamma < 10.00 {
-            *bg = BackgroundColor(Color::srgba(0.15, 0.04, 0.02, 0.90));
-            *border = BorderColor(Color::srgba(1.0, 0.4, 0.1, 0.9));
-        } else {
-            let flash = (time.elapsed_secs() * 10.0).sin().abs() > 0.5;
-            if flash {
-                *bg = BackgroundColor(Color::srgba(0.35, 0.05, 0.05, 0.95));
-                *border = BorderColor(Color::srgb(1.0, 0.2, 0.2));
-            } else {
-                *bg = BackgroundColor(Color::srgba(0.20, 0.02, 0.02, 0.90));
-                *border = BorderColor(Color::srgba(0.9, 0.1, 0.1, 0.8));
-            }
-        }
+        bg.set_if_neq(BackgroundColor(badge_bg));
+        border.set_if_neq(BorderColor(badge_border));
     }
 
     // 5. Lorentz Gamma Alert Badge Text
     for (mut text, mut color) in gamma_alert_text_query.iter_mut() {
-        if gamma < 1.10 {
-            **text = format!("γ: {:>5.3}× [REST]", gamma);
-            *color = TextColor(Color::srgb(0.3, 0.9, 0.5));
+        let (new_txt, new_col) = if gamma < 1.10 {
+            (format!("γ: {:>5.3}× [REST]", gamma), Color::srgb(0.3, 0.9, 0.5))
         } else if gamma < 2.00 {
-            **text = format!("γ: {:>5.3}× [MODERATE DILATION]", gamma);
-            *color = TextColor(Color::srgb(0.2, 0.85, 1.0));
+            (format!("γ: {:>5.3}× [MODERATE DILATION]", gamma), Color::srgb(0.2, 0.85, 1.0))
         } else if gamma < 5.00 {
-            **text = format!("γ: {:>5.2}× [HIGH DILATION >2×]", gamma);
-            *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
+            (format!("γ: {:>5.2}× [HIGH DILATION >2×]", gamma), Color::srgb(1.0, 0.75, 0.2))
         } else if gamma < 10.00 {
-            **text = format!("γ: {:>5.2}× [CRITICAL DILATION >5×]", gamma);
-            *color = TextColor(Color::srgb(1.0, 0.45, 0.1));
+            (format!("γ: {:>5.2}× [CRITICAL DILATION >5×]", gamma), Color::srgb(1.0, 0.45, 0.1))
         } else {
-            **text = format!("γ: {:>5.1}× [TEMPORAL ANOMALY >10×]", gamma);
-            *color = TextColor(Color::srgb(1.0, 0.2, 0.3));
-        }
+            (format!("γ: {:>5.1}× [TEMPORAL ANOMALY >10×]", gamma), Color::srgb(1.0, 0.2, 0.3))
+        };
+        set_text_if_changed(&mut text, new_txt);
+        set_text_color_if_changed(&mut color, new_col);
     }
 
     // 6. Direction-Aware Relativistic Aberration Searchlight & Aperture
@@ -2190,124 +2278,130 @@ pub fn update_relativistic_gauges_system(
     let total_cone_deg = exact_aberration_cone_deg(zeta);
     let cone_deg_str = format_aberration_cone_deg(total_cone_deg);
 
-    for (mut node, mut bg) in cone_fill_query.iter_mut() {
-        if !optics.aberration_enabled {
-            node.width = Val::Percent(100.0);
-            *bg = BackgroundColor(Color::srgba(0.25, 0.35, 0.45, 0.5));
-        } else if beta < 0.005 {
-            node.width = Val::Percent(100.0);
-            *bg = BackgroundColor(Color::srgb(0.2, 0.75, 1.0));
-        } else {
-            match beam_alignment {
-                RelativisticBeamAlignment::Forward { .. } => {
-                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32;
-                    node.width = Val::Percent(aperture_pct);
-                    if total_cone_deg > 120.0 {
-                        *bg = BackgroundColor(Color::srgb(0.2, 0.75, 1.0));
-                    } else if total_cone_deg > 60.0 {
-                        *bg = BackgroundColor(Color::srgb(1.0, 0.7, 0.2));
-                    } else {
-                        *bg = BackgroundColor(Color::srgb(0.85, 0.25, 1.0));
-                    }
-                }
-                RelativisticBeamAlignment::Aft { .. } => {
-                    // Reverse flight: forward viewport is expanded into cosmic void
-                    // Aperture bar fills to 100% in crimson void alert
-                    node.width = Val::Percent(100.0);
-                    *bg = BackgroundColor(Color::srgb(0.95, 0.2, 0.35));
-                }
-                RelativisticBeamAlignment::Lateral { .. } => {
-                    // Drifting flight: show aperture width with distinct amber drift color
-                    let aperture_pct = ((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32;
-                    node.width = Val::Percent(aperture_pct);
-                    *bg = BackgroundColor(Color::srgb(1.0, 0.65, 0.15));
-                }
+    let (cone_w, cone_bg) = if !optics.aberration_enabled {
+        (Val::Percent(100.0), Color::srgba(0.25, 0.35, 0.45, 0.5))
+    } else if beta < 0.005 {
+        (Val::Percent(100.0), Color::srgb(0.2, 0.75, 1.0))
+    } else {
+        match beam_alignment {
+            RelativisticBeamAlignment::Forward { .. } => {
+                let aperture_pct = ((((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32) * 20.0).round() * 0.05;
+                let col = if total_cone_deg > 120.0 {
+                    Color::srgb(0.2, 0.75, 1.0)
+                } else if total_cone_deg > 60.0 {
+                    Color::srgb(1.0, 0.7, 0.2)
+                } else {
+                    Color::srgb(0.85, 0.25, 1.0)
+                };
+                (Val::Percent(aperture_pct), col)
+            }
+            RelativisticBeamAlignment::Aft { .. } => (Val::Percent(100.0), Color::srgb(0.95, 0.2, 0.35)),
+            RelativisticBeamAlignment::Lateral { .. } => {
+                let aperture_pct = ((((total_cone_deg / 180.0).clamp(0.02, 1.0) * 100.0) as f32) * 20.0).round() * 0.05;
+                (Val::Percent(aperture_pct), Color::srgb(1.0, 0.65, 0.15))
             }
         }
+    };
+    for (mut node, mut bg) in cone_fill_query.iter_mut() {
+        set_node_width_if_changed(&mut node, cone_w);
+        bg.set_if_neq(BackgroundColor(cone_bg));
     }
 
     // 7. Relativistic Aberration Cone Text Readout
     for (mut text, mut color) in cone_text_query.iter_mut() {
-        if !optics.aberration_enabled {
-            **text = "ABERRATION: [DISABLED (F4 to toggle)]".to_string();
-            *color = TextColor(Color::srgba(0.6, 0.7, 0.8, 0.6));
+        let (new_txt, new_col) = if !optics.aberration_enabled {
+            (
+                "ABERRATION: [DISABLED (F4 to toggle)]".to_string(),
+                Color::srgba(0.6, 0.7, 0.8, 0.6),
+            )
         } else if beta < 0.005 {
-            **text = "ABERRATION: 180.0° [REST FRAME - WIDE VIEW]".to_string();
-            *color = TextColor(Color::srgb(0.3, 0.85, 1.0));
+            (
+                "ABERRATION: 180.0° [REST FRAME - WIDE VIEW]".to_string(),
+                Color::srgb(0.3, 0.85, 1.0),
+            )
         } else {
             match beam_alignment {
                 RelativisticBeamAlignment::Forward { off_center_deg } => {
                     if off_center_deg <= 15.0 {
                         if total_cone_deg > 120.0 {
-                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - IN FOV]", cone_deg_str);
-                            *color = TextColor(Color::srgb(0.3, 0.85, 1.0));
+                            (format!("ABERRATION: {} [FWD SEARCHLIGHT - IN FOV]", cone_deg_str), Color::srgb(0.3, 0.85, 1.0))
                         } else if total_cone_deg > 60.0 {
-                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - COMPRESSION]", cone_deg_str);
-                            *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
+                            (format!("ABERRATION: {} [FWD SEARCHLIGHT - COMPRESSION]", cone_deg_str), Color::srgb(1.0, 0.75, 0.2))
                         } else {
-                            **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - BEAM]", cone_deg_str);
-                            *color = TextColor(Color::srgb(0.9, 0.35, 1.0));
+                            (format!("ABERRATION: {} [FWD SEARCHLIGHT - BEAM]", cone_deg_str), Color::srgb(0.9, 0.35, 1.0))
                         }
                     } else {
-                        **text = format!("ABERRATION: {} [FWD SEARCHLIGHT - {:>2.0}° OFF-AXIS]", cone_deg_str, off_center_deg);
-                        *color = TextColor(Color::srgb(0.35, 0.85, 1.0));
+                        (format!("ABERRATION: {} [FWD SEARCHLIGHT - {:>2.0}° OFF-AXIS]", cone_deg_str, off_center_deg), Color::srgb(0.35, 0.85, 1.0))
                     }
                 }
-                RelativisticBeamAlignment::Aft { .. } => {
-                    **text = format!("ABERRATION: {} [AFT BEAM - FORWARD EXPANSION VOID]", cone_deg_str);
-                    *color = TextColor(Color::srgb(1.0, 0.3, 0.45));
-                }
-                RelativisticBeamAlignment::Lateral { angle_deg, flank } => {
-                    **text = format!("ABERRATION: {} [DRIFT: {:>2.0}° {}]", cone_deg_str, angle_deg, flank);
-                    *color = TextColor(Color::srgb(1.0, 0.75, 0.2));
-                }
+                RelativisticBeamAlignment::Aft { .. } => (
+                    format!("ABERRATION: {} [AFT BEAM - FORWARD EXPANSION VOID]", cone_deg_str),
+                    Color::srgb(1.0, 0.3, 0.45),
+                ),
+                RelativisticBeamAlignment::Lateral { angle_deg, flank } => (
+                    format!("ABERRATION: {} [DRIFT: {:>2.0}° {}]", cone_deg_str, angle_deg, flank),
+                    Color::srgb(1.0, 0.75, 0.2),
+                ),
             }
-        }
+        };
+        set_text_if_changed(&mut text, new_txt);
+        set_text_color_if_changed(&mut color, new_col);
     }
 }
 
 /// Real-time updates for Canopy Visor HUD badge and full-screen overlay tint
 pub fn canopy_visor_ui_system(
     visor: Res<crate::celestial::CanopyVisorState>,
+    mut initialized: Local<bool>,
     mut text_query: Query<(&mut Text, &mut TextColor), With<VisorStatusText>>,
     mut overlay_query: Query<&mut BackgroundColor, With<VisorScreenOverlay>>,
 ) {
+    if *initialized && !visor.is_changed() {
+        return;
+    }
+    *initialized = true;
+
+    let label = format!("CANOPY VISOR: [{} (K to cycle)]", visor.mode.label());
+    let text_col = match visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => Color::srgb(0.3, 0.85, 1.0),
+        crate::celestial::CanopyVisorMode::Polarized => Color::srgb(1.0, 0.75, 0.2),
+        crate::celestial::CanopyVisorMode::SolarFilter => Color::srgb(1.0, 0.45, 0.2),
+    };
     for (mut text, mut color) in text_query.iter_mut() {
-        **text = format!("CANOPY VISOR: [{} (K to cycle)]", visor.mode.label());
-        *color = match visor.mode {
-            crate::celestial::CanopyVisorMode::Clear => TextColor(Color::srgb(0.3, 0.85, 1.0)),
-            crate::celestial::CanopyVisorMode::Polarized => TextColor(Color::srgb(1.0, 0.75, 0.2)),
-            crate::celestial::CanopyVisorMode::SolarFilter => TextColor(Color::srgb(1.0, 0.45, 0.2)),
-        };
+        set_text_if_changed(&mut text, label.clone());
+        set_text_color_if_changed(&mut color, text_col);
     }
 
+    let overlay_col = match visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => Color::NONE,
+        crate::celestial::CanopyVisorMode::Polarized => Color::srgba(0.01, 0.02, 0.05, 0.16),
+        crate::celestial::CanopyVisorMode::SolarFilter => Color::srgba(0.12, 0.04, 0.01, 0.22),
+    };
     for mut bg in overlay_query.iter_mut() {
-        match visor.mode {
-            crate::celestial::CanopyVisorMode::Clear => {
-                *bg = BackgroundColor(Color::NONE);
-            }
-            crate::celestial::CanopyVisorMode::Polarized => {
-                *bg = BackgroundColor(Color::srgba(0.01, 0.02, 0.05, 0.16));
-            }
-            crate::celestial::CanopyVisorMode::SolarFilter => {
-                *bg = BackgroundColor(Color::srgba(0.12, 0.04, 0.01, 0.22));
-            }
-        }
+        bg.set_if_neq(BackgroundColor(overlay_col));
     }
 }
 
 /// Real-time updates for Bow Floodlights / Searchlights HUD status line in Full HUD mode
 pub fn ship_flashlight_ui_system(
     flashlight: Res<crate::world::ShipFlashlightState>,
+    mut initialized: Local<bool>,
     mut text_query: Query<(&mut Text, &mut TextColor), With<FlashlightStatusText>>,
 ) {
+    if *initialized && !flashlight.is_changed() {
+        return;
+    }
+    *initialized = true;
+
+    let label = format!("BOW FLOODLIGHTS: [{} (B to cycle)]", flashlight.mode.label());
+    let text_col = match flashlight.mode {
+        crate::world::FlashlightMode::Off => Color::srgba(0.55, 0.70, 0.85, 0.85),
+        crate::world::FlashlightMode::Flood => Color::srgb(0.45, 0.95, 1.0),
+        crate::world::FlashlightMode::HighBeam => Color::srgb(1.0, 0.95, 0.55),
+    };
     for (mut text, mut color) in text_query.iter_mut() {
-        **text = format!("BOW FLOODLIGHTS: [{} (B to cycle)]", flashlight.mode.label());
-        *color = match flashlight.mode {
-            crate::world::FlashlightMode::Off => TextColor(Color::srgba(0.55, 0.70, 0.85, 0.85)),
-            crate::world::FlashlightMode::Flood => TextColor(Color::srgb(0.45, 0.95, 1.0)),
-            crate::world::FlashlightMode::HighBeam => TextColor(Color::srgb(1.0, 0.95, 0.55)),
-        };
+        set_text_if_changed(&mut text, label.clone());
+        set_text_color_if_changed(&mut color, text_col);
     }
 }
 
@@ -2338,6 +2432,8 @@ pub fn hud_display_update_system(
     fps_tracker: Res<FpsTracker>,
     nav: Res<crate::navigation::NavigationComputer>,
     flashlight_state: Option<Res<crate::world::ShipFlashlightState>>,
+    time: Option<Res<Time>>,
+    mut last_minimal_secs: Local<f64>,
     mut full_hud_query: Query<&mut Node, (With<FullHudElement>, Without<MinimalHudRoot>, Without<MinimalTargetBox>, Without<StartupCreditsToast>)>,
     mut minimal_root_query: Query<&mut Node, (With<MinimalHudRoot>, Without<FullHudElement>, Without<MinimalTargetBox>, Without<StartupCreditsToast>)>,
     mut minimal_target_box_query: Query<(&mut Node, Option<&mut BorderColor>), (With<MinimalTargetBox>, Without<FullHudElement>, Without<MinimalHudRoot>, Without<StartupCreditsToast>)>,
@@ -2352,7 +2448,7 @@ pub fn hud_display_update_system(
         Display::None
     };
     for mut node in full_hud_query.iter_mut() {
-        if node.display != full_display {
+        if node.as_ref().display != full_display {
             node.display = full_display;
         }
     }
@@ -2363,7 +2459,7 @@ pub fn hud_display_update_system(
         Display::None
     };
     for mut node in minimal_root_query.iter_mut() {
-        if node.display != minimal_display {
+        if node.as_ref().display != minimal_display {
             node.display = minimal_display;
         }
     }
@@ -2374,7 +2470,7 @@ pub fn hud_display_update_system(
         Display::Flex
     };
     for mut node in toast_query.iter_mut() {
-        if node.display != toast_display {
+        if node.as_ref().display != toast_display {
             node.display = toast_display;
         }
     }
@@ -2382,6 +2478,19 @@ pub fn hud_display_update_system(
     if hud_state.mode != HudDisplayMode::Minimal {
         return;
     }
+
+    // Throttle Minimal HUD numeric text updates to 30 Hz (0-frame latency on mode/pause/config/flashlight toggles)
+    let now_secs = time.as_ref().map_or(0.0, |t| t.elapsed_secs_f64());
+    let immediate = now_secs == 0.0
+        || *last_minimal_secs <= 0.0
+        || hud_state.is_changed()
+        || pause.is_changed()
+        || config.is_changed()
+        || flashlight_state.as_ref().is_some_and(|f| f.is_changed());
+    if !immediate && (now_secs - *last_minimal_secs) < (1.0 / 30.0) {
+        return;
+    }
+    *last_minimal_secs = now_secs;
 
     let Ok((shuttle, rel_state)) = shuttle_query.get_single() else {
         return;
@@ -2445,7 +2554,7 @@ pub fn hud_display_update_system(
     let full_kinematics = format!("{}\n{}", line1, second_line_parts.join("  •  "));
 
     for mut text in min_kinematics_query.iter_mut() {
-        **text = full_kinematics.clone();
+        set_text_if_changed(&mut text, full_kinematics.clone());
     }
 
     // 2. Minimal Top-Center Target & Altitude Pill (visible when a target is locked or near a body surface)
@@ -2470,17 +2579,18 @@ pub fn hud_display_update_system(
     };
     let show_center_pill = has_target || near_proximity.is_some();
 
+    let target_border_col = if has_target && nav.is_occluded {
+        BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.88))
+    } else {
+        BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
+    };
     for (mut node, border_opt) in minimal_target_box_query.iter_mut() {
         let target_display = if show_center_pill { Display::Flex } else { Display::None };
-        if node.display != target_display {
+        if node.as_ref().display != target_display {
             node.display = target_display;
         }
         if let Some(mut border) = border_opt {
-            *border = if has_target && nav.is_occluded {
-                BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.88))
-            } else {
-                BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
-            };
+            border.set_if_neq(target_border_col);
         }
     }
     if has_target {
@@ -2533,12 +2643,12 @@ pub fn hud_display_update_system(
         }
 
         for mut text in min_target_query.iter_mut() {
-            **text = target_text.clone();
+            set_text_if_changed(&mut text, target_text.clone());
         }
     } else if let Some((prox_name, prox_alt)) = near_proximity {
         let prox_text = format!("PROXIMITY: {}  •  ALT: {}", prox_name, prox_alt);
         for mut text in min_target_query.iter_mut() {
-            **text = prox_text.clone();
+            set_text_if_changed(&mut text, prox_text.clone());
         }
     }
 
@@ -2546,11 +2656,14 @@ pub fn hud_display_update_system(
     let ship_clock = format_timestamp_aligned(rel_state.proper_time);
     let univ_clock = format_timestamp_aligned(rel_state.coordinate_time);
     for mut text in min_metrics_query.iter_mut() {
-        **text = format!(
-            "τ {}  •  {:>3.0} FPS\nt {}  •  [I] HUD",
-            ship_clock,
-            fps_tracker.smoothed_fps,
-            univ_clock,
+        set_text_if_changed(
+            &mut text,
+            format!(
+                "τ {}  •  {:>3.0} FPS\nt {}  •  [I] HUD",
+                ship_clock,
+                fps_tracker.smoothed_fps,
+                univ_clock,
+            ),
         );
     }
 }
@@ -2660,14 +2773,16 @@ pub fn update_autopilot_banner_system(
     >,
 ) {
     // Automatically tint the Full HUD top-center Targeting & Navigation panel border warning orange
-    // whenever the locked target is occluded (matching the Minimal HUD middle panel behavior).
-    let nav_panel_border = if nav.target_entity.is_some() && nav.is_occluded {
-        BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.90))
-    } else {
-        BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
-    };
-    for mut border in full_nav_panel_query.iter_mut() {
-        *border = nav_panel_border;
+    // whenever the locked target is occluded (only in Full HUD and only when color actually changes!).
+    if hud_state.mode == HudDisplayMode::Full {
+        let nav_panel_border = if nav.target_entity.is_some() && nav.is_occluded {
+            BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.90))
+        } else {
+            BorderColor(Color::srgba(0.2, 0.8, 0.6, 0.45))
+        };
+        for mut border in full_nav_panel_query.iter_mut() {
+            border.set_if_neq(nav_panel_border);
+        }
     }
 
     let Ok(shuttle) = shuttle_query.get_single() else {
@@ -2700,17 +2815,19 @@ pub fn update_autopilot_banner_system(
             format!("AUTOPILOT BLOCKED BY [{}]", obs_upper)
         };
         for (mut node, _) in root_query.iter_mut() {
-            if node.display != Display::None {
+            if node.as_ref().display != Display::None {
                 node.display = Display::None;
             }
         }
         for (mut node, mut border) in min_root_query.iter_mut() {
-            node.display = Display::Flex;
-            *border = BorderColor(warn_border);
+            if node.as_ref().display != Display::Flex {
+                node.display = Display::Flex;
+            }
+            border.set_if_neq(BorderColor(warn_border));
         }
         for (mut text, mut color) in min_text_query.iter_mut() {
-            **text = title_str.clone();
-            *color = TextColor(warn_color);
+            set_text_if_changed(&mut text, title_str.clone());
+            set_text_color_if_changed(&mut color, warn_color);
         }
         return;
     }
@@ -2719,12 +2836,12 @@ pub fn update_autopilot_banner_system(
 
     if !visible {
         for (mut node, _) in root_query.iter_mut() {
-            if node.display != Display::None {
+            if node.as_ref().display != Display::None {
                 node.display = Display::None;
             }
         }
         for (mut node, _) in min_root_query.iter_mut() {
-            if node.display != Display::None {
+            if node.as_ref().display != Display::None {
                 node.display = Display::None;
             }
         }
@@ -2786,24 +2903,26 @@ pub fn update_autopilot_banner_system(
         let title_str = format!("{} → {}  •  {}", mode_short, target_upper, minimal_phase);
 
         for (mut node, _) in root_query.iter_mut() {
-            if node.display != Display::None {
+            if node.as_ref().display != Display::None {
                 node.display = Display::None;
             }
         }
         for (mut node, mut border) in min_root_query.iter_mut() {
-            node.display = Display::Flex;
-            *border = BorderColor(border_color);
+            if node.as_ref().display != Display::Flex {
+                node.display = Display::Flex;
+            }
+            border.set_if_neq(BorderColor(border_color));
         }
         for (mut text, mut color) in min_text_query.iter_mut() {
-            **text = title_str.clone();
-            *color = TextColor(accent_color);
+            set_text_if_changed(&mut text, title_str.clone());
+            set_text_color_if_changed(&mut color, accent_color);
         }
         return;
     }
 
     // Full HUD Mode: hide the Minimal docked pill and show the informative middle-of-screen banner
     for (mut node, _) in min_root_query.iter_mut() {
-        if node.display != Display::None {
+        if node.as_ref().display != Display::None {
             node.display = Display::None;
         }
     }
@@ -2951,22 +3070,29 @@ pub fn update_autopilot_banner_system(
 
     let detail_str = format!("{}\n{}", explanation, plan_line);
 
+    let target_padding = UiRect::axes(Val::Px(18.0), Val::Px(10.0));
     for (mut node, mut border) in root_query.iter_mut() {
-        node.display = Display::Flex;
-        node.top = Val::Percent(21.0);
-        node.padding = UiRect::axes(Val::Px(18.0), Val::Px(10.0));
-        node.max_width = Val::Px(680.0);
-        *border = BorderColor(border_color);
+        if node.as_ref().display != Display::Flex
+            || node.as_ref().top != Val::Percent(21.0)
+            || node.as_ref().padding != target_padding
+            || node.as_ref().max_width != Val::Px(680.0)
+        {
+            node.display = Display::Flex;
+            node.top = Val::Percent(21.0);
+            node.padding = target_padding;
+            node.max_width = Val::Px(680.0);
+        }
+        border.set_if_neq(BorderColor(border_color));
     }
     for (mut text, mut color) in title_query.iter_mut() {
-        **text = title_str.clone();
-        *color = TextColor(accent_color);
+        set_text_if_changed(&mut text, title_str.clone());
+        set_text_color_if_changed(&mut color, accent_color);
     }
     for (mut node, mut text) in detail_query.iter_mut() {
-        if node.display != Display::Flex {
+        if node.as_ref().display != Display::Flex {
             node.display = Display::Flex;
         }
-        **text = detail_str.clone();
+        set_text_if_changed(&mut text, detail_str.clone());
     }
 }
 
@@ -3187,74 +3313,78 @@ pub fn update_settings_overlay_system(
     };
 
     for mut text in telemetry_query.iter_mut() {
-        **text = format!(
-            "ACTIVE UNIVERSE:     {}\n\
-             SPEED OF LIGHT (c):   {}\n\
-             SHIP SPEED (v):       {} m/s ({:.2} km/s)\n\
-             VELOCITY RATIO (β):   {:.4}c ({:.2}% c)\n\
-             LORENTZ FACTOR (γ):   {:.4}×\n\
-             TIME ACCELERATION:    {}\n\
-             SHIP PROPER TIME (τ): {:.2} s\n\
-             COORDINATE TIME (t):  {:.2} s\n\
-             LOCAL GRAVITY:        {}\n\n\
-             GPU / ADAPTER:        {}\n\
-             TEXTURE RES CAP:      {}\n\
-             TEXTURE STREAMING:    {}\n\
-             TEXTURE FILTERING:    16× ANISOTROPIC TRILINEAR MIPMAPS\n\
-             ANTI-ALIASING:        FXAA ACTIVE [EDGE SMOOTHING]\n\
-             DISPLAY MODE:         {}\n\
-             RELATIVISTIC ABERR:   {}\n\
-             DOPPLER FREQUENCY:    {}\n\
-             INTERSTELLAR DUST:    {}\n\
-             COSMIC MICROWAVE:     {}\n\
-             SYNCHROTRON RADIO:    {}\n\
-             BEAMING FACTOR:       {}\n\
-             CANOPY VISOR FILTER:  {}\n\n\
-             ROTATIONAL SAS:       {}\n\
-             AUTOPILOT HOMING:     {}\n\
-             NAVIGATION LOCK:      {}\n\
-             BOW FLOODLIGHTS:      {}\n\
-             HUD DISPLAY MODE:     {}\n\
-             AUDIO SOUNDTRACK:     {}\n\
-             DISPLAY REFRESH:      {}",
-            universe_str,
-            c_str,
-            format_number_with_commas_2(rel_state.velocity.length()),
-            rel_state.velocity.length() / 1_000.0,
-            rel_state.beta,
-            rel_state.beta * 100.0,
-            rel_state.gamma,
-            time_str,
-            rel_state.proper_time,
-            rel_state.coordinate_time,
-            grav_str,
-            gpu_str,
-            format!("{} [F12]", tex_str),
-            streaming_str,
-            display_mode_str,
-            if optics.aberration_enabled { "ENABLED (F4)" } else { "BYPASSED (F4)" },
-            if optics.doppler_enabled { "ENABLED (F5)" } else { "BYPASSED (F5)" },
-            dust_str,
-            cmb_str,
-            synch_str,
-            if optics.beaming_enabled { "ENABLED" } else { "DISABLED" },
-            visor.mode.label(),
-            if shuttle.flight_assist { "ACTIVE [DAMPED] (W)" } else { "INERTIAL [TUMBLING] (W)" },
-            if shuttle.align_to_target { "ACTIVE CONTINUOUS (F)" } else { "STANDBY (F)" },
-            target_name,
-            format!("{} (B)", flashlight_state.as_ref().map_or("OFF", |f| f.mode.label())),
-            format!("{} (I / Shift+I / Ctrl+I)", hud_state.as_ref().map_or("MINIMAL", |h| h.mode.label())),
-            audio_str,
-            vsync_str,
+        set_text_if_changed(
+            &mut text,
+            format!(
+                "ACTIVE UNIVERSE:     {}\n\
+                 SPEED OF LIGHT (c):   {}\n\
+                 SHIP SPEED (v):       {} m/s ({:.2} km/s)\n\
+                 VELOCITY RATIO (β):   {:.4}c ({:.2}% c)\n\
+                 LORENTZ FACTOR (γ):   {:.4}×\n\
+                 TIME ACCELERATION:    {}\n\
+                 SHIP PROPER TIME (τ): {:.2} s\n\
+                 COORDINATE TIME (t):  {:.2} s\n\
+                 LOCAL GRAVITY:        {}\n\n\
+                 GPU / ADAPTER:        {}\n\
+                 TEXTURE RES CAP:      {}\n\
+                 TEXTURE STREAMING:    {}\n\
+                 TEXTURE FILTERING:    16× ANISOTROPIC TRILINEAR MIPMAPS\n\
+                 ANTI-ALIASING:        FXAA ACTIVE [EDGE SMOOTHING]\n\
+                 DISPLAY MODE:         {}\n\
+                 RELATIVISTIC ABERR:   {}\n\
+                 DOPPLER FREQUENCY:    {}\n\
+                 INTERSTELLAR DUST:    {}\n\
+                 COSMIC MICROWAVE:     {}\n\
+                 SYNCHROTRON RADIO:    {}\n\
+                 BEAMING FACTOR:       {}\n\
+                 CANOPY VISOR FILTER:  {}\n\n\
+                 ROTATIONAL SAS:       {}\n\
+                 AUTOPILOT HOMING:     {}\n\
+                 NAVIGATION LOCK:      {}\n\
+                 BOW FLOODLIGHTS:      {}\n\
+                 HUD DISPLAY MODE:     {}\n\
+                 AUDIO SOUNDTRACK:     {}\n\
+                 DISPLAY REFRESH:      {}",
+                universe_str,
+                c_str,
+                format_number_with_commas_2(rel_state.velocity.length()),
+                rel_state.velocity.length() / 1_000.0,
+                rel_state.beta,
+                rel_state.beta * 100.0,
+                rel_state.gamma,
+                time_str,
+                rel_state.proper_time,
+                rel_state.coordinate_time,
+                grav_str,
+                gpu_str,
+                format!("{} [F12]", tex_str),
+                streaming_str,
+                display_mode_str,
+                if optics.aberration_enabled { "ENABLED (F4)" } else { "BYPASSED (F4)" },
+                if optics.doppler_enabled { "ENABLED (F5)" } else { "BYPASSED (F5)" },
+                dust_str,
+                cmb_str,
+                synch_str,
+                if optics.beaming_enabled { "ENABLED" } else { "DISABLED" },
+                visor.mode.label(),
+                if shuttle.flight_assist { "ACTIVE [DAMPED] (W)" } else { "INERTIAL [TUMBLING] (W)" },
+                if shuttle.align_to_target { "ACTIVE CONTINUOUS (F)" } else { "STANDBY (F)" },
+                target_name,
+                format!("{} (B)", flashlight_state.as_ref().map_or("OFF", |f| f.mode.label())),
+                format!("{} (I / Shift+I / Ctrl+I)", hud_state.as_ref().map_or("MINIMAL", |h| h.mode.label())),
+                audio_str,
+                vsync_str,
+            ),
         );
     }
 
     for mut btn_text in button_text_query.iter_mut() {
-        **btn_text = match universe_config.active_mode {
+        let btn_str = match universe_config.active_mode {
             crate::celestial::UniverseMode::RealisticSolarSystem => {
                 "► ACTIVE SECTOR: 1:1 SOLAR SYSTEM".to_string()
             }
         };
+        set_text_if_changed(&mut btn_text, btn_str);
     }
 }
 
@@ -3577,6 +3707,8 @@ pub fn crosshair_hover_system(
     pause: Res<SimulationPause>,
     hud_state: Option<Res<HudDisplayState>>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
+    time: Option<Res<Time>>,
+    mut last_scan_secs: Local<f64>,
     windows: Query<&Window, With<PrimaryWindow>>,
     shuttle_query: Query<(&UniversalPosition, &Shuttle), With<Shuttle>>,
     targets_query: Query<(Entity, &crate::celestial::NavTarget, &UniversalPosition, &Transform)>,
@@ -3595,8 +3727,10 @@ pub fn crosshair_hover_system(
     };
 
     if hud_state.as_ref().map_or(false, |h| h.mode == HudDisplayMode::Hidden) {
-        crosshair_node.display = Display::None;
-        **hover_text = "".to_string();
+        if crosshair_node.as_ref().display != Display::None {
+            crosshair_node.display = Display::None;
+        }
+        clear_text_if_nonempty(&mut hover_text);
         return;
     }
 
@@ -3610,12 +3744,23 @@ pub fn crosshair_hover_system(
     let show_crosshair = is_cockpit || is_freelook;
 
     if !show_crosshair {
-        crosshair_node.display = Display::None;
-        **hover_text = "".to_string();
+        if crosshair_node.as_ref().display != Display::None {
+            crosshair_node.display = Display::None;
+        }
+        clear_text_if_nonempty(&mut hover_text);
         return;
     }
 
-    crosshair_node.display = Display::Flex;
+    if crosshair_node.as_ref().display != Display::Flex {
+        crosshair_node.display = Display::Flex;
+    }
+
+    // Throttle the 40-body world_to_viewport hover scan to 30 Hz (imperceptible latency, saves CPU)
+    let now_secs = time.as_ref().map_or(0.0, |t| t.elapsed_secs_f64());
+    if now_secs > 0.0 && *last_scan_secs > 0.0 && (now_secs - *last_scan_secs) < (1.0 / 30.0) {
+        return;
+    }
+    *last_scan_secs = now_secs;
 
     let Ok(window) = windows.get_single() else {
         return;
@@ -3671,13 +3816,16 @@ pub fn crosshair_hover_system(
         // Suppress duplicate crosshair label when hovering over the already-locked target
         // (Target Lock HUD already displays its name and live telemetry).
         if locked_entity == Some(ent) {
-            **hover_text = "".to_string();
+            clear_text_if_nonempty(&mut hover_text);
         } else {
             let dist_str = crate::navigation::format_nav_distance(dist);
-            **hover_text = format!(">> {} <<\n[{}]", name.to_uppercase(), dist_str);
+            set_text_if_changed(
+                &mut hover_text,
+                format!(">> {} <<\n[{}]", name.to_uppercase(), dist_str),
+            );
         }
     } else {
-        **hover_text = "".to_string();
+        clear_text_if_nonempty(&mut hover_text);
     }
 }
 

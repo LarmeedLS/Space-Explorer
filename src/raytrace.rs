@@ -29,33 +29,19 @@ use crate::relativity::{RelativisticConfig, REAL_C};
 /// Newton's gravitational constant G (m^3 kg^-1 s^-2)
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11;
 
-/// 1-bit pipeline specialization key enabling hardware face culling on every ray-traced proxy sphere:
-/// - Camera outside proxy (`inside_proxy == false`): `Some(Face::Back)` culls the unseen far hemisphere
-///   in fixed-function GPU hardware BEFORE fragment shading (~2x fewer wasted fragment invocations!).
-/// - Camera inside proxy (`inside_proxy == true`): `Some(Face::Front)` culls the near hemisphere so
-///   the inner back-face dome covers 100% of the viewport cleanly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct RayProxyCullKey {
-    pub inside_proxy: bool,
-}
-
-impl RayProxyCullKey {
-    #[inline]
-    pub const fn from_flag(inside_flag: f32) -> Self {
-        Self {
-            inside_proxy: inside_flag >= 0.5,
-        }
-    }
-
-    #[inline]
-    pub const fn cull_mode(self) -> Option<bevy::render::render_resource::Face> {
-        Some(if self.inside_proxy {
-            bevy::render::render_resource::Face::Front
-        } else {
-            bevy::render::render_resource::Face::Back
-        })
-    }
-}
+/// Unconditional hardware front-face culling (`Some(Face::Front)` — back-face-only proxy rendering)
+/// for all 10 ray-traced bounding-sphere materials:
+/// - Every ray-traced proxy is a closed convex sphere and all 10 fragment shaders write exact
+///   analytical `@builtin(frag_depth)` and only use `in.world_position` to form camera ray `obs_dir`.
+/// - For any closed convex sphere, the back hemisphere covers the EXACT same screen pixels as the
+///   front hemisphere when the camera is outside, covers 100% of the viewport when inside, and is
+///   NEVER clipped by the near clip plane when crossing the proxy boundary.
+/// - Because only ONE `RenderPipeline` variant exists per material (compiled once at startup),
+///   approaching Terra, Mars, Saturn (+ rings), Sol, or compact objects NEVER triggers mid-flight
+///   async `PipelineCache` specialization (zero black/missing frames) while keeping 100% of the ~2x
+///   hardware face-culling overdraw reduction!
+pub const RAY_PROXY_CULL_MODE: Option<bevy::render::render_resource::Face> =
+    Some(bevy::render::render_resource::Face::Front);
 
 /// Returns `true` ONLY when a ray-traced proxy sphere `(proxy_pos, proxy_r)` is strictly outside
 /// this exact frame's camera view cone (`> 77°` off-axis — wider than 32:9 ultrawide FOV!).
@@ -379,15 +365,9 @@ mod tests {
     }
 
     #[test]
-    fn test_ray_proxy_cull_key_hardware_face_culling() {
+    fn test_ray_proxy_cull_mode_unconditional_backface_rendering() {
         use bevy::render::render_resource::Face;
-        let outside = RayProxyCullKey::from_flag(0.0);
-        assert!(!outside.inside_proxy);
-        assert_eq!(outside.cull_mode(), Some(Face::Back));
-
-        let inside = RayProxyCullKey::from_flag(1.0);
-        assert!(inside.inside_proxy);
-        assert_eq!(inside.cull_mode(), Some(Face::Front));
+        assert_eq!(RAY_PROXY_CULL_MODE, Some(Face::Front));
     }
 
     #[test]

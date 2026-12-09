@@ -59,13 +59,7 @@ var multiscatter_sampler: sampler;
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> AtmoFragOut {
-    // Shade proxy ONCE per pixel: front faces when outside proxy, back faces when inside proxy
-    let expect_front = atmo.aber_rapidity_and_inside.w < 0.5;
-    if is_front != expect_front {
-        discard;
-    }
 
     let r_earth = atmo.planet_center_and_radius.w;
     let r_atmo = atmo.sun_dir_and_atmo_radius.w;

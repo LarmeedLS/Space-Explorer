@@ -47,7 +47,6 @@ var ring_sampler: sampler;
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> RingFragOut {
     // 1. Per-pixel ray un-aberration into host planet's equatorial plane (100% uniform control flow)
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -62,8 +61,7 @@ fn fragment(
     let c_unit_local = ring.center_unit_local_and_inside.xyz;
 
     let hit = intersect_ray_ring_plane(ro_local, rd_local, c_unit_local, dist_m, r_inner, r_outer);
-    let expect_front = ring.center_unit_local_and_inside.w < 0.5;
-    let hit_valid = (is_front == expect_front) && (hit.x > 0.0);
+    let hit_valid = hit.x > 0.0;
 
     // Compute radial UV & mipmap derivatives in uniform control flow BEFORE discarding
     let uv = vec2<f32>(hit.y, 0.5);

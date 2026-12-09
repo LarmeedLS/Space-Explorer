@@ -110,7 +110,6 @@ fn eval_spotlight(
 @fragment
 fn fragment(
     in: VertexOutput,
-    @builtin(front_facing) is_front: bool,
 ) -> PlanetFragOut {
     // 1. Per-pixel camera ray un-aberration into the body's rest frame (100% uniform control flow)
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -131,8 +130,7 @@ fn fragment(
 
     // 2. Millimeter-exact analytical sphere / triaxial-ellipsoid intersection
     let hit = intersect_ray_planet_exact(o_s, d_s, r_ref, h_s, c_s_unit, o_s_len);
-    let expect_front = planet.aber_rapidity_and_inside.w < 0.5;
-    let hit_valid = (is_front == expect_front) && (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
+    let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute equirectangular UV & seam-free mipmap gradients in 100% uniform control flow BEFORE discard
     // Includes exact Terrell-Penrose differential retarded-time spin lag `d_phi = -(omega/c) * (t_hit - t_ref)`
