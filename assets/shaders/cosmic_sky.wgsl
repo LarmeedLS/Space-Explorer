@@ -63,6 +63,9 @@ fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
 // 2.7255 K CMB + Milky Way Synchrotron Radio) for a ray arriving from rest direction `rest_dir`
 // with total frequency shift `d_local = nu_obs / nu_emit`.
 fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) -> vec3<f32> {
+    if (d_local <= 24.0 || visor_scale <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     var total_hdr = vec3<f32>(0.0);
 
     // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus diffuse CIB halo)

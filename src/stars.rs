@@ -66,6 +66,9 @@ pub struct CmbUniformData {
     pub d_apex: f32,
     pub visor_scale: f32,
     pub aberration_enabled: u32,
+    /// XYZ = precomputed forward-apex cosmic continuum HDR (`eval_cosmic_continuum(flight_dir, d_apex, visor_scale)`),
+    /// W = smooth glare blend factor `comp_t` (`0.0` for `gamma <= 120`, `1.0` for `gamma >= 3000`).
+    pub apex_hdr_and_comp_t: Vec4,
 }
 
 impl Material for RealCmbMaterial {
@@ -198,6 +201,68 @@ pub fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
     };
 
     onset * raw
+}
+
+/// CPU counterpart of `cosmic_sky.wgsl::eval_cosmic_continuum` used to precompute the per-frame
+/// constant forward-apex HDR radiance once on the CPU (instead of re-evaluating 16-band Planck
+/// blackbody integration on every glare pixel of `cmb.wgsl` at `gamma > 120`).
+pub fn eval_cosmic_continuum_cpu(rest_dir: Vec3, d_local: f32, visor_scale: f32) -> Vec3 {
+    if d_local <= 24.0 || visor_scale <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    const GALACTIC_NORTH: Vec3 = Vec3::new(-0.867666, -0.198076, 0.455984);
+    let gal_sin_b = rest_dir.normalize_or_zero().dot(GALACTIC_NORTH).abs();
+    let gal_plane = 0.28 + 0.72 * (-gal_sin_b * gal_sin_b * 18.0).exp();
+
+    let mut total_hdr = Vec3::ZERO;
+
+    // 1. 20 K Warm Galactic Dust (CIB)
+    let dust_temp_k = d_local * 20.0;
+    if dust_temp_k > 480.0 && d_local < 1800.0 {
+        let dust_on = smoothstep(480.0, 1100.0, dust_temp_k);
+        let dust_uv_fade = 1.0 - smoothstep(450.0, 1600.0, d_local);
+        let lin = crate::relativity::blackbody_temperature_to_linear_rgb(dust_temp_k.min(12000.0));
+        total_hdr += Vec3::new(lin.red, lin.green, lin.blue)
+            * (0.78 * gal_plane * dust_on * dust_uv_fade * visor_scale);
+    }
+
+    // 2. 2.7255 K Cosmic Microwave Background (CMB)
+    let safe_d = d_local.clamp(1e-6, 2.0e12);
+    let cmb_temp_k = safe_d * 2.7255;
+    if cmb_temp_k > 500.0 {
+        let t_clamped = cmb_temp_k.min(1.0e6);
+        let lin = crate::relativity::blackbody_temperature_to_linear_rgb(t_clamped);
+        let mut bb_rgb = Vec3::new(lin.red, lin.green, lin.blue);
+        if t_clamped > 6500.0 {
+            let log_t = ((t_clamped.ln() - 6500.0_f32.ln())
+                / (16000.0_f32.ln() - 6500.0_f32.ln()))
+            .clamp(0.0, 1.0);
+            let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
+            bb_rgb = bb_rgb.lerp(Vec3::new(0.0, 0.16, 1.0), blue_t);
+        }
+        let cmb_rj_floor = 1.0
+            - 0.72 * smoothstep(40000.0_f32.ln(), 1_200_000.0_f32.ln(), cmb_temp_k.max(1.0).ln());
+        let radiance = cmb_blackbody_hdr_radiance(t_clamped) * cmb_rj_floor * visor_scale;
+        total_hdr += bb_rgb * radiance;
+    }
+
+    // 3. Milky Way Synchrotron Radio Continuum
+    let synch_onset_k = safe_d * 0.08;
+    if synch_onset_k > 450.0 {
+        let ln_s = synch_onset_k.max(1.0).ln();
+        let synch_on = smoothstep(450.0_f32.ln(), 4500.0_f32.ln(), ln_s);
+        let warm_to_white = smoothstep(450.0_f32.ln(), 8000.0_f32.ln(), ln_s);
+        let synch_rgb =
+            Vec3::new(1.0, 0.52, 0.18).lerp(Vec3::new(1.0, 0.97, 0.93), warm_to_white);
+        let synch_rad = 18.0 * synch_on * (0.45 + 0.55 * gal_plane) * visor_scale;
+        total_hdr += synch_rgb * synch_rad;
+    }
+
+    total_hdr
 }
 
 /// Computes the exact relativistic CMB Doppler factor D(theta) for a viewing direction `dir`
@@ -715,6 +780,7 @@ pub fn spawn_procedural_starfield(
             d_apex: 1.0,
             visor_scale: 1.0,
             aberration_enabled: 1,
+            apex_hdr_and_comp_t: Vec4::ZERO,
         },
     });
 
@@ -1199,13 +1265,32 @@ pub fn real_cmb_system(
         crate::celestial::CanopyVisorMode::SolarFilter => 0.04,
     };
 
+    let flight_dir_n = flight_dir.normalize_or_zero();
+    let gamma_f32 = rel_state.gamma as f32;
+    let safe_gamma = gamma_f32.clamp(1.0, 1.0e12);
+    let safe_d_apex = d_apex.clamp(1.0, 2.0e12);
+    let apex_hdr_and_comp_t = if optics.aberration_enabled && safe_gamma > 120.0 {
+        let t = ((safe_gamma.ln() - 120.0_f32.ln()) / (3000.0_f32.ln() - 120.0_f32.ln()))
+            .clamp(0.0, 1.0);
+        let comp_t = t * t * (3.0 - 2.0 * t);
+        if comp_t > 1e-4 {
+            let apex_hdr = eval_cosmic_continuum_cpu(flight_dir_n, safe_d_apex, visor_scale);
+            Vec4::new(apex_hdr.x, apex_hdr.y, apex_hdr.z, comp_t)
+        } else {
+            Vec4::ZERO
+        }
+    } else {
+        Vec4::ZERO
+    };
+
     let new_u = CmbUniformData {
-        flight_dir: flight_dir.normalize_or_zero(),
+        flight_dir: flight_dir_n,
         beta: rel_state.beta as f32,
-        gamma: rel_state.gamma as f32,
+        gamma: gamma_f32,
         d_apex,
         visor_scale,
         aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
+        apex_hdr_and_comp_t,
     };
     crate::raytrace::update_material_uniform_if_changed(
         &mut cmb_materials,
@@ -1494,5 +1579,24 @@ mod tests {
             assert_eq!(face, expected_face);
             assert!(ix < STAR_GRID_RES && iy < STAR_GRID_RES);
         }
+    }
+
+    #[test]
+    fn test_eval_cosmic_continuum_cpu_bands_and_early_out() {
+        // Below 24.0 (20 K dust < 480 K), all 3 cosmic continuum bands are identically 0
+        assert_eq!(eval_cosmic_continuum_cpu(Vec3::NEG_Z, 24.0, 1.0), Vec3::ZERO);
+        assert_eq!(eval_cosmic_continuum_cpu(Vec3::NEG_Z, 10.0, 1.0), Vec3::ZERO);
+
+        // Warm 20 K Galactic Dust CIB emerges around d_local ~ 60 (1,200 K red-orange)
+        let dust = eval_cosmic_continuum_cpu(Vec3::NEG_Z, 60.0, 1.0);
+        assert!(dust.x > dust.z && dust.x > 0.05, "Warm dust CIB should glow red-orange: {:?}", dust);
+
+        // 2.7255 K CMB dominates around d_local ~ 2,120 (~5,778 K solar-white HDR!)
+        let cmb = eval_cosmic_continuum_cpu(Vec3::NEG_Z, 2120.0, 1.0);
+        assert!(cmb.x > 10.0 && cmb.y > 10.0 && cmb.z > 10.0, "CMB at solar temp must be bright HDR white: {:?}", cmb);
+
+        // Ultra-relativistic synchrotron radio stays brilliant diamond white at d_local = 1e6
+        let synch = eval_cosmic_continuum_cpu(Vec3::NEG_Z, 1_000_000.0, 1.0);
+        assert!(synch.x > 5.0 && synch.y > 5.0 && synch.z > 5.0 && synch.is_finite());
     }
 }
