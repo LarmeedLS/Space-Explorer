@@ -1466,11 +1466,25 @@ pub fn generate_planet_mipmaps_and_sampler(image: &mut Image, is_ring: bool) -> 
     true
 }
 
+/// Selects an optimal `Bloom::max_mip_dimension` for the detected GPU hardware:
+/// - Discrete GPUs with >= 4 GiB VRAM (or unknown discrete VRAM): `512` (full Bevy default HDR bloom quality).
+/// - Integrated GPUs, software adapters, or low-VRAM (< 4 GiB) cards: `256` (~4x lower HDR bloom
+///   memory bandwidth with smooth, virtually indistinguishable glow halos).
+#[inline]
+pub fn choose_bloom_max_mip_dimension(is_discrete: bool, vram_gb: Option<f32>) -> u32 {
+    if !is_discrete || vram_gb.is_some_and(|v| v < 4.0) {
+        256
+    } else {
+        512
+    }
+}
+
 /// Queries the rendering backend for the primary GPU adapter, hardware `max_texture_dimension_2d`,
 /// and dedicated VRAM BEFORE planet textures are uploaded to the GPU:
 /// - High-VRAM Discrete GPUs (>=8GB VRAM, >=16384px limit): unlocks 16K Extreme (`16384px`).
 /// - Standard Discrete GPUs (4-6GB VRAM or 8192px limit): runs 8K Ultra (`8192px`).
-/// - Low-VRAM (<4GB) or Integrated GPUs: safely caps to 4K (`4096px`) or 2K (`2048px`).
+/// - Low-VRAM (<4GB) or Integrated GPUs: safely caps to 4K (`4096px`) or 2K (`2048px`) and lowers
+///   `Bloom::max_mip_dimension` to `256` to reduce HDR post-processing memory bandwidth.
 pub fn gpu_texture_quality_init_system(
     adapter_info: Option<Res<RenderAdapterInfo>>,
     render_device: Option<Res<bevy::render::renderer::RenderDevice>>,
@@ -1478,6 +1492,7 @@ pub fn gpu_texture_quality_init_system(
     ram_cache: Res<PlanetTextureRamCache>,
     mut images: ResMut<Assets<Image>>,
     asset_server: Res<AssetServer>,
+    mut bloom_query: Query<&mut bevy::core_pipeline::bloom::Bloom>,
 ) {
     if config.detected {
         return;
@@ -1508,19 +1523,27 @@ pub fn gpu_texture_quality_init_system(
         config.quality_label = label;
         config.detected = true;
 
+        let bloom_mip = choose_bloom_max_mip_dimension(is_discrete, vram_gb);
+        for mut bloom in bloom_query.iter_mut() {
+            if bloom.max_mip_dimension != bloom_mip {
+                bloom.max_mip_dimension = bloom_mip;
+            }
+        }
+
         let vram_desc = match vram_gb {
             Some(v) => format!("{:.1} GiB", v),
             None => "Unknown (using safe heuristic)".to_string(),
         };
 
         info!(
-            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
+            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | Bloom Mip: {}px | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
             config.gpu_name,
             device_type_str,
             config.hardware_max_texture_dimension,
             vram_desc,
             config.max_texture_dimension,
             config.quality_label,
+            bloom_mip,
             ram_cache.total_ram_gb,
             if ram_cache.enabled {
                 "ENABLED (>=24GB Profile: Zero Disk I/O & Zero CPU MipsGen on re-approach)"
@@ -8358,6 +8381,20 @@ mod tests {
         assert_eq!(cap_igpu16, 4096);
         let (cap_igpu8, _) = choose_initial_texture_cap(false, 16384, Some(0.5), 8.0, "Intel UHD Graphics");
         assert_eq!(cap_igpu8, 2048);
+    }
+
+    #[test]
+    fn test_bloom_max_mip_dimension_scales_for_igpu_and_low_vram() {
+        // Discrete GPUs >= 4 GiB VRAM keep full 512px HDR bloom mip pyramid
+        assert_eq!(choose_bloom_max_mip_dimension(true, Some(8.0)), 512);
+        assert_eq!(choose_bloom_max_mip_dimension(true, Some(4.0)), 512);
+        assert_eq!(choose_bloom_max_mip_dimension(true, None), 512);
+
+        // Integrated GPUs and low-VRAM (< 4 GiB) cards cap to 256px to cut HDR bandwidth
+        assert_eq!(choose_bloom_max_mip_dimension(false, None), 256);
+        assert_eq!(choose_bloom_max_mip_dimension(false, Some(8.0)), 256);
+        assert_eq!(choose_bloom_max_mip_dimension(true, Some(2.0)), 256);
+        assert_eq!(choose_bloom_max_mip_dimension(true, Some(3.5)), 256);
     }
 
     #[test]
