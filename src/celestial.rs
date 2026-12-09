@@ -2596,8 +2596,10 @@ mod solar_materials {
         pub aber_rapidity_and_inside: Vec4,
         /// XYZ = unit relative flight direction, W = relative beta (0.0 when landed or F5 Doppler OFF)
         pub flight_dir_and_beta: Vec4,
-        /// X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = reserved
+        /// X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = omega/c
         pub doppler_params: Vec4,
+        /// XYZ = precomputed Terra noon solar transmittance `T(r_earth, mu=1)` (clamped >= 0.05), W = pad
+        pub t_noon_and_pad: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -3541,6 +3543,10 @@ pub fn spawn_realistic_solar_system(
     let earth_radius = 6_371_000.0;
     let terra_profile = atmo_luts.terra.profile;
     let terra_gpu = crate::atmosphere::AtmosphereGpuProfile::from(terra_profile);
+    let terra_t_noon = terra_profile
+        .integrate_transmittance(terra_profile.planet_radius_m, 1.0, 64)
+        .as_vec3()
+        .max(Vec3::splat(0.05));
     let earth_mat = earth_surface_materials.add(EarthSurfaceMaterial {
         uniform_data: EarthSurfaceUniformData {
             sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
@@ -3548,6 +3554,7 @@ pub fn spawn_realistic_solar_system(
             thermal_and_night_scale: Vec4::new(0.0, 0.0, 0.0, 1.0),
             inv_rot_quat: Vec4::W,
             doppler_params: Vec4::new(1.0, 288.0, 1.0, 0.0),
+            t_noon_and_pad: Vec4::new(terra_t_noon.x, terra_t_noon.y, terra_t_noon.z, 0.0),
             ..default()
         },
         day_texture: earth_texture,
@@ -7803,6 +7810,16 @@ pub fn earth_optics_system(
                         .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
                         .unwrap_or(0.0),
                 ),
+                t_noon_and_pad: {
+                    static TERRA_T_NOON: std::sync::OnceLock<Vec3> = std::sync::OnceLock::new();
+                    let t_noon = *TERRA_T_NOON.get_or_init(|| {
+                        let p = crate::atmosphere::AtmosphereProfile::terra();
+                        p.integrate_transmittance(p.planet_radius_m, 1.0, 64)
+                            .as_vec3()
+                            .max(Vec3::splat(0.05))
+                    });
+                    Vec4::new(t_noon.x, t_noon.y, t_noon.z, 0.0)
+                },
             };
             crate::raytrace::update_material_uniform_if_changed(
                 mats,

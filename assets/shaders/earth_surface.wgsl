@@ -47,8 +47,10 @@ struct EarthSurfaceUniformData {
     aber_rapidity_and_inside: vec4<f32>,
     // XYZ = unit relative flight direction, W = relative beta (0.0 when landed / F5 OFF)
     flight_dir_and_beta: vec4<f32>,
-    // X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = reserved
+    // X = relative gamma (>= 1.0), Y = rest temperature (K), Z = canopy visor tint, W = omega/c
     doppler_params: vec4<f32>,
+    // XYZ = precomputed Terra noon solar transmittance T(r_earth, mu=1), W = pad
+    t_noon_and_pad: vec4<f32>,
 }
 
 struct EarthFragOut {
@@ -79,50 +81,61 @@ var transmittance_tex: texture_2d<f32>;
 @group(2) @binding(10)
 var transmittance_sampler: sampler;
 
-fn eval_spotlight(
+// Phase 1 spotlight test: pure cheap range/normal/cone check (zero pow/exp/spectral work outside cone!).
+// Returns `vec4(irradiance.rgb, ndotl)` when lit, or `vec4(0.0)` when outside range/cone/facing away.
+fn eval_spotlight_geom(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    pos_inv_range_sq: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    power_cos_inner: vec4<f32>,
+) -> vec4<f32> {
+    let to_light = pos_inv_range_sq.xyz - P;
+    let dist_sq = dot(to_light, to_light);
+    if dist_sq < 1e-4 {
+        return vec4<f32>(0.0);
+    }
+    let factor = dist_sq * pos_inv_range_sq.w;
+    if factor >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let L = to_light * inverseSqrt(dist_sq);
+    let ndotl = max(dot(N, L), 0.0);
+    if ndotl <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let cd = dot(-dir_cos_outer.xyz, L);
+    let cos_outer = dir_cos_outer.w;
+    if cd <= cos_outer {
+        return vec4<f32>(0.0);
+    }
+    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+    let cos_inner = power_cos_inner.w;
+    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+    let spot_atten = cone_t * cone_t;
+    // Convert Bevy candela-equivalent lux into ACES display radiance (calibrated to Bevy PBR EV100 exposure)
+    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2800.0;
+    return vec4<f32>(irradiance, ndotl);
+}
+
+fn finish_spotlight_lit(
     P: vec3<f32>,
     N: vec3<f32>,
     V: vec3<f32>,
     albedo: vec3<f32>,
     ocean_mask: f32,
-    pos_inv_range_sq: vec4<f32>,
-    dir_cos_outer: vec4<f32>,
-    power_cos_inner: vec4<f32>,
+    light_pos: vec3<f32>,
+    geom: vec4<f32>,
 ) -> vec3<f32> {
-    if dot(power_cos_inner.rgb, power_cos_inner.rgb) <= 1e-8 {
-        return vec3<f32>(0.0);
+    let irradiance = geom.rgb;
+    let ndotl = geom.w;
+    var spec = 0.0;
+    if ocean_mask > 0.0 {
+        let L = normalize(light_pos - P);
+        let H = normalize(L + V);
+        spec = pow(max(dot(N, H), 0.0), 40.0) * ocean_mask * 0.35;
     }
-    let to_light = pos_inv_range_sq.xyz - P;
-    let dist_sq = dot(to_light, to_light);
-    if dist_sq < 1e-4 {
-        return vec3<f32>(0.0);
-    }
-    let L = to_light * inverseSqrt(dist_sq);
-    let ndotl = max(dot(N, L), 0.0);
-    if ndotl <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-
-    // Filament distance & range attenuation (matching Bevy PBR)
-    let factor = dist_sq * pos_inv_range_sq.w;
-    if factor >= 1.0 {
-        return vec3<f32>(0.0);
-    }
-    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-
-    // Spot cone falloff
-    let cd = dot(-dir_cos_outer.xyz, L);
-    let cos_outer = dir_cos_outer.w;
-    let cos_inner = power_cos_inner.w;
-    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-    let spot_atten = cone_t * cone_t;
-
-    // Convert Bevy candela-equivalent lux into ACES display radiance (calibrated to Bevy PBR EV100 exposure)
-    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2800.0;
-
-    let H = normalize(L + V);
-    let spec = pow(max(dot(N, H), 0.0), 40.0) * ocean_mask * 0.35;
     return irradiance * (albedo * ndotl + vec3<f32>(spec) * ndotl);
 }
 
@@ -213,32 +226,68 @@ fn fragment(
         earth.doppler_params.x,
     );
 
-    // Sample all surface textures with explicit seam-free mipmap gradients
+    // Sample core day/surface textures with explicit seam-free mipmap gradients
     let day_albedo = textureSampleGrad(day_tex, day_sampler, uv, grad_x, grad_y).rgb;
-    let night_raw = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
     let surf_data = textureSampleGrad(surface_tex, surface_sampler, uv, grad_x, grad_y);
     let ocean_mask = smoothstep(0.35, 0.65, surf_data.b);
-
-    // Spectral Doppler on reflected planetary surface albedo & white sunlight
-    let day_albedo_shifted = spectral_reflected_sunlight_rgb(day_albedo, d_pixel);
-    let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
-    let doppler_visor = white_doppler * visor_tint;
-    let thermal_pixel = spectral_planet_thermal_rgb(earth.doppler_params.y, d_pixel) * visor_tint;
 
     // Apply topographic mountain normal relief strictly on continents (oceans stay smooth)
     let flat_n = vec2<f32>(0.5, 0.5);
     let normal_xy = mix(surf_data.rg, flat_n, ocean_mask);
     let N_surf = perturb_normal(N_geom, earth.planet_north_and_pad.xyz, normal_xy);
 
-    // Cloud density directly overhead & slightly parallax-shifted opposite Sol for 3D cloud shadows
-    let cloud_uv = vec2<f32>(uv.x + cloud_offset, uv.y);
-    let cloud_here = textureSampleGrad(clouds_tex, clouds_sampler, cloud_uv, grad_x, grad_y).r;
-    let shadow_uv = vec2<f32>(cloud_uv.x - 0.0012, clamp(cloud_uv.y + 0.0004, 0.001, 0.999));
-    let cloud_shadow_density = textureSampleGrad(clouds_tex, clouds_sampler, shadow_uv, grad_x, grad_y).r;
-
-    // 4. Physical Solar Day Illumination & Precomputed Bruneton Atmospheric Transmittance
+    // 4. Physical Solar Day Geometry & Gated Texture Fetches (skip 16K night_tex on day side & 8K cloud shadow on night side!)
     let r_atmo = r_earth + 100000.0;
     let ndotl_geom = dot(N_geom, sun_dir);
+    let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
+    let day_sky_vis = smoothstep(-0.08, 0.20, ndotl_geom);
+
+    // Evaluate cheap spotlight cone/range geometry BEFORE cloud shadow & expensive D^2 spectral math
+    let has_bow = dot(earth.bow_spot_power_cos_inner.rgb, earth.bow_spot_power_cos_inner.rgb) > 1e-8;
+    let has_belly = dot(earth.belly_spot_power_cos_inner.rgb, earth.belly_spot_power_cos_inner.rgb) > 1e-8;
+    var bow_geom = vec4<f32>(0.0);
+    var belly_geom = vec4<f32>(0.0);
+    if has_bow {
+        bow_geom = eval_spotlight_geom(
+            P, N_surf,
+            earth.bow_spot_pos_inv_range_sq,
+            earth.bow_spot_dir_cos_outer,
+            earth.bow_spot_power_cos_inner,
+        );
+    }
+    if has_belly {
+        belly_geom = eval_spotlight_geom(
+            P, N_surf,
+            earth.belly_spot_pos_inv_range_sq,
+            earth.belly_spot_dir_cos_outer,
+            earth.belly_spot_power_cos_inner,
+        );
+    }
+    let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
+    let belly_active = belly_geom.w > 0.0 && max(belly_geom.r, max(belly_geom.g, belly_geom.b)) > 1e-6;
+
+    // Spectral Doppler on reflected planetary surface albedo & (when needed) white sunlight
+    let day_albedo_shifted = spectral_reflected_sunlight_rgb(day_albedo, d_pixel);
+    let need_white_doppler = (ocean_mask > 0.0 && ndotl_geom > -0.08) || night_mask > 0.0;
+    var white_doppler = vec3<f32>(1.0);
+    if need_white_doppler {
+        white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
+    }
+    let doppler_visor = white_doppler * visor_tint;
+    let thermal_pixel = spectral_planet_thermal_rgb(earth.doppler_params.y, d_pixel) * visor_tint;
+
+    // Cloud density directly overhead & slightly parallax-shifted opposite Sol (gated to pixels that use them!)
+    let cloud_uv = vec2<f32>(uv.x + cloud_offset, uv.y);
+    var cloud_here = 0.0;
+    if (ocean_mask > 0.0 && ndotl_geom > -0.08) || night_mask > 0.0 {
+        cloud_here = textureSampleGrad(clouds_tex, clouds_sampler, cloud_uv, grad_x, grad_y).r;
+    }
+    var cloud_shadow_density = 0.0;
+    if ndotl_geom > -0.02 || bow_active {
+        let shadow_uv = vec2<f32>(cloud_uv.x - 0.0012, clamp(cloud_uv.y + 0.0004, 0.001, 0.999));
+        cloud_shadow_density = textureSampleGrad(clouds_tex, clouds_sampler, shadow_uv, grad_x, grad_y).r;
+    }
+
     let ndotl_relief = max(dot(N_surf, sun_dir), 0.0);
     let sun_vis = solar_horizon_visibility(r_earth, ndotl_geom, r_earth, 0.00465);
     let solar_grazing = max(ndotl_geom, 0.0);
@@ -250,21 +299,26 @@ fn fragment(
     let cloud_shadow_floor = mix(0.38, 0.56, ocean_mask);
     let cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density * smoothstep(-0.02, 0.25, ndotl_geom));
 
-    // Exact physical Rayleigh + Mie + Ozone solar transmittance normalized to noon white-balance:
-    // preserves vivid Blue Marble colors at midday and naturally turns sunlight gold -> crimson at sunset!
-    let t_noon = max(sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, 1.0, r_earth, r_atmo), vec3<f32>(0.05));
-    let t_sun_raw = sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, max(ndotl_geom, 0.0), r_earth, r_atmo);
-    let sun_trans_col = clamp(t_sun_raw / t_noon, vec3<f32>(0.0), vec3<f32>(1.15));
+    // Precomputed noon solar transmittance (zero per-pixel LUT fetch!) + night-gated solar transmittance LUT
+    let t_noon = max(earth.t_noon_and_pad.xyz, vec3<f32>(0.05));
+    var t_sun_raw = vec3<f32>(0.0);
+    var sun_trans_col = vec3<f32>(0.0);
+    if ndotl_geom > -0.08 {
+        t_sun_raw = sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, max(ndotl_geom, 0.0), r_earth, r_atmo);
+        sun_trans_col = clamp(t_sun_raw / t_noon, vec3<f32>(0.0), vec3<f32>(1.15));
+    }
 
     // 5. Physical Ocean Lighting: Sun-Glint + Subsurface Marine Scatter + Fresnel Daytime Sky Reflection
-    let H = normalize(sun_dir + V);
-    let ndoth = max(dot(N_surf, H), 0.0);
-    let glint_core = pow(ndoth, 72.0) * 0.90;
-    let glint_sheen = pow(ndoth, 14.0) * 0.14;
-    let ocean_spec = (glint_core + glint_sheen) * ocean_mask * cloud_shadow * sun_vis * smoothstep(0.0, 0.15, ndotl_geom);
+    var ocean_spec = 0.0;
+    if ocean_mask > 0.0 && ndotl_geom > 0.0 {
+        let H = normalize(sun_dir + V);
+        let ndoth = max(dot(N_surf, H), 0.0);
+        let glint_core = pow(ndoth, 72.0) * 0.90;
+        let glint_sheen = pow(ndoth, 14.0) * 0.14;
+        ocean_spec = (glint_core + glint_sheen) * ocean_mask * cloud_shadow * sun_vis * smoothstep(0.0, 0.15, ndotl_geom);
+    }
 
     let ndotv = clamp(dot(N_geom, V), 0.0, 1.0);
-    let day_sky_vis = smoothstep(-0.08, 0.20, ndotl_geom);
     let ocean_sun_level = day_sky_vis * mix(0.35, 1.0, solar_grazing);
     let ocean_subsurface = vec3<f32>(0.026, 0.105, 0.245)
         * (ocean_mask * ocean_sun_level * cloud_shadow)
@@ -272,13 +326,16 @@ fn fragment(
 
     // Physical Fresnel ocean sky reflection tinted by real solar transmittance (aerial perspective is now
     // computed purely in `earth_atmosphere.wgsl` via physical optical depth — zero duplicate fake haze!)
-    let one_minus_ndotv = max(1.0 - ndotv, 0.0);
-    let om2 = one_minus_ndotv * one_minus_ndotv;
-    let fresnel_water = 0.045 + 0.955 * (om2 * om2);
-    let sky_reflect_col = mix(vec3<f32>(0.18, 0.44, 0.90), sun_trans_col * vec3<f32>(0.85, 0.48, 0.26), 1.0 - clamp(t_sun_raw.b / max(t_noon.b, 0.05), 0.0, 1.0));
-    let ocean_sky_reflect = sky_reflect_col
-        * (fresnel_water * 0.56 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
-        * doppler_visor * sun_scale;
+    var ocean_sky_reflect = vec3<f32>(0.0);
+    if ocean_mask > 0.0 && day_sky_vis > 0.0 {
+        let one_minus_ndotv = max(1.0 - ndotv, 0.0);
+        let om2 = one_minus_ndotv * one_minus_ndotv;
+        let fresnel_water = 0.045 + 0.955 * (om2 * om2);
+        let sky_reflect_col = mix(vec3<f32>(0.18, 0.44, 0.90), sun_trans_col * vec3<f32>(0.85, 0.48, 0.26), 1.0 - clamp(t_sun_raw.b / max(t_noon.b, 0.05), 0.0, 1.0));
+        ocean_sky_reflect = sky_reflect_col
+            * (fresnel_water * 0.56 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
+            * doppler_visor * sun_scale;
+    }
 
     // Tiny isotropic starlight ambient + soft blue-violet civil-twilight sky bounce
     let ambient = day_albedo_shifted * (vec3<f32>(0.0025, 0.0032, 0.0048) + vec3<f32>(0.18, 0.28, 0.55) * twilight_sky_bounce * sun_scale) * visor_tint;
@@ -286,31 +343,30 @@ fn fragment(
     let spec_lit = sun_trans_col * doppler_visor * (ocean_spec * sun_scale);
     let day_contrib = land_lit + spec_lit + ocean_subsurface + ocean_sky_reflect + ambient;
 
-    // 7. Night-Side City Lights
-    let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
-    let cloud_city_atten = mix(1.0, 0.38, cloud_here);
-    let city_lum = max(night_raw.r, max(night_raw.g, night_raw.b));
-    let city_color = mix(vec3<f32>(1.0, 0.64, 0.28), vec3<f32>(1.0, 0.88, 0.68), smoothstep(0.15, 0.85, city_lum));
-    let city_contrib = night_raw * city_color * (2.3 * earth.thermal_and_night_scale.a * night_mask * cloud_city_atten)
-        * white_doppler;
+    // 7. Night-Side City Lights (16K night_tex strictly gated to night/terminator pixels!)
+    var city_contrib = vec3<f32>(0.0);
+    if night_mask > 0.0 {
+        let night_raw = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
+        let cloud_city_atten = mix(1.0, 0.38, cloud_here);
+        let city_lum = max(night_raw.r, max(night_raw.g, night_raw.b));
+        let city_color = mix(vec3<f32>(1.0, 0.64, 0.28), vec3<f32>(1.0, 0.88, 0.68), smoothstep(0.15, 0.85, city_lum));
+        city_contrib = night_raw * city_color * (2.3 * earth.thermal_and_night_scale.a * night_mask * cloud_city_atten)
+            * white_doppler;
+    }
 
-    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2), cloud shadows,
-    //    ocean marine subsurface blue, and atmospheric Rayleigh aerial haze matching sunlight!
+    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2) — spectral math ONLY inside cone!
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
-    let has_bow = dot(earth.bow_spot_power_cos_inner.rgb, earth.bow_spot_power_cos_inner.rgb) > 1e-8;
-    let has_belly = dot(earth.belly_spot_power_cos_inner.rgb, earth.belly_spot_power_cos_inner.rgb) > 1e-8;
-    if has_bow || has_belly {
+    if bow_active || belly_active {
         let d_spot = d_pixel * d_pixel;
         let spot_albedo = spectral_reflected_sunlight_rgb(day_albedo, d_spot);
-        let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
-        let spot_cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density);
-        if has_bow {
-            let raw_bow = eval_spotlight(
+        if bow_active {
+            let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
+            let spot_cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density);
+            let raw_bow = finish_spotlight_lit(
                 P, N_surf, V, spot_albedo, ocean_mask,
-                earth.bow_spot_pos_inv_range_sq,
-                earth.bow_spot_dir_cos_outer,
-                earth.bow_spot_power_cos_inner,
+                earth.bow_spot_pos_inv_range_sq.xyz,
+                bow_geom,
             );
             // Measure beam irradiance scale for marine blue subsurface & Rayleigh aerial perspective
             let bow_scale = clamp(max(raw_bow.r, max(raw_bow.g, raw_bow.b)) * 1.8, 0.0, 1.4);
@@ -318,12 +374,11 @@ fn fragment(
             let spot_aerial = vec3<f32>(0.14, 0.38, 0.90) * (pow(1.0 - ndotv, 2.5) * 0.34 * bow_scale) * spot_white;
             bow_lit = raw_bow * spot_cloud_shadow + spot_marine + spot_aerial;
         }
-        if has_belly {
-            belly_lit = eval_spotlight(
+        if belly_active {
+            belly_lit = finish_spotlight_lit(
                 P, N_surf, V, spot_albedo, ocean_mask,
-                earth.belly_spot_pos_inv_range_sq,
-                earth.belly_spot_dir_cos_outer,
-                earth.belly_spot_power_cos_inner,
+                earth.belly_spot_pos_inv_range_sq.xyz,
+                belly_geom,
             );
         }
     }

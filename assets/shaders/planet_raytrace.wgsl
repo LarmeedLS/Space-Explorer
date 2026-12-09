@@ -59,47 +59,56 @@ var albedo_tex: texture_2d<f32>;
 @group(2) @binding(2)
 var albedo_sampler: sampler;
 
-fn eval_spotlight(
+// Phase 1 spotlight test: pure cheap range/normal/cone check (avoids spectral_reflected_sunlight_rgb outside cone!).
+fn eval_spotlight_geom(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    pos_inv_range_sq: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    power_cos_inner: vec4<f32>,
+) -> vec4<f32> {
+    let to_light = pos_inv_range_sq.xyz - P;
+    let dist_sq = dot(to_light, to_light);
+    if dist_sq < 1e-4 {
+        return vec4<f32>(0.0);
+    }
+    let factor = dist_sq * pos_inv_range_sq.w;
+    if factor >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let L = to_light * inverseSqrt(dist_sq);
+    let ndotl = max(dot(N, L), 0.0);
+    if ndotl <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let cd = dot(-dir_cos_outer.xyz, L);
+    let cos_outer = dir_cos_outer.w;
+    if cd <= cos_outer {
+        return vec4<f32>(0.0);
+    }
+    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+    let cos_inner = power_cos_inner.w;
+    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+    let spot_atten = cone_t * cone_t;
+    // Calibrated to Bevy PBR EV100 exposure (~1/(1000*pi)) with Lommel-Seeliger regolith scatter
+    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2400.0;
+    return vec4<f32>(irradiance, ndotl);
+}
+
+fn finish_spotlight_lit(
     P: vec3<f32>,
     N: vec3<f32>,
     V: vec3<f32>,
     albedo: vec3<f32>,
     roughness: f32,
-    pos_inv_range_sq: vec4<f32>,
-    dir_cos_outer: vec4<f32>,
-    power_cos_inner: vec4<f32>,
+    light_pos: vec3<f32>,
+    geom: vec4<f32>,
 ) -> vec3<f32> {
-    if dot(power_cos_inner.rgb, power_cos_inner.rgb) <= 1e-8 {
-        return vec3<f32>(0.0);
-    }
-    let to_light = pos_inv_range_sq.xyz - P;
-    let dist_sq = dot(to_light, to_light);
-    if dist_sq < 1e-4 {
-        return vec3<f32>(0.0);
-    }
-    let L = to_light * inverseSqrt(dist_sq);
-    let ndotl = max(dot(N, L), 0.0);
-    if ndotl <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-
-    let factor = dist_sq * pos_inv_range_sq.w;
-    if factor >= 1.0 {
-        return vec3<f32>(0.0);
-    }
-    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-
-    let cd = dot(-dir_cos_outer.xyz, L);
-    let cos_outer = dir_cos_outer.w;
-    let cos_inner = power_cos_inner.w;
-    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-    let spot_atten = cone_t * cone_t;
-
-    // Calibrated to Bevy PBR EV100 exposure (~1/(1000*pi)) with Lommel-Seeliger regolith scatter
-    // so dark matte moons (Luna, Mercury, Callisto, Haumea) illuminate cleanly under Flood & High Beam
-    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2400.0;
+    let irradiance = geom.rgb;
+    let ndotl = geom.w;
     let ndotl_regolith = mix(ndotl, pow(ndotl, 0.72), clamp((roughness - 0.50) * 1.5, 0.0, 0.65));
+    let L = normalize(light_pos - P);
     let H = normalize(L + V);
     let spec_pow = mix(48.0, 8.0, roughness);
     let spec_strength = mix(0.22, 0.02, roughness);
@@ -220,16 +229,18 @@ fn fragment(
     }
 
     // Subtle specular sheen for icy worlds (Europa, Enceladus) & smooth gas giants
-    // Only evaluate specular Doppler tint when specular energy is non-negligible (cuts relativistic ALU in half!)
-    let H = normalize(sun_dir + V);
-    let ndoth = max(dot(N_world, H), 0.0);
-    let spec_pow = mix(42.0, 6.0, roughness);
-    let spec_weight = mix(0.18, 0.012, roughness);
-    let spec_scalar = pow(ndoth, spec_pow) * spec_weight * terminator_wrap * sun_scale * visor_tint;
+    // Only evaluate specular power & Doppler tint on lit hemisphere when specular energy is non-negligible
     var spec_lit = vec3<f32>(0.0);
-    if spec_scalar > 1e-4 {
-        let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
-        spec_lit = white_doppler * spec_scalar;
+    if terminator_wrap > 0.0 {
+        let H = normalize(sun_dir + V);
+        let ndoth = max(dot(N_world, H), 0.0);
+        let spec_pow = mix(42.0, 6.0, roughness);
+        let spec_weight = mix(0.18, 0.012, roughness);
+        let spec_scalar = pow(ndoth, spec_pow) * spec_weight * terminator_wrap * sun_scale * visor_tint;
+        if spec_scalar > 1e-4 {
+            let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
+            spec_lit = white_doppler * spec_scalar;
+        }
     }
 
     // Subtle cosmic starlight ambient floor so unlit night hemispheres stay dimly legible
@@ -238,29 +249,49 @@ fn fragment(
     let day_contrib = albedo_shifted * (diffuse_lit * 1.12 * sun_scale * visor_tint) + spec_lit + ambient;
 
     // 5. Ship bow & ventral belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
-    //    Photon shifts by D (ship -> planet) and shifts a second time by D (planet -> ship) => D_spot = D^2.
+    //    Check range/cone geometry FIRST so spectral_reflected_sunlight_rgb only runs inside the beam!
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
     let has_bow = dot(planet.bow_spot_power_cos_inner.rgb, planet.bow_spot_power_cos_inner.rgb) > 1e-8;
     let has_belly = dot(planet.belly_spot_power_cos_inner.rgb, planet.belly_spot_power_cos_inner.rgb) > 1e-8;
     if has_bow || has_belly {
-        let d_spot = d_pixel * d_pixel;
-        let spot_albedo = spectral_reflected_sunlight_rgb(albedo, d_spot);
+        var bow_geom = vec4<f32>(0.0);
+        var belly_geom = vec4<f32>(0.0);
         if has_bow {
-            bow_lit = eval_spotlight(
-                P, N_world, V, spot_albedo, roughness,
+            bow_geom = eval_spotlight_geom(
+                P, N_world,
                 planet.bow_spot_pos_inv_range_sq,
                 planet.bow_spot_dir_cos_outer,
                 planet.bow_spot_power_cos_inner,
             );
         }
         if has_belly {
-            belly_lit = eval_spotlight(
-                P, N_world, V, spot_albedo, roughness,
+            belly_geom = eval_spotlight_geom(
+                P, N_world,
                 planet.belly_spot_pos_inv_range_sq,
                 planet.belly_spot_dir_cos_outer,
                 planet.belly_spot_power_cos_inner,
             );
+        }
+        let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
+        let belly_active = belly_geom.w > 0.0 && max(belly_geom.r, max(belly_geom.g, belly_geom.b)) > 1e-6;
+        if bow_active || belly_active {
+            let d_spot = d_pixel * d_pixel;
+            let spot_albedo = spectral_reflected_sunlight_rgb(albedo, d_spot);
+            if bow_active {
+                bow_lit = finish_spotlight_lit(
+                    P, N_world, V, spot_albedo, roughness,
+                    planet.bow_spot_pos_inv_range_sq.xyz,
+                    bow_geom,
+                );
+            }
+            if belly_active {
+                belly_lit = finish_spotlight_lit(
+                    P, N_world, V, spot_albedo, roughness,
+                    planet.belly_spot_pos_inv_range_sq.xyz,
+                    belly_geom,
+                );
+            }
         }
     }
 

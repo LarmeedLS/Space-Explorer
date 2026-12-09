@@ -136,13 +136,16 @@ fn fragment(
 
     let day_rgb = cloud_sun_col * (day_lit * sun_scale * 1.12) * doppler_visor;
 
-    // Subtle night-side city light diffusion glowing softly through clouds directly above megacities
+    // Subtle night-side city light diffusion glowing softly through clouds (16K night_tex gated to night side!)
     let night_mask = smoothstep(0.05, -0.18, ndotl);
-    let city_under = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
-    let city_glow = city_under * vec3<f32>(1.0, 0.70, 0.35)
-        * (0.28 * visor_tint * night_mask) * white_doppler;
+    var city_glow = vec3<f32>(0.0);
+    if night_mask > 0.0 {
+        let city_under = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
+        city_glow = city_under * vec3<f32>(1.0, 0.70, 0.35)
+            * (0.28 * visor_tint * night_mask) * white_doppler;
+    }
 
-    // Ship bow spotlight illumination on Earth's dark-side cloud banks (with exact D^2 double-Doppler)
+    // Ship bow spotlight illumination on Earth's dark-side cloud banks (spectral math gated inside cone!)
     var spot_cloud_rgb = vec3<f32>(0.0);
     var spot_boost = 0.0;
     if dot(clouds.bow_spot_power_cos_inner.rgb, clouds.bow_spot_power_cos_inner.rgb) > 1e-8 {
@@ -154,18 +157,22 @@ fn fragment(
             let L = to_light * inverseSqrt(dist_sq);
             let ndotl_spot = max(dot(N, L), 0.0);
             if ndotl_spot > 0.0 {
-                let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-                let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
                 let cd = dot(-clouds.bow_spot_dir_cos_outer.xyz, L);
                 let cos_outer = clouds.bow_spot_dir_cos_outer.w;
-                let cos_inner = clouds.bow_spot_power_cos_inner.w;
-                let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-                let irrad = (clouds.bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2800.0;
-                let d_spot = d_pixel * d_pixel;
-                let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
-                let lit_c = irrad * spot_white * (0.25 + 0.75 * ndotl_spot) * visor_tint;
-                spot_cloud_rgb = lit_c;
-                spot_boost = clamp(max(lit_c.r, max(lit_c.g, lit_c.b)) * 1.8, 0.0, 1.0);
+                if cd > cos_outer {
+                    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+                    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+                    let cos_inner = clouds.bow_spot_power_cos_inner.w;
+                    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+                    let irrad = (clouds.bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2800.0;
+                    if max(irrad.r, max(irrad.g, irrad.b)) > 1e-6 {
+                        let d_spot = d_pixel * d_pixel;
+                        let spot_white = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_spot);
+                        let lit_c = irrad * spot_white * (0.25 + 0.75 * ndotl_spot) * visor_tint;
+                        spot_cloud_rgb = lit_c;
+                        spot_boost = clamp(max(lit_c.r, max(lit_c.g, lit_c.b)) * 1.8, 0.0, 1.0);
+                    }
+                }
             }
         }
     }

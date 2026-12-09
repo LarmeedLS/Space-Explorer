@@ -194,66 +194,137 @@ pub fn ship_flashlight_input_system(
 
 /// Synchronizes bow SpotLights, ventral landing floodlight, visible LED strip emissive glow,
 /// and local bow hull PointLights.
+///
+/// Bow spotlight power & reach adapt purely to what is physically **in front of the ship's beam**
+/// (line-of-sight cone scan across celestial bodies & stations), completely independent of your
+/// `[T]` navigation lock:
+/// - Big planets in front of you receive strong, wide-reaching illumination (`size_boost` + `max_reach`).
+/// - Smaller moons or close stations in front of you receive gentler, appropriately scaled light.
+/// - Sub-pixel distant specks (e.g. Station Alpha from thousands of km away) never steal beam focus
+///   from a resolved planet behind them.
 pub fn ship_flashlight_update_system(
     state: Res<ShipFlashlightState>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
     shuttle_query: Query<(&UniversalPosition, &Transform), (With<Shuttle>, Without<ShipFloodlight>, Without<ShipBellyFloodlight>)>,
-    body_upos_query: Query<&UniversalPosition, Without<Shuttle>>,
+    bodies_query: Query<
+        (Entity, &UniversalPosition, &crate::celestial::CelestialBody),
+        (
+            Without<Shuttle>,
+            Without<crate::celestial::PrimaryStar>,
+            Without<crate::raytrace::GravitatingCompactObject>,
+        ),
+    >,
     mut lights_query: Query<(&mut SpotLight, Option<&mut Transform>), (With<ShipFloodlight>, Without<ShipBellyFloodlight>, Without<Shuttle>)>,
     mut belly_query: Query<&mut SpotLight, (With<ShipBellyFloodlight>, Without<ShipFloodlight>)>,
     mut glow_query: Query<&mut PointLight, With<ShipFloodlightGlow>>,
     led_query: Query<&MeshMaterial3d<StandardMaterial>, With<ShipFloodlightLed>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
-    let (surface_alt, body_radius, focus_entity) = nav
-        .as_ref()
-        .map(|n| {
-            // Prefer the locked target when pointing near it and within its full spotlight falloff
-            // envelope (`range = 3 * max_reach + 2 * R`) so High Beam fades in smoothly from 0% via
-            // inverse-square + Filament falloff instead of popping abruptly at `2 * max_reach`.
-            if let Some(t_alt) = n.altitude_m {
-                let target_reach = high_beam_max_reach_m(n.target_radius_m);
-                let full_falloff_range = target_reach * 3.0 + n.target_radius_m.max(0.0) * 2.0;
-                if n.target_entity.is_some()
-                    && n.is_in_front
-                    && n.bearing_deg.abs() <= 40.0
-                    && t_alt <= full_falloff_range * 1.1
-                {
-                    return (t_alt, n.target_radius_m, n.target_entity);
-                }
-            }
-            if let Some(c_alt) = n.closest_altitude_m {
-                (c_alt, n.closest_body_radius_m, n.closest_body_entity)
-            } else if let Some(t_alt) = n.altitude_m {
-                (t_alt, n.target_radius_m, n.target_entity)
-            } else {
-                (50_000.0, 1_000_000.0, None)
-            }
-        })
-        .unwrap_or((50_000.0, 1_000_000.0, None));
-
     // Pitch bow spotlights slightly further downward in Flood mode (-15 deg) for terrain ahead,
-    // and straight forward (-3 deg) in HighBeam mode for orbital targeting.
+    // and straight forward (-3 deg) in HighBeam mode for orbital illumination.
     let bow_pitch_rad = match state.mode {
         FlashlightMode::Flood => -15.0_f32.to_radians(),
         _ => -3.0_f32.to_radians(),
     };
     let bow_rot = Quat::from_rotation_x(bow_pitch_rad);
+    let cone_outer_rad: f64 = match state.mode {
+        FlashlightMode::Flood => 58.0_f64.to_radians(),
+        _ => 36.0_f64.to_radians(),
+    };
+    const CENTER_CONE_RAD: f64 = 0.14; // ~8 deg around beam centerline
+    const RESOLVED_MIN_ANG_R: f64 = 0.003; // ~0.34 deg diameter (~25 km for Station Alpha, ~580,000 km for Luna)
 
-    // Compensate forward slant distance when the ship levels out parallel to a dark planet's ground
-    // (e.g. landing on Haumea's dark equator where the forward beam strikes terrain ahead at slant
-    // distance alt / cos_down rather than straight down at alt).
-    let mut bow_slant_alt = surface_alt;
-    if let (Ok((shuttle_upos, shuttle_tf)), Some(body_ent)) = (shuttle_query.get_single(), focus_entity) {
-        if let Ok(body_upos) = body_upos_query.get(body_ent) {
-            let to_body = (body_upos.0 - shuttle_upos.0).normalize_or_zero().as_vec3();
-            if to_body.length_squared() > 0.5 {
-                let beam_world_dir = (shuttle_tf.rotation * bow_rot * Vec3::NEG_Z).normalize();
-                let cos_down = beam_world_dir.dot(to_body).clamp(0.30, 1.0) as f64;
-                bow_slant_alt = surface_alt / cos_down;
+    // Ventral belly landing floodlight always tracks the surface directly beneath the ship
+    let closest_alt = nav
+        .as_ref()
+        .and_then(|n| n.closest_altitude_m)
+        .unwrap_or(50_000.0);
+    let closest_radius = nav
+        .as_ref()
+        .map(|n| n.closest_body_radius_m)
+        .unwrap_or(1_000_000.0);
+
+    // Pure line-of-sight scan: find the surface physically illuminated in front of the ship's nose
+    let mut best_center_resolved: Option<(f64, f64, f64)> = None; // (surface_alt, radius, slant_alt)
+    let mut best_cone_resolved: Option<(f64, f64, f64)> = None;
+    let mut best_center_any: Option<(f64, f64, f64)> = None;
+
+    if let Ok((shuttle_upos, shuttle_tf)) = shuttle_query.get_single() {
+        let beam_world_dir = (shuttle_tf.rotation * bow_rot * Vec3::NEG_Z)
+            .normalize()
+            .as_dvec3();
+
+        for (_ent, body_upos, body) in bodies_query.iter() {
+            let rel = body_upos.0 - shuttle_upos.0;
+            let dist = rel.length();
+            if dist < 1.0 {
+                continue;
+            }
+            let r = body.physical_radius.max(1.0);
+            let alt = (dist - r).max(0.0);
+
+            // Check whether this body lies within High Beam's smooth falloff envelope
+            let reach = high_beam_max_reach_m(r);
+            let full_falloff = reach * 3.0 + r * 2.0;
+            if alt > full_falloff * 1.1 {
+                continue;
+            }
+
+            let to_body = rel / dist;
+            let cos_angle = to_body.dot(beam_world_dir).clamp(-1.0, 1.0);
+            let angle = cos_angle.acos();
+            let ang_r = (r / dist).clamp(0.0, 1.0).asin();
+
+            // Must overlap the spotlight's outer cone
+            if angle > cone_outer_rad + ang_r {
+                continue;
+            }
+
+            // Compute exact forward slant distance to the illuminated surface along the beam
+            let slant_alt = alt / cos_angle.clamp(0.30, 1.0);
+            let in_center = angle <= CENTER_CONE_RAD + ang_r;
+            let resolved = ang_r >= RESOLVED_MIN_ANG_R;
+
+            if resolved && in_center {
+                if best_center_resolved.map_or(true, |(b_alt, _, _)| alt < b_alt) {
+                    best_center_resolved = Some((alt, r, slant_alt));
+                }
+            } else if resolved {
+                if best_cone_resolved.map_or(true, |(b_alt, _, _)| alt < b_alt) {
+                    best_cone_resolved = Some((alt, r, slant_alt));
+                }
+            } else if in_center {
+                if best_center_any.map_or(true, |(b_alt, _, _)| alt < b_alt) {
+                    best_center_any = Some((alt, r, slant_alt));
+                }
             }
         }
     }
+
+    let (bow_slant_alt, body_radius) = if let Some((_, r, slant)) = best_center_resolved
+        .or(best_cone_resolved)
+        .or(best_center_any)
+    {
+        (slant, r)
+    } else {
+        // Looking into empty space (or minimal headless test without Shuttle/CelestialBody):
+        // smoothly retain closest body scale without depending on the [T] nav target.
+        let mut slant = closest_alt;
+        if let (Ok((shuttle_upos, shuttle_tf)), Some(c_ent)) = (
+            shuttle_query.get_single(),
+            nav.as_ref().and_then(|n| n.closest_body_entity),
+        ) {
+            if let Ok((_, body_upos, _)) = bodies_query.get(c_ent) {
+                let to_body = (body_upos.0 - shuttle_upos.0).normalize_or_zero().as_vec3();
+                if to_body.length_squared() > 0.5 {
+                    let beam_world_dir = (shuttle_tf.rotation * bow_rot * Vec3::NEG_Z).normalize();
+                    let cos_down = beam_world_dir.dot(to_body).clamp(0.30, 1.0) as f64;
+                    slant = closest_alt / cos_down;
+                }
+            }
+        }
+        (slant, closest_radius)
+    };
 
     let (intensity, range, inner_angle, outer_angle) =
         state.mode.spotlight_params(bow_slant_alt, body_radius);
@@ -273,12 +344,12 @@ pub fn ship_flashlight_update_system(
     let (belly_intensity, belly_range) = match state.mode {
         FlashlightMode::Off => (0.0, 1.0),
         FlashlightMode::Flood => {
-            let d = surface_alt.clamp(22.0, 20_000.0) as f32;
+            let d = closest_alt.clamp(22.0, 20_000.0) as f32;
             (1_400.0 * 4.0 * std::f32::consts::PI * d * d, (d * 3.5).clamp(15_000.0, 70_000.0))
         }
         FlashlightMode::HighBeam => {
-            if surface_alt < 25_000.0 {
-                let d = surface_alt.clamp(25.0, 25_000.0) as f32;
+            if closest_alt < 25_000.0 {
+                let d = closest_alt.clamp(25.0, 25_000.0) as f32;
                 (1_800.0 * 4.0 * std::f32::consts::PI * d * d, (d * 3.5).clamp(15_000.0, 85_000.0))
             } else {
                 (0.0, 1.0)
@@ -1995,6 +2066,129 @@ mod tests {
         let (jup_far_int, jup_far_range, _, _) = FlashlightMode::HighBeam.spotlight_params(500_000_000.0, jupiter_r);
         assert!(p9_far_range > 350_000_000.0 && p9_far_int.is_finite());
         assert!(jup_far_range > 1_500_000_000.0 && jup_far_int.is_finite());
+    }
+
+    #[test]
+    fn test_line_of_sight_beam_ignores_nav_target_and_scales_to_visible_body() {
+        let mut app = App::new();
+        app.insert_resource(ShipFlashlightState {
+            mode: FlashlightMode::HighBeam,
+        });
+
+        // Shuttle at origin facing -Z
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                Shuttle::default(),
+                UniversalPosition(DVec3::ZERO),
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        // Terra 25,000 km altitude straight ahead (-Z)
+        let terra_r = 6_371_000.0;
+        let terra_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::CelestialBody {
+                    physical_radius: terra_r,
+                    mass_kg: 5.972e24,
+                },
+                UniversalPosition(DVec3::new(0.0, 0.0, -(25_000_000.0 + terra_r))),
+            ))
+            .id();
+
+        // Station Alpha (80 m) at 24,000 km straight ahead (sub-pixel speck in front of Terra!)
+        let station_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::CelestialBody {
+                    physical_radius: 80.0,
+                    mass_kg: 4.5e5,
+                },
+                UniversalPosition(DVec3::new(0.0, 0.0, -24_000_000.0)),
+            ))
+            .id();
+
+        // Luna 25,000 km altitude directly behind (+Z)
+        let luna_r = 1_737_400.0;
+        let _luna_ent = app
+            .world_mut()
+            .spawn((
+                crate::celestial::CelestialBody {
+                    physical_radius: luna_r,
+                    mass_kg: 7.342e22,
+                },
+                UniversalPosition(DVec3::new(0.0, 0.0, 25_000_000.0 + luna_r)),
+            ))
+            .id();
+
+        let lamp_ent = app
+            .world_mut()
+            .spawn((
+                ShipFloodlight,
+                SpotLight {
+                    intensity: 0.0,
+                    shadows_enabled: false,
+                    ..default()
+                },
+            ))
+            .id();
+
+        // Even with [T] locked onto Station Alpha, beam MUST illuminate Terra in front of us!
+        let mut nav = crate::navigation::NavigationComputer::default();
+        nav.target_entity = Some(station_ent);
+        nav.target_radius_m = 80.0;
+        nav.altitude_m = Some(24_000_000.0);
+        nav.is_in_front = true;
+        nav.bearing_deg = 0.0;
+        nav.closest_body_entity = Some(terra_ent);
+        nav.closest_body_radius_m = terra_r;
+        nav.closest_altitude_m = Some(25_000_000.0);
+        app.insert_resource(nav);
+
+        app.add_systems(Update, ship_flashlight_update_system);
+        app.update();
+
+        let spot_terra = *app.world().get::<SpotLight>(lamp_ent).unwrap();
+        assert!(
+            spot_terra.range > 80_000_000.0,
+            "Looking at Terra while targeting distant Station Alpha must illuminate Terra (range={} m)",
+            spot_terra.range
+        );
+
+        // Turn ship 180 deg to look at Luna (25,000 km away, smaller than Terra) -> less light!
+        app.world_mut()
+            .get_mut::<Transform>(shuttle_ent)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(std::f32::consts::PI);
+        app.update();
+
+        let spot_luna = *app.world().get::<SpotLight>(lamp_ent).unwrap();
+        assert!(
+            spot_luna.intensity < spot_terra.intensity * 0.7,
+            "Looking at smaller Luna must emit less light than big Terra (luna={} vs terra={})",
+            spot_luna.intensity,
+            spot_terra.intensity
+        );
+
+        // Turn back toward Terra & place Station Alpha 10 km ahead -> resolved station adapts down cleanly!
+        app.world_mut()
+            .get_mut::<Transform>(shuttle_ent)
+            .unwrap()
+            .rotation = Quat::IDENTITY;
+        app.world_mut()
+            .get_mut::<UniversalPosition>(station_ent)
+            .unwrap()
+            .0 = DVec3::new(0.0, 0.0, -10_000.0);
+        app.update();
+
+        let spot_station = *app.world().get::<SpotLight>(lamp_ent).unwrap();
+        assert!(
+            spot_station.range < 100_000.0,
+            "Flying 10 km in front of Station Alpha must adapt beam to local station scale (range={} m)",
+            spot_station.range
+        );
     }
 
     #[test]

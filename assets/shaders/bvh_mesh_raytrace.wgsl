@@ -244,42 +244,54 @@ fn trace_bvh_shadow_any(ro: vec3<f32>, rd: vec3<f32>, t_max: f32) -> bool {
     return false;
 }
 
-fn eval_spotlight(
+fn eval_spotlight_geom(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    pos_inv_range_sq: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    power_cos_inner: vec4<f32>,
+) -> vec4<f32> {
+    let to_light = pos_inv_range_sq.xyz - P;
+    let dist_sq = dot(to_light, to_light);
+    if dist_sq < 1e-4 {
+        return vec4<f32>(0.0);
+    }
+    let factor = dist_sq * pos_inv_range_sq.w;
+    if factor >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let L = to_light * inverseSqrt(dist_sq);
+    let ndotl = max(dot(N, L), 0.0);
+    if ndotl <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let cd = dot(-dir_cos_outer.xyz, L);
+    let cos_outer = dir_cos_outer.w;
+    if cd <= cos_outer {
+        return vec4<f32>(0.0);
+    }
+    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+    let cos_inner = power_cos_inner.w;
+    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+    let spot_atten = cone_t * cone_t;
+    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2400.0;
+    return vec4<f32>(irradiance, ndotl);
+}
+
+fn finish_spotlight_lit(
     P: vec3<f32>,
     N: vec3<f32>,
     V: vec3<f32>,
     albedo: vec3<f32>,
     roughness: f32,
-    pos_inv_range_sq: vec4<f32>,
-    dir_cos_outer: vec4<f32>,
-    power_cos_inner: vec4<f32>,
+    light_pos: vec3<f32>,
+    geom: vec4<f32>,
 ) -> vec3<f32> {
-    if dot(power_cos_inner.rgb, power_cos_inner.rgb) <= 1e-8 {
-        return vec3<f32>(0.0);
-    }
-    let to_light = pos_inv_range_sq.xyz - P;
-    let dist_sq = dot(to_light, to_light);
-    if dist_sq < 1e-4 {
-        return vec3<f32>(0.0);
-    }
-    let factor = dist_sq * pos_inv_range_sq.w;
-    if factor >= 1.0 {
-        return vec3<f32>(0.0);
-    }
-    let L = to_light * inverseSqrt(dist_sq);
-    let ndotl = max(dot(N, L), 0.0);
-    if ndotl <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-    let cd = dot(-dir_cos_outer.xyz, L);
-    let cos_outer = dir_cos_outer.w;
-    let cos_inner = power_cos_inner.w;
-    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-    let spot_atten = cone_t * cone_t;
-    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2400.0;
+    let irradiance = geom.rgb;
+    let ndotl = geom.w;
     let ndotl_regolith = mix(ndotl, pow(ndotl, 0.72), clamp((roughness - 0.50) * 1.5, 0.0, 0.65));
+    let L = normalize(light_pos - P);
     let H = normalize(L + V);
     let spec_pow = mix(48.0, 8.0, roughness);
     let spec_strength = mix(0.22, 0.02, roughness);
@@ -382,29 +394,50 @@ fn fragment(
     let ambient = albedo_shifted * vec3<f32>(ambient_floor * 0.85, ambient_floor * 0.95, ambient_floor * 1.25) * visor_tint;
     let day_contrib = albedo_shifted * (terminator_wrap * lommel * shadow_factor * 1.15 * sun_scale * visor_tint) + ambient;
 
-    // 6. Ship bow & belly spotlights with exact Special Relativity round-trip double-Doppler (D^2)
+    // 6. Ship bow & belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
+    //    Evaluate range/cone geometry FIRST so spectral math only runs inside the beam cone!
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
     let has_bow = dot(mesh_u.bow_spot_power_cos_inner.rgb, mesh_u.bow_spot_power_cos_inner.rgb) > 1e-8;
     let has_belly = dot(mesh_u.belly_spot_power_cos_inner.rgb, mesh_u.belly_spot_power_cos_inner.rgb) > 1e-8;
     if has_bow || has_belly {
-        let d_spot = d_pixel * d_pixel;
-        let spot_albedo = spectral_reflected_sunlight_rgb(albedo, d_spot);
+        var bow_geom = vec4<f32>(0.0);
+        var belly_geom = vec4<f32>(0.0);
         if has_bow {
-            bow_lit = eval_spotlight(
-                P_world, N_world, V, spot_albedo, roughness,
+            bow_geom = eval_spotlight_geom(
+                P_world, N_world,
                 mesh_u.bow_spot_pos_inv_range_sq,
                 mesh_u.bow_spot_dir_cos_outer,
                 mesh_u.bow_spot_power_cos_inner,
             );
         }
         if has_belly {
-            belly_lit = eval_spotlight(
-                P_world, N_world, V, spot_albedo, roughness,
+            belly_geom = eval_spotlight_geom(
+                P_world, N_world,
                 mesh_u.belly_spot_pos_inv_range_sq,
                 mesh_u.belly_spot_dir_cos_outer,
                 mesh_u.belly_spot_power_cos_inner,
             );
+        }
+        let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
+        let belly_active = belly_geom.w > 0.0 && max(belly_geom.r, max(belly_geom.g, belly_geom.b)) > 1e-6;
+        if bow_active || belly_active {
+            let d_spot = d_pixel * d_pixel;
+            let spot_albedo = spectral_reflected_sunlight_rgb(albedo, d_spot);
+            if bow_active {
+                bow_lit = finish_spotlight_lit(
+                    P_world, N_world, V, spot_albedo, roughness,
+                    mesh_u.bow_spot_pos_inv_range_sq.xyz,
+                    bow_geom,
+                );
+            }
+            if belly_active {
+                belly_lit = finish_spotlight_lit(
+                    P_world, N_world, V, spot_albedo, roughness,
+                    mesh_u.belly_spot_pos_inv_range_sq.xyz,
+                    belly_geom,
+                );
+            }
         }
     }
 
