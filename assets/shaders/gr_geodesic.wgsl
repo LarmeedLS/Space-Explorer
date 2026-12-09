@@ -61,8 +61,10 @@ fn gr_fbm3(p: vec3<f32>) -> f32 {
 /// `h2 = |x × v|^2` is the conserved squared specific angular momentum; `spin` is Kerr `a*` around local +Y.
 fn gr_geodesic_accel(pos: vec3<f32>, vel: vec3<f32>, h2: f32, spin: f32) -> vec3<f32> {
     let r2 = max(dot(pos, pos), 1e-4);
-    let r = sqrt(r2);
-    let inv_r5 = 1.0 / (r2 * r2 * r);
+    let inv_r = inverseSqrt(r2);
+    let inv_r2 = inv_r * inv_r;
+    let inv_r3 = inv_r2 * inv_r;
+    let inv_r5 = inv_r3 * inv_r2;
     // Exact Schwarzschild null geodesic equation: a = -1.5 * h^2 * x / r^5
     var acc = -1.5 * h2 * pos * inv_r5;
 
@@ -70,9 +72,7 @@ fn gr_geodesic_accel(pos: vec3<f32>, vel: vec3<f32>, h2: f32, spin: f32) -> vec3
     // drags prograde photons closer and pushes retrograde photons outward (creates Kerr D-shadow!)
     if abs(spin) > 1e-4 {
         let spin_axis = vec3<f32>(0.0, spin, 0.0);
-        let inv_r3 = 1.0 / (r2 * r);
-        let drag = cross(spin_axis, vel) * (0.45 * inv_r3);
-        acc += drag;
+        acc += cross(spin_axis, vel) * (0.45 * inv_r3);
     }
     return acc;
 }
