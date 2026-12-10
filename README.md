@@ -33,7 +33,7 @@
   - **Unified 12,000-Star Catalog**: Morgan-Keenan OBAFGKM starfield shared 1:1 via a compact `~0.5 MB` GPU spatial buffer between open space and GR lenses so real background stars bend seamlessly into Einstein rings.
 
 - **Flight Dynamics, Autopilots & Cockpit Avionics**:
-  - True 6-DOF vacuum flight with toggleable Rotational SAS damping, `0.0001×–1000×` time scale, emergency retro-braking, and size-adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
+  - True 6-DOF vacuum flight with toggleable Rotational SAS damping, `0.0001×–1000×` time scale, emergency retro-braking, and line-of-sight adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
   - **Autopilot Modes**: Target Focus (<kbd>F</kbd>), Force-Focus with free roll (<kbd>Ctrl+F</kbd>), momentum-preserving release (<kbd>Shift+F</kbd>), physical **Circular Orbit Insertion (<kbd>J</kbd>)**, predictive **Hyperdrive Warp (<kbd>H</kbd>)**, and **Lorentz Brachistochrone (<kbd>L</kbd>)**.
   - **Cockpit HUD & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Orbital Radar (<kbd>N</kbd>)** zooming up to `3,000 ly`, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, and in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**.
   - **Dual Camera System (<kbd>V</kbd>)**: First-person Cockpit and Third-person Chase cameras with free-look orbit, zoom, and terrain ground-clearance protection.
@@ -108,7 +108,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Lateral Strafe** | `A` / `D` (`Q` / `D` on AZERTY) | Port / starboard translation thrusters |
 | **Vertical Thrusters / Liftoff** | `Space` / `C` | Dorsal / ventral thrust; `Space` lifts straight off surfaces |
 | **Boost (Afterburner)** | `Left Shift` | High-acceleration impulse burn |
-| **Target / Local Retro-Brake** | `X` | Cancels spin and matches velocity with target / closest body |
+| **Target / Local Retro-Brake** | `X` | Cancels spin and matches velocity with closest dominant body (or station within 20–100 km) |
 | **Universal Solar Brake** | `Shift + X` | Brakes to 0 m/s in the Solar rest frame |
 | **Pitch & Yaw Steering** | `Mouse` or `Arrow Keys` | Attitude control (yaw steering remains active while landed) |
 | **Roll Steering** | `Q` / `E` (`A` / `E` on AZERTY) | Axial roll rotation |
@@ -181,26 +181,31 @@ Space-Explorer/
 │   ├── shaders/             # Per-pixel ray-tracing, CIE 1931 spectral, LUT atmosphere & RK4 GR WGSL shaders
 │   └── textures/planets/    # High-resolution planetary KTX2 textures & ring maps
 ├── src/
-│   ├── main.rs              # App entry, ECS system schedule, Reversed-Z HDR camera
-│   ├── flight.rs            # 6-DOF flight, SAS, autopilots (H/L/J/F), Leapfrog gravity & landing
+│   ├── main.rs              # App entry, parallel Update/PostUpdate DAGs, Reversed-Z HDR camera
+│   ├── flight.rs            # 6-DOF flight root module, time-stepping, FPS/VSync & engine plumes
+│   ├── flight/              # autopilot.rs (H/L/J), attitude.rs (SAS/F), gravity.rs (Leapfrog/landing), tests.rs
 │   ├── relativity.rs        # Rapidity integration, Lorentz factor, aberration, Doppler & gravity math
 │   ├── gr.rs                # General Relativity telemetry, RK4 compact-object materials & wormholes
-│   ├── raytrace.rs          # Unified GPU ray-scene synchronization & compact-object metadata
+│   ├── raytrace.rs          # Shared ray-proxy culling, offscreen/uniform helpers & compact-object metadata
 │   ├── bvh.rs               # Software BVH builder & GPU storage buffers for irregular 3D moons
 │   ├── atmosphere.rs        # Precomputed 2D Rayleigh + Mie transmittance & multi-scattering LUTs
 │   ├── ephemeris.rs         # Offline J2000 planetary ephemeris & ICRS coordinate transforms
 │   ├── coords.rs            # 64-bit UniversalPosition, TwoSum residuals & 1:1 floating origin
-│   ├── celestial.rs         # Solar System & compact-object hierarchy, texture streaming & optics
+│   ├── celestial.rs         # Celestial root module, Kepler orbits, axial rotation & visor input
+│   ├── celestial/           # materials.rs, optics.rs, solar_system.rs, textures.rs, tests.rs
 │   ├── camera.rs            # Cockpit & Chase cameras with landed surface elevation clamp
-│   ├── navigation.rs        # Targeting computer, altitude telemetry & HUD reticle
-│   ├── radar.rs             # Interactive 2D Solar System & interstellar orbital radar (up to 3,000 ly)
+│   ├── navigation.rs        # Targeting computer, local reference selection & HUD reticle
+│   ├── radar.rs             # Cached, throttled 2D Solar System & interstellar orbital radar (up to 3,000 ly)
 │   ├── stars.rs             # Unified 12,000-star GPU catalog, 3-band cosmic continuum & CMB dome
-│   ├── ui.rs                # Cockpit HUD, relativistic & GR gauges, visor & MFD overlay
-│   └── world.rs             # Spacecraft scene assembly, floodlights & dual-layer solar/NS lighting
+│   ├── ui.rs                # UI root module, HUD state/markers & change-gated mutation helpers
+│   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, loading.rs, formatting.rs, tests.rs
+│   ├── perf.rs              # Opt-in benchmark telemetry (FPS, 1% lows, frametimes, CPU/RAM/VRAM)
+│   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & dual-layer solar/NS lighting
 ├── tools/
 │   ├── install_desktop.sh   # Linux .desktop & Wayland taskbar icon installer
 │   ├── version.sh           # Version bump, CHANGELOG editor & interactive Git release workflow
 │   ├── package.sh           # Standalone Linux/Windows 7z release bundler
+│   ├── compare_perf.py      # Side-by-side FPS, 1% low & frametime benchmark comparison table
 │   ├── compress_textures_ktx2.sh
 │   └── convert_skins.sh
 ├── CHANGELOG.md             # Version history (source for GitHub Release notes)

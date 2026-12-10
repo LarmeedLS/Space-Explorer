@@ -3,6 +3,44 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.1] - 2026-12-10
+
+### Performance & Optimizations
+- **Ray-Tracing & GPU Shader Speedups**:
+  - Enabled unconditional hardware front-face culling (back-face-only proxy rendering) across all ray-traced celestial materials, cutting proxy fragment overdraw roughly in half with a single startup render pipeline per material.
+  - Disabled unused shadow and prepass pipeline hooks on all custom `MaterialPlugin`s, added camera-cone offscreen proxy culling, far-field visibility hides for sub-pixel shells/compact objects, and change-gated GPU uniform updates to eliminate per-frame Vulkan buffer and bind-group churn.
+  - Added zero-trig algebraic Lorentz aberration (`ζ < 6.0`), precomputed LUT-based spectral Doppler weights, and raised the sub-perceptual Doppler deadband (`β ≤ 1.5e-3`) to avoid unnecessary transcendentals at orbital speeds.
+  - Optimized Bruneton–Hillaire atmosphere ray-marching (`atmosphere_common.wgsl`) with carried step coordinates, night-side transmittance fetch skipping, and distance-adaptive step counts.
+  - Gated Terra's 16K night-light and 8K cloud-shadow fetches plus round-trip `D²` spotlight spectral math outside the flashlight cone, and precomputed Terra's `t_noon` transmittance on the CPU.
+  - Sped up Black Hole & Neutron Star curved-spacetime ray-marching (`gr_compact.wgsl` + `gr_geodesic.wgsl`) with `inverseSqrt`, removal of redundant RK4 normalizations, smooth weak-field adaptive stepping, and an analytical weak-field Einstein deflection fast path for outer lensing halos.
+  - Added aft/lateral pixel early-out (`D ≤ 24`) and CPU-precomputed forward-apex radiance in `cmb.wgsl`.
+  - Automatically capped `Bloom::max_mip_dimension` to `256` on integrated GPUs and `< 4 GB` VRAM hardware to reduce HDR post-processing memory bandwidth.
+- **CPU, Multi-Core ECS & Streaming Responsiveness**:
+  - Cached the static Orbital Radar background buffer (`radar.rs`) and throttled rasterization to 30–60 Hz (skipping completely when hidden).
+  - Guarded hidden Full-HUD text formatting and gauge mutations while in Minimal or Hidden HUD mode, throttled telemetry formatting to 30 Hz, and change-gated UI text/color/layout writes.
+  - Replaced monolithic single-threaded `Update` and `PostUpdate` chains with parallel `UpdateSimSet` and `PostSimSet` DAGs so celestial dynamics, optics, and HUD systems run concurrently across CPU cores.
+  - Parallelized startup atmosphere LUT baking across CPU cores via `ComputeTaskPool` and staggered 16K Terra auxiliary RAM texture restores (1 per 100 ms), reducing return-to-Terra frame hitches by ~3×.
+
+### Features
+- **Line-of-Sight Bow Floodlight Auto-Ranging**:
+  - Rewrote bow searchlight auto-ranging (`ship_flashlight_update_system`) to dynamically range and scale beam power to whatever planet, moon, or station is actually in front of the ship — independent of `[T]` navigation target locks.
+- **Developer Performance Profiling Tools**:
+  - Added lightweight frame/hardware benchmark logging (`perf.rs`) and a side-by-side comparison script (`tools/compare_perf.py`) for tracking FPS, 1% lows, frametimes, and memory usage across builds.
+
+### Bug Fixes
+- **Local Brake (`[X]`) Reference-Body Hijacking Near Terra**:
+  - Fixed holding `[X]` (and autopilot `PreBraking`) near Terra — both when hovering at low altitude and when holding `[X]` at Terra spawn in `100×+` fast-forward — unexpectedly locking onto orbiting **Station Alpha** (`7.26 km/s`) and accelerating sideways/away from Terra.
+  - Local reference-body selection (`local_reference_priority_distance`) now ranks bodies by **surface altitude** instead of center-to-center distance and restricts tiny low-mass stations/moons (`R < 50 km`, `M < 10²⁰ kg`) to their local close-approach/docking zone (`20–100 km`), while always keeping stellar-mass compact objects (`RX J1856` & `Gaia BH1`) dominant.
+- **Bow Floodlights Turning Off When Targeting Station Alpha**:
+  - Fixed Terra's night side suddenly going unlit below `~26,500 km` when `[T]` was locked onto Station Alpha by decoupling beam auto-ranging from navigation target selection.
+- **Brief Black Frame on Planet Approach**:
+  - Fixed a momentary single-frame black blink when approaching planets and rings (Terra, Mars, Saturn) by unifying all ray-traced proxy materials onto a single back-face pipeline (eliminating mid-flight async pipeline specialization) and ordering `PostUpdate` optics before `TransformPropagate`.
+
+### Codebase & Architecture
+- Removed dead/legacy systems and code (`UnifiedRayScene`, disabled neon rainbow dust halo, obsolete `UniverseMode` switching and `[U/F10]` UI button, dead star/corona branches in the `StandardMaterial` Doppler fallback, and unused WGSL helpers).
+- Merged `earth_atmosphere.wgsl` and `EarthAtmosphereMaterial` into the unified `AtmosphereShellMaterial` (`atmosphere.wgsl`), and deduplicated shared UV-gradient, spotlight, Reversed-Z depth projection, star beaming, and solar chromaticity helpers into `relativity_ray.wgsl` and `spectral.wgsl`.
+- Split the three largest Rust modules into clean submodules (`src/flight/`, `src/celestial/`, and `src/ui/`).
+
 ## [v0.7.0] - 2026-12-05
 
 > [!NOTE]

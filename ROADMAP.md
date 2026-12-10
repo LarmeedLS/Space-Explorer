@@ -4,12 +4,13 @@ This roadmap tracks completed milestones and planned future features for **Space
 
 ---
 
-## Completed Foundation (`v0.1` – `v0.7.0`)
+## Completed Foundation (`v0.1` – `v0.7.1`)
 
 - [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), dual Ship ($\tau$) / Universe ($t$) clocks, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus, and `[Shift+F]` momentum-preserving release.
 - [x] **True 1:1 Floating-Origin Solar System**: Real-time J2000 ephemeris, all planets, major moons, triaxial ellipsoids (Haumea), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), and smooth planetary touchdown/liftoff.
 - [x] **Per-Pixel Relativistic Ray-Tracing & Precomputed Atmospheres**: 16-band CIE 1931 wavelength-spectral Doppler optics, Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs, Canopy Visor (`[K]`), and 3-band cosmic continuum (20 K Galactic Dust, 2.7255 K CMB, Milky Way Synchrotron Radio up to $\gamma = 10^{12}$).
 - [x] **General Relativity & Compact Objects**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`) and Black Hole (**Gaia BH1**, `1,558 ly`) at ICRS J2000 coordinates, RK4 Schwarzschild/Kerr gravitational lensing of the unified 12,000-star catalog, gravitational time dilation ($\gamma_{\text{grav}}$), tidal gradient telemetry, and interstellar radar zoom (`3,000 ly`).
+- [x] **GPU/CPU Performance & Modular Architecture (`v0.7.1`)**: Unconditional back-face proxy culling, change-gated GPU uniform updates, zero-trig algebraic Lorentz aberration & LUT Doppler, analytical weak-field GR lensing fast path, parallel `Update`/`PostUpdate` ECS DAGs & `ComputeTaskPool` LUT baking, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, deduplicated WGSL shader libraries, and modular `flight/`, `celestial/`, and `ui/` splits.
 
 ---
 
@@ -50,8 +51,8 @@ This roadmap tracks completed milestones and planned future features for **Space
   - Guided in-game explanations and demonstrations of aberration, Doppler shift, beaming, time dilation, CMB, and gravitational lensing.
 
 ### 5. Performance & High-Detail Visual Scaling
-- [ ] **Post-`v0.7.0` GPU Optimization Pass**:
-  - Profile and optimize per-pixel ray-tracing and GR geodesic shaders to recover higher uncapped FPS while maintaining low-VRAM / integrated-GPU support.
+- [x] **Post-`v0.7.0` GPU & CPU Optimization Pass (`v0.7.1`)**:
+  - Profiled and optimized per-pixel ray-tracing, atmosphere marching, GR geodesics, ECS parallelism, and low-VRAM / integrated-GPU scaling.
 - [ ] **GPU Compute Particle Systems**:
   - Simulate `50,000+` physical chunks in **Saturn's Rings** and the **Asteroid Belt**, plus relativistic thruster exhaust plasma plumes via GPU compute shaders or parallel CPU workers.
 - [ ] **Streamed Quadtree / Cubemap Planetary Tiles (`21K+`)**:
