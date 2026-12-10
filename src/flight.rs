@@ -2178,16 +2178,44 @@ pub fn shuttle_input_system(
                         let ref_vel = if close_station_hop {
                             target_vel_now
                         } else {
-                            let mut closest_dist = f64::MAX;
-                            let mut closest_vel = DVec3::ZERO;
-                            for (_, b_upos, _, b_vel_opt, _, _, _, _, _) in celestial_query.iter() {
-                                let d = (upos.0 - b_upos.0).length();
-                                if d < closest_dist {
-                                    closest_dist = d;
-                                    closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                            let mut best_score = f64::MAX;
+                            let mut best_vel = None;
+                            let mut fallback_alt = f64::MAX;
+                            let mut fallback_vel = DVec3::ZERO;
+                            for (b_ent, b_upos, b_body, b_vel_opt, _, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
+                                let rel = -crate::coords::relative_pos_compensated(
+                                    b_upos.0,
+                                    upos.0,
+                                    shuttle.position_residual,
+                                );
+                                let d = rel.length();
+                                let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
+                                    let radial = if d > 0.001 { rel / d } else { DVec3::Y };
+                                    let local_dir = b_tf.rotation.as_dquat().inverse() * radial;
+                                    ellipsoid.surface_radius_in_local_dir(local_dir)
+                                } else {
+                                    b_body.physical_radius
+                                };
+                                let alt = (d - effective_r).max(0.0);
+                                let vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                                if alt < fallback_alt {
+                                    fallback_alt = alt;
+                                    fallback_vel = vel;
+                                }
+                                if let Some(score) = crate::navigation::local_reference_priority_distance(
+                                    b_ent,
+                                    alt,
+                                    effective_r,
+                                    b_body.mass_kg,
+                                    nav.target_entity,
+                                ) {
+                                    if score < best_score {
+                                        best_score = score;
+                                        best_vel = Some(vel);
+                                    }
                                 }
                             }
-                            closest_vel
+                            best_vel.unwrap_or(fallback_vel)
                         };
 
                         let rel_speed_to_ref = (rel_state.velocity - ref_vel).length();
@@ -3726,21 +3754,33 @@ pub fn shuttle_input_system(
                     DVec3::ZERO
                 }
             } else {
-                // Manual holding 'X' and PreBraking: brake relative to closest celestial body!
-                // When within low approach altitude (< 0.5 R) of a rotating body (e.g. fast-spinning Haumea
-                // at ~517 m/s equatorial speed), smoothly match the co-rotating surface velocity right beneath
-                // the ship so you can hover still over the ground and touch down effortlessly.
-                let mut closest_dist = f64::MAX;
-                let mut closest_v = DVec3::ZERO;
-                for (_, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
+                // Manual holding 'X' and PreBraking: brake relative to the dominant nearby celestial body!
+                // Uses surface altitude + `local_reference_priority_distance` so orbiting Station Alpha
+                // (R=80m, 7.26 km/s) never steals reference from Terra while hovering over Terra or at
+                // Terra spawn in 100x+ fast-forward! When within low approach altitude (< 0.5 R) of a
+                // rotating body (e.g. Haumea at ~517 m/s equatorial speed), smoothly matches the
+                // co-rotating surface velocity right beneath the ship for effortless touchdown.
+                let mut best_score = f64::MAX;
+                let mut best_v: Option<DVec3> = None;
+                let mut fallback_alt = f64::MAX;
+                let mut fallback_v = DVec3::ZERO;
+                for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in celestial_query.iter() {
                     let rel = -crate::coords::relative_pos_compensated(
                         b_upos.0,
                         upos.0,
                         shuttle.position_residual,
                     );
                     let d = rel.length();
-                    if d < closest_dist {
-                        closest_dist = d;
+                    let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
+                        let radial = if d > 0.001 { rel / d } else { DVec3::Y };
+                        let local_dir = b_tf.rotation.as_dquat().inverse() * radial;
+                        ellipsoid.surface_radius_in_local_dir(local_dir)
+                    } else {
+                        b_body.physical_radius
+                    };
+                    let alt = (d - effective_r).max(0.0);
+
+                    let compute_ref_v = || -> DVec3 {
                         let body_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
                         let mut ref_surface_v = body_vel;
                         // Co-rotate with surface ONLY during manual 'X' hover/touchdown — never during
@@ -3752,13 +3792,6 @@ pub fn shuttle_input_system(
                         {
                             if let (Some(rot), Some(b_tf)) = (b_rot_opt, b_tf_opt) {
                                 let radial = rel / d;
-                                let effective_r = if let Some(ellipsoid) = b_ellipsoid_opt {
-                                    let local_dir = b_tf.rotation.as_dquat().inverse() * radial;
-                                    ellipsoid.surface_radius_in_local_dir(local_dir)
-                                } else {
-                                    b_body.physical_radius
-                                };
-                                let alt = (d - effective_r).max(0.0);
                                 let full_corot_alt = (effective_r * 0.15).max(5_000.0);
                                 let outer_blend_alt = (effective_r * 0.50).max(20_000.0);
                                 if alt < outer_blend_alt {
@@ -3775,10 +3808,27 @@ pub fn shuttle_input_system(
                                 }
                             }
                         }
-                        closest_v = ref_surface_v;
+                        ref_surface_v
+                    };
+
+                    if alt < fallback_alt {
+                        fallback_alt = alt;
+                        fallback_v = compute_ref_v();
+                    }
+                    if let Some(score) = crate::navigation::local_reference_priority_distance(
+                        b_ent,
+                        alt,
+                        effective_r,
+                        b_body.mass_kg,
+                        nav.target_entity,
+                    ) {
+                        if score < best_score {
+                            best_score = score;
+                            best_v = Some(compute_ref_v());
+                        }
                     }
                 }
-                closest_v
+                best_v.unwrap_or(fallback_v)
             };
 
             let v_rel = rel_state.velocity - ref_vel;
@@ -5429,6 +5479,157 @@ mod tests {
         assert!(saw_calculating, "PreBraking must run Calculating after coming to a full stop");
         assert!(transitioned_to_aligning, "Calculating must transition to Aligning once pre-calculation finishes");
         assert!(min_rel_to_planet < 5.0, "PreBraking must damp relative to closest body velocity ({:?}), got min: {}", v_planet, min_rel_to_planet);
+    }
+
+    #[test]
+    fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
+        let c = 299_792_458.0;
+        let terra_r = 6_371_000.0;
+        let station_r = 80.0;
+        let station_vel = DVec3::new(7_260.0, 0.0, 0.0);
+
+        let run_brake_case = |shuttle_pos: DVec3,
+                              station_pos: DVec3,
+                              initial_vel: DVec3,
+                              time_scale: f64,
+                              target_station: bool|
+         -> DVec3 {
+            let mut app = App::new();
+            app.insert_resource(RelativisticConfig { c, time_scale });
+            app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+            app.insert_resource(SimulationPause(false));
+
+            let terra_ent = app.world_mut().spawn((
+                UniversalPosition(DVec3::ZERO),
+                crate::celestial::CelestialBody {
+                    physical_radius: terra_r,
+                    mass_kg: 0.0, // isolate pure brake reference-frame selection from gravity
+                },
+                crate::celestial::BodyVelocity(DVec3::ZERO),
+                crate::celestial::NavTarget {
+                    name: "Terra",
+                    classification: "Planet",
+                    radius_m: terra_r,
+                },
+            )).id();
+
+            let station_ent = app.world_mut().spawn((
+                UniversalPosition(station_pos),
+                crate::celestial::CelestialBody {
+                    physical_radius: station_r,
+                    mass_kg: 0.0,
+                },
+                crate::celestial::BodyVelocity(station_vel),
+                crate::celestial::NavTarget {
+                    name: "Station Alpha",
+                    classification: "Space Station",
+                    radius_m: station_r,
+                },
+            )).id();
+
+            app.insert_resource(crate::navigation::NavigationComputer {
+                target_entity: Some(if target_station { station_ent } else { terra_ent }),
+                ..default()
+            });
+            app.insert_resource(crate::celestial::CanopyVisorState::default());
+
+            let mut kb = ButtonInput::<KeyCode>::default();
+            kb.press(KeyCode::KeyX);
+            app.insert_resource(kb);
+            app.insert_resource(ButtonInput::<MouseButton>::default());
+            app.add_event::<bevy::input::mouse::MouseMotion>();
+            app.add_event::<bevy::input::mouse::MouseWheel>();
+            app.init_resource::<Time>();
+
+            app.world_mut().spawn((Window::default(), bevy::window::PrimaryWindow));
+            app.world_mut().spawn((
+                SpaceCamera::default(),
+                Camera::default(),
+                Transform::default(),
+                GlobalTransform::default(),
+            ));
+
+            let rap = crate::relativity::rapidity_from_velocity(initial_vel, c);
+            let shuttle_entity = app.world_mut().spawn((
+                Shuttle::default(),
+                RelativisticState {
+                    rapidity: rap,
+                    velocity: initial_vel,
+                    ..default()
+                },
+                UniversalPosition(shuttle_pos),
+                Transform::default(),
+            )).id();
+
+            app.add_systems(Update, shuttle_input_system);
+            for _ in 0..90 {
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_millis(16));
+                app.update();
+            }
+            app.world().get::<RelativisticState>(shuttle_entity).unwrap().velocity
+        };
+
+        // Case A: Hovering 125 km above Terra (d_terra_center = 6,496 km) while Station Alpha is
+        // 6,164 km away (< 6,496 km!). Holding [X] MUST brake to Terra (0 m/s), NOT Station Alpha (7.26 km/s)!
+        let v_a = run_brake_case(
+            DVec3::new(0.0, 0.0, terra_r + 125_000.0),
+            DVec3::new(6_164_000.0, 0.0, terra_r + 125_000.0),
+            DVec3::new(0.0, 0.0, 500.0),
+            1.0,
+            false,
+        );
+        assert!(
+            v_a.length() < 50.0,
+            "Holding [X] 125 km above Terra must brake to Terra (0 m/s), NOT Station Alpha (got {:?})",
+            v_a
+        );
+
+        // Case B: At Terra spawn (3,500 km alt) in 100x fast-forward while Station Alpha swings
+        // directly underneath at 1,200 km alt (only 2,300 km from ship < 3,500 km Terra alt!).
+        // Holding [X] MUST remain stationary relative to Terra, NOT snap sideways at 7.26 km/s!
+        let v_b = run_brake_case(
+            DVec3::new(0.0, 0.0, terra_r + 3_500_000.0),
+            DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
+            DVec3::ZERO,
+            100.0,
+            false,
+        );
+        assert!(
+            v_b.length() < 1.0,
+            "Holding [X] at Terra spawn in 100x fast-forward must stay at Terra rest frame (got {:?})",
+            v_b
+        );
+
+        // Case C: Within 10 km docking zone of Station Alpha -> holding [X] MUST match Station Alpha!
+        let v_c = run_brake_case(
+            DVec3::new(0.0, 0.0, terra_r + 1_210_000.0),
+            DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
+            DVec3::ZERO,
+            1.0,
+            false,
+        );
+        assert!(
+            (v_c - station_vel).length() < 300.0,
+            "Holding [X] 10 km from Station Alpha must match Station Alpha velocity (got {:?})",
+            v_c
+        );
+
+        // Case D: Stellar-mass compact object (RX J1856.5-3754, R = 11.5 km, 1.40 M_sun) at 1,000 km
+        // MUST remain a dominant reference body despite its small physical radius!
+        let ns_ent = Entity::from_raw(999);
+        assert_eq!(
+            crate::navigation::local_reference_priority_distance(
+                ns_ent,
+                1_000_000.0,
+                11_500.0,
+                1.40 * crate::gr::SOLAR_MASS_KG,
+                None,
+            ),
+            Some(1_000_000.0),
+            "Stellar-mass compact objects must always qualify as dominant reference bodies"
+        );
     }
 
     #[test]

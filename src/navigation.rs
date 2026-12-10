@@ -224,6 +224,7 @@ pub fn navigation_targeting_system(
         Option<&crate::celestial::EllipsoidRadii>,
         Option<&Transform>,
         Option<&crate::celestial::KeplerOrbit>,
+        Option<&crate::celestial::CelestialBody>,
     )>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
     mut nav: ResMut<NavigationComputer>,
@@ -241,6 +242,7 @@ pub fn navigation_targeting_system(
         Option<&crate::celestial::EllipsoidRadii>,
         Option<&Transform>,
         Option<&crate::celestial::KeplerOrbit>,
+        Option<&crate::celestial::CelestialBody>,
     )> = targets_query.iter().collect();
     if targets.is_empty() {
         return;
@@ -362,7 +364,7 @@ pub fn navigation_targeting_system(
         if idx >= targets.len() {
             nav.selected_index = Some(0);
         }
-        let (target_ent, target, target_upos, target_optics, target_vel_opt, target_ellipsoid_opt, target_tf_opt, _target_orbit) = targets[nav.selected_index.unwrap_or(0)];
+        let (target_ent, target, target_upos, target_optics, target_vel_opt, target_ellipsoid_opt, target_tf_opt, _target_orbit, _target_body) = targets[nav.selected_index.unwrap_or(0)];
         nav.target_entity = Some(target_ent);
         nav.target_name = target.name.to_string();
         nav.target_class = target.classification.to_string();
@@ -524,14 +526,23 @@ pub fn navigation_targeting_system(
         nav.doppler_factor = 1.0;
     }
 
-    // Solve closest celestial body proximity telemetry (always active, independent of target lock)
+    // Solve closest dominant celestial body proximity telemetry (always active, independent of target lock):
+    // Uses surface altitude + `local_reference_priority_distance` so orbiting stations (Station Alpha, R=80m)
+    // or tiny distant moons never override Terra while hovering over Terra's surface or at spawn!
     let mut closest_ent = None;
     let mut closest_name = None;
+    let mut closest_score = f64::MAX;
     let mut closest_dist = f64::MAX;
     let mut closest_alt = None;
     let mut closest_radius = 0.0;
 
-    for (ent, target, pos, _, _, ellipsoid_opt, tf_opt, _) in targets.iter() {
+    let mut fallback_ent = None;
+    let mut fallback_name = None;
+    let mut fallback_dist = f64::MAX;
+    let mut fallback_alt = None;
+    let mut fallback_radius = 0.0;
+
+    for (ent, target, pos, _, _, ellipsoid_opt, tf_opt, _, body_opt) in targets.iter() {
         if target.radius_m > 0.0 {
             let rel = -crate::coords::relative_pos_compensated(
                 pos.0,
@@ -539,32 +550,92 @@ pub fn navigation_targeting_system(
                 shuttle.position_residual,
             );
             let d = rel.length();
-            if d < closest_dist {
-                closest_dist = d;
-                closest_ent = Some(*ent);
-                closest_name = Some(target.name.to_string());
-                closest_radius = target.radius_m;
-                let effective_r = if let (Some(ellipsoid), Some(tf)) = (ellipsoid_opt, tf_opt) {
-                    let to_shuttle = if d > 0.001 { rel / d } else { DVec3::Y };
-                    let local_dir = tf.rotation.as_dquat().inverse() * to_shuttle;
-                    ellipsoid.surface_radius_in_local_dir(local_dir)
-                } else {
-                    target.radius_m
-                };
-                if shuttle.landed_body == Some(*ent) {
-                    closest_alt = Some(0.0);
-                } else {
-                    closest_alt = Some((d - effective_r).max(0.0));
+            let effective_r = if let (Some(ellipsoid), Some(tf)) = (ellipsoid_opt, tf_opt) {
+                let to_shuttle = if d > 0.001 { rel / d } else { DVec3::Y };
+                let local_dir = tf.rotation.as_dquat().inverse() * to_shuttle;
+                ellipsoid.surface_radius_in_local_dir(local_dir)
+            } else {
+                target.radius_m
+            };
+            let alt = if shuttle.landed_body == Some(*ent) {
+                0.0
+            } else {
+                (d - effective_r).max(0.0)
+            };
+
+            if alt < fallback_alt.unwrap_or(f64::MAX) {
+                fallback_ent = Some(*ent);
+                fallback_name = Some(target.name.to_string());
+                fallback_dist = d;
+                fallback_alt = Some(alt);
+                fallback_radius = target.radius_m;
+            }
+
+            let mass_kg = body_opt.map(|b| b.mass_kg).unwrap_or(0.0);
+            if let Some(score) = local_reference_priority_distance(
+                *ent,
+                alt,
+                effective_r,
+                mass_kg,
+                nav.target_entity,
+            ) {
+                if score < closest_score {
+                    closest_score = score;
+                    closest_dist = d;
+                    closest_ent = Some(*ent);
+                    closest_name = Some(target.name.to_string());
+                    closest_alt = Some(alt);
+                    closest_radius = target.radius_m;
                 }
             }
         }
     }
 
-    nav.closest_body_entity = closest_ent;
-    nav.closest_body_name = closest_name;
-    nav.closest_altitude_m = closest_alt;
-    nav.closest_distance_m = closest_dist;
-    nav.closest_body_radius_m = closest_radius;
+    if closest_ent.is_some() {
+        nav.closest_body_entity = closest_ent;
+        nav.closest_body_name = closest_name;
+        nav.closest_altitude_m = closest_alt;
+        nav.closest_distance_m = closest_dist;
+        nav.closest_body_radius_m = closest_radius;
+    } else {
+        nav.closest_body_entity = fallback_ent;
+        nav.closest_body_name = fallback_name;
+        nav.closest_altitude_m = fallback_alt;
+        nav.closest_distance_m = fallback_dist;
+        nav.closest_body_radius_m = fallback_radius;
+    }
+}
+
+/// Computes the effective local-frame priority distance (meters, lower wins) for selecting the
+/// dominant nearby reference body (shared by `nav.closest_body_*`, `PreBraking`, and manual `[X]` Brake):
+/// - Uses **surface altitude** (`alt = (d - effective_r).max(0.0)`) rather than center-to-center distance
+///   so hovering near Terra's surface is never beaten by an orbiting station thousands of km away.
+/// - Excludes tiny low-mass satellites/asteroid moons (`effective_r < 50 km && mass_kg < 1e20`, e.g.
+///   Station Alpha `R = 80 m`, Phobos `R = 11 km`, Deimos `R = 6 km`) until genuinely within local
+///   close-approach / docking distance (`max(25 * R, 20 km)`, or `100 km` when explicitly locked with `[T]`),
+///   so Station Alpha passing underneath Terra spawn at 100x+ fast-forward never hijacks `[X]` braking at
+///   7.26 km/s, while stellar-mass compact objects (Neutron Star `R = 11.5 km`, Black Hole `R = 28.4 km`)
+///   always remain dominant reference bodies!
+#[inline]
+pub fn local_reference_priority_distance(
+    entity: Entity,
+    surface_alt_m: f64,
+    effective_radius_m: f64,
+    mass_kg: f64,
+    locked_target: Option<Entity>,
+) -> Option<f64> {
+    if effective_radius_m < 50_000.0 && mass_kg < 1e20 {
+        let local_zone = (effective_radius_m * 25.0).max(20_000.0);
+        let limit = if locked_target == Some(entity) {
+            local_zone.max(100_000.0)
+        } else {
+            local_zone
+        };
+        if surface_alt_m > limit {
+            return None;
+        }
+    }
+    Some(surface_alt_m)
 }
 
 /// Computes screen-space projections for both the apparent aberrated targeting reticle
