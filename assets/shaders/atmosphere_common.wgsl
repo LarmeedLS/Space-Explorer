@@ -14,6 +14,7 @@
 // - Ship bow spotlight volumetric scattering through the exact physical air column
 // ============================================================================
 #define_import_path space_explorer::atmosphere_common
+#import space_explorer::relativity_ray::eval_ship_spotlight_volume
 
 const ATMO_PI: f32 = 3.14159265359;
 
@@ -281,25 +282,20 @@ fn integrate_physical_atmosphere(
         // Volumetric ship bow spotlight scattering through the real physical atmosphere
         if has_bow_spot {
             let P_w = cam_world_pos + rd * t_mid;
-            let to_light = bow_spot_pos_inv_range_sq.xyz - P_w;
-            let dist_sq = dot(to_light, to_light);
-            let factor = dist_sq * bow_spot_pos_inv_range_sq.w;
-            if dist_sq > 1e-4 && factor < 1.0 {
-                let L = to_light * inverseSqrt(dist_sq);
-                let cd = dot(-bow_spot_dir_cos_outer.xyz, L);
-                let cos_outer = bow_spot_dir_cos_outer.w;
-                let cos_inner = bow_spot_power_cos_inner.w;
-                let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-                if cone_t > 0.0 {
-                    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-                    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-                    let spot_irrad = (bow_spot_power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / 2400.0;
-                    let spot_mu = dot(rd, L);
-                    let spot_scat = scat_r * rayleigh_phase(spot_mu) + scat_m * mie_phase_hg(spot_mu, p.mie_g * 0.5);
-                    let spot_vis = smoothstep(horizon_cos - 0.10, horizon_cos + 0.10, dot(up, L));
-                    // Scale by 12.0 to match solar irradiance units so spotlight beams cut cleanly through night air
-                    spot_lum += throughput * spot_irrad * spot_scat * (12.0 * spot_vis) * integ;
-                }
+            let spot_irrad = eval_ship_spotlight_volume(
+                P_w,
+                bow_spot_pos_inv_range_sq,
+                bow_spot_dir_cos_outer,
+                bow_spot_power_cos_inner,
+                2400.0,
+            );
+            if max(spot_irrad.r, max(spot_irrad.g, spot_irrad.b)) > 1e-6 {
+                let L = normalize(bow_spot_pos_inv_range_sq.xyz - P_w);
+                let spot_mu = dot(rd, L);
+                let spot_scat = scat_r * rayleigh_phase(spot_mu) + scat_m * mie_phase_hg(spot_mu, p.mie_g * 0.5);
+                let spot_vis = smoothstep(horizon_cos - 0.10, horizon_cos + 0.10, dot(up, L));
+                // Scale by 12.0 to match solar irradiance units so spotlight beams cut cleanly through night air
+                spot_lum += throughput * spot_irrad * spot_scat * (12.0 * spot_vis) * integ;
             }
         }
 

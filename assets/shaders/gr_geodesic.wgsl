@@ -12,7 +12,10 @@
 //    Rays with b < b_0 pass cleanly through l = 0 into the destination universe!
 // ============================================================================
 #define_import_path space_explorer::gr_geodesic
-#import space_explorer::spectral::spectral_star_rgb
+#import space_explorer::spectral::{
+    spectral_star_rgb,
+    star_relativistic_beaming_ex,
+}
 
 /// Deterministic 3D hash for crisp procedural lensed starfields & accretion plasma turbulence.
 fn gr_hash31(p: vec3<f32>) -> f32 {
@@ -161,19 +164,11 @@ fn sample_sphere_star_layer(
     // bright and shifts unmistakably into electric sapphire-blue/violet at high gamma, matching the ship hull!).
     let d_eff = max(d_total, 0.001);
     let d_clamped = min(d_eff, 24.0);
-    var beaming = 1.0;
-    if abs(d_eff - 1.0) > 1e-4 {
-        if d_eff < 1.0 {
-            beaming = d_eff * d_eff * d_eff;
-        } else {
-            // Smooth physical d^3 intensification at moderate beta transitioning into sustained
-            // high-luminosity Rayleigh-Jeans optical glare at gamma = 10..500 (never dimmer than rest!)
-            let low_beam = min(d_eff * d_eff * d_eff, 18.0);
-            let high_boost = 1.0 + 1.55 * smoothstep(2.2, 45.0, d_eff);
-            let ultra_uv_ease = 1.0 / (1.0 + pow(max(d_eff - 1500.0, 0.0) / 3000.0, 1.2));
-            beaming = low_beam * high_boost * ultra_uv_ease;
-        }
-    }
+    let beaming = select(
+        1.0,
+        star_relativistic_beaming_ex(d_eff, 18.0, 1.55, 45.0, 1500.0, 3000.0),
+        abs(d_eff - 1.0) > 1e-4,
+    );
     let blue_shift_t = smoothstep(1.15, 5.5, d_eff);
 
     var acc = vec3<f32>(0.0);

@@ -146,11 +146,6 @@ fn main() {
             shadows_enabled: false,
             ..default()
         })
-        .add_plugins(MaterialPlugin::<crate::celestial::EarthAtmosphereMaterial> {
-            prepass_enabled: false,
-            shadows_enabled: false,
-            ..default()
-        })
         .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,

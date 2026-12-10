@@ -4,8 +4,12 @@
     unaberrate_ray_from_rapidity,
     doppler_from_rest_dir,
     quat_rotate,
+    project_obs_depth,
 }
-#import space_explorer::spectral::spectral_star_rgb
+#import space_explorer::spectral::{
+    spectral_star_rgb,
+    star_relativistic_beaming,
+}
 #import space_explorer::gr_geodesic::{
     GeodesicState,
     gr_fbm3,
@@ -133,17 +137,7 @@ fn sample_exact_12k_catalog(
     let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.001), has_shift);
     let doppler = min(raw_doppler, 24.0);
 
-    var beaming = 1.0;
-    if has_shift {
-        if raw_doppler < 1.0 {
-            beaming = raw_doppler * raw_doppler * raw_doppler;
-        } else {
-            let low_beam = min(raw_doppler * raw_doppler * raw_doppler, 12.0);
-            let high_boost = 1.0 + 1.45 * smoothstep(2.2, 50.0, raw_doppler);
-            let ultra_uv_ease = 1.0 / (1.0 + pow(max(raw_doppler - 1200.0, 0.0) / 2500.0, 1.2));
-            beaming = low_beam * high_boost * ultra_uv_ease;
-        }
-    }
+    let beaming = select(1.0, star_relativistic_beaming(raw_doppler), has_shift);
 
     var acc = vec3<f32>(0.0);
     for (var k = 0u; k < cell.count; k = k + 1u) {
@@ -857,10 +851,7 @@ fn fragment(
     var out: GrFragOut;
     out.color = vec4<f32>(out_rgb, out_alpha);
     if t_depth_m < 1.0e13 {
-        let t_depth = clamp(t_depth_m, 0.101, 1.0e15);
-        let p_vis = view.world_position.xyz + obs_dir * t_depth;
-        let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-        out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+        out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_m, view.clip_from_world);
     } else {
         out.depth = 0.0;
     }

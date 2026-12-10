@@ -357,3 +357,50 @@ fn spectral_planet_thermal_rgb(rest_temp_k: f32, total_doppler: f32) -> vec3<f32
 
     return spectral_blackbody_rgb(t_eff) * (intensity_fade * beaming_mult);
 }
+
+// Continuous relativistic optical star beaming progression:
+// - Receding (D < 1): exact D^3 dimming into ruby red -> infrared.
+// - Approaching (D > 1): smooth D^3 rise into sustained blazing sapphire-blue Rayleigh-Jeans
+//   luminosity across gamma = 1..500, easing softly past ultra-UV thresholds where the CMB dominates.
+fn star_relativistic_beaming_ex(
+    raw_doppler: f32,
+    low_cap: f32,
+    high_gain: f32,
+    high_hi: f32,
+    uv_start: f32,
+    uv_span: f32,
+) -> f32 {
+    if (raw_doppler < 1.0) {
+        return raw_doppler * raw_doppler * raw_doppler;
+    }
+    let low_beam = min(raw_doppler * raw_doppler * raw_doppler, low_cap);
+    let high_boost = 1.0 + high_gain * smoothstep(2.2, high_hi, raw_doppler);
+    let ultra_uv_ease = 1.0 / (1.0 + pow(max(raw_doppler - uv_start, 0.0) / uv_span, 1.2));
+    return low_beam * high_boost * ultra_uv_ease;
+}
+
+// Standard catalog-star beaming envelope shared by `starfield.wgsl` and `gr_compact.wgsl`.
+fn star_relativistic_beaming(raw_doppler: f32) -> f32 {
+    return star_relativistic_beaming_ex(raw_doppler, 12.0, 1.45, 50.0, 1200.0, 2500.0);
+}
+
+// Shared CIE 1931 Planck blackbody chromaticity for Sol's photosphere (`sun.wgsl`) and corona (`solar_corona.wgsl`):
+// Returns normalized chromaticity `chroma` (peak channel = 1.0), smoothly anchoring to `rest_tint` at D = 1.0
+// and applying monotonic H-alpha observatory filter tint when `visor_mode > 1.5`.
+fn spectral_solar_blackbody_chroma(
+    rest_tint: vec3<f32>,
+    t_eff: f32,
+    d_pixel: f32,
+    visor_mode: f32,
+) -> vec3<f32> {
+    let bb = spectral_blackbody_rgb(t_eff);
+    let bb_norm = bb / max(max(bb.r, max(bb.g, bb.b)), 1e-4);
+    if (visor_mode > 1.5) {
+        let blue_breakthrough = smoothstep(0.0, 1.8, log(max(d_pixel, 1e-4)));
+        let filter_tint = mix(rest_tint, vec3<f32>(1.0), blue_breakthrough);
+        let filtered = bb_norm * filter_tint;
+        return filtered / max(max(filtered.r, max(filtered.g, filtered.b)), 1e-4);
+    }
+    let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);
+    return mix(rest_tint, bb_norm, shift_blend);
+}

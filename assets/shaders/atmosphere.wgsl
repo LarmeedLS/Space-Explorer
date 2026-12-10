@@ -4,6 +4,7 @@
     unaberrate_ray_from_rapidity,
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
+    project_obs_depth,
 }
 #import space_explorer::spectral::spectral_reflected_sunlight_rgb
 #import space_explorer::atmosphere_common::{
@@ -113,9 +114,23 @@ fn fragment(
     params.sun_angular_radius = atmo.abs_width_sun_rad_scale.y;
     params.solar_irradiance_scale = atmo.abs_width_sun_rad_scale.z;
 
-    // Distance-adaptive ray-march step count (full 12 steps inside/low orbit, 8-10 medium, 6 far)
+    // Distance-adaptive ray-march step count:
+    // - High-detail profile (`abs_width_sun_rad_scale.w > 14.0`, e.g. Terra): 16 steps inside/low orbit
+    //   (< 500 km), 10–12 medium (500..25,000 km), 8–10 high (25,000..300,000 km), 6 far.
+    // - Standard planetary profiles (Mars, Venus, Titan, Uranus, Neptune): 12 inside/low, 8–10 medium, 6 far.
     var num_steps: i32 = 12;
-    if outside_atmo {
+    if atmo.abs_width_sun_rad_scale.w > 14.0 {
+        num_steps = 16;
+        if outside_atmo {
+            if h_planet >= 300000000.0 {
+                num_steps = 6;
+            } else if h_planet >= 25000000.0 {
+                num_steps = select(10, 8, hits_ground);
+            } else if h_planet >= 500000.0 {
+                num_steps = select(12, 10, hits_ground);
+            }
+        }
+    } else if outside_atmo {
         if dist_m >= r_planet * 6.0 {
             num_steps = 6;
         } else if dist_m >= r_planet * 1.15 {
@@ -181,12 +196,8 @@ fn fragment(
 
     // 6. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres
     let t_depth_raw = select(t_end * 0.995, t_start, outside_atmo);
-    let t_depth = clamp(t_depth_raw, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
     var out: AtmoShellFragOut;
     out.color = vec4<f32>(color, opacity);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_raw, view.clip_from_world);
     return out;
 }

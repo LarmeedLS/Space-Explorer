@@ -5,9 +5,10 @@
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
     quat_rotate,
-    sphere_dir_to_uv,
+    sphere_uv_and_grads,
+    project_obs_depth,
 }
-#import space_explorer::spectral::spectral_blackbody_rgb
+#import space_explorer::spectral::spectral_solar_blackbody_chroma
 
 struct SolarUniform {
     // rgb: rest-frame solar HDR color (5,778 K white-gold or H-Alpha / visor-scaled)
@@ -49,25 +50,9 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
     if t_eff < 300.0 {
         return vec3<f32>(0.0);
     }
-    let bb = spectral_blackbody_rgb(t_eff);
-    let bb_norm = bb / max(max(bb.r, max(bb.g, bb.b)), 1e-4);
     let base_peak = max(base_hdr.r, max(base_hdr.g, max(base_hdr.b, 1e-5)));
     let rest_tint = base_hdr / base_peak;
-
-    var chroma: vec3<f32>;
-    if visor_mode > 1.5 {
-        // Solar Filter (1% H-alpha / amber observatory filter):
-        // Apply the warm filter monotonically across D (never an abs(log(D)) dip at D = 1.0!),
-        // smoothly transitioning deep crimson (D < 1) -> H-alpha orange (D = 1) -> gold -> blue-white (D >> 1).
-        let blue_breakthrough = smoothstep(0.0, 1.8, log(max(d_pixel, 1e-4)));
-        let filter_tint = mix(rest_tint, vec3<f32>(1.0), blue_breakthrough);
-        let filtered = bb_norm * filter_tint;
-        chroma = filtered / max(max(filtered.r, max(filtered.g, filtered.b)), 1e-4);
-    } else {
-        // Clear & Polarized visors: rest_tint is already ~5778 K white-gold, matching bb_norm smoothly
-        let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);
-        chroma = mix(rest_tint, bb_norm, shift_blend);
-    }
+    let chroma = spectral_solar_blackbody_chroma(rest_tint, t_eff, d_pixel, visor_mode);
     // Relativistic beaming (smoothly clamped so ACES + Bloom stay vivid without NaN/whitewash)
     var beaming = 1.0;
     if d_pixel < 1.0 {
@@ -124,19 +109,10 @@ fn fragment(
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;
     let n_local = normalize(quat_rotate(uniforms.inv_rot_quat, N_geom));
-    let uv = sphere_dir_to_uv(n_local);
-    let u_shifted = fract(uv.x + 0.5);
-
-    let du_x_raw = dpdx(uv.x);
-    let du_y_raw = dpdy(uv.x);
-    let du_x_shift = dpdx(u_shifted);
-    let du_y_shift = dpdy(u_shifted);
-    let du_x = select(du_x_raw, du_x_shift, abs(du_x_shift) < abs(du_x_raw));
-    let du_y = select(du_y_raw, du_y_shift, abs(du_y_shift) < abs(du_y_raw));
-    let dv_x = dpdx(uv.y);
-    let dv_y = dpdy(uv.y);
-    let grad_x = vec2<f32>(du_x, dv_x);
-    let grad_y = vec2<f32>(du_y, dv_y);
+    let uvg = sphere_uv_and_grads(n_local);
+    let uv = uvg.uv;
+    let grad_x = uvg.grad_x;
+    let grad_y = uvg.grad_y;
 
     if !hit_valid {
         discard;
@@ -185,10 +161,7 @@ fn fragment(
     var out: SunFragOut;
     out.color = vec4<f32>(sol_hdr * detail, alpha);
     if hit_disk {
-        let t_depth = clamp(hit.t_range.x, 0.101, 1.0e15);
-        let p_vis = view.world_position.xyz + obs_dir * t_depth;
-        let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-        out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+        out.depth = project_obs_depth(view.world_position.xyz, obs_dir, hit.t_range.x, view.clip_from_world);
     } else {
         out.depth = 0.0;
     }

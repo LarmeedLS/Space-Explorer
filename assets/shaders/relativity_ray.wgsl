@@ -323,3 +323,127 @@ fn apply_retarded_spin_twist(v_local: vec3<f32>, omega_over_c: f32, dt_dist_m: f
         -v_local.x * s + v_local.z * c,
     );
 }
+
+// Equirectangular UV + antimeridian-seam-free screen-space derivatives.
+// IMPORTANT: Must be invoked in 100% uniform fragment control flow BEFORE any `discard`!
+struct SphereUvGrads {
+    uv: vec2<f32>,
+    grad_x: vec2<f32>,
+    grad_y: vec2<f32>,
+}
+
+fn sphere_uv_and_grads(n_local: vec3<f32>) -> SphereUvGrads {
+    let uv = sphere_dir_to_uv(n_local);
+    let u_shifted = fract(uv.x + 0.5);
+    let du_x_raw = dpdx(uv.x);
+    let du_y_raw = dpdy(uv.x);
+    let du_x_shift = dpdx(u_shifted);
+    let du_y_shift = dpdy(u_shifted);
+    let du_x = select(du_x_raw, du_x_shift, abs(du_x_shift) < abs(du_x_raw));
+    let du_y = select(du_y_raw, du_y_shift, abs(du_y_shift) < abs(du_y_raw));
+    let dv_x = dpdx(uv.y);
+    let dv_y = dpdy(uv.y);
+    return SphereUvGrads(uv, vec2<f32>(du_x, dv_x), vec2<f32>(du_y, dv_y));
+}
+
+// Phase 1 ship spotlight test (surfaces): pure cheap range/normal/cone check (zero spectral work outside cone!).
+// Returns `vec4(irradiance.rgb, ndotl)` when lit, or `vec4(0.0)` when outside range/cone/facing away.
+// `cal_div` maps Bevy candela-equivalent lux into ACES display radiance (2800.0 Earth, 2400.0 regolith).
+fn eval_ship_spotlight_geom(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    pos_inv_range_sq: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    power_cos_inner: vec4<f32>,
+    cal_div: f32,
+) -> vec4<f32> {
+    let to_light = pos_inv_range_sq.xyz - P;
+    let dist_sq = dot(to_light, to_light);
+    if dist_sq < 1e-4 {
+        return vec4<f32>(0.0);
+    }
+    let factor = dist_sq * pos_inv_range_sq.w;
+    if factor >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let L = to_light * inverseSqrt(dist_sq);
+    let ndotl = max(dot(N, L), 0.0);
+    if ndotl <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let cd = dot(-dir_cos_outer.xyz, L);
+    let cos_outer = dir_cos_outer.w;
+    if cd <= cos_outer {
+        return vec4<f32>(0.0);
+    }
+    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+    let cos_inner = power_cos_inner.w;
+    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+    let spot_atten = cone_t * cone_t;
+    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / cal_div;
+    return vec4<f32>(irradiance, ndotl);
+}
+
+// Ship spotlight test for volumetric atmospheric scattering (no surface normal `N`).
+// Returns linear display-calibrated irradiance RGB, or `vec3(0.0)` outside range/cone.
+fn eval_ship_spotlight_volume(
+    P: vec3<f32>,
+    pos_inv_range_sq: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    power_cos_inner: vec4<f32>,
+    cal_div: f32,
+) -> vec3<f32> {
+    let to_light = pos_inv_range_sq.xyz - P;
+    let dist_sq = dot(to_light, to_light);
+    let factor = dist_sq * pos_inv_range_sq.w;
+    if dist_sq <= 1e-4 || factor >= 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let L = to_light * inverseSqrt(dist_sq);
+    let cd = dot(-dir_cos_outer.xyz, L);
+    let cos_outer = dir_cos_outer.w;
+    if cd <= cos_outer {
+        return vec3<f32>(0.0);
+    }
+    let cos_inner = power_cos_inner.w;
+    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
+    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
+    return (power_cos_inner.rgb * (range_atten * cone_t * cone_t)) / cal_div;
+}
+
+// Phase 2 regolith/planetary spotlight shading (Lommel-Seeliger diffuse + Blinn-Phong specular).
+fn finish_regolith_spotlight_lit(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    V: vec3<f32>,
+    albedo: vec3<f32>,
+    roughness: f32,
+    light_pos: vec3<f32>,
+    geom: vec4<f32>,
+) -> vec3<f32> {
+    let irradiance = geom.rgb;
+    let ndotl = geom.w;
+    let ndotl_regolith = mix(ndotl, pow(ndotl, 0.72), clamp((roughness - 0.50) * 1.5, 0.0, 0.65));
+    let L = normalize(light_pos - P);
+    let H = normalize(L + V);
+    let spec_pow = mix(48.0, 8.0, roughness);
+    let spec_strength = mix(0.22, 0.02, roughness);
+    let spec = pow(max(dot(N, H), 0.0), spec_pow) * spec_strength;
+    return irradiance * (albedo * ndotl_regolith + vec3<f32>(spec) * ndotl);
+}
+
+// Projects an analytical ray-hit distance `t_depth_raw` along the observer's view ray `obs_dir`
+// into Reversed-Z NDC depth [0, 1] for exact cross-body occlusion with rasterized & ray-traced geometry.
+fn project_obs_depth(
+    cam_world_pos: vec3<f32>,
+    obs_dir: vec3<f32>,
+    t_depth_raw: f32,
+    clip_from_world: mat4x4<f32>,
+) -> f32 {
+    let t_depth = clamp(t_depth_raw, 0.101, 1.0e15);
+    let p_vis = cam_world_pos + obs_dir * t_depth;
+    let clip_pos = clip_from_world * vec4<f32>(p_vis, 1.0);
+    return clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+}

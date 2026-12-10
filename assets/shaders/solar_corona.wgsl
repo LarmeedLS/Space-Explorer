@@ -4,8 +4,9 @@
     unaberrate_ray_from_rapidity,
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
+    project_obs_depth,
 }
-#import space_explorer::spectral::spectral_blackbody_rgb
+#import space_explorer::spectral::spectral_solar_blackbody_chroma
 
 struct SolarCoronaUniform {
     // rgb: rest-frame HDR corona color, a: overall corona strength (0.0 in SolarFilter mode)
@@ -110,11 +111,8 @@ fn fragment(
         if t_eff < 300.0 {
             discard;
         }
-        let bb = spectral_blackbody_rgb(t_eff);
         let base_peak = max(corona_hdr.r, max(corona_hdr.g, max(corona_hdr.b, 1e-5)));
-        let bb_peak = max(bb.r, max(bb.g, max(bb.b, 1e-4)));
-        let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);
-        let chroma = mix(corona_hdr / base_peak, bb / bb_peak, shift_blend);
+        let chroma = spectral_solar_blackbody_chroma(corona_hdr / base_peak, t_eff, d_pixel, 0.0);
         var beaming = 1.0;
         if d_pixel < 1.0 {
             beaming = clamp(d_pixel * d_pixel * d_pixel * smoothstep(300.0, 1600.0, t_eff), 0.0, 1.0);
@@ -126,12 +124,8 @@ fn fragment(
 
     // 4. Read-only Reversed-Z depth test so foreground planets/moons cleanly eclipse Sol's corona!
     let t_depth_raw = select(t_end * 0.995, t_start, h_corona >= 0.0);
-    let t_depth = clamp(t_depth_raw, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
     var out: CoronaFragOut;
     out.color = vec4<f32>(corona_hdr * (radial_glow * uniforms.hdr_color.a), 1.0);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_raw, view.clip_from_world);
     return out;
 }

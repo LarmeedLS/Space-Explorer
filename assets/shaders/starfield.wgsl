@@ -2,7 +2,10 @@
     mesh_functions,
     view_transformations::position_world_to_clip,
 }
-#import space_explorer::spectral::spectral_star_rgb
+#import space_explorer::spectral::{
+    spectral_star_rgb,
+    star_relativistic_beaming,
+}
 #import space_explorer::relativity_ray::{
     aberrate_dir_from_rapidity,
     doppler_from_rest_dir,
@@ -100,19 +103,8 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
         let shifted_temp = doppler * rest_temp;
         shifted_col = spectral_star_rgb(shifted_temp, 2.0);
 
-        // Continuous relativistic optical luminosity progression:
-        // - Receding (D < 1): exact D^3 dimming into ruby red -> infrared.
-        // - Approaching (D > 1): rises smoothly via D^3 into sustained blazing sapphire-blue
-        //   luminosity across gamma = 1..500 (never dropping dimmer than rest at gamma = 150!),
-        //   only easing softly past D > 1200 where the visible CMB dominates the forward apex.
-        if (raw_doppler < 1.0) {
-            beaming = raw_doppler * raw_doppler * raw_doppler;
-        } else {
-            let low_beam = min(raw_doppler * raw_doppler * raw_doppler, 12.0);
-            let high_boost = 1.0 + 1.45 * smoothstep(2.2, 50.0, raw_doppler);
-            let ultra_uv_ease = 1.0 / (1.0 + pow(max(raw_doppler - 1200.0, 0.0) / 2500.0, 1.2));
-            beaming = low_beam * high_boost * ultra_uv_ease;
-        }
+        // Continuous relativistic optical luminosity progression (shared with gr_compact.wgsl)
+        beaming = star_relativistic_beaming(raw_doppler);
     }
 
     var visor_tint = 1.0;

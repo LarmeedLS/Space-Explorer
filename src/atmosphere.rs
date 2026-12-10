@@ -47,6 +47,8 @@ pub struct AtmosphereProfile {
     pub sun_angular_radius_rad: f64,
     /// Radiometric exposure multiplier mapping physical solar irradiance into Space-Explorer HDR linear space
     pub solar_irradiance_scale: f32,
+    /// Maximum ray-marching integration steps inside / close to the atmosphere (16 for Terra, 12 for outer planets)
+    pub max_ray_steps: u32,
 }
 
 impl AtmosphereProfile {
@@ -70,6 +72,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.18, 0.22, 0.28),
             sun_angular_radius_rad: 0.00465, // ~0.266 deg at 1 AU
             solar_irradiance_scale: 13.5,
+            max_ray_steps: 16,
         }
     }
 
@@ -94,6 +97,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.32, 0.16, 0.09),
             sun_angular_radius_rad: 0.00305, // ~0.175 deg at 1.52 AU
             solar_irradiance_scale: 9.5,
+            max_ray_steps: 12,
         }
     }
 
@@ -117,6 +121,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.68, 0.58, 0.36),
             sun_angular_radius_rad: 0.00643, // ~0.368 deg at 0.723 AU
             solar_irradiance_scale: 11.5,
+            max_ray_steps: 12,
         }
     }
 
@@ -140,6 +145,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.30, 0.19, 0.08),
             sun_angular_radius_rad: 0.00049, // at 9.5 AU
             solar_irradiance_scale: 10.5,
+            max_ray_steps: 12,
         }
     }
 
@@ -165,6 +171,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.36, 0.62, 0.68),
             sun_angular_radius_rad: 0.00024, // at 19.2 AU
             solar_irradiance_scale: 10.0,
+            max_ray_steps: 12,
         }
     }
 
@@ -190,6 +197,7 @@ impl AtmosphereProfile {
             ground_albedo: DVec3::new(0.16, 0.34, 0.66),
             sun_angular_radius_rad: 0.00015, // at 30.1 AU
             solar_irradiance_scale: 11.0,
+            max_ray_steps: 12,
         }
     }
 
@@ -726,7 +734,7 @@ impl From<AtmosphereProfile> for AtmosphereGpuProfile {
                 p.absorption_half_width_m as f32,
                 p.sun_angular_radius_rad as f32,
                 p.solar_irradiance_scale,
-                0.0,
+                p.max_ray_steps as f32,
             ),
         }
     }

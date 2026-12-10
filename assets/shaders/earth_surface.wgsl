@@ -5,8 +5,10 @@
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
     quat_rotate,
-    sphere_dir_to_uv,
+    sphere_uv_and_grads,
     apply_retarded_spin_twist,
+    eval_ship_spotlight_geom,
+    project_obs_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -81,44 +83,6 @@ var transmittance_tex: texture_2d<f32>;
 @group(2) @binding(10)
 var transmittance_sampler: sampler;
 
-// Phase 1 spotlight test: pure cheap range/normal/cone check (zero pow/exp/spectral work outside cone!).
-// Returns `vec4(irradiance.rgb, ndotl)` when lit, or `vec4(0.0)` when outside range/cone/facing away.
-fn eval_spotlight_geom(
-    P: vec3<f32>,
-    N: vec3<f32>,
-    pos_inv_range_sq: vec4<f32>,
-    dir_cos_outer: vec4<f32>,
-    power_cos_inner: vec4<f32>,
-) -> vec4<f32> {
-    let to_light = pos_inv_range_sq.xyz - P;
-    let dist_sq = dot(to_light, to_light);
-    if dist_sq < 1e-4 {
-        return vec4<f32>(0.0);
-    }
-    let factor = dist_sq * pos_inv_range_sq.w;
-    if factor >= 1.0 {
-        return vec4<f32>(0.0);
-    }
-    let L = to_light * inverseSqrt(dist_sq);
-    let ndotl = max(dot(N, L), 0.0);
-    if ndotl <= 0.0 {
-        return vec4<f32>(0.0);
-    }
-    let cd = dot(-dir_cos_outer.xyz, L);
-    let cos_outer = dir_cos_outer.w;
-    if cd <= cos_outer {
-        return vec4<f32>(0.0);
-    }
-    let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
-    let range_atten = (smooth_f * smooth_f) / max(dist_sq, 0.0001);
-    let cos_inner = power_cos_inner.w;
-    let cone_t = clamp((cd - cos_outer) / max(cos_inner - cos_outer, 0.0001), 0.0, 1.0);
-    let spot_atten = cone_t * cone_t;
-    // Convert Bevy candela-equivalent lux into ACES display radiance (calibrated to Bevy PBR EV100 exposure)
-    let irradiance = (power_cos_inner.rgb * (range_atten * spot_atten)) / 2800.0;
-    return vec4<f32>(irradiance, ndotl);
-}
-
 fn finish_spotlight_lit(
     P: vec3<f32>,
     N: vec3<f32>,
@@ -191,19 +155,10 @@ fn fragment(
         earth.doppler_params.w,
         max(hit.t_range.x, 0.0) - max(h_cam, 0.0),
     );
-    let uv = sphere_dir_to_uv(n_local);
-    let u_shifted = fract(uv.x + 0.5);
-
-    let du_x_raw = dpdx(uv.x);
-    let du_y_raw = dpdy(uv.x);
-    let du_x_shift = dpdx(u_shifted);
-    let du_y_shift = dpdy(u_shifted);
-    let du_x = select(du_x_raw, du_x_shift, abs(du_x_shift) < abs(du_x_raw));
-    let du_y = select(du_y_raw, du_y_shift, abs(du_y_shift) < abs(du_y_raw));
-    let dv_x = dpdx(uv.y);
-    let dv_y = dpdy(uv.y);
-    let grad_x = vec2<f32>(du_x, dv_x);
-    let grad_y = vec2<f32>(du_y, dv_y);
+    let uvg = sphere_uv_and_grads(n_local);
+    let uv = uvg.uv;
+    let grad_x = uvg.grad_x;
+    let grad_y = uvg.grad_y;
 
     if !hit_valid {
         discard;
@@ -248,19 +203,21 @@ fn fragment(
     var bow_geom = vec4<f32>(0.0);
     var belly_geom = vec4<f32>(0.0);
     if has_bow {
-        bow_geom = eval_spotlight_geom(
+        bow_geom = eval_ship_spotlight_geom(
             P, N_surf,
             earth.bow_spot_pos_inv_range_sq,
             earth.bow_spot_dir_cos_outer,
             earth.bow_spot_power_cos_inner,
+            2800.0,
         );
     }
     if has_belly {
-        belly_geom = eval_spotlight_geom(
+        belly_geom = eval_ship_spotlight_geom(
             P, N_surf,
             earth.belly_spot_pos_inv_range_sq,
             earth.belly_spot_dir_cos_outer,
             earth.belly_spot_power_cos_inner,
+            2800.0,
         );
     }
     let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
@@ -387,12 +344,8 @@ fn fragment(
 
     // 9. Write exact Reversed-Z depth along the observed camera ray so Luna, Station Alpha,
     // clouds, and atmosphere occlude pixel-accurately against Terra at every speed & altitude
-    let t_depth = clamp(t_hit, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
     var out: EarthFragOut;
     out.color = vec4<f32>(final_rgb, 1.0);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_hit, view.clip_from_world);
     return out;
 }

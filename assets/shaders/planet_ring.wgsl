@@ -5,6 +5,7 @@
     doppler_from_rest_dir,
     intersect_ray_ring_plane,
     quat_rotate,
+    project_obs_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -117,12 +118,8 @@ fn fragment(
 
     // 4. Read-only Reversed-Z depth test so Saturn's globe cleanly occludes the back half of the rings
     //    while the front half passes over Saturn (and icy moons pass cleanly in front/behind rings!)
-    let t_depth = clamp(t_hit, 0.101, 1.0e15);
-    let p_vis = view.world_position.xyz + obs_dir * t_depth;
-    let clip_pos = view.clip_from_world * vec4<f32>(p_vis, 1.0);
-
     var out: RingFragOut;
     out.color = vec4<f32>(final_rgb, alpha);
-    out.depth = clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_hit, view.clip_from_world);
     return out;
 }
