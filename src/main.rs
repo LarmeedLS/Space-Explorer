@@ -36,8 +36,7 @@ use celestial::{
     configure_celestial_model_materials_system, earth_optics_system,
     gpu_texture_quality_init_system, planet_distance_texture_streaming_system, planet_orbit_system,
     satellite_orbit_system, texture_quality_input_system, texture_quality_scaling_system,
-    universe_switch_system, CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache,
-    TextureQualityConfig, UniverseConfig,
+    CanopyVisorState, DynamicTextureStreamingConfig, PlanetTextureRamCache, TextureQualityConfig,
 };
 use coords::floating_origin_system;
 use flight::{
@@ -50,14 +49,12 @@ use navigation::{
 };
 use radar::update_orbital_radar_system;
 use relativity::{relativistic_config_system, RelativisticConfig, RelativisticOpticsConfig};
-use stars::{
-    cmb_dipole_system, real_cmb_system, starfield_optics_system, starfield_tracking_system,
-};
+use stars::{real_cmb_system, starfield_optics_system, starfield_tracking_system};
 use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
     hud_display_input_system, hud_display_update_system, setup_loading_screen, setup_ui,
     settings_overlay_input_system, ship_flashlight_ui_system, target_rolling_button_system,
-    universe_switch_button_system, update_autopilot_banner_system, update_loading_screen_system,
+    update_autopilot_banner_system, update_loading_screen_system,
     update_relativistic_gauges_system, update_settings_overlay_system, update_ui_system,
     HudDisplayState, SettingsOverlayState, StartupLoadingTracker,
 };
@@ -101,15 +98,10 @@ fn main() {
         )
         // Shared Special/General Relativity WGSL Libraries (`space_explorer::spectral`, `space_explorer::relativity_ray`)
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
-        // Custom GPU Relativistic Starfield, Dust Halo, CMB & Ray-Traced Celestial Material Plugins
+        // Custom GPU Relativistic Starfield, CMB & Ray-Traced Celestial Material Plugins
         // (`prepass_enabled: false` + `shadows_enabled: false`: zero lights cast shadows & no prepass is used,
-        // avoiding 26 unused per-frame render-phase extraction & pipeline hooks!)
+        // avoiding unused per-frame render-phase extraction & pipeline hooks!)
         .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial> {
-            prepass_enabled: false,
-            shadows_enabled: false,
-            ..default()
-        })
-        .add_plugins(MaterialPlugin::<crate::stars::InterstellarDustHaloMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,
             ..default()
@@ -169,8 +161,6 @@ fn main() {
             shadows_enabled: false,
             ..default()
         })
-        // Unified Layer 0 ray-tracing scene registry (Step 4 -> Step 5 General Relativity ready)
-        .init_resource::<crate::raytrace::UnifiedRayScene>()
         // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()
@@ -189,8 +179,6 @@ fn main() {
         .insert_resource(RelativisticConfig::default())
         // Relativistic optical shaders & visual deformation configuration
         .insert_resource(RelativisticOpticsConfig::default())
-        // Universe scale & solar system sector configuration (Demo Sector vs 1:1 Realistic Scale)
-        .insert_resource(UniverseConfig::default())
         // Offline real-world UTC / J2000 ephemeris epoch captured from local OS clock
         .init_resource::<ephemeris::RealTimeEpoch>()
         // Simulation pause state
@@ -259,8 +247,6 @@ fn main() {
                 canopy_visor_input_system,
                 canopy_visor_camera_system,
                 canopy_visor_glass_system,
-                universe_switch_system,
-                universe_switch_button_system,
             ),
         )
         .add_systems(
@@ -362,9 +348,7 @@ fn main() {
         .add_systems(
             PostUpdate,
             (
-                crate::raytrace::sync_unified_ray_scene_system,
                 starfield_optics_system,
-                cmb_dipole_system,
                 real_cmb_system,
                 celestial_optics_system,
                 earth_optics_system,

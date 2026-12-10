@@ -392,7 +392,6 @@ pub fn spawn_world(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
-    mut dust_halo_materials: ResMut<Assets<crate::stars::InterstellarDustHaloMaterial>>,
     mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
     mut storage_buffers: ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>,
     mut celestial_mats: crate::celestial::CelestialMaterialAssets,
@@ -469,7 +468,6 @@ pub fn spawn_world(
         &mut commands,
         &mut meshes,
         &mut star_materials,
-        &mut dust_halo_materials,
         &mut cmb_materials,
         &mut storage_buffers,
     );

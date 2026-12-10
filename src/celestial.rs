@@ -9,53 +9,16 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::RenderAdapterInfo;
 use crate::coords::UniversalPosition;
 use crate::flight::Shuttle;
-use crate::navigation::NavigationComputer;
-use crate::relativity::{RelativisticConfig, RelativisticState, REAL_C};
+use crate::relativity::{RelativisticState, REAL_C};
 use std::f64::consts::PI;
 
 /// Exact physical 1 Astronomical Unit (mean Earth-Sun distance in meters)
 pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
 
-/// Available simulated astrophysical star systems / sectors.
-/// Extensible for future deep-space maps (e.g. Galactic Center Sagittarius A*, Binary Neutron Star).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
-pub enum UniverseMode {
-    #[default]
-    RealisticSolarSystem,
-}
+/// Active simulated sector display label (1:1 astronomical-scale Solar System)
+pub const ACTIVE_SECTOR_LABEL: &str = "1:1 REAL SOLAR SYSTEM (Astronomical Scale)";
 
-impl UniverseMode {
-    pub fn next(&self) -> Self {
-        match self {
-            UniverseMode::RealisticSolarSystem => UniverseMode::RealisticSolarSystem,
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            UniverseMode::RealisticSolarSystem => "1:1 REAL SOLAR SYSTEM (Astronomical Scale)",
-        }
-    }
-}
-
-/// Global resource tracking the active simulation universe and pending transitions
-#[derive(Resource, Debug, Clone)]
-pub struct UniverseConfig {
-    pub active_mode: UniverseMode,
-    pub pending_switch: Option<UniverseMode>,
-}
-
-impl Default for UniverseConfig {
-    fn default() -> Self {
-        Self {
-            active_mode: UniverseMode::RealisticSolarSystem,
-            pending_switch: None,
-        }
-    }
-}
-
-/// Tag component marking any entity that belongs to the dynamic universe sector
-/// (celestial bodies, moons, rings, and demo obstacles). Despawned recursively on universe switch.
+/// Tag component marking any entity that belongs to the active solar system sector.
 #[derive(Component)]
 pub struct UniverseEntity;
 
@@ -1080,15 +1043,11 @@ impl Default for PlanetTextureRamCache {
 }
 
 /// Calculates the physical radius-dependent promotion and demotion distances (in meters)
-/// based on the active universe sector and celestial body physical radius.
+/// based on the celestial body's physical radius.
 /// Objects promote when approaching within 300x physical radius and demote past 600x physical radius.
-pub fn calculate_streaming_distances(radius_m: f64, mode: UniverseMode) -> (f64, f64) {
-    match mode {
-        UniverseMode::RealisticSolarSystem => {
-            let r = radius_m.max(1_000.0);
-            (r * 300.0, r * 600.0)
-        }
-    }
+pub fn calculate_streaming_distances(radius_m: f64) -> (f64, f64) {
+    let r = radius_m.max(1_000.0);
+    (r * 300.0, r * 600.0)
 }
 
 /// Resolves the optimal texture path for a celestial body.
@@ -1976,7 +1935,6 @@ pub fn texture_quality_input_system(
 pub fn planet_distance_texture_streaming_system(
     time: Res<Time>,
     mut streaming: ResMut<DynamicTextureStreamingConfig>,
-    universe_config: Res<UniverseConfig>,
     quality_config: Res<TextureQualityConfig>,
     ram_cache: Res<PlanetTextureRamCache>,
     shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
@@ -2050,7 +2008,7 @@ pub fn planet_distance_texture_streaming_system(
 
     for (_entity, body_pos, mut streamable, nav_target) in streamables.iter_mut() {
         let dist = (body_pos.0 - shuttle_pos.0).length();
-        let (promote_dist, demote_dist) = calculate_streaming_distances(nav_target.radius_m, universe_config.active_mode);
+        let (promote_dist, demote_dist) = calculate_streaming_distances(nav_target.radius_m);
 
         // Desired Tier Calculation with Physical Radius Hysteresis (Strictly Proximity-Driven):
         // HUD targeting lock intentionally does NOT reload textures to guarantee zero stuttering when cycling targets.
@@ -2904,6 +2862,7 @@ pub struct PlanetaryRing {
 pub struct RelativisticOpticsBody {
     pub base_color: LinearRgba,
     pub base_emissive: LinearRgba,
+    #[allow(dead_code)]
     pub is_emissive_star: bool,
     pub rest_temperature_k: f32,
 }
@@ -5842,121 +5801,6 @@ pub fn spawn_realistic_solar_system(
     ));
 }
 
-/// Grouped Terra custom material assets for systems approaching Bevy's 16-parameter limit.
-#[derive(bevy::ecs::system::SystemParam)]
-pub struct EarthMaterialAssets<'w> {
-    pub surface: ResMut<'w, Assets<EarthSurfaceMaterial>>,
-    pub clouds: ResMut<'w, Assets<EarthCloudsMaterial>>,
-    pub atmosphere: ResMut<'w, Assets<EarthAtmosphereMaterial>>,
-}
-
-/// Dynamically switches between the Scaled Demo Sector and the 1:1 Realistic Scale Solar System.
-/// Listens to hotkeys KeyU and F10, or responds to pending switch requests from the UI.
-pub fn universe_switch_system(
-    mut commands: Commands,
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut universe_config: ResMut<UniverseConfig>,
-    mut rel_config: ResMut<RelativisticConfig>,
-    mut epoch: ResMut<crate::ephemeris::RealTimeEpoch>,
-    mut nav: ResMut<NavigationComputer>,
-    mut shuttle_query: Query<(&mut Shuttle, &mut UniversalPosition, &mut RelativisticState, &mut Transform)>,
-    sector_entities: Query<Entity, With<UniverseEntity>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut celestial_mats: CelestialMaterialAssets,
-    mut earth_mats: EarthMaterialAssets,
-    atmo_luts: Res<crate::atmosphere::AtmosphereLutBank>,
-    star_catalog_gpu: Res<crate::stars::StarCatalogGpuBuffers>,
-    asset_server: Res<AssetServer>,
-) {
-    if keyboard.just_pressed(KeyCode::KeyU) || keyboard.just_pressed(KeyCode::F10) {
-        universe_config.pending_switch = Some(universe_config.active_mode.next());
-    }
-
-    let Some(target_mode) = universe_config.pending_switch.take() else {
-        return;
-    };
-
-    if target_mode == universe_config.active_mode {
-        return;
-    }
-
-    info!(
-        "►► UNIVERSE SECTOR TRANSITION: {:?} -> {:?}",
-        universe_config.active_mode, target_mode
-    );
-
-    // 1. Despawn all existing universe entities
-    for entity in sector_entities.iter() {
-        commands.entity(entity).despawn_recursive();
-    }
-
-    universe_config.active_mode = target_mode;
-
-    // 2. Reset navigation computer
-    nav.selected_index = None;
-    nav.target_entity = None;
-    nav.target_name = "NO TARGET".to_string();
-    nav.target_class = "N/A".to_string();
-    nav.screen_pos = None;
-    nav.is_in_front = false;
-    nav.true_screen_pos = None;
-    nav.true_is_in_front = false;
-    nav.show_true_reticle = false;
-    nav.reticle_pixel_offset = 0.0;
-
-    let Ok((mut shuttle, mut upos, mut rel_state, mut transform)) = shuttle_query.get_single_mut() else {
-        return;
-    };
-
-    shuttle.locked_thrust_dir = 0.0;
-    shuttle.locked_boost = false;
-    shuttle.align_to_target = false;
-    shuttle.autopilot_mode = crate::flight::AutopilotMode::Off;
-    shuttle.autopilot_phase = crate::flight::AutopilotPhase::Idle;
-    shuttle.tracking_braking = false;
-    shuttle.tracking_brake_to_zero = false;
-    shuttle.angular_velocity = Vec3::ZERO;
-
-    match target_mode {
-        UniverseMode::RealisticSolarSystem => {
-            // Re-sync to current real-world UTC clock so Solar System matches right now
-            epoch.refresh_now();
-            let j2000_days = epoch.j2000_days_at_t0;
-            info!(
-                "[Ephemeris] Synchronized 1:1 Solar System to {} (J2000 + {:.4} d)",
-                crate::ephemeris::format_utc_timestamp(epoch.unix_secs_at_t0),
-                j2000_days
-            );
-            rel_config.c = REAL_C;
-            let (spawn_pos, spawn_rot, spawn_vel) = realistic_earth_orbital_spawn_at_epoch(j2000_days);
-            upos.0 = spawn_pos;
-            shuttle.position_residual = DVec3::ZERO;
-            transform.rotation = spawn_rot;
-            rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, rel_config.c);
-            rel_state.update_from_rapidity(rel_config.c);
-            rel_state.proper_time = 0.0;
-            rel_state.coordinate_time = 0.0;
-
-            // Spawn 1:1 Scale Solar System at real-world UTC epoch
-            spawn_realistic_solar_system(
-                &mut commands,
-                &mut meshes,
-                &mut materials,
-                &mut celestial_mats,
-                &mut earth_mats.surface,
-                &mut earth_mats.clouds,
-                &mut earth_mats.atmosphere,
-                &atmo_luts,
-                &star_catalog_gpu,
-                &asset_server,
-                None,
-                j2000_days,
-            );
-        }
-    }
-}
-
 /// Generates a flat ring annulus mesh with inner and outer radii multipliers
 #[allow(dead_code)]
 fn generate_planetary_ring_mesh(
@@ -6344,11 +6188,8 @@ pub struct CelestialOpticsQueries<'w, 's> {
         'w,
         's,
         (
-            &'static GlobalTransform,
             &'static MeshMaterial3d<StandardMaterial>,
             &'static RelativisticOpticsBody,
-            Option<&'static PrimaryStar>,
-            Option<&'static SolarCorona>,
             Option<&'static UniversalPosition>,
             Option<&'static Parent>,
         ),
@@ -7326,14 +7167,13 @@ pub fn celestial_optics_system(
         }
     }
 
-    // 6. Legacy StandardMaterial Doppler loop (Station Alpha / fallback meshes — change-gated!)
+    // 6. StandardMaterial Doppler loop (Station Alpha / fallback meshes — change-gated!)
+    //    Sol photosphere, corona, planets, Terra, rings, and Phobos/Deimos are all ray-traced above.
     let Some(ref mut materials) = mats.standard else {
         return;
     };
 
-    for (_gt, mat_handle, body_optics, primary_star, solar_corona, upos_opt, parent_opt) in
-        queries.standard.iter()
-    {
+    for (mat_handle, body_optics, upos_opt, parent_opt) in queries.standard.iter() {
         let Some(existing) = materials.get(&mat_handle.0) else {
             continue;
         };
@@ -7341,166 +7181,57 @@ pub fn celestial_optics_system(
         let cur_emissive = existing.emissive;
         let cur_reflectance = existing.reflectance;
 
-        let is_primary_star = primary_star.is_some();
-        let is_solar_corona = solar_corona.is_some();
+        let effective_base = LinearRgba::new(
+            body_optics.base_color.red * planet_visor_tint,
+            body_optics.base_color.green * planet_visor_tint,
+            body_optics.base_color.blue * planet_visor_tint,
+            body_optics.base_color.alpha,
+        );
+        let effective_emissive = LinearRgba::rgb(
+            body_optics.base_emissive.red * planet_visor_tint,
+            body_optics.base_emissive.green * planet_visor_tint,
+            body_optics.base_emissive.blue * planet_visor_tint,
+        );
 
-        let (new_base, new_emissive, new_reflectance) = if is_solar_corona && corona_dist_fade <= 0.001 {
-            (Color::srgba(0.0, 0.0, 0.0, 0.0), LinearRgba::BLACK, cur_reflectance)
-        } else {
-            let (effective_base, effective_emissive) = if is_primary_star {
-                let base = match visor.mode {
-                    CanopyVisorMode::Clear => body_optics.base_color,
-                    CanopyVisorMode::Polarized => LinearRgba::new(25.2, 76.0, 452.1, 1.0),
-                    CanopyVisorMode::SolarFilter => LinearRgba::new(2.5, 0.9, 0.35, 1.0),
-                };
-                (
-                    LinearRgba::new(
-                        base.red * star_lum_scale,
-                        base.green * star_lum_scale,
-                        base.blue * star_lum_scale,
-                        base.alpha,
-                    ),
-                    LinearRgba::BLACK,
-                )
-            } else if is_solar_corona {
-                let (raw_base, _) = match visor.mode {
-                    CanopyVisorMode::Clear => (body_optics.base_color, LinearRgba::BLACK),
-                    CanopyVisorMode::Polarized => (
-                        LinearRgba::new(
-                            body_optics.base_color.red * 0.25,
-                            body_optics.base_color.green * 0.25,
-                            body_optics.base_color.blue * 0.25,
-                            body_optics.base_color.alpha * 0.25,
-                        ),
-                        LinearRgba::BLACK,
-                    ),
-                    CanopyVisorMode::SolarFilter => (
-                        LinearRgba::new(0.0, 0.0, 0.0, 0.0),
-                        LinearRgba::BLACK,
-                    ),
-                };
-                (
-                    LinearRgba::new(
-                        raw_base.red * corona_dist_fade,
-                        raw_base.green * corona_dist_fade,
-                        raw_base.blue * corona_dist_fade,
-                        raw_base.alpha * corona_dist_fade,
-                    ),
-                    LinearRgba::BLACK,
-                )
+        let (new_base, new_emissive, new_reflectance) = if has_doppler {
+            let body_pos = if let Some(upos) = upos_opt {
+                upos.0
             } else {
-                (
-                    LinearRgba::new(
-                        body_optics.base_color.red * planet_visor_tint,
-                        body_optics.base_color.green * planet_visor_tint,
-                        body_optics.base_color.blue * planet_visor_tint,
-                        body_optics.base_color.alpha,
-                    ),
-                    LinearRgba::rgb(
-                        body_optics.base_emissive.red * planet_visor_tint,
-                        body_optics.base_emissive.green * planet_visor_tint,
-                        body_optics.base_emissive.blue * planet_visor_tint,
-                    ),
-                )
+                resolve_ancestor_body(parent_opt).1
             };
-
-            if has_doppler {
-                let body_pos = if let Some(upos) = upos_opt {
-                    upos.0
-                } else {
-                    resolve_ancestor_body(parent_opt).1
-                };
-                let rest_rel = body_pos - shuttle_upos.0;
-                let rest_dir = rest_rel.normalize_or_zero();
-                if rest_dir.length_squared() < 1e-12 {
-                    continue;
-                }
-
-                let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
-                    rest_dir,
-                    rel_state.rapidity,
-                ) as f32;
-
-                if body_optics.is_emissive_star {
-                    let (shifted_star_col, beaming) =
-                        crate::relativity::blackbody_star_doppler(body_optics.rest_temperature_k, doppler);
-                    let star_scale = match visor.mode {
-                        CanopyVisorMode::Clear => beaming.clamp(0.0, 180.0),
-                        CanopyVisorMode::Polarized => beaming.clamp(0.0, 180.0),
-                        CanopyVisorMode::SolarFilter => beaming.clamp(0.0, 4.0),
-                    };
-
-                    if is_primary_star {
-                        let mut r = shifted_star_col.red * effective_base.red * star_scale;
-                        let mut g = shifted_star_col.green * effective_base.green * star_scale;
-                        let mut b = shifted_star_col.blue * effective_base.blue * star_scale;
-
-                        let rest_peak = effective_base
-                            .red
-                            .max(effective_base.green)
-                            .max(effective_base.blue);
-                        let max_allowed = rest_peak * 4.0;
-                        let peak = r.max(g).max(b);
-                        if peak > max_allowed {
-                            let scale = max_allowed / peak;
-                            r *= scale;
-                            g *= scale;
-                            b *= scale;
-                        }
-                        (
-                            Color::LinearRgba(LinearRgba::new(r, g, b, 1.0)),
-                            LinearRgba::BLACK,
-                            cur_reflectance,
-                        )
-                    } else {
-                        let corona_lum = effective_base.red;
-                        let mut r = shifted_star_col.red * corona_lum * star_scale;
-                        let mut g = shifted_star_col.green * corona_lum * star_scale;
-                        let mut b = shifted_star_col.blue * corona_lum * star_scale;
-
-                        let rest_peak = corona_lum;
-                        let max_allowed = rest_peak * 4.0;
-                        let peak = r.max(g).max(b);
-                        if peak > max_allowed {
-                            let scale = max_allowed / peak;
-                            r *= scale;
-                            g *= scale;
-                            b *= scale;
-                        }
-                        (
-                            Color::LinearRgba(LinearRgba::new(r, g, b, effective_base.alpha)),
-                            LinearRgba::BLACK,
-                            cur_reflectance,
-                        )
-                    }
-                } else {
-                    let (spectral_tint, _bright_or_dim, reflectance_scale) =
-                        crate::relativity::blackbody_reflected_sunlight_shift(doppler);
-
-                    let thermal_emissive = crate::relativity::planet_blueshifted_thermal_emission(
-                        body_optics.rest_temperature_k,
-                        doppler,
-                    );
-                    (
-                        Color::LinearRgba(LinearRgba::new(
-                            effective_base.red * spectral_tint.red,
-                            effective_base.green * spectral_tint.green,
-                            effective_base.blue * spectral_tint.blue,
-                            effective_base.alpha,
-                        )),
-                        LinearRgba::rgb(
-                            effective_emissive.red + thermal_emissive.red,
-                            effective_emissive.green + thermal_emissive.green,
-                            effective_emissive.blue + thermal_emissive.blue,
-                        ),
-                        (0.5 * reflectance_scale).clamp(0.0, 1.0),
-                    )
-                }
-            } else if is_solar_corona {
-                (Color::LinearRgba(effective_base), LinearRgba::BLACK, 0.5)
-            } else {
-                (Color::LinearRgba(effective_base), effective_emissive, 0.5)
+            let rest_rel = body_pos - shuttle_upos.0;
+            let rest_dir = rest_rel.normalize_or_zero();
+            if rest_dir.length_squared() < 1e-12 {
+                continue;
             }
+
+            let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
+                rest_dir,
+                rel_state.rapidity,
+            ) as f32;
+
+            let (spectral_tint, _bright_or_dim, reflectance_scale) =
+                crate::relativity::blackbody_reflected_sunlight_shift(doppler);
+            let thermal_emissive = crate::relativity::planet_blueshifted_thermal_emission(
+                body_optics.rest_temperature_k,
+                doppler,
+            );
+            (
+                Color::LinearRgba(LinearRgba::new(
+                    effective_base.red * spectral_tint.red,
+                    effective_base.green * spectral_tint.green,
+                    effective_base.blue * spectral_tint.blue,
+                    effective_base.alpha,
+                )),
+                LinearRgba::rgb(
+                    effective_emissive.red + thermal_emissive.red,
+                    effective_emissive.green + thermal_emissive.green,
+                    effective_emissive.blue + thermal_emissive.blue,
+                ),
+                (0.5 * reflectance_scale).clamp(0.0, 1.0),
+            )
+        } else {
+            (Color::LinearRgba(effective_base), effective_emissive, 0.5)
         };
 
         if cur_base != new_base || cur_emissive != new_emissive || cur_reflectance != new_reflectance {
@@ -8272,11 +8003,8 @@ mod tests {
     }
 
     #[test]
-    fn test_universe_mode_cycling_and_earth_spawn_geometry() {
-        let u0 = UniverseMode::RealisticSolarSystem;
-        assert_eq!(u0, UniverseMode::default());
-        assert_eq!(u0.label(), "1:1 REAL SOLAR SYSTEM (Astronomical Scale)");
-        assert_eq!(u0.next(), UniverseMode::RealisticSolarSystem);
+    fn test_earth_spawn_geometry_realistic_solar_system() {
+        assert_eq!(ACTIVE_SECTOR_LABEL, "1:1 REAL SOLAR SYSTEM (Astronomical Scale)");
 
         // Verify realistic Terra spawn vantage point at a deterministic real-world epoch
         let j2000_days = crate::ephemeris::RealTimeEpoch::from_unix_secs(
@@ -8525,7 +8253,7 @@ mod tests {
 
         // Mars physical radius = 3,390 km (3,390,000 m)
         let mars_radius = 3_390_000.0;
-        let (mars_promote, mars_demote) = calculate_streaming_distances(mars_radius, UniverseMode::RealisticSolarSystem);
+        let (mars_promote, mars_demote) = calculate_streaming_distances(mars_radius);
         assert_eq!(mars_promote, 3_390_000.0 * 300.0); // 1.017M km
         assert_eq!(mars_demote, 3_390_000.0 * 600.0);  // 2.034M km
 
@@ -8590,22 +8318,22 @@ mod tests {
     #[test]
     fn test_calculate_streaming_distances_scaling() {
         // Test Earth: R = 6,371 km
-        let (earth_p, earth_d) = calculate_streaming_distances(6_371_000.0, UniverseMode::RealisticSolarSystem);
+        let (earth_p, earth_d) = calculate_streaming_distances(6_371_000.0);
         assert_eq!(earth_p, 1_911_300_000.0); // ~1.91M km
         assert_eq!(earth_d, 3_822_600_000.0); // ~3.82M km
 
         // Test Jupiter: R = 69,911 km
-        let (jup_p, jup_d) = calculate_streaming_distances(69_911_000.0, UniverseMode::RealisticSolarSystem);
+        let (jup_p, jup_d) = calculate_streaming_distances(69_911_000.0);
         assert_eq!(jup_p, 20_973_300_000.0); // ~20.97M km
         assert_eq!(jup_d, 41_946_600_000.0); // ~41.95M km
 
         // Test small Asteroid: R = 5 km
-        let (ast_p, ast_d) = calculate_streaming_distances(5_000.0, UniverseMode::RealisticSolarSystem);
+        let (ast_p, ast_d) = calculate_streaming_distances(5_000.0);
         assert_eq!(ast_p, 1_500_000.0); // 1,500 km
         assert_eq!(ast_d, 3_000_000.0); // 3,000 km
 
         // Test Brown Dwarf: R = 100,000 km
-        let (bd_p, bd_d) = calculate_streaming_distances(100_000_000.0, UniverseMode::RealisticSolarSystem);
+        let (bd_p, bd_d) = calculate_streaming_distances(100_000_000.0);
         assert_eq!(bd_p, 30_000_000_000.0); // 30M km
         assert_eq!(bd_d, 60_000_000_000.0); // 60M km
     }

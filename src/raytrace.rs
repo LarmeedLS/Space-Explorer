@@ -1,30 +1,11 @@
-//! Unified Layer 0 Relativistic Ray-Tracing Scene Registry (Step 4 — Step 5 General Relativity Ready).
+//! Shared Layer 0 Relativistic Ray-Tracing Helpers & Compact Object Metric Descriptor.
 //!
-//! Consolidates metadata for every ray-traced Layer 0 object in the universe (analytical spheres,
-//! triaxial ellipsoids, software-BVH irregular `.glb` meshes like Phobos/Deimos, and future Step 5
-//! General Relativity compact objects such as Black Holes, Neutron Stars, and Wormholes) into a
-//! single frame-synchronized `UnifiedRayScene` resource.
-//!
-//! - In flat Solar System space (`active_gr_lensing == false`), every body executes through the
-//!   unified flat-spacetime per-pixel ray pipeline (`space_explorer::relativity_ray` +
-//!   `space_explorer::spectral` + `space_explorer::cosmic_sky`) at locked 165+ FPS with zero RTX
-//!   hardware and `< 4 GB VRAM`.
-//! - When Step 5 spawns a `GravitatingCompactObject` (Black Hole / Neutron Star / Wormhole),
-//!   `sync_unified_ray_scene_system` computes exact Schwarzschild radius `r_s = 2GM / c^2` and
-//!   Einstein light-bending strength `4GM / (c^2 b)` so curved null-geodesic ray-marching engages
-//!   automatically with zero overhead when far from compact objects.
+//! Provides the shared back-face proxy culling constant (`RAY_PROXY_CULL_MODE`), camera-cone
+//! offscreen guard (`is_proxy_strictly_offscreen`), change-gated material uniform helper
+//! (`update_material_uniform_if_changed`), and the `GravitatingCompactObject` metric component
+//! used by Black Holes, Neutron Stars, and Ellis Wormholes.
 
-use bevy::math::DVec3;
 use bevy::prelude::*;
-
-use crate::bvh::RayTracedBvhBody;
-use crate::celestial::{
-    AxialRotation, CelestialBody, EarthSurfaceBody, EllipsoidRadii, PrimaryStar,
-    RayTracedCelestialBody, RelativisticPlanetMaterial,
-};
-use crate::coords::UniversalPosition;
-use crate::flight::Shuttle;
-use crate::relativity::{RelativisticConfig, REAL_C};
 
 /// Newton's gravitational constant G (m^3 kg^-1 s^-2)
 pub const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11;
@@ -97,15 +78,6 @@ where
     false
 }
 
-/// Geometry / physics class of a ray-traced Layer 0 body
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RayBodyKind {
-    AnalyticalSphere,
-    TriaxialEllipsoid,
-    BvhMesh,
-    CompactGravitatingObject,
-}
-
 /// Marker & physical metric parameters for Step 5 General Relativity compact objects
 /// (Schwarzschild / Kerr Black Holes, Neutron Stars, Ellis Wormholes).
 #[derive(Component, Clone, Copy, Debug)]
@@ -130,140 +102,6 @@ impl GravitatingCompactObject {
     }
 }
 
-/// Frame-synchronized `f64` descriptor of one ray-traced Layer 0 celestial object
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub struct SceneRayBodyDescriptor {
-    pub entity: Entity,
-    pub kind: RayBodyKind,
-    /// Un-aberrated position relative to the shuttle floating origin (meters, exact f64)
-    pub rel_pos_m: DVec3,
-    pub distance_m: f64,
-    pub radius_m: f64,
-    /// Axial spin rate (rad/s) for Terrell-Penrose differential retarded-time twist
-    pub omega_rad_s: f64,
-    /// Exact Schwarzschild radius `r_s = 2GM/c^2` (meters)
-    pub schwarzschild_radius_m: f64,
-    pub kerr_spin: f64,
-    pub is_emissive_star: bool,
-}
-
-/// Frame-synchronized Layer 0 unified ray-tracing scene table
-#[derive(Resource, Default, Debug)]
-#[allow(dead_code)]
-pub struct UnifiedRayScene {
-    pub bodies: Vec<SceneRayBodyDescriptor>,
-    pub analytical_count: usize,
-    pub bvh_mesh_count: usize,
-    pub compact_object_count: usize,
-    /// Peak Einstein gravitational deflection angle `2 * r_s / dist` across active compact objects (rad)
-    pub max_gr_deflection_rad: f64,
-    /// True whenever a compact object produces perceptible gravitational lensing (> 0.05 arcsec)
-    pub active_gr_lensing: bool,
-}
-
-/// Synchronizes `UnifiedRayScene` every frame after `floating_origin_system`.
-pub fn sync_unified_ray_scene_system(
-    shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
-    config: Option<Res<RelativisticConfig>>,
-    bodies_query: Query<
-        (
-            Entity,
-            &UniversalPosition,
-            &CelestialBody,
-            Option<&AxialRotation>,
-            Option<&EllipsoidRadii>,
-            Option<&PrimaryStar>,
-            Option<&EarthSurfaceBody>,
-            Option<&RayTracedCelestialBody>,
-            Option<&MeshMaterial3d<RelativisticPlanetMaterial>>,
-            Option<&RayTracedBvhBody>,
-            Option<&GravitatingCompactObject>,
-        ),
-        Without<Shuttle>,
-    >,
-    mut scene: ResMut<UnifiedRayScene>,
-) {
-    let Ok(shuttle_upos) = shuttle_query.get_single() else {
-        return;
-    };
-    let c = config.as_ref().map(|cfg| cfg.c).unwrap_or(REAL_C);
-    let c2 = (c * c).max(1.0);
-
-    scene.bodies.clear();
-    scene.analytical_count = 0;
-    scene.bvh_mesh_count = 0;
-    scene.compact_object_count = 0;
-    scene.max_gr_deflection_rad = 0.0;
-    scene.active_gr_lensing = false;
-
-    for (
-        entity,
-        upos,
-        body,
-        axial_opt,
-        ell_opt,
-        star_opt,
-        earth_opt,
-        rt_opt,
-        planet_mat_opt,
-        bvh_opt,
-        compact_opt,
-    ) in bodies_query.iter()
-    {
-        let kind = if compact_opt.is_some() {
-            scene.compact_object_count += 1;
-            RayBodyKind::CompactGravitatingObject
-        } else if bvh_opt.is_some() {
-            scene.bvh_mesh_count += 1;
-            RayBodyKind::BvhMesh
-        } else if rt_opt.is_some() || earth_opt.is_some() || planet_mat_opt.is_some() {
-            scene.analytical_count += 1;
-            if ell_opt.is_some() {
-                RayBodyKind::TriaxialEllipsoid
-            } else {
-                RayBodyKind::AnalyticalSphere
-            }
-        } else {
-            continue;
-        };
-
-        let rel_pos_m = upos.0 - shuttle_upos.0;
-        let distance_m = rel_pos_m.length().max(1.0);
-        let radius_m = bvh_opt
-            .map(|b| b.bounding_radius_m)
-            .or_else(|| ell_opt.map(|e| e.radii.max_element()))
-            .unwrap_or(body.physical_radius);
-        let omega_rad_s = axial_opt.map(|a| a.speed_rad_per_sec as f64).unwrap_or(0.0);
-        let r_s = compact_opt
-            .map(|co| co.schwarzschild_radius_m(c))
-            .unwrap_or_else(|| (2.0 * GRAVITATIONAL_CONSTANT * body.mass_kg) / c2);
-        let kerr_spin = compact_opt.map(|co| co.kerr_spin).unwrap_or(0.0);
-
-        if kind == RayBodyKind::CompactGravitatingObject {
-            let deflection = (2.0 * r_s) / distance_m.max(r_s * 1.01);
-            if deflection > scene.max_gr_deflection_rad {
-                scene.max_gr_deflection_rad = deflection;
-            }
-        }
-
-        scene.bodies.push(SceneRayBodyDescriptor {
-            entity,
-            kind,
-            rel_pos_m,
-            distance_m,
-            radius_m,
-            omega_rad_s,
-            schwarzschild_radius_m: r_s,
-            kerr_spin,
-            is_emissive_star: star_opt.is_some(),
-        });
-    }
-
-    // Engage Step 5 GR geodesic lensing once deflection exceeds ~0.05 arcsec (~2.4e-7 rad)
-    scene.active_gr_lensing = scene.max_gr_deflection_rad > 2.4e-7;
-}
-
 /// Computes differential Terrell-Penrose retarded-time spin lag angle `d_phi` (radians) for a
 /// photon hitting at distance `t_hit` relative to closest-surface reference `t_ref` (meters).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -275,63 +113,11 @@ pub fn retarded_spin_lag_rad(omega_rad_s: f64, c: f64, t_hit_m: f64, t_ref_m: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relativity::REAL_C;
 
     #[test]
-    fn test_step4_unified_ray_scene_and_gr_readiness() {
-        let mut app = App::new();
-        app.insert_resource(RelativisticConfig::default());
-        app.init_resource::<UnifiedRayScene>();
-
-        app.world_mut()
-            .spawn((Shuttle::default(), UniversalPosition(DVec3::ZERO)));
-
-        // 1. Analytical planet (Terra) + Triaxial ellipsoid (Haumea) + BVH mesh (Phobos)
-        app.world_mut().spawn((
-            EarthSurfaceBody,
-            UniversalPosition(DVec3::new(1.0e8, 0.0, 0.0)),
-            CelestialBody {
-                physical_radius: 6_371_000.0,
-                mass_kg: 5.9722e24,
-            },
-            AxialRotation {
-                speed_rad_per_sec: 7.2921e-5,
-            },
-        ));
-        app.world_mut().spawn((
-            RayTracedCelestialBody {
-                envelope_multiplier: 1.01,
-            },
-            EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0),
-            UniversalPosition(DVec3::new(6.0e12, 0.0, 0.0)),
-            CelestialBody {
-                physical_radius: 780_000.0,
-                mass_kg: 4.006e21,
-            },
-        ));
-        app.world_mut().spawn((
-            RayTracedBvhBody {
-                bounding_radius_m: 14_236.0,
-                tri_count: 32_040,
-                node_count: 21_500,
-                has_texture: true,
-            },
-            UniversalPosition(DVec3::new(2.0e11, 0.0, 0.0)),
-            CelestialBody {
-                physical_radius: 11_267.0,
-                mass_kg: 1.0659e16,
-            },
-        ));
-
-        app.add_systems(Update, sync_unified_ray_scene_system);
-        app.update();
-
-        let scene = app.world().resource::<UnifiedRayScene>();
-        assert_eq!(scene.analytical_count, 2);
-        assert_eq!(scene.bvh_mesh_count, 1);
-        assert_eq!(scene.compact_object_count, 0);
-        assert!(!scene.active_gr_lensing, "Flat Solar System space must have zero GR overhead");
-
-        // 2. Spawning a 10-solar-mass Schwarzschild Black Hole at 10,000 km activates GR lensing!
+    fn test_compact_object_schwarzschild_radius_and_retarded_spin_lag() {
+        // 1. 10-solar-mass Schwarzschild Black Hole radius ~29.5 km
         let ten_solar_kg = 10.0 * 1.9885e30;
         let bh = GravitatingCompactObject {
             kind: crate::gr::CompactObjectKind::BlackHole,
@@ -341,27 +127,18 @@ mod tests {
             accretion_outer_m: 600_000.0,
         };
         let rs_expected = bh.schwarzschild_radius_m(REAL_C);
-        assert!((rs_expected - 29_532.5).abs() < 50.0, "10 M_sun Schwarzschild radius ~29.5 km");
+        assert!(
+            (rs_expected - 29_532.5).abs() < 50.0,
+            "10 M_sun Schwarzschild radius ~29.5 km"
+        );
 
-        app.world_mut().spawn((
-            bh,
-            UniversalPosition(DVec3::new(0.0, 0.0, -10_000_000.0)),
-            CelestialBody {
-                physical_radius: rs_expected,
-                mass_kg: ten_solar_kg,
-            },
-        ));
-        app.update();
-
-        let scene = app.world().resource::<UnifiedRayScene>();
-        assert_eq!(scene.compact_object_count, 1);
-        assert!(scene.active_gr_lensing, "Nearby Black Hole must automatically arm Step 5 GR lensing");
-        assert!(scene.max_gr_deflection_rad > 0.005);
-
-        // 3. Verify differential Terrell-Penrose retarded-time spin twist on a millisecond pulsar
+        // 2. Verify differential Terrell-Penrose retarded-time spin twist on a millisecond pulsar
         //    (omega = 2000 rad/s, R = 12 km -> limb lags center by 80 mrad = ~4.6 deg!)
         let lag = retarded_spin_lag_rad(2_000.0, REAL_C, 112_000.0, 100_000.0);
-        assert!((lag + 0.080055).abs() < 1e-3, "Expected ~-80 mrad pulsar retarded spin lag, got {lag}");
+        assert!(
+            (lag + 0.080055).abs() < 1e-3,
+            "Expected ~-80 mrad pulsar retarded spin lag, got {lag}"
+        );
     }
 
     #[test]

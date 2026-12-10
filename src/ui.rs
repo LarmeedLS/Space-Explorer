@@ -284,14 +284,6 @@ pub struct SettingsOverlayRoot;
 #[derive(Component)]
 pub struct SettingsOverlayTelemetryText;
 
-/// Button entity in the Settings Overlay to switch universes
-#[derive(Component)]
-pub struct UniverseSwitchButton;
-
-/// Button text entity in the Settings Overlay for universe mode
-#[derive(Component)]
-pub struct UniverseSwitchButtonText;
-
 pub fn setup_ui(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
@@ -448,7 +440,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / F10]               Switch Star System Sector\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -481,29 +473,14 @@ pub fn setup_ui(
                 ));
 
                 footer.spawn((
-                    Button,
-                    UniverseSwitchButton,
-                    Node {
-                        padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
-                        border: UiRect::all(Val::Px(1.0)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
+                    Text::new("ACTIVE SECTOR: 1:1 SOLAR SYSTEM"),
+                    TextFont {
+                        font: font_mono.clone(),
+                        font_size: 10.5,
                         ..default()
                     },
-                    BorderColor(Color::srgb(0.3, 0.8, 1.0)),
-                    BackgroundColor(Color::srgba(0.05, 0.15, 0.25, 0.85)),
-                )).with_children(|btn| {
-                    btn.spawn((
-                        UniverseSwitchButtonText,
-                        Text::new("► SWITCH UNIVERSE [KEY U / F10]"),
-                        TextFont {
-                            font: font_mono.clone(),
-                            font_size: 10.5,
-                            ..default()
-                        },
-                        TextColor(Color::srgb(1.0, 0.85, 0.2)),
-                    ));
-                });
+                    TextColor(Color::srgb(0.4, 0.9, 1.0)),
+                ));
 
                 footer.spawn((
                     Text::new("SPACE EXPLORER // AVIONICS SUITE V1.0"),
@@ -1345,17 +1322,16 @@ pub fn update_ui_system(
     camera_query: Query<&SpaceCamera>,
     config: Res<RelativisticConfig>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    universe_config: Res<crate::celestial::UniverseConfig>,
     pause: Res<SimulationPause>,
     fps_tracker: Res<FpsTracker>,
     nav: Res<crate::navigation::NavigationComputer>,
     windows: Query<&Window, With<PrimaryWindow>>,
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
-    mut telemetry_query: Query<&mut Text, (With<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    mut flight_mode_query: Query<(&mut Text, &mut TextColor), (With<FlightModeText>, Without<TelemetryText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    mut clocks_query: Query<&mut Text, (With<SpacetimeClocksText>, Without<TelemetryText>, Without<FlightModeText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    mut nav_query: Query<&mut Text, (With<NavTelemetryText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
+    mut telemetry_query: Query<&mut Text, (With<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
+    mut flight_mode_query: Query<(&mut Text, &mut TextColor), (With<FlightModeText>, Without<TelemetryText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
+    mut clocks_query: Query<&mut Text, (With<SpacetimeClocksText>, Without<TelemetryText>, Without<FlightModeText>, Without<NavTelemetryText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
+    mut nav_query: Query<&mut Text, (With<NavTelemetryText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTargetLockNameText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
+    mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
     mut gr_ctx: UiGrContext,
 ) {
     // Skip ALL Full-HUD formatting & CosmicText layout work when Full HUD is hidden (Minimal / Hidden)!
@@ -1605,7 +1581,7 @@ pub fn update_ui_system(
             }
         }
 
-        let sector_label = format!("{} [U/F10]", universe_config.active_mode.label());
+        let sector_label = crate::celestial::ACTIVE_SECTOR_LABEL;
 
         set_text_if_changed(
             &mut text,
@@ -3133,7 +3109,6 @@ pub fn update_settings_overlay_system(
     shuttle_query: Query<(&Shuttle, &RelativisticState, &UniversalPosition), With<Shuttle>>,
     config: Res<RelativisticConfig>,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    universe_config: Res<crate::celestial::UniverseConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
     pause: Res<SimulationPause>,
     nav: Res<crate::navigation::NavigationComputer>,
@@ -3147,8 +3122,7 @@ pub fn update_settings_overlay_system(
     ram_cache: Option<Res<crate::celestial::PlanetTextureRamCache>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut root_query: Query<&mut Node, With<SettingsOverlayRoot>>,
-    mut telemetry_query: Query<&mut Text, (With<SettingsOverlayTelemetryText>, Without<UniverseSwitchButtonText>)>,
-    mut button_text_query: Query<&mut Text, (With<UniverseSwitchButtonText>, Without<SettingsOverlayTelemetryText>)>,
+    mut telemetry_query: Query<&mut Text, With<SettingsOverlayTelemetryText>>,
 ) {
     // 1. Sync overlay modal backdrop visibility
     for mut node in root_query.iter_mut() {
@@ -3179,11 +3153,7 @@ pub fn update_settings_overlay_system(
         "NONE (Press T/Y)"
     };
 
-    let universe_str = match universe_config.active_mode {
-        crate::celestial::UniverseMode::RealisticSolarSystem => {
-            format!("{} [More Star Systems Planned]", universe_config.active_mode.label())
-        }
-    };
+    let universe_str = format!("{} [More Star Systems Planned]", crate::celestial::ACTIVE_SECTOR_LABEL);
 
     let c_str = if (config.c - crate::relativity::REAL_C).abs() < 1.0 {
         format!("{} m/s [REAL VACUUM c]", format_number_with_commas_2(config.c))
@@ -3376,42 +3346,6 @@ pub fn update_settings_overlay_system(
                 vsync_str,
             ),
         );
-    }
-
-    for mut btn_text in button_text_query.iter_mut() {
-        let btn_str = match universe_config.active_mode {
-            crate::celestial::UniverseMode::RealisticSolarSystem => {
-                "► ACTIVE SECTOR: 1:1 SOLAR SYSTEM".to_string()
-            }
-        };
-        set_text_if_changed(&mut btn_text, btn_str);
-    }
-}
-
-/// Handles clicking the Universe Switch Button in the Cockpit MFD Settings Overlay
-pub fn universe_switch_button_system(
-    mut interaction_query: Query<
-        (&Interaction, &mut BackgroundColor, &mut BorderColor),
-        (Changed<Interaction>, With<UniverseSwitchButton>),
-    >,
-    mut universe_config: ResMut<crate::celestial::UniverseConfig>,
-) {
-    for (interaction, mut bg, mut border) in interaction_query.iter_mut() {
-        match *interaction {
-            Interaction::Pressed => {
-                universe_config.pending_switch = Some(universe_config.active_mode.next());
-                *bg = BackgroundColor(Color::srgba(0.1, 0.4, 0.6, 0.95));
-                *border = BorderColor(Color::srgb(1.0, 0.9, 0.3));
-            }
-            Interaction::Hovered => {
-                *bg = BackgroundColor(Color::srgba(0.08, 0.25, 0.40, 0.85));
-                *border = BorderColor(Color::srgb(0.4, 0.9, 1.0));
-            }
-            Interaction::None => {
-                *bg = BackgroundColor(Color::srgba(0.05, 0.15, 0.25, 0.85));
-                *border = BorderColor(Color::srgb(0.3, 0.8, 1.0));
-            }
-        }
     }
 }
 

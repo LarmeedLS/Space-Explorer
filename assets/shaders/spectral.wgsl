@@ -117,28 +117,6 @@ const BLACKBODY_CHROM_LUT: array<vec2<f32>, 65> = array<vec2<f32>, 65>(
     vec2<f32>(0.170961, 0.252940),
 );
 
-// CIE 1931 2° Standard Observer color-matching functions (Wyman et al. 2013)
-fn cie1931_xyz(lambda_nm: f32) -> vec3<f32> {
-    let x1 = (lambda_nm - 442.0) * select(0.0374, 0.0624, lambda_nm < 442.0);
-    let x2 = (lambda_nm - 599.8) * select(0.0323, 0.0264, lambda_nm < 599.8);
-    let x3 = (lambda_nm - 501.1) * select(0.0382, 0.0490, lambda_nm < 501.1);
-    let cx = 0.362 * exp(-0.5 * x1 * x1)
-        + 1.056 * exp(-0.5 * x2 * x2)
-        - 0.065 * exp(-0.5 * x3 * x3);
-
-    let y1 = (lambda_nm - 568.8) * select(0.0247, 0.0213, lambda_nm < 568.8);
-    let y2 = (lambda_nm - 530.9) * select(0.0322, 0.0613, lambda_nm < 530.9);
-    let cy = 0.821 * exp(-0.5 * y1 * y1)
-        + 0.286 * exp(-0.5 * y2 * y2);
-
-    let z1 = (lambda_nm - 437.0) * select(0.0278, 0.0845, lambda_nm < 437.0);
-    let z2 = (lambda_nm - 459.0) * select(0.0725, 0.0385, lambda_nm < 459.0);
-    let cz = 1.217 * exp(-0.5 * z1 * z1)
-        + 0.681 * exp(-0.5 * z2 * z2);
-
-    return max(vec3<f32>(cx, cy, cz), vec3<f32>(0.0));
-}
-
 // IEC 61966-2-1 CIE XYZ -> Linear sRGB (D65 white point)
 fn xyz_to_linear_srgb(xyz: vec3<f32>) -> vec3<f32> {
     let r =  3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z;

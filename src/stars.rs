@@ -18,29 +18,6 @@ use std::f32::consts::PI;
 #[derive(Component)]
 pub struct ProceduralStarfield;
 
-/// Tag component for the forward Interstellar Dust & Starlight Halo (the 40° relativistic rainbow ring).
-/// Formed at beta >= 0.55 when warm galactic dust and background starlight are aberrated into a forward annular halo.
-#[derive(Component)]
-pub struct InterstellarDustHalo;
-
-/// Backwards compatibility alias for the relativistic interstellar dust halo
-pub type CmbOpticalDipole = InterstellarDustHalo;
-
-/// State and geometry tracking for the Interstellar Dust & Starlight Halo
-#[derive(Component)]
-#[allow(dead_code)]
-pub struct InterstellarDustHaloCatalog {
-    pub sphere_radius: f32,
-    pub last_rapidity: DVec3,
-    pub last_flight_dir: Vec3,
-    pub last_visor_mode: crate::celestial::CanopyVisorMode,
-    pub last_update_time: f64,
-    pub last_optics_enabled: (bool, bool),
-}
-
-/// Backwards compatibility alias
-pub type CmbRainbowCatalog = InterstellarDustHaloCatalog;
-
 /// Tag component for the true Cosmic Microwave Background (CMB) thermal blackbody dome.
 /// In the cosmic rest frame, the CMB is isotropic 2.7255 K microwave radiation (invisible).
 /// At extreme relativistic Lorentz factors (gamma > 90), Doppler boosting shifts the forward apex
@@ -78,66 +55,6 @@ impl Material for RealCmbMaterial {
 
     fn fragment_shader() -> ShaderRef {
         "shaders/cmb.wgsl".into()
-    }
-
-    fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Add
-    }
-
-    fn specialize(
-        _pipeline: &MaterialPipeline<Self>,
-        descriptor: &mut RenderPipelineDescriptor,
-        _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
-    ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
-        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
-            if let Some(target) = target {
-                target.blend = Some(BlendState {
-                    color: BlendComponent {
-                        src_factor: BlendFactor::One,
-                        dst_factor: BlendFactor::One,
-                        operation: BlendOperation::Add,
-                    },
-                    alpha: BlendComponent {
-                        src_factor: BlendFactor::One,
-                        dst_factor: BlendFactor::One,
-                        operation: BlendOperation::Add,
-                    },
-                });
-            }
-        }
-        if let Some(ds) = descriptor.depth_stencil.as_mut() {
-            ds.depth_write_enabled = false;
-            ds.depth_compare = CompareFunction::GreaterEqual;
-        }
-        Ok(())
-    }
-}
-
-/// GPU Uniform for the Relativistic Interstellar Dust Rainbow Halo (`assets/shaders/dust_halo.wgsl`)
-#[derive(Clone, Copy, Debug, Default, ShaderType)]
-pub struct DustHaloUniformData {
-    /// RGB = tint multiplier, A = halo radiance intensity scale
-    pub color_and_intensity: Vec4,
-}
-
-/// Custom Bevy Material for the 40° relativistic interstellar dust rainbow ring.
-/// Pins its vertices to the infinite far plane (`clip_position.z = 0.0` in Reversed-Z) so
-/// foreground planets (Terra, Luna, Sol, etc.) cleanly occlude the rainbow ring with zero bleed-through.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-pub struct InterstellarDustHaloMaterial {
-    #[uniform(0)]
-    pub uniform_data: DustHaloUniformData,
-}
-
-impl Material for InterstellarDustHaloMaterial {
-    fn vertex_shader() -> ShaderRef {
-        "shaders/dust_halo.wgsl".into()
-    }
-
-    fn fragment_shader() -> ShaderRef {
-        "shaders/dust_halo.wgsl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -656,12 +573,11 @@ pub fn build_star_catalog_gpu_buffers(
 
 /// Spawns the 12,000-star GPU-accelerated relativistic celestial starfield (`starfield.wgsl`)
 /// along with its shared GPU spatial catalog (`StarCatalogGpuBuffers`) for 1:1 gravitational
-/// lensing in `gr_compact.wgsl`, plus the interstellar dust halo and real CMB dome.
+/// lensing in `gr_compact.wgsl`, plus the real CMB dome.
 pub fn spawn_procedural_starfield(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
-    dust_halo_materials: &mut ResMut<Assets<InterstellarDustHaloMaterial>>,
     cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
     storage_buffers: &mut ResMut<Assets<ShaderStorageBuffer>>,
 ) -> StarCatalogGpuBuffers {
@@ -737,35 +653,6 @@ pub fn spawn_procedural_starfield(
         Aabb {
             center: Vec3A::ZERO,
             half_extents: Vec3A::splat(400_000.0),
-        },
-        NoFrustumCulling,
-    ));
-
-    // Spawn the Relativistic Interstellar Dust & Starlight Rainbow Halo (40° Ring, pinned to infinite far plane)
-    let dust_mesh = generate_interstellar_dust_halo_mesh(meshes);
-    let dust_mat = dust_halo_materials.add(InterstellarDustHaloMaterial {
-        uniform_data: DustHaloUniformData {
-            color_and_intensity: Vec4::new(1.0, 1.0, 1.0, 0.0),
-        },
-    });
-
-    commands.spawn((
-        InterstellarDustHalo,
-        InterstellarDustHaloCatalog {
-            sphere_radius: 360_000.0,
-            last_rapidity: DVec3::ZERO,
-            last_flight_dir: Vec3::ZERO,
-            last_visor_mode: crate::celestial::CanopyVisorMode::Clear,
-            last_update_time: 0.0,
-            last_optics_enabled: (false, false),
-        },
-        Mesh3d(dust_mesh),
-        MeshMaterial3d(dust_mat),
-        Transform::IDENTITY,
-        Visibility::Hidden,
-        Aabb {
-            center: Vec3A::ZERO,
-            half_extents: Vec3A::splat(360_000.0),
         },
         NoFrustumCulling,
     ));
@@ -861,80 +748,13 @@ fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     meshes.add(mesh)
 }
 
-/// Constructs a 3D polar annular grid mesh (12 rings x 128 sectors) for the interstellar dust rainbow halo.
-/// Centered directly on the flight axis, this guarantees 128 circumferential vertices at any contraction radius,
-/// completely eliminating polygon/prism angularity and diagonal color bleeding artifacts.
-pub fn generate_interstellar_dust_halo_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
-    let rings = 12;
-    let sectors = 128;
-    let vertex_count = (rings + 1) * (sectors + 1);
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertex_count);
-    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(vertex_count);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vertex_count);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(vertex_count);
-    let mut indices: Vec<u32> = Vec::with_capacity(rings * sectors * 6);
-
-    let radius = 360_000.0f32;
-
-    for k in 0..=rings {
-        let u = k as f32 / rings as f32;
-        // Thinner 12-degree halo band (centered at ~40 degrees, span 34 to 46 degrees)
-        let theta = (34.0 + u * 12.0).to_radians();
-        let cos_theta = theta.cos();
-        let sin_theta = theta.sin();
-        let col = crate::relativity::relativistic_rainbow_color_at_u(u, 1.0);
-        let col_arr = [col.red, col.green, col.blue, col.alpha];
-
-        for j in 0..=sectors {
-            let phi = std::f32::consts::TAU * (j as f32 / sectors as f32);
-            let dir = Vec3::new(sin_theta * phi.cos(), sin_theta * phi.sin(), -cos_theta);
-            positions.push((dir * radius).to_array());
-            colors.push(col_arr);
-            normals.push([-dir.x, -dir.y, -dir.z]);
-            uvs.push([u, j as f32 / sectors as f32]);
-        }
-    }
-
-    for k in 0..rings {
-        for j in 0..sectors {
-            let v0 = (k * (sectors + 1) + j) as u32;
-            let v1 = (k * (sectors + 1) + j + 1) as u32;
-            let v2 = ((k + 1) * (sectors + 1) + j) as u32;
-            let v3 = ((k + 1) * (sectors + 1) + j + 1) as u32;
-
-            // Inward-facing winding for camera inside sphere
-            indices.push(v0);
-            indices.push(v2);
-            indices.push(v1);
-
-            indices.push(v1);
-            indices.push(v2);
-            indices.push(v3);
-        }
-    }
-
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_indices(Indices::U32(indices));
-    meshes.add(mesh)
-}
-
-/// Backwards compatibility alias for celestial rainbow mesh generator
-#[allow(dead_code)]
-pub fn generate_celestial_rainbow_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
-    generate_interstellar_dust_halo_mesh(meshes)
-}
-
-/// Keeps the celestial sphere, dust halo, and CMB dome centered on the camera to eliminate any parallax degradation
+/// Keeps the celestial sphere and CMB dome centered on the camera to eliminate any parallax degradation
 pub fn starfield_tracking_system(
     camera_query: Query<&Transform, With<crate::camera::SpaceCamera>>,
     mut tracking_query: Query<
         &mut Transform,
         (
-            Or<(With<ProceduralStarfield>, With<InterstellarDustHalo>, With<RealCmbDome>)>,
+            Or<(With<ProceduralStarfield>, With<RealCmbDome>)>,
             Without<crate::camera::SpaceCamera>,
         ),
     >,
@@ -1088,37 +908,6 @@ pub fn starfield_optics_system(
     );
 }
 
-/// Dynamically updates the Relativistic Interstellar Dust & Starlight Rainbow Halo
-///
-/// At relativistic velocities (beta >= 0.55), interstellar dust and galactic background light
-/// undergo relativistic aberration and Doppler shifting into a 40-degree annular rainbow ring:
-/// - Centers on the physical velocity vector v_hat
-/// - Radiates a continuous spherical rainbow wrapping around the player (< 180° FOV, ScienceClic visual):
-///   - Forward Center: Radiant incandescent white & electric cyan ("Eye of Light" core)
-///   - Forward Ring: Royal blue & electric cyan
-///   - Mid Ring: Vibrant emerald green & lime
-///   - Outer Ring: Golden yellow & warm orange
-///   - Lateral Flanks: Deep scarlet red
-///   - Aft Hemisphere: Fades smoothly into deep space void
-/// - Relativistic Aberration (F4): When enabled, compresses the rainbow into the forward searchlight cone.
-pub fn interstellar_dust_halo_system(
-    dipole_query: Query<(Entity, &Visibility), With<InterstellarDustHalo>>,
-    mut commands: Commands,
-) {
-    // Disabled: the stylized 40° neon rainbow ring at beta >= 0.55 was an artistic placeholder,
-    // superseded by real 20 K Galactic Dust CIB + 2.7255 K CMB + Milky Way Synchrotron in `RealCmbDome`.
-    // Kept purely read-only (`&Visibility`) so it never blocks parallel PostSimOptics execution!
-    let Ok((ent, visibility)) = dipole_query.get_single() else {
-        return;
-    };
-    if *visibility != Visibility::Hidden {
-        commands.entity(ent).insert(Visibility::Hidden);
-    }
-}
-
-/// Backwards compatibility alias for interstellar dust halo system
-pub use interstellar_dust_halo_system as cmb_dipole_system;
-
 /// Dynamically updates the true Cosmic Microwave Background (CMB) thermal blackbody dome.
 ///
 /// In the cosmic rest frame, the 2.7255 K isotropic CMB is shifted by relativistic Doppler boosting:
@@ -1222,33 +1011,6 @@ pub fn real_cmb_system(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_polar_annular_rainbow_mesh_topology() {
-        let mut meshes = Assets::<Mesh>::default();
-        let handle = generate_celestial_rainbow_mesh(&mut meshes);
-        let mesh = meshes.get(&handle).expect("Rainbow mesh must exist in assets");
-
-        let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).expect("Mesh must have positions");
-        let colors = mesh.attribute(Mesh::ATTRIBUTE_COLOR).expect("Mesh must have colors");
-        let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).expect("Mesh must have normals");
-        let uvs = mesh.attribute(Mesh::ATTRIBUTE_UV_0).expect("Mesh must have UVs");
-
-        let expected_vertices = (12 + 1) * (128 + 1); // 1,677 vertices
-        assert_eq!(positions.len(), expected_vertices);
-        assert_eq!(colors.len(), expected_vertices);
-        assert_eq!(normals.len(), expected_vertices);
-        assert_eq!(uvs.len(), expected_vertices);
-
-        let indices = mesh.indices().expect("Mesh must have indices");
-        let expected_indices = 12 * 128 * 6; // 9,216 indices
-        assert_eq!(indices.len(), expected_indices);
-
-        // Verify index safety: every index must reference a valid vertex
-        for idx in indices.iter() {
-            assert!(idx < expected_vertices, "Index {} out of bounds ({})", idx, expected_vertices);
-        }
-    }
 
     #[test]
     fn test_spectral_class_colors_and_naked_eye_population() {
@@ -1437,22 +1199,6 @@ mod tests {
         );
         assert!(d_90deg * 2.7255 < 1e-4, "90 deg flank at gamma=17.6M must be pitch black");
         assert!(d_180deg * 2.7255 < 1e-4, "180 deg aft at gamma=17.6M must be pitch black");
-    }
-
-    #[test]
-    fn test_dust_halo_material_pins_far_plane_shader() {
-        let shader_src = std::fs::read_to_string("assets/shaders/dust_halo.wgsl")
-            .expect("assets/shaders/dust_halo.wgsl must exist");
-        assert!(
-            shader_src.contains("out.clip_position.z = 0.0;"),
-            "Rainbow dust halo shader must pin clip_position.z = 0.0 (Reversed-Z infinite far plane) so planets occlude it"
-        );
-        let mat = InterstellarDustHaloMaterial {
-            uniform_data: DustHaloUniformData {
-                color_and_intensity: Vec4::new(1.0, 1.0, 1.0, 0.1),
-            },
-        };
-        assert_eq!(mat.alpha_mode(), AlphaMode::Add);
     }
 
     #[test]

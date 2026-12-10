@@ -11,7 +11,6 @@
     gr_fbm3,
     gr_rk4_step,
     sample_lensed_deep_sky,
-    sample_unified_starfield,
 }
 
 struct GrCompactUniformData {

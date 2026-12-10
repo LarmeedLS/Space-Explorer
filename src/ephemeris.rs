@@ -94,11 +94,6 @@ impl RealTimeEpoch {
         }
     }
 
-    /// Refreshes the epoch to the current real-world UTC clock.
-    pub fn refresh_now(&mut self) {
-        *self = Self::now();
-    }
-
     /// Returns the simulated UTC Unix timestamp at a given elapsed `coordinate_time` (seconds).
     pub fn simulated_unix_secs(&self, coordinate_time_secs: f64) -> f64 {
         self.unix_secs_at_t0 + coordinate_time_secs
