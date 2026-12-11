@@ -164,6 +164,7 @@ pub fn cursor_grab_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     overlay: Option<Res<crate::ui::SettingsOverlayState>>,
+    update_prompt: Option<Res<crate::updater::UpdateCheckState>>,
     radar: Option<Res<crate::radar::OrbitalRadarState>>,
     radar_image_query: Query<&bevy::ui::RelativeCursorPosition, With<crate::radar::OrbitalRadarImageNode>>,
     ui_interactions: Query<&Interaction>,
@@ -173,7 +174,8 @@ pub fn cursor_grab_system(
         return;
     };
 
-    let overlay_visible = overlay.as_ref().map_or(false, |o| o.visible);
+    let overlay_visible = overlay.as_ref().map_or(false, |o| o.visible)
+        || update_prompt.as_ref().map_or(false, |u| u.prompt_visible);
     let radar_hovered = radar.as_ref().map_or(false, |r| r.visible && r.is_hovered)
         || radar_image_query.get_single().map_or(false, |rc| rc.mouse_over());
     let ui_hovered = ui_interactions.iter().any(|i| *i != Interaction::None);
@@ -204,10 +206,16 @@ pub fn cursor_grab_system(
 pub fn app_exit_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     overlay: Option<Res<crate::ui::SettingsOverlayState>>,
+    update_prompt: Option<Res<crate::updater::UpdateCheckState>>,
     mut app_exit: EventWriter<AppExit>,
 ) {
-    // Exit application immediately on Escape, unless dismissing the settings overlay
+    // Exit application immediately on Escape, unless dismissing a modal overlay
     if keyboard.just_pressed(KeyCode::Escape) {
+        if let Some(u) = update_prompt {
+            if u.prompt_visible || u.just_dismissed {
+                return;
+            }
+        }
         if let Some(o) = overlay {
             if o.visible || o.just_closed {
                 return;

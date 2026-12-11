@@ -15,6 +15,7 @@ mod raytrace;
 mod relativity;
 mod stars;
 mod ui;
+mod updater;
 mod world;
 
 use bevy::core_pipeline::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
@@ -56,10 +57,10 @@ use stars::{real_cmb_system, starfield_optics_system, starfield_tracking_system}
 use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
     hud_display_input_system, hud_display_update_system, setup_loading_screen, setup_ui,
-    settings_overlay_input_system, ship_flashlight_ui_system, target_rolling_button_system,
-    update_autopilot_banner_system, update_loading_screen_system,
-    update_relativistic_gauges_system, update_settings_overlay_system, update_ui_system,
-    HudDisplayState, SettingsOverlayState, StartupLoadingTracker,
+    setup_update_prompt_ui, settings_overlay_input_system, ship_flashlight_ui_system,
+    target_rolling_button_system, update_autopilot_banner_system, update_loading_screen_system,
+    update_prompt_ui_system, update_relativistic_gauges_system, update_settings_overlay_system,
+    update_ui_system, HudDisplayState, SettingsOverlayState, StartupLoadingTracker,
 };
 use world::{
     canopy_visor_glass_system, configure_ship_materials_system, pulse_beacons_system,
@@ -309,17 +310,21 @@ fn main() {
         .init_resource::<StartupLoadingTracker>()
         // Auto-fullscreen initialization state
         .init_resource::<StartupFullscreenState>()
+        // Background GitHub Release update checker & confirmation panel state
+        .init_resource::<updater::UpdateCheckState>()
         // Startup systems
         .add_systems(
             Startup,
             (
                 log_session_file_path_system,
+                updater::start_background_update_check_system,
                 setup_window_cursor,
                 set_window_icon_system,
                 spawn_world,
                 setup_ui,
                 setup_navigation_ui,
                 setup_loading_screen,
+                setup_update_prompt_ui,
                 setup_camera,
                 setup_soundtrack,
             ),
@@ -344,7 +349,13 @@ fn main() {
                 update_engine_plumes,
                 camera_toggle_system,
                 cursor_grab_system,
-                (settings_overlay_input_system, app_exit_system).chain(),
+                updater::poll_update_check_system,
+                (
+                    update_prompt_ui_system,
+                    settings_overlay_input_system,
+                    app_exit_system,
+                )
+                    .chain(),
                 canopy_visor_input_system,
                 canopy_visor_camera_system,
                 canopy_visor_glass_system,

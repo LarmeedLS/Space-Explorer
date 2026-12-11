@@ -17,6 +17,10 @@ param(
     [switch]$Check,
     [switch]$Force,
     [switch]$SkipVerify,
+    [int]$WaitPid = 0,
+    [switch]$Relaunch,
+    [switch]$PauseOnError,
+    [switch]$Yes,
     [switch]$Help
 )
 
@@ -37,10 +41,14 @@ if ($Help) {
     Write-Host "Usage: update.bat [OPTIONS]   (or powershell -File update.ps1 [OPTIONS])"
     Write-Host ""
     Write-Host "Options:"
-    Write-Host "  -Check        Check if a newer release is available without modifying files"
-    Write-Host "  -Force        Download and reinstall even if already on the latest version"
-    Write-Host "  -SkipVerify   Skip SHA256.txt verification (not recommended)"
-    Write-Host "  -Help         Show this help message"
+    Write-Host "  -Check          Check if a newer release is available without modifying files"
+    Write-Host "  -Force          Download and reinstall even if already on the latest version"
+    Write-Host "  -SkipVerify     Skip SHA256.txt verification (not recommended)"
+    Write-Host "  -WaitPid <PID>  Wait for running game PID to exit before updating"
+    Write-Host "  -Relaunch       Relaunch Space-Explorer after a successful update"
+    Write-Host "  -PauseOnError   Wait for Enter before closing if an error occurs"
+    Write-Host "  -Yes            Run non-interactively (accepted for game handoff)"
+    Write-Host "  -Help           Show this help message"
     exit 0
 }
 
@@ -201,6 +209,24 @@ if ($Check) {
     exit 0
 }
 
+# Wait for calling game process to exit cleanly when handed off from in-game UI
+if ($WaitPid -gt 0) {
+    $callerProc = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+    if ($callerProc) {
+        Write-Info "Waiting for Space-Explorer (PID $WaitPid) to close..."
+        try {
+            $exited = $callerProc.WaitForExit(15000)
+            if (-not $exited) {
+                Write-Err "Space-Explorer (PID $WaitPid) did not exit in time. Please close the game and retry."
+                exit 1
+            }
+        } catch {
+            # Process already exited between Get-Process and WaitForExit
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
 # Refuse to overwrite while space_explorer.exe is running (Windows locks active executables)
 $Running = Get-Process -Name 'space_explorer' -ErrorAction SilentlyContinue
 if ($Running) {
@@ -321,6 +347,14 @@ try {
 
     Write-Host ""
     Write-Ok "Updated Space-Explorer: $InstalledVer -> v$LatestVer"
+
+    if ($Relaunch) {
+        $GameExe = Join-Path $InstallDir 'space_explorer.exe'
+        if (Test-Path $GameExe -PathType Leaf) {
+            Write-Info "Relaunching Space-Explorer..."
+            Start-Process -FilePath $GameExe -WorkingDirectory $InstallDir
+        }
+    }
 } catch {
     Write-Err $_.Exception.Message
     if ($SwapInProgress) {
@@ -337,6 +371,10 @@ try {
             }
         }
         Write-Warn "Rollback complete. Previous installation has been restored."
+    }
+    if ($PauseOnError) {
+        Write-Host ""
+        try { [void](Read-Host "Update failed. Press Enter to close") } catch {}
     }
     exit 1
 } finally {

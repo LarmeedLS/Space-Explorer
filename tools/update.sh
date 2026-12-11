@@ -34,6 +34,9 @@ INSTALL_DIR="${SCRIPT_DIR}"
 CHECK_ONLY="false"
 FORCE_UPDATE="false"
 SKIP_VERIFY="false"
+RELAUNCH="false"
+PAUSE_ON_ERROR="false"
+WAIT_PID=""
 
 print_help() {
     echo -e "${BOLD}Space-Explorer Linux Auto-Updater${RESET}"
@@ -41,29 +44,59 @@ print_help() {
     echo -e "${BOLD}Usage:${RESET} $(basename "$0") [OPTIONS]"
     echo ""
     echo -e "${BOLD}Options:${RESET}"
-    echo "  --check        Check if a newer release is available without modifying files"
-    echo "  --force        Download and reinstall even if already on the latest version"
-    echo "  --skip-verify  Skip SHA256.txt verification (not recommended)"
-    echo "  -h, --help     Show this help message"
+    echo "  --check            Check if a newer release is available without modifying files"
+    echo "  --force            Download and reinstall even if already on the latest version"
+    echo "  --skip-verify      Skip SHA256.txt verification (not recommended)"
+    echo "  --wait-pid <PID>   Wait for running game PID to exit before updating"
+    echo "  --relaunch         Relaunch Space-Explorer after a successful update"
+    echo "  --pause-on-error   Wait for Enter before closing if an error occurs"
+    echo "  -y, --yes          Run non-interactively (accepted for game handoff)"
+    echo "  -h, --help         Show this help message"
 }
 
-for arg in "$@"; do
-    case "${arg}" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --check)
             CHECK_ONLY="true"
+            shift
             ;;
         --force)
             FORCE_UPDATE="true"
+            shift
             ;;
         --skip-verify)
             SKIP_VERIFY="true"
+            shift
+            ;;
+        --relaunch)
+            RELAUNCH="true"
+            shift
+            ;;
+        --pause-on-error)
+            PAUSE_ON_ERROR="true"
+            shift
+            ;;
+        -y|--yes)
+            shift
+            ;;
+        --wait-pid)
+            if [ $# -lt 2 ]; then
+                log_error "--wait-pid requires a PID argument."
+                exit 1
+            fi
+            WAIT_PID="$2"
+            shift 2
+            ;;
+        --wait-pid=*)
+            WAIT_PID="${1#*=}"
+            shift
             ;;
         -h|--help)
             print_help
             exit 0
             ;;
         *)
-            log_error "Unknown option: ${arg}"
+            log_error "Unknown option: $1"
             print_help
             exit 1
             ;;
@@ -249,8 +282,49 @@ cleanup() {
     if [ -n "${STAGING_DIR}" ] && [ -d "${STAGING_DIR}" ]; then
         rm -rf "${STAGING_DIR}"
     fi
+    if [ "${exit_code}" -ne 0 ] && [ "${PAUSE_ON_ERROR}" = "true" ] && [ -t 0 ]; then
+        echo ""
+        read -rp "Update failed. Press Enter to close..." _ || true
+    fi
 }
 trap cleanup EXIT
+
+pid_is_running() {
+    local pid="$1"
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        return 1
+    fi
+    # On Linux, an exited zombie (State: Z/X) still succeeds on kill -0 until reaped
+    if [ -r "/proc/${pid}/status" ]; then
+        local state
+        state="$(awk '/^State:/ {print $2; exit}' "/proc/${pid}/status" 2>/dev/null || true)"
+        if [ "${state}" = "Z" ] || [ "${state}" = "X" ]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+wait_for_game_exit() {
+    if [ -z "${WAIT_PID}" ]; then
+        return 0
+    fi
+    if ! printf '%s' "${WAIT_PID}" | grep -qE '^[0-9]+$'; then
+        return 0
+    fi
+    if pid_is_running "${WAIT_PID}"; then
+        log_info "Waiting for Space-Explorer (PID ${WAIT_PID}) to close..."
+        local waited=0
+        while pid_is_running "${WAIT_PID}" && [ "${waited}" -lt 75 ]; do
+            sleep 0.2
+            waited=$((waited + 1))
+        done
+        if pid_is_running "${WAIT_PID}"; then
+            log_error "Space-Explorer (PID ${WAIT_PID}) did not exit in time. Please close it and retry."
+            exit 1
+        fi
+    fi
+}
 
 atomic_swap_entry() {
     local name="$1"
@@ -324,6 +398,9 @@ main() {
         log_info "Run '$(basename "$0")' without --check to install it."
         exit 0
     fi
+
+    # Wait for the calling game process to exit cleanly when handed off from in-game UI
+    wait_for_game_exit
 
     # Refuse to overwrite while Space-Explorer is running from this directory
     if command -v pgrep >/dev/null 2>&1; then
@@ -446,6 +523,14 @@ main() {
 
     echo ""
     log_success "Updated Space-Explorer: ${installed_ver} -> v${latest_ver}"
+
+    if [ "${RELAUNCH}" = "true" ] && [ -x "${INSTALL_DIR}/space_explorer" ]; then
+        log_info "Relaunching Space-Explorer..."
+        (
+            cd "${INSTALL_DIR}"
+            nohup "${INSTALL_DIR}/space_explorer" >/dev/null 2>&1 </dev/null &
+        )
+    fi
 }
 
 main

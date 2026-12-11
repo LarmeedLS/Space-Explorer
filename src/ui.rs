@@ -3,6 +3,7 @@ mod hud_full;
 mod hud_minimal;
 mod loading;
 mod settings_overlay;
+mod update_prompt;
 
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use formatting::{
@@ -24,6 +25,7 @@ pub use loading::{
 pub use settings_overlay::{
     settings_overlay_input_system, target_rolling_button_system, update_settings_overlay_system,
 };
+pub use update_prompt::{setup_update_prompt_ui, update_prompt_ui_system};
 
 use bevy::asset::UntypedAssetId;
 use bevy::prelude::*;

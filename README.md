@@ -198,7 +198,8 @@ Space-Explorer/
 │   ├── radar.rs             # Cached, throttled 2D Solar System & interstellar orbital radar (up to 3,000 ly)
 │   ├── stars.rs             # Unified 12,000-star GPU catalog, 3-band cosmic continuum & CMB dome
 │   ├── ui.rs                # UI root module, HUD state/markers & change-gated mutation helpers
-│   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, loading.rs, formatting.rs, tests.rs
+│   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, update_prompt.rs, loading.rs, formatting.rs, tests.rs
+│   ├── updater.rs           # Background GitHub Release update checker & detached updater handoff
 │   ├── perf.rs              # Opt-in benchmark telemetry (FPS, 1% lows, frametimes, CPU/RAM/VRAM)
 │   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & dual-layer solar/NS lighting
 ├── tools/
@@ -222,7 +223,7 @@ Space-Explorer/
 
 See [CHANGELOG.md](CHANGELOG.md) for release history. Pushing a new version bumped with `./run.sh version patch|minor|major` automatically builds Linux and Windows `.7z` archives (with `VERSION.txt`, `SHA256.txt`, and bundled `update.sh` / `update.bat` auto-updaters) via GitHub Actions and publishes the matching `CHANGELOG.md` section on the GitHub Releases page.
 
-Portable releases can be updated in-place by running `./update.sh` (Linux) or double-clicking `update.bat` (Windows). Session logs are automatically exported to `space_explorer.log` alongside the executable (or in the OS temp directory when launched from a read-only folder or `cargo run`).
+Portable releases automatically check GitHub Releases in the background on startup and display an in-game update confirmation panel (with automatic exit, verified atomic swap, and relaunch). You can also update without launching the game by running `./update.sh` (Linux) or double-clicking `update.bat` (Windows). Session logs are automatically exported to `space_explorer.log` alongside the executable (or in the OS temp directory when launched from a read-only folder or `cargo run`).
 
 ---
 
