@@ -1158,7 +1158,11 @@ pub fn sun_light_tracking_system(
         ),
     >,
     compact_stars_query: Query<
-        (&UniversalPosition, &crate::raytrace::GravitatingCompactObject),
+        (
+            &UniversalPosition,
+            &crate::raytrace::GravitatingCompactObject,
+            Option<&crate::celestial::CelestialBody>,
+        ),
         Without<Shuttle>,
     >,
     shuttle_query: Query<(&UniversalPosition, Option<&RelativisticState>, Option<&Shuttle>), With<Shuttle>>,
@@ -1180,6 +1184,7 @@ pub fn sun_light_tracking_system(
     >,
     rings_query: Query<(&Parent, &crate::celestial::PlanetaryRing)>,
     atmo_luts: Option<Res<crate::atmosphere::AtmosphereLutBank>>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<crate::celestial::CanopyVisorState>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
     mut light_query: Query<
@@ -1299,11 +1304,23 @@ pub fn sun_light_tracking_system(
         let sol_lux = base_sol_lux * beaming * peak_t;
 
         // Check luminous compact stars (Neutron Stars) for stronger local stellar illumination
+        let c_now = config
+            .as_ref()
+            .map(|cfg| cfg.c)
+            .unwrap_or(crate::relativity::REAL_C);
         let mut best_ns: Option<(DVec3, f64, f32)> = None;
-        for (ns_upos, compact) in compact_stars_query.iter() {
+        for (ns_upos, compact, body_opt) in compact_stars_query.iter() {
             if compact.kind != crate::gr::CompactObjectKind::NeutronStar {
                 continue;
             }
+            let r_crust = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+            let r_s = compact.schwarzschild_radius_m(c_now);
+            if r_s >= r_crust {
+                // Collapsed inside its own Event Horizon at low custom `c` -> emits no starlight!
+                continue;
+            }
+            let g_surf = (1.0 - r_s / r_crust).max(0.0).sqrt();
+            let grav_dim = ((g_surf / 0.35).clamp(0.0, 1.0) as f32).powi(2);
             let to_ns = crate::coords::relative_pos_compensated(
                 ns_upos.0,
                 shuttle_upos.0,
@@ -1312,7 +1329,7 @@ pub fn sun_light_tracking_system(
             let d_ns = to_ns.length().max(11_500.0);
             let ns_eq_au = d_ns / 132_000_000.0;
             let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
-            let ns_lux = (4_500.0 * visor_dim * ns_prox).clamp(0.0, 5_800.0);
+            let ns_lux = (4_500.0 * visor_dim * ns_prox * grav_dim).clamp(0.0, 5_800.0);
             if ns_lux > sol_lux && ns_lux > 1.0 {
                 if best_ns.map_or(true, |(_, _, prev)| ns_lux > prev) {
                     best_ns = Some((to_ns / d_ns, d_ns, ns_lux));

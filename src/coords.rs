@@ -222,6 +222,7 @@ pub fn floating_origin_system(
             Option<&MeshMaterial3d<crate::celestial::RelativisticPlanetMaterial>>,
             Option<&crate::bvh::RayTracedBvhBody>,
             Option<&crate::raytrace::GravitatingCompactObject>,
+            Option<&crate::gr::WormholePortal>,
         ),
         Without<Shuttle>,
     >,
@@ -246,6 +247,7 @@ pub fn floating_origin_system(
         rt_planet_opt,
         bvh_opt,
         compact_opt,
+        wormhole_opt,
     ) in world_query.iter_mut()
     {
         let relative_pos = relative_pos_compensated(upos.0, origin, origin_lo);
@@ -285,20 +287,36 @@ pub fn floating_origin_system(
                     DVec3::ZERO
                 };
 
-                let belly_shift = compute_raytraced_belly_shift(
-                    body.physical_radius,
-                    dist,
-                    dir,
-                    transform.rotation,
-                    ellipsoid_opt,
-                    is_landed_on_this_body,
-                );
+                let compact_geom = compact_opt.map(|co| {
+                    crate::gr::effective_compact_geometry(co, body.physical_radius, wormhole_opt, c)
+                });
 
-                let max_r = bvh_opt
-                    .map(|b| b.bounding_radius_m)
-                    .or_else(|| ellipsoid_opt.map(|e| e.radii.max_element()))
-                    .unwrap_or(body.physical_radius);
-                let r_envelope = max_r * envelope_mult;
+                let belly_shift = if compact_geom
+                    .map_or(true, |g| g.effective_kind != crate::gr::CompactObjectKind::BlackHole)
+                {
+                    compute_raytraced_belly_shift(
+                        body.physical_radius,
+                        dist,
+                        dir,
+                        transform.rotation,
+                        ellipsoid_opt,
+                        is_landed_on_this_body,
+                    )
+                } else {
+                    DVec3::ZERO
+                };
+
+                let (max_r, r_envelope) = if let Some(geom) = compact_geom {
+                    // Use live custom-c Schwarzschild/lensing geometry so lowering `c` NEVER clips
+                    // a Black Hole, its Einstein ring, or a Neutron Star against a stale static proxy!
+                    (geom.solid_r, geom.bound_r * 1.04)
+                } else {
+                    let base_r = bvh_opt
+                        .map(|b| b.bounding_radius_m)
+                        .or_else(|| ellipsoid_opt.map(|e| e.radii.max_element()))
+                        .unwrap_or(body.physical_radius);
+                    (base_r, base_r * envelope_mult)
+                };
                 // Aim transform.translation dead-center on the ACTUAL solid body's Penrose disk
                 // (never jumping to un-aberrated rest direction when entering Sol's 1.40x corona,
                 // Saturn's 2.42x rings, or a planet's atmosphere envelope!), while sizing the proxy
@@ -319,12 +337,18 @@ pub fn floating_origin_system(
                 let alpha_bound = (alpha_prime_env + env_offset).min(std::f64::consts::FRAC_PI_2);
 
                 const MAX_RENDER_DIST_M: f64 = 1.0e15;
-                let render_dist = dist.min(MAX_RENDER_DIST_M);
                 let outside_proxy =
                     dist > r_envelope * 1.08 && alpha_bound < 72.0_f64.to_radians();
+                // Keep interior back-face proxy shells strictly inside `far = 1.0e16` even if custom `c`
+                // makes `r_envelope` astronomically huge!
+                let render_dist = if outside_proxy {
+                    dist.min(MAX_RENDER_DIST_M)
+                } else {
+                    dist.min(1.0e14)
+                };
 
-                let is_luminous_neutron_star = compact_opt
-                    .map_or(false, |co| co.kind == crate::gr::CompactObjectKind::NeutronStar);
+                let is_luminous_neutron_star = compact_geom
+                    .map_or(false, |g| g.effective_kind == crate::gr::CompactObjectKind::NeutronStar);
                 const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
                 let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
                     // Sol far-field pinpoint diffraction PSF footprint (~1.5px core) ONLY while within
@@ -356,10 +380,10 @@ pub fn floating_origin_system(
                         .clamp(min_alpha_rad, 78.0_f64.to_radians());
                     (render_dist * alpha_padded.sin()).clamp(1.0, render_dist * 0.92)
                 } else {
-                    // Close to body, inside atmosphere/rings/corona, landed, or wide receding relativistic cone:
-                    // expand proxy well past camera so back-faces cover 100% of the viewport while
-                    // translation still aims dead-center on the apparent Penrose direction (HUD reticle).
-                    (render_dist * 1.35).max(r_envelope * 1.35)
+                    // Close to body, inside lensing envelope/horizon/atmosphere/rings/corona, or wide
+                    // receding relativistic cone: expand proxy past camera so back-faces cover 100% of
+                    // the viewport while staying strictly inside the `1.0e16` far clip plane!
+                    (render_dist * 1.35).max(1_000.0).min(1.5e14)
                 };
 
                 transform.translation = ((penrose_dir * render_dist) + belly_shift).as_vec3();

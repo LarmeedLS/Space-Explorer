@@ -158,6 +158,88 @@ pub fn gravitational_frequency_shift(r_emit_m: f64, r_obs_m: f64, r_s_m: f64) ->
     (e_term / o_term).clamp(1e-4, 1_000.0)
 }
 
+/// Effective physical & GPU lensing geometry for a compact object at the active speed of light `c`.
+/// Shared by `gr_compact_optics_system`, `floating_origin_system` (`src/coords.rs`), and
+/// `gravitational_field_system` so the ray-tracing proxy sphere ALWAYS strictly encloses the
+/// shader's live `r_s(c)` & lensing ring with zero polygon clipping at any custom `c`!
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectiveCompactGeometry {
+    /// Characteristic metric radius (`r_s = 2GM/c^2` for BH/NS, `b_0` throat for Wormhole)
+    pub metric_r: f64,
+    /// Solid crust or Event Horizon radius (`r_s` for BH or collapsed NS, `R_ns` for non-collapsed NS)
+    pub solid_r: f64,
+    /// Outer GR lensing/accretion envelope radius `R_bound`
+    pub bound_r: f64,
+    /// Effective render kind (a Neutron Star collapses into a Black Hole if custom `c` makes `r_s >= R_ns`)
+    pub effective_kind: CompactObjectKind,
+    /// Peak surface/disk temperature (K) or wormhole destination theme
+    pub theme_or_temp: f32,
+}
+
+/// Computes the exact physical & GPU lensing geometry of a compact object at speed of light `c`.
+pub fn effective_compact_geometry(
+    compact: &GravitatingCompactObject,
+    physical_radius_m: f64,
+    wormhole_opt: Option<&WormholePortal>,
+    c: f64,
+) -> EffectiveCompactGeometry {
+    match compact.kind {
+        CompactObjectKind::BlackHole => {
+            let r_s = compact.schwarzschild_radius_m(c).max(1.0);
+            let disk_bound = compact.accretion_outer_m * 1.65;
+            let r_bound = disk_bound.max(r_s * 24.0);
+            EffectiveCompactGeometry {
+                metric_r: r_s,
+                solid_r: r_s,
+                bound_r: r_bound,
+                effective_kind: CompactObjectKind::BlackHole,
+                theme_or_temp: 7_500.0,
+            }
+        }
+        CompactObjectKind::NeutronStar => {
+            let r_s = compact.schwarzschild_radius_m(c).max(1.0);
+            let r_crust = physical_radius_m.max(1.0);
+            if r_s >= r_crust {
+                // Physically, once custom `c` pushes r_s = 2GM/c^2 past the 11.5 km iron crust,
+                // no light can escape the crust — the Neutron Star has collapsed inside its own Event Horizon!
+                EffectiveCompactGeometry {
+                    metric_r: r_s,
+                    solid_r: r_s,
+                    bound_r: r_s * 24.0,
+                    effective_kind: CompactObjectKind::BlackHole,
+                    theme_or_temp: 7_500.0,
+                }
+            } else {
+                // Keep exact physical crust radius (zero artificial inflation!) while scaling the
+                // outer lensing envelope with r_s(c) so Einstein rings never clip against the proxy.
+                let r_bound = (r_crust * 16.0).max(r_s * 24.0);
+                EffectiveCompactGeometry {
+                    metric_r: r_s,
+                    solid_r: r_crust,
+                    bound_r: r_bound,
+                    effective_kind: CompactObjectKind::NeutronStar,
+                    theme_or_temp: 700_000.0,
+                }
+            }
+        }
+        CompactObjectKind::Wormhole => {
+            let b0 = wormhole_opt
+                .map(|w| w.throat_radius_m)
+                .unwrap_or(physical_radius_m)
+                .max(1.0);
+            let r_bound = b0 * 7.5;
+            let theme = wormhole_opt.map(|w| w.destination_theme).unwrap_or(0.0);
+            EffectiveCompactGeometry {
+                metric_r: b0,
+                solid_r: b0,
+                bound_r: r_bound,
+                effective_kind: CompactObjectKind::Wormhole,
+                theme_or_temp: theme,
+            }
+        }
+    }
+}
+
 /// Exact Newtonian/GR radial tidal stretching acceleration across an object of length `L`:
 /// `a_tidal = 2 G M L / r^3` (m/s²).
 #[inline]
@@ -306,6 +388,7 @@ pub fn gravitational_field_system(
         (
             &UniversalPosition,
             &GravitatingCompactObject,
+            Option<&CelestialBody>,
             Option<&NavTarget>,
             Option<&WormholePortal>,
         ),
@@ -330,7 +413,7 @@ pub fn gravitational_field_system(
     let mut best_log_name: Option<&'static str> = None;
     let mut best_is_bh = false;
 
-    for (upos, compact, nav_opt, wormhole_opt) in compact_query.iter() {
+    for (upos, compact, body_opt, nav_opt, wormhole_opt) in compact_query.iter() {
         if wormhole_opt.is_some() || compact.mass_kg <= 0.0 {
             continue;
         }
@@ -338,6 +421,12 @@ pub fn gravitational_field_system(
         if r_s <= 1e-6 {
             continue;
         }
+        let phys_r = body_opt
+            .map(|b| b.physical_radius)
+            .or_else(|| nav_opt.map(|n| n.radius_m))
+            .unwrap_or(r_s);
+        let eff_is_bh = compact.kind == CompactObjectKind::BlackHole
+            || (compact.kind == CompactObjectKind::NeutronStar && r_s >= phys_r);
         let dist = crate::coords::relative_pos_compensated(
             upos.0,
             shuttle_upos.0,
@@ -361,14 +450,14 @@ pub fn gravitational_field_system(
             best_r_over_rs = r_over_rs;
             best_rs = r_s;
             best_dist_m = dist;
-            best_is_bh = compact.kind == CompactObjectKind::BlackHole;
+            best_is_bh = eff_is_bh;
             best_log_name = nav_opt.map(|n| n.name);
             if r_over_rs < 150.0 {
                 best_name = nav_opt.map(|n| n.name.to_string());
             }
         }
 
-        if compact.kind == CompactObjectKind::BlackHole && dist < r_s {
+        if eff_is_bh && dist < r_s {
             inside_horizon = true;
         }
     }
@@ -571,36 +660,18 @@ pub fn gr_compact_optics_system(
         );
         let raw_dist = raw_rel.length();
 
-        let (metric_r, solid_r, bound_r, theme_or_temp) = match compact.kind {
-            CompactObjectKind::BlackHole => {
-                let r_s = compact.schwarzschild_radius_m(c).max(1.0);
-                // Dormant BH (no accretion disk) still needs wide 24 r_s lensing envelope for Einstein rings!
-                let disk_bound = compact.accretion_outer_m * 1.65;
-                let r_bound = disk_bound.max(r_s * 24.0);
-                (r_s, r_s, r_bound, 7_500.0_f32)
-            }
-            CompactObjectKind::NeutronStar => {
-                let r_s = compact.schwarzschild_radius_m(c).max(1.0);
-                let r_solid = body.physical_radius.max(r_s * 1.5);
-                let r_bound = r_solid * 16.0;
-                (r_s, r_solid, r_bound, 700_000.0_f32)
-            }
-            CompactObjectKind::Wormhole => {
-                let b0 = wormhole_opt
-                    .map(|w| w.throat_radius_m)
-                    .unwrap_or(body.physical_radius)
-                    .max(1.0);
-                let r_bound = b0 * 7.5;
-                let theme = wormhole_opt.map(|w| w.destination_theme).unwrap_or(0.0);
-                (b0, b0, r_bound, theme)
-            }
-        };
+        let geom = effective_compact_geometry(compact, body.physical_radius, wormhole_opt, c);
+        let metric_r = geom.metric_r;
+        let solid_r = geom.solid_r;
+        let bound_r = geom.bound_r;
+        let theme_or_temp = geom.theme_or_temp;
+        let effective_kind = geom.effective_kind;
 
         // Hide physically invisible far-field compact objects (sub-pixel BH/Wormhole envelopes or
         // Neutron Stars > 35 AU beyond naked-eye visibility) so the GPU skips draw calls & RK4 work!
         let invisible_far = tf.scale.x > 2.0
-            && match compact.kind {
-                CompactObjectKind::NeutronStar => raw_dist > 5.2e12,
+            && match effective_kind {
+                CompactObjectKind::NeutronStar => raw_dist > 5.2e12 && (bound_r / raw_dist.max(1.0)) < 0.0002,
                 CompactObjectKind::BlackHole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0002,
                 CompactObjectKind::Wormhole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0001,
             };
@@ -629,7 +700,7 @@ pub fn gr_compact_optics_system(
 
         // Match `floating_origin_system`'s landing-skid belly clearance shift for solid Neutron Stars
         // so the Corvette's landing gear rests cleanly on top of the iron crust instead of sinking in!
-        let belly_shift = if compact.kind == CompactObjectKind::NeutronStar && raw_dist > 1.0 {
+        let belly_shift = if effective_kind == CompactObjectKind::NeutronStar && raw_dist > 1.0 {
             crate::coords::compute_raytraced_belly_shift(
                 body.physical_radius,
                 raw_dist,
@@ -654,7 +725,7 @@ pub fn gr_compact_optics_system(
             0.0_f32
         };
 
-        let grav_blueshift = if optics.doppler_enabled && compact.kind != CompactObjectKind::Wormhole {
+        let grav_blueshift = if optics.doppler_enabled && effective_kind != CompactObjectKind::Wormhole {
             gravitational_time_dilation(cam_dist_f64, metric_r).clamp(1.0, 20.0) as f32
         } else {
             1.0_f32
@@ -664,7 +735,7 @@ pub fn gr_compact_optics_system(
         // Physically-attenuated photon-ring headlight boomerang return strength for Black Holes:
         // Inverse-square `(r_s / dist)^2` scaled so aiming High Beam within ~60 r_s (< 1,800 km
         // of Gaia BH1) reflects a clear, delicate 360° circular boomerang ring around the 1.5 r_s photon sphere!
-        let hl_boomerang_strength = if compact.kind == CompactObjectKind::BlackHole && base_hl_power > 0.0 {
+        let hl_boomerang_strength = if effective_kind == CompactObjectKind::BlackHole && base_hl_power > 0.0 {
             let r_over_rs = (cam_dist_f64 / metric_r.max(1.0)).max(1.05);
             let inv_sq = (38.0 / r_over_rs).powi(2).clamp(0.0, 3.6) as f32;
             base_hl_power * inv_sq
@@ -689,7 +760,7 @@ pub fn gr_compact_optics_system(
                 metric_r as f32,
                 solid_r as f32,
                 bound_r as f32,
-                compact.kind.gpu_code(),
+                effective_kind.gpu_code(),
             ),
             disk_and_spin: Vec4::new(
                 compact.accretion_inner_m as f32,
@@ -939,5 +1010,62 @@ mod tests {
         );
         let cd = app.world().resource::<WormholeTraversalCooldown>();
         assert!(cd.timer_s > 2.0, "Traversal cooldown must prevent instant ping-pong back into Mouth B");
+    }
+
+    #[test]
+    fn test_custom_c_compact_geometry_bh_growth_and_ns_collapse() {
+        // 1. Gaia BH1 (9.62 M_sun): r_s grows as 1/c^2 and bound_r stays 24 * r_s
+        let bh = GravitatingCompactObject {
+            kind: CompactObjectKind::BlackHole,
+            mass_kg: 9.62 * SOLAR_MASS_KG,
+            kerr_spin: 0.15,
+            accretion_inner_m: 0.0,
+            accretion_outer_m: 0.0,
+        };
+        let rs_real = bh.schwarzschild_radius_m(REAL_C);
+        let g_bh_real = effective_compact_geometry(&bh, rs_real, None, REAL_C);
+        let g_bh_slow = effective_compact_geometry(&bh, rs_real, None, REAL_C * 0.1);
+        assert_eq!(g_bh_slow.effective_kind, CompactObjectKind::BlackHole);
+        assert!(
+            (g_bh_slow.metric_r / g_bh_real.metric_r - 100.0).abs() < 1e-4,
+            "Lowering c by 10x must grow Black Hole r_s by 100x"
+        );
+        assert!(
+            (g_bh_slow.bound_r - g_bh_slow.metric_r * 24.0).abs() < 1.0,
+            "Lensing bound_r must track dynamic 24 * r_s(c) so Einstein ring never clips"
+        );
+
+        // 2. RX J1856.5-3754 (1.40 M_sun, 11.5 km crust):
+        let ns = GravitatingCompactObject {
+            kind: CompactObjectKind::NeutronStar,
+            mass_kg: 1.40 * SOLAR_MASS_KG,
+            kerr_spin: 0.08,
+            accretion_inner_m: 0.0,
+            accretion_outer_m: 0.0,
+        };
+        let r_crust = 11_500.0;
+        // At real c (r_s = 4.13 km < 11.5 km): stays Neutron Star with EXACT 11.5 km crust
+        let g_ns_real = effective_compact_geometry(&ns, r_crust, None, REAL_C);
+        assert_eq!(g_ns_real.effective_kind, CompactObjectKind::NeutronStar);
+        assert_eq!(g_ns_real.solid_r, r_crust);
+
+        // At 0.65 c (r_s ≈ 9.79 km < 11.5 km): crust MUST NOT artificially inflate to 1.5 * r_s!
+        let g_ns_mid = effective_compact_geometry(&ns, r_crust, None, REAL_C * 0.65);
+        assert_eq!(g_ns_mid.effective_kind, CompactObjectKind::NeutronStar);
+        assert_eq!(
+            g_ns_mid.solid_r, r_crust,
+            "Neutron Star solid crust must remain 11.5 km until r_s overtakes it"
+        );
+        assert!(g_ns_mid.bound_r >= g_ns_mid.metric_r * 24.0);
+
+        // At 0.27 c (r_s ≈ 56.7 km > 11.5 km): collapses inside its own Event Horizon -> BlackHole!
+        let g_ns_collapsed = effective_compact_geometry(&ns, r_crust, None, REAL_C * 0.27);
+        assert_eq!(
+            g_ns_collapsed.effective_kind,
+            CompactObjectKind::BlackHole,
+            "Once r_s(c) >= R_ns, Neutron Star must physically collapse into a Black Hole"
+        );
+        assert!((g_ns_collapsed.solid_r - g_ns_collapsed.metric_r).abs() < 1e-6);
+        assert!(g_ns_collapsed.bound_r >= g_ns_collapsed.metric_r * 24.0);
     }
 }

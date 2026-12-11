@@ -340,9 +340,10 @@ fn fragment(
     if dist_u > r_bound_u && b2 >= r_bound_u * r_bound_u {
         if is_ns && t_ca_u > 0.0 {
             let ang_from_center = sqrt(max(b2, 0.0)) / max(dist_u, 1.0);
-            let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.05), 0.05));
+            let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.0005), 0.0));
+            let grav_fade = smoothstep(0.0, 0.35, g_grav_surf);
             let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.02, 15.0);
-            let psf_lum = eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total);
+            let psf_lum = eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total) * grav_fade;
             if psf_lum > 0.001 {
                 let star_tint = spectral_star_rgb(clamp(gr.disk_and_spin.w * g_total, 2000.0, 80000.0), 1.45);
                 var psf_out: GrFragOut;
@@ -382,192 +383,179 @@ fn fragment(
         let spin = gr.disk_and_spin.z;
         let peak_temp = gr.disk_and_spin.w;
 
-        // Special case: Observer has crossed INSIDE the Event Horizon (`dist_u < 1.0`)!
-        // In Gullstrand-Painlevé free-fall coordinates, outgoing directions inside `r < r_s`
-        // compress the entire external universe into a shrinking, intensely blueshifted circular
-        // aperture directly overhead (`-c_unit_local`)!
-        if dist_u < 1.0 {
-            let outward = -c_unit_local;
-            let cos_zenith = dot(rd_local, outward);
-            // Critical horizon sky aperture shrinks monotonically as `r / r_s -> 0`
-            let r_frac = clamp(dist_u, 0.04, 0.999);
-            let cos_edge = mix(0.88, -0.35, sqrt(r_frac));
-            let sky_mask = smoothstep(cos_edge - 0.03, cos_edge + 0.06, cos_zenith);
+        // Unified Schwarzschild / Kerr null-geodesic integration continuous across r = 1.0 r_s!
+        // Because `a = -1.5 * h^2 * x / r^5` is completely regular across r = 1.0 r_s, using one
+        // continuous RK4 loop from r = 24 r_s right through r = 1.0 r_s down to the singularity
+        // eliminates ALL horizon discontinuities, premature r = 1.004 blackouts, fake blue halos,
+        // and procedural star stretching — rendering the exact 12,000-star catalog seamlessly!
+        let b_u = sqrt(max(b2, 0.0));
+        let weak_b_min = max(select(9.5, 12.0, abs(spin) > 0.05), select(0.0, r_out_rs + 0.5, has_disk));
+        let use_weak_field = (dist_u > r_bound_u) && (b_u > weak_b_min);
 
-            // Remap rays inside the shrinking aperture across the entire external celestial sphere
-            let aper_t = clamp((cos_zenith - cos_edge) / max(1.0 - cos_edge, 0.05), 0.0, 1.0);
-            let perp = rd_local - outward * cos_zenith;
-            let perp_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(perp), dot(perp, perp) > 1e-6);
-            let theta_ext = (1.0 - aper_t) * 3.05;
-            let ext_dir_local = outward * cos(theta_ext) + perp_dir * sin(theta_ext);
-            let ext_dir_world = normalize(quat_rotate(gr.rot_quat, ext_dir_local));
+        var disk_accum = vec3<f32>(0.0);
+        var disk_trans = 1.0;
+        var hit_horizon = false;
+        var total_deflect = 0.0;
+        var min_r = b_u;
+        var escaped_dir_local = rd_local;
 
-            // Intense gravitational blueshift of external universe falling in behind you!
-            let blue_boost = clamp(1.0 / sqrt(max(r_frac, 0.05)), 1.2, 5.0);
-            let sky_raw = sample_lensed_deep_sky(ext_dir_world, 0.0);
-            let sky_blue = sky_raw * vec3<f32>(0.45, 0.78, 1.45) * (blue_boost * 1.35);
-
-            // Thin blueshifted photon-sphere / accretion rim hugging the shrinking horizon aperture
-            let rim = exp(-pow((cos_zenith - cos_edge - 0.02) / 0.038, 2.0));
-            let rim_strength = select(0.55, 3.5, has_disk);
-            let rim_col = spectral_star_rgb(clamp(12000.0 * blue_boost, 6000.0, 45000.0), 1.8) * (rim * rim_strength);
-
-            out_rgb = (sky_blue * sky_mask + rim_col) * visor_tint;
-            out_alpha = 1.0;
-            t_depth_m = 1.0e14;
+        if use_weak_field {
+            escaped_dir_local = weak_field_einstein_deflect(rd_local, p_ca_u, b_u, r_bound_u);
         } else {
-            // Exterior Schwarzschild / Kerr null-geodesic integration:
-            // Fast path: analytical weak-field Einstein deflection for outer halo rays (zero RK4 steps!)
-            let b_u = sqrt(max(b2, 0.0));
-            let weak_b_min = max(select(9.5, 12.0, abs(spin) > 0.05), select(0.0, r_out_rs + 0.5, has_disk));
-            let use_weak_field = (dist_u > r_bound_u) && (b_u > weak_b_min);
+            var state: GeodesicState;
+            state.pos = start_pos_u;
+            state.vel = rd_local;
+            let h_vec = cross(state.pos, state.vel);
+            let h2 = dot(h_vec, h_vec);
+            min_r = dist_u;
+            var r_cur = length(state.pos);
+            let r_exit = r_bound_u * 1.02;
+            let inside_horizon = dist_u < 1.0;
+            // Outside r >= 1.0: capture rays falling inside r = 1.00005 r_s.
+            // Inside r < 1.0: any ray moving or curving inward falls into the singularity; only
+            // outward-directed rays that climb cleanly past the photon sphere escape to the sky!
+            let r_capture = select(1.00005, max(dist_u * 0.98, 0.04), inside_horizon);
+            var escaped_ok = false;
 
-            var disk_accum = vec3<f32>(0.0);
-            var disk_trans = 1.0;
-            var hit_horizon = false;
-            var total_deflect = 0.0;
-            var min_r = b_u;
-            var escaped_dir_local = rd_local;
+            for (var step = 0; step < 128; step = step + 1) {
+                let prev_pos = state.pos;
+                let rdotv = dot(prev_pos, state.vel);
+                min_r = min(min_r, r_cur);
 
-            if use_weak_field {
-                escaped_dir_local = weak_field_einstein_deflect(rd_local, p_ca_u, b_u, r_bound_u);
-            } else {
-                var state: GeodesicState;
-                state.pos = start_pos_u;
-                state.vel = rd_local;
-                let h_vec = cross(state.pos, state.vel);
-                let h2 = dot(h_vec, h_vec);
-                min_r = dist_u;
-                var r_cur = length(state.pos);
-                let r_exit = r_bound_u * 1.02;
+                if r_cur <= 0.04 || (step > 0 && r_cur <= r_capture) {
+                    hit_horizon = true;
+                    break;
+                }
+                if inside_horizon && rdotv <= 0.0 {
+                    hit_horizon = true;
+                    break;
+                }
+                if r_cur > r_exit && rdotv > 0.0 {
+                    escaped_ok = true;
+                    break;
+                }
 
-                for (var step = 0; step < 120; step = step + 1) {
-                    let prev_pos = state.pos;
-                    min_r = min(min_r, r_cur);
+                // Adaptive RK4 step: fine near the horizon & interior so outward rays climb cleanly
+                // with C1 continuity across r = 1.0 r_s, smoothly larger in weak field (`r > 5 r_s`)!
+                let dt_inner = 0.08 * max(r_cur - 0.85, 0.25 * r_cur);
+                let dt = clamp(dt_inner + 0.14 * max(r_cur - 5.0, 0.0), 0.008, 6.5);
+                state = gr_rk4_step(state, dt, h2, spin);
+                let step_dir = normalize(state.vel);
+                state.vel = step_dir;
+                r_cur = length(state.pos);
 
-                    if r_cur <= 1.004 {
-                        hit_horizon = true;
-                        break;
-                    }
-                    if r_cur > r_exit && dot(prev_pos, state.vel) > 0.0 {
-                        break;
-                    }
-
-                    // Adaptive RK4 step: fine near photon sphere (`1.5 r_s`) for 180° boomerang U-turns,
-                    // smoothly larger in weak field (`r > 5 r_s`) for ~2-3x fewer steps with <0.001 rad error!
-                    let dt = clamp(0.092 * (r_cur - 0.88) + 0.14 * max(r_cur - 5.0, 0.0), 0.032, 6.5);
-                    state = gr_rk4_step(state, dt, h2, spin);
-                    let step_dir = normalize(state.vel);
-                    state.vel = step_dir;
-                    r_cur = length(state.pos);
-
-                    // Exact equatorial accretion disk plane crossing check (only if object has an active disk!)
-                    if has_disk && ((prev_pos.y > 0.0 && state.pos.y <= 0.0) || (prev_pos.y < 0.0 && state.pos.y >= 0.0)) {
-                        let frac = abs(prev_pos.y) / max(abs(prev_pos.y - state.pos.y), 1e-6);
-                        let cross_p = mix(prev_pos, state.pos, frac);
-                        let d_sample = eval_accretion_disk(
-                            cross_p,
-                            step_dir,
-                            r_in_rs,
-                            r_out_rs,
-                            spin,
-                            peak_temp,
-                            sim_time,
-                            d_sr,
-                            g_obs,
-                        );
-                        if d_sample.a > 1e-4 {
-                            disk_accum += disk_trans * d_sample.rgb;
-                            disk_trans *= (1.0 - d_sample.a);
-                            if disk_trans < 0.01 {
-                                break;
-                            }
+                // Exact equatorial accretion disk plane crossing check (only if object has an active disk!)
+                if has_disk && ((prev_pos.y > 0.0 && state.pos.y <= 0.0) || (prev_pos.y < 0.0 && state.pos.y >= 0.0)) {
+                    let frac = abs(prev_pos.y) / max(abs(prev_pos.y - state.pos.y), 1e-6);
+                    let cross_p = mix(prev_pos, state.pos, frac);
+                    let d_sample = eval_accretion_disk(
+                        cross_p,
+                        step_dir,
+                        r_in_rs,
+                        r_out_rs,
+                        spin,
+                        peak_temp,
+                        sim_time,
+                        d_sr,
+                        g_obs,
+                    );
+                    if d_sample.a > 1e-4 {
+                        disk_accum += disk_trans * d_sample.rgb;
+                        disk_trans *= (1.0 - d_sample.a);
+                        if disk_trans < 0.01 {
+                            break;
                         }
                     }
                 }
-
-                escaped_dir_local = state.vel;
-                let cos_deflect = clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0);
-                total_deflect = acos(cos_deflect);
             }
 
-            // Subtle photon-sphere starlight concentration (skip exp/spectral work in outer weak field!)
-            var ring_col = vec3<f32>(0.0);
-            if !use_weak_field && min_r < 2.2 {
-                let photon_ring_scale = select(0.035, 0.55, has_disk);
-                let photon_ring = exp(-pow((min_r - 1.52) / 0.085, 2.0)) * select(photon_ring_scale, photon_ring_scale * 0.4, hit_horizon);
-                ring_col = spectral_star_rgb(clamp(12000.0 * d_sr * g_obs, 2000.0, 50000.0), 1.8) * photon_ring;
+            if !escaped_ok && disk_trans >= 0.01 {
+                hit_horizon = true;
             }
 
-            if hit_horizon {
-                // True Black Hole Event Horizon shadow: pitch-black core with any front disk in front!
-                out_rgb = (disk_accum + ring_col) * visor_tint;
-                out_alpha = 1.0;
-                t_depth_m = max(dist_m - metric_r, 0.5);
-            } else {
-                // Escaped gravitationally-lensed ray: sample the EXACT SAME unified ray-traced starfield
-                // as `starfield.wgsl`, tapering geodesic bending smoothly to `rd_world` at `r_bound_u`
-                // so real background stars bend continuously with ZERO two-layer overlap and ZERO seam!
-                let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
-                let inside_env = dist_u <= r_bound_u;
-                let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
-                let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
-                let d_sky_sr = select(
-                    1.0,
-                    doppler_from_rest_dir(
-                        lensed_world,
-                        gr.flight_dir_and_gamma.xyz,
-                        gr.aber_rapidity_and_beta.w,
-                        gr.flight_dir_and_gamma.w,
-                    ),
-                    gr.aber_rapidity_and_beta.w > 1e-5,
-                );
-                let lensed_sky = sample_exact_12k_catalog(
+            escaped_dir_local = state.vel;
+            let cos_deflect = clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0);
+            total_deflect = acos(cos_deflect);
+        }
+
+        // Subtle photon-sphere starlight concentration (only when outside the photon sphere!)
+        var ring_col = vec3<f32>(0.0);
+        if !use_weak_field && dist_u > 1.35 && min_r < 2.2 {
+            let photon_ring_scale = select(0.035, 0.55, has_disk);
+            let photon_ring = exp(-pow((min_r - 1.52) / 0.085, 2.0)) * select(photon_ring_scale, photon_ring_scale * 0.4, hit_horizon);
+            ring_col = spectral_star_rgb(clamp(12000.0 * d_sr * g_obs, 2000.0, 50000.0), 1.8) * photon_ring;
+        }
+
+        if hit_horizon {
+            // True Black Hole Event Horizon shadow: pitch-black core with any front disk in front!
+            out_rgb = (disk_accum + ring_col) * visor_tint;
+            out_alpha = 1.0;
+            // Inside or right at the horizon (`dist_u <= 1.02`), write far depth so the player's
+            // ship hull is never clipped by a `0.5 m` depth plane!
+            t_depth_m = select(max(dist_m - metric_r, 250.0), 1.0e14, dist_u <= 1.02);
+        } else {
+            // Escaped gravitationally-lensed ray: sample the EXACT SAME unified ray-traced starfield
+            // as `starfield.wgsl`, tapering geodesic bending smoothly to `rd_world` at `r_bound_u`
+            // so real background stars bend continuously with ZERO two-layer overlap and ZERO seam!
+            let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
+            let inside_env = dist_u <= r_bound_u;
+            let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
+            let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
+            let d_sky_sr = select(
+                1.0,
+                doppler_from_rest_dir(
                     lensed_world,
-                    d_sky_sr,
-                    g_obs,
-                    gr.flight_dir_and_gamma.w,
+                    gr.flight_dir_and_gamma.xyz,
                     gr.aber_rapidity_and_beta.w,
-                    star_visor_tint,
-                );
+                    gr.flight_dir_and_gamma.w,
+                ),
+                gr.aber_rapidity_and_beta.w > 1e-5,
+            );
+            let lensed_sky = sample_exact_12k_catalog(
+                lensed_world,
+                d_sky_sr,
+                g_obs,
+                gr.flight_dir_and_gamma.w,
+                gr.aber_rapidity_and_beta.w,
+                star_visor_tint,
+            );
 
-                // Exact Schwarzschild 360° photon-ring headlight boomerang (only possible near photon sphere!)
-                var hl_boomerang = vec3<f32>(0.0);
-                let hl_strength = gr.headlight_dir_and_intensity.w;
-                if !use_weak_field && hl_strength > 1e-4 {
-                    let ship_fwd = normalize(gr.headlight_dir_and_intensity.xyz);
-                    // Opposite-limb launch vector for a 180° Schwarzschild retro-reflection around BH center
-                    let perp_view = rd_world - c_unit_world * dot(rd_world, c_unit_world);
-                    let opposite_launch = normalize(c_unit_world - perp_view);
-                    let beam_on_opposite = pow(smoothstep(0.86, 0.992, dot(opposite_launch, ship_fwd)), 1.8);
+            // Exact Schwarzschild 360° photon-ring headlight boomerang (only possible outside photon sphere!)
+            var hl_boomerang = vec3<f32>(0.0);
+            let hl_strength = gr.headlight_dir_and_intensity.w;
+            if !use_weak_field && dist_u > 1.35 && hl_strength > 1e-4 {
+                let ship_fwd = normalize(gr.headlight_dir_and_intensity.xyz);
+                // Opposite-limb launch vector for a 180° Schwarzschild retro-reflection around BH center
+                let perp_view = rd_world - c_unit_world * dot(rd_world, c_unit_world);
+                let opposite_launch = normalize(c_unit_world - perp_view);
+                let beam_on_opposite = pow(smoothstep(0.86, 0.992, dot(opposite_launch, ship_fwd)), 1.8);
 
-                    // 1) Anti-aliased critical n=1 photon-sphere boomerang ring (`min_r ≈ 1.51 r_s`)
-                    let ring_psf = exp(-pow((min_r - 1.51) / 0.075, 2.0));
-                    let ring_glow = ring_psf * beam_on_opposite * 1.95;
+                // 1) Anti-aliased critical n=1 photon-sphere boomerang ring (`min_r ≈ 1.51 r_s`)
+                let ring_psf = exp(-pow((min_r - 1.51) / 0.075, 2.0));
+                let ring_glow = ring_psf * beam_on_opposite * 1.95;
 
-                    // 2) Resolved wide-deflection 180° geodesic return (`escaped_world ≈ -c_unit_world`)
-                    let retro_return = smoothstep(0.55, 0.98, dot(escaped_world, -c_unit_world));
-                    let emit_align = pow(smoothstep(0.86, 0.995, dot(-escaped_world, ship_fwd)), 2.0);
-                    let loop_gate = smoothstep(2.05, 3.02, total_deflect);
-                    let resolved_glow = retro_return * emit_align * loop_gate * 1.45;
+                // 2) Resolved wide-deflection 180° geodesic return (`escaped_world ≈ -c_unit_world`)
+                let retro_return = smoothstep(0.55, 0.98, dot(escaped_world, -c_unit_world));
+                let emit_align = pow(smoothstep(0.86, 0.995, dot(-escaped_world, ship_fwd)), 2.0);
+                let loop_gate = smoothstep(2.05, 3.02, total_deflect);
+                let resolved_glow = retro_return * emit_align * loop_gate * 1.45;
 
-                    hl_boomerang = vec3<f32>(0.92, 0.97, 1.0) * ((ring_glow + resolved_glow) * hl_strength);
-                }
-
-                // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
-                let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
-                let disk_opacity = 1.0 - disk_trans;
-                out_alpha = max(lens_alpha, disk_opacity);
-                let add_peak = max(ring_col.r + hl_boomerang.r, max(ring_col.g + hl_boomerang.g, ring_col.b + hl_boomerang.b));
-                if out_alpha < 0.002 && add_peak < 0.001 {
-                    discard;
-                }
-                let bg_contrib = lensed_sky * (disk_trans * lens_alpha);
-                // Premultiplied output (`BlendFactor::One, OneMinusSrcAlpha`)
-                out_rgb = (disk_accum + ring_col + hl_boomerang) * visor_tint + bg_contrib;
-                // Write far depth for pure lensing halo so foreground planets/ships stay in front
-                t_depth_m = select(1.0e14, max(dist_m - r_out_rs * metric_r, 0.5), disk_opacity > 0.25);
+                hl_boomerang = vec3<f32>(0.92, 0.97, 1.0) * ((ring_glow + resolved_glow) * hl_strength);
             }
+
+            // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
+            let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
+            let disk_opacity = 1.0 - disk_trans;
+            out_alpha = max(lens_alpha, disk_opacity);
+            let add_peak = max(ring_col.r + hl_boomerang.r, max(ring_col.g + hl_boomerang.g, ring_col.b + hl_boomerang.b));
+            if out_alpha < 0.002 && add_peak < 0.001 {
+                discard;
+            }
+            let bg_contrib = lensed_sky * (disk_trans * lens_alpha);
+            // Premultiplied output (`BlendFactor::One, OneMinusSrcAlpha`)
+            out_rgb = (disk_accum + ring_col + hl_boomerang) * visor_tint + bg_contrib;
+            // Write far depth for pure lensing halo so foreground planets/ships stay in front
+            t_depth_m = select(1.0e14, max(dist_m - r_out_rs * metric_r, 0.5), disk_opacity > 0.25);
         }
     }
     // =========================================================================
@@ -670,9 +658,11 @@ fn fragment(
             escaped_dir_local = state.vel;
         }
 
-        // Exact surface gravitational redshift: g_grav = sqrt(1 - r_s / R_ns) ≈ 0.80!
-        let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.05), 0.05));
-        let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.1, 15.0);
+        // Exact surface gravitational redshift: g_grav = sqrt(1 - r_s / R_ns) (0.80 at real c; smoothly
+        // drops to 0.0 as custom c drives r_s -> R_ns so the crust fades seamlessly into a Black Hole!).
+        let g_grav_surf = sqrt(max(1.0 - 1.0 / max(r_solid_u, 1.0005), 0.0));
+        let grav_fade = smoothstep(0.0, 0.35, g_grav_surf);
+        let g_total = clamp(d_sr * g_grav_surf * g_obs, 0.005, 15.0);
 
         if hit_surface {
             // Because R_ns ≈ 2.78 r_s, curved geodesics wrap past the limb (>210° total surface
@@ -688,14 +678,14 @@ fn fragment(
 
             // 700,000 K blue-white thermal crust -> >2 MK incandescent magnetic polar hotspots!
             let t_local = mix(surf_temp * (0.68 + 0.42 * crust_n + 0.18 * meridian_stripes), surf_temp * 3.5, polar_cap);
-            let surf_col = spectral_star_rgb(clamp(t_local * g_total, 2000.0, 80000.0), 1.45);
+            let surf_col = spectral_star_rgb(clamp(t_local * g_total, 1200.0, 80000.0), 1.45);
             let limb = 0.62 + 0.38 * abs(dot(n_surf, -escaped_dir_local));
             // Blazing 700,000 K stellar HDR radiance (at 1,465 km RX J1856 delivers ~8,100x midday Sun!):
             // In Clear 100% visor it genuinely blinds via real GPU Bloom; under [K] 1.5% Solar Filter
             // (`visor_tint = 0.015`) `70..190 * 0.015 = 1.05..2.85` reveals crisp spinning iron crust!
-            let surf_lum = mix(72.0, 190.0, polar_cap) * (0.78 + 0.34 * crust_n) * limb;
+            let surf_lum = mix(72.0, 190.0, polar_cap) * (0.78 + 0.34 * crust_n) * limb * grav_fade;
 
-            out_rgb = (surf_col * surf_lum + beam_accum * 1.4) * visor_tint;
+            out_rgb = (surf_col * surf_lum + beam_accum * (1.4 * grav_fade)) * visor_tint;
             out_alpha = 1.0;
             t_depth_m = max(t_entry_m + travel_u * metric_r, 0.25);
         } else {
@@ -727,16 +717,16 @@ fn fragment(
 
             // Razor-tight blazing limb magnetospheric corona ONLY (zero thick outer fog; drives real GPU Bloom!)
             let halo_r = max(min_r - r_solid_u, 0.0) / max(r_solid_u, 1.0);
-            let inner_corona = exp(-halo_r * 4.8) * 14.0;
+            let inner_corona = exp(-halo_r * 4.8) * 14.0 * grav_fade;
 
             // Unresolved far-field pinpoint PSF + close-range CIE optical glare (100% continuous across r_bound_u!)
             let ang_from_center = b_u / max(dist_u, 1.0);
-            let psf_lum = select(0.0, eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total), t_ca_u > 0.0);
+            let psf_lum = select(0.0, eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total) * grav_fade, t_ca_u > 0.0);
 
-            let star_tint = spectral_star_rgb(clamp(surf_temp * g_total, 14000.0, 80000.0), 1.45);
+            let star_tint = spectral_star_rgb(clamp(surf_temp * g_total, 2000.0, 80000.0), 1.45);
             let corona_col = star_tint * (inner_corona + psf_lum);
 
-            let glow_rgb = corona_col + beam_accum * 1.4;
+            let glow_rgb = corona_col + beam_accum * (1.4 * grav_fade);
             let glow_peak = max(glow_rgb.r, max(glow_rgb.g, glow_rgb.b));
             if lens_alpha < 0.002 && glow_peak < 0.001 {
                 discard;
