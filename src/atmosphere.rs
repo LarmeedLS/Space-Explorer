@@ -341,6 +341,7 @@ impl AtmosphereProfile {
 }
 
 /// CPU-side grid of a precomputed Transmittance LUT for fast bilinear lookup during Multi-Scatter baking & tests.
+#[derive(Debug)]
 pub struct TransmittanceGrid {
     pub width: usize,
     pub height: usize,
@@ -586,10 +587,11 @@ fn f32_to_f16_bits(val: f32) -> u16 {
     sign | h_exp | h_frac
 }
 
-/// Precomputed GPU texture handles and SI profile for one atmospheric world.
+/// Precomputed GPU texture handles, CPU transmittance grid, and SI profile for one atmospheric world.
 #[derive(Clone, Debug)]
 pub struct BakedAtmosphereLuts {
     pub profile: AtmosphereProfile,
+    pub transmittance_grid: std::sync::Arc<TransmittanceGrid>,
     pub transmittance_lut: Handle<Image>,
     pub multiscatter_lut: Handle<Image>,
 }
@@ -624,26 +626,30 @@ impl AtmosphereLutBank {
             AtmosphereProfile::neptune(),
         ];
 
-        let bake_one = |profile: AtmosphereProfile| -> (AtmosphereProfile, Image, Image) {
-            let t_grid = TransmittanceGrid::build(&profile);
-            let ms_grid = MultiScatterGrid::build(&profile, &t_grid);
-            (profile, t_grid.to_bevy_image(), ms_grid.to_bevy_image())
-        };
+        let bake_one =
+            |profile: AtmosphereProfile| -> (AtmosphereProfile, std::sync::Arc<TransmittanceGrid>, Image, Image) {
+                let t_grid = TransmittanceGrid::build(&profile);
+                let ms_grid = MultiScatterGrid::build(&profile, &t_grid);
+                let t_img = t_grid.to_bevy_image();
+                let ms_img = ms_grid.to_bevy_image();
+                (profile, std::sync::Arc::new(t_grid), t_img, ms_img)
+            };
 
         // Compute all 6 planetary Transmittance + Multi-Scattering LUTs in parallel across CPU cores
         // via Bevy's built-in ComputeTaskPool (falls back cleanly to sequential in minimal headless tests).
         let (baked, parallel) = if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
-            let results: Vec<(AtmosphereProfile, Image, Image)> = pool.scope(|scope| {
-                for profile in profiles {
-                    scope.spawn(async move { bake_one(profile) });
-                }
-            });
+            let results: Vec<(AtmosphereProfile, std::sync::Arc<TransmittanceGrid>, Image, Image)> =
+                pool.scope(|scope| {
+                    for profile in profiles {
+                        scope.spawn(async move { bake_one(profile) });
+                    }
+                });
             (results, true)
         } else {
             (profiles.into_iter().map(bake_one).collect(), false)
         };
 
-        let mut iter = baked.into_iter().map(|(profile, t_img, ms_img)| {
+        let mut iter = baked.into_iter().map(|(profile, t_grid, t_img, ms_img)| {
             debug!(
                 "[Atmosphere] Baked Bruneton/Hillaire LUTs for {} (R_p={:.0} km, H_top={:.0} km)",
                 profile.name,
@@ -652,6 +658,7 @@ impl AtmosphereLutBank {
             );
             BakedAtmosphereLuts {
                 profile,
+                transmittance_grid: t_grid,
                 transmittance_lut: images.add(t_img),
                 multiscatter_lut: images.add(ms_img),
             }
@@ -674,17 +681,21 @@ impl AtmosphereLutBank {
         bank
     }
 
+    pub fn for_planet_opt(&self, name: &str) -> Option<&BakedAtmosphereLuts> {
+        match name {
+            "Terra" | "Earth" => Some(&self.terra),
+            "Mars" => Some(&self.mars),
+            "Venus" => Some(&self.venus),
+            "Titan" => Some(&self.titan),
+            "Uranus" => Some(&self.uranus),
+            "Neptune" => Some(&self.neptune),
+            _ => None,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn for_planet(&self, name: &str) -> &BakedAtmosphereLuts {
-        match name {
-            "Terra" | "Earth" => &self.terra,
-            "Mars" => &self.mars,
-            "Venus" => &self.venus,
-            "Titan" => &self.titan,
-            "Uranus" => &self.uranus,
-            "Neptune" => &self.neptune,
-            _ => &self.terra,
-        }
+        self.for_planet_opt(name).unwrap_or(&self.terra)
     }
 }
 

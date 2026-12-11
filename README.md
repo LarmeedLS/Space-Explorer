@@ -189,6 +189,7 @@ Space-Explorer/
 │   ├── raytrace.rs          # Shared ray-proxy culling, offscreen/uniform helpers & compact-object metadata
 │   ├── bvh.rs               # Software BVH builder & GPU storage buffers for irregular 3D moons
 │   ├── atmosphere.rs        # Precomputed 2D Rayleigh + Mie transmittance & multi-scattering LUTs
+│   ├── lighting.rs          # Unified physical solar ray engine (finite-disk eclipses, LUT reddening & ring shadows)
 │   ├── ephemeris.rs         # Offline J2000 planetary ephemeris & ICRS coordinate transforms
 │   ├── coords.rs            # 64-bit UniversalPosition, TwoSum residuals & 1:1 floating origin
 │   ├── celestial.rs         # Celestial root module, Kepler orbits, axial rotation & visor input
@@ -201,7 +202,7 @@ Space-Explorer/
 │   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, update_prompt.rs, loading.rs, formatting.rs, tests.rs
 │   ├── updater.rs           # Background GitHub Release update checker & detached updater handoff
 │   ├── perf.rs              # Opt-in benchmark telemetry (FPS, 1% lows, frametimes, CPU/RAM/VRAM)
-│   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & dual-layer solar/NS lighting
+│   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & unified physical solar/NS lighting
 ├── tools/
 │   ├── install_desktop.sh   # Linux .desktop & Wayland taskbar icon installer
 │   ├── update.sh            # Portable Linux auto-updater (GitHub Releases + SHA256.txt + atomic swap)

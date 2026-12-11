@@ -8,6 +8,7 @@
     apply_retarded_spin_twist,
     eval_ship_spotlight_geom,
     finish_regolith_spotlight_lit,
+    eval_celestial_eclipse_rgb,
     project_obs_depth,
 }
 #import space_explorer::spectral::{
@@ -50,6 +51,11 @@ struct BvhRaytraceUniformData {
     belly_spot_pos_inv_range_sq: vec4<f32>,
     belly_spot_dir_cos_outer: vec4<f32>,
     belly_spot_power_cos_inner: vec4<f32>,
+    // Primary & secondary analytical celestial eclipse occluders (e.g. Mars eclipsing Phobos & Deimos)
+    eclipse_occ0_rel_and_r: vec4<f32>,
+    eclipse_occ0_params: vec4<f32>,
+    eclipse_occ1_rel_and_r: vec4<f32>,
+    eclipse_occ1_params: vec4<f32>,
 }
 
 struct BvhFragOut {
@@ -338,9 +344,16 @@ fn fragment(
         }
     }
 
+    var eclipse_rgb = vec3<f32>(1.0);
+    if terminator_wrap > 0.0 {
+        let p_rel_body = quat_rotate(mesh_u.rot_quat, P_local);
+        eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_body, sun_dir, mesh_u.eclipse_occ0_rel_and_r, mesh_u.eclipse_occ0_params)
+            * eval_celestial_eclipse_rgb(p_rel_body, sun_dir, mesh_u.eclipse_occ1_rel_and_r, mesh_u.eclipse_occ1_params);
+    }
+
     let ambient_floor = mesh_u.doppler_params.w;
     let ambient = albedo_shifted * vec3<f32>(ambient_floor * 0.85, ambient_floor * 0.95, ambient_floor * 1.25) * visor_tint;
-    let day_contrib = albedo_shifted * (terminator_wrap * lommel * shadow_factor * 1.15 * sun_scale * visor_tint) + ambient;
+    let day_contrib = albedo_shifted * eclipse_rgb * (terminator_wrap * lommel * shadow_factor * 1.15 * sun_scale * visor_tint) + ambient;
 
     // 6. Ship bow & belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
     //    Evaluate range/cone geometry FIRST so spectral math only runs inside the beam cone!

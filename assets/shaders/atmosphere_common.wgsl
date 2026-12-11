@@ -87,6 +87,73 @@ fn sample_multiscatter_lut(
     return textureSampleLevel(tex, samp, vec2<f32>(u, v), 0.0).rgb;
 }
 
+/// Evaluates exact per-pixel Bruneton/Hillaire RGB atmospheric transmittance along a camera ray
+/// `rd` toward a distant star (e.g. Sol) passing through a foreground planet's atmosphere.
+/// Returns `vec4(T_r, T_g, T_b, solid_visible)` where `solid_visible == 0.0` if occluded by solid ground.
+fn eval_ray_atmosphere_transmittance(
+    tex: texture_2d<f32>,
+    samp: sampler,
+    ro_planet: vec3<f32>,
+    rd: vec3<f32>,
+    r_planet: f32,
+    r_atmo: f32,
+    h_planet: f32,
+    c_unit: vec3<f32>,
+    dist_planet: f32,
+    dist_target: f32,
+) -> vec4<f32> {
+    let h_atmo = h_planet - (r_atmo - r_planet);
+
+    // If camera is outside the atmosphere and the planet is farther than the target, no occlusion
+    if h_atmo >= 0.0 && dist_planet >= dist_target {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+
+    // Cancellation-free radial angle & closest approach radius `r_min = dist_planet * sin(theta)`
+    let up = -c_unit;
+    let mu = dot(up, rd);
+    let sin_theta = length(cross(c_unit, rd));
+    let r_min = dist_planet * sin_theta;
+
+    if h_atmo >= 0.0 {
+        // Camera outside atmosphere: ray must point toward planet hemisphere (`mu < 0`)
+        if mu >= 0.0 || r_min >= r_atmo {
+            return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        }
+        if r_min <= r_planet {
+            // Solid planet blocks the ray (with a tiny 300 m anti-aliased limb feather)
+            let edge = smoothstep(r_planet - 300.0, r_planet + 300.0, r_min);
+            if edge <= 0.001 {
+                return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            }
+            let t_limb = sample_transmittance_lut(tex, samp, r_planet + 1.0, 0.0, r_planet, r_atmo);
+            return vec4<f32>(t_limb * t_limb * edge, edge);
+        }
+        // Exact symmetric atmospheric chord: tau_total = 2 * tau(r_min, 0) => T = T_LUT(r_min, 0)^2
+        let t_half = sample_transmittance_lut(tex, samp, r_min, 0.0, r_planet, r_atmo);
+        return vec4<f32>(clamp(t_half * t_half, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    // Camera inside atmosphere (`r_cam < r_atmo`, e.g. landed or flying in troposphere/stratosphere)
+    let r_cam = max(r_planet + max(h_planet, 0.0), r_planet + 1.0);
+    if mu >= 0.0 {
+        let t_up = sample_transmittance_lut(tex, samp, r_cam, mu, r_planet, r_atmo);
+        return vec4<f32>(clamp(t_up, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    // Looking slightly below local horizontal toward the curved horizon
+    if r_min <= r_planet {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let t_half = sample_transmittance_lut(tex, samp, r_min, 0.0, r_planet, r_atmo);
+    let t_up_mirror = max(
+        sample_transmittance_lut(tex, samp, r_cam, -mu, r_planet, r_atmo),
+        vec3<f32>(1e-4),
+    );
+    let t_limb = clamp((t_half * t_half) / t_up_mirror, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(t_limb, 1.0);
+}
+
 /// Normalized physical Rayleigh phase function: `3 / (16 * pi) * (1 + mu^2)`.
 fn rayleigh_phase(mu: f32) -> f32 {
     return (3.0 / (16.0 * ATMO_PI)) * (1.0 + mu * mu);

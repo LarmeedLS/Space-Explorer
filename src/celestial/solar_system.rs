@@ -513,6 +513,7 @@ pub fn spawn_realistic_solar_system(
             ..default()
         },
         photosphere_texture: sun_texture.clone(),
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
     });
 
     let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
@@ -528,6 +529,7 @@ pub fn spawn_realistic_solar_system(
             doppler_params: Vec4::new(1.0, 0.0, 0.0, 0.0),
             ..default()
         },
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
     });
 
     let sol_entity = commands

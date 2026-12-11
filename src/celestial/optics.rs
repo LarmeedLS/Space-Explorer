@@ -238,6 +238,18 @@ pub struct CelestialOpticsQueries<'w, 's> {
             Option<&'static Parent>,
         ),
     >,
+    pub eclipse_occluders: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static UniversalPosition,
+            &'static CelestialBody,
+            Option<&'static super::NavTarget>,
+            Option<&'static EarthSurfaceBody>,
+        ),
+        Without<PrimaryStar>,
+    >,
 }
 
 /// Dynamically transforms celestial bodies, rings, Sol, corona, and atmospheres under Einstein's
@@ -263,6 +275,7 @@ pub fn celestial_optics_system(
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
+    atmo_luts: Option<Res<crate::atmosphere::AtmosphereLutBank>>,
     spotlights: ShipSpotlightsParam,
     queries: CelestialOpticsQueries,
     mut mats: OptionalCelestialMaterials,
@@ -404,6 +417,67 @@ pub fn celestial_optics_system(
         CanopyVisorMode::SolarFilter => 0.50_f32,
     };
 
+    // Build lightweight physical occluder list once per frame (~40 bodies) for:
+    // (a) Per-pixel Bruneton/Hillaire atmospheric sunset/sunrise reddening on Sol & Corona
+    // (b) Per-pixel analytical celestial-to-celestial eclipse shadows (Blood Moon, Jovian transits, etc.)
+    let all_occluders: Vec<crate::lighting::SolarOccluderBody<'_>> = queries
+        .eclipse_occluders
+        .iter()
+        .map(|(ent, upos, body, nav_opt, earth_opt)| {
+            let atmo = if earth_opt.is_some() {
+                atmo_luts.as_deref().map(|b| &b.terra)
+            } else {
+                nav_opt.and_then(|n| crate::lighting::lookup_body_atmosphere(atmo_luts.as_deref(), &n.name))
+            };
+            crate::lighting::SolarOccluderBody {
+                entity: ent,
+                position: upos.0,
+                radius_m: body.physical_radius,
+                atmosphere: atmo,
+                ring: None,
+            }
+        })
+        .collect();
+
+    // Find foreground atmospheric planet along the camera -> Sol ray (if any)
+    let cam_world_upos = shuttle_upos.0 + cam_pos.as_dvec3();
+    let sol_fg_atmo = crate::lighting::find_foreground_solar_atmosphere(
+        cam_world_upos,
+        DVec3::ZERO,
+        &all_occluders,
+    );
+    let (sol_atmo_cam_rel_h, sol_atmo_unit_dist, sol_atmo_radii_active, sol_atmo_lut_handle) =
+        if let Some(occ) = sol_fg_atmo {
+            if let Some(atmo) = occ.atmosphere {
+                let ro_atmo_f64 = cam_pos.as_dvec3() - (occ.position - shuttle_upos.0);
+                let dist_atmo_f64 = ro_atmo_f64.length().max(1.0);
+                let r_p_f64 = atmo.profile.planet_radius_m;
+                let r_a_f64 = r_p_f64 + atmo.profile.atmosphere_height_m;
+                let h_p_f64 = dist_atmo_f64 - r_p_f64;
+                let c_u_f64 = (-ro_atmo_f64) / dist_atmo_f64;
+                (
+                    Vec4::new(
+                        ro_atmo_f64.x as f32,
+                        ro_atmo_f64.y as f32,
+                        ro_atmo_f64.z as f32,
+                        h_p_f64 as f32,
+                    ),
+                    Vec4::new(
+                        c_u_f64.x as f32,
+                        c_u_f64.y as f32,
+                        c_u_f64.z as f32,
+                        dist_atmo_f64 as f32,
+                    ),
+                    Vec4::new(r_p_f64 as f32, r_a_f64 as f32, 1.0_f32, 0.0_f32),
+                    Some(atmo.transmittance_lut.clone()),
+                )
+            } else {
+                (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, None)
+            }
+        } else {
+            (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, None)
+        };
+
     // 1. Update Sol Photosphere per-pixel relativistic ray-traced GPU shader (`assets/shaders/sun.wgsl`)
     if let Some(ref mut sun_mats) = mats.sun {
         let base = sol_visor_base_hdr(visor.mode);
@@ -494,7 +568,17 @@ pub fn celestial_optics_system(
                     obs_center_dir.z as f32,
                     doppler_gamma,
                 ),
+                atmo_cam_rel_and_h: sol_atmo_cam_rel_h,
+                atmo_unit_and_dist: sol_atmo_unit_dist,
+                atmo_radii_and_active: sol_atmo_radii_active,
             };
+            if let Some(ref lut_h) = sol_atmo_lut_handle {
+                if sun_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {
+                    if let Some(m) = sun_mats.get_mut(&mat_handle.0) {
+                        m.atmo_transmittance_lut = lut_h.clone();
+                    }
+                }
+            }
             crate::raytrace::update_material_uniform_if_changed(
                 sun_mats,
                 &mat_handle.0,
@@ -599,7 +683,17 @@ pub fn celestial_optics_system(
                     doppler_beta,
                 ),
                 doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, 0.0, 0.0),
+                atmo_cam_rel_and_h: sol_atmo_cam_rel_h,
+                atmo_unit_and_dist: sol_atmo_unit_dist,
+                atmo_radii_and_active: sol_atmo_radii_active,
             };
+            if let Some(ref lut_h) = sol_atmo_lut_handle {
+                if corona_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {
+                    if let Some(m) = corona_mats.get_mut(&mat_handle.0) {
+                        m.atmo_transmittance_lut = lut_h.clone();
+                    }
+                }
+            }
             crate::raytrace::update_material_uniform_if_changed(
                 corona_mats,
                 &mat_handle.0,
@@ -704,6 +798,13 @@ pub fn celestial_optics_system(
                 ShipSpotlightsUniforms::ZERO
             };
 
+            let planet_occs = crate::lighting::find_body_eclipse_occluders(
+                entity,
+                upos.0,
+                body.physical_radius,
+                DVec3::ZERO,
+                &all_occluders,
+            );
             let new_u = PlanetRaytraceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
                 base_color_and_roughness: Vec4::new(
@@ -757,6 +858,10 @@ pub fn celestial_optics_system(
                 belly_spot_pos_inv_range_sq: spots.belly_pos_inv_range_sq,
                 belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
                 belly_spot_power_cos_inner: spots.belly_power_cos_inner,
+                eclipse_occ0_rel_and_r: planet_occs[0].rel_and_radius,
+                eclipse_occ0_params: planet_occs[0].params,
+                eclipse_occ1_rel_and_r: planet_occs[1].rel_and_radius,
+                eclipse_occ1_params: planet_occs[1].params,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 planet_mats,
@@ -858,6 +963,13 @@ pub fn celestial_optics_system(
                 .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
                 .unwrap_or(0.0);
 
+            let bvh_occs = crate::lighting::find_body_eclipse_occluders(
+                entity,
+                upos.0,
+                body.physical_radius,
+                DVec3::ZERO,
+                &all_occluders,
+            );
             let new_u = crate::bvh::BvhRaytraceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
                 base_color_and_roughness: Vec4::new(
@@ -910,6 +1022,10 @@ pub fn celestial_optics_system(
                 belly_spot_pos_inv_range_sq: spots.belly_pos_inv_range_sq,
                 belly_spot_dir_cos_outer: spots.belly_dir_cos_outer,
                 belly_spot_power_cos_inner: spots.belly_power_cos_inner,
+                eclipse_occ0_rel_and_r: bvh_occs[0].rel_and_radius,
+                eclipse_occ0_params: bvh_occs[0].params,
+                eclipse_occ1_rel_and_r: bvh_occs[1].rel_and_radius,
+                eclipse_occ1_params: bvh_occs[1].params,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 bvh_mats,
@@ -1323,6 +1439,10 @@ pub fn earth_optics_system(
         (With<EarthSurfaceBody>, Without<crate::flight::Shuttle>),
     >,
     clouds_query: Query<(&MeshMaterial3d<EarthCloudsMaterial>, &Parent), With<EarthCloudLayer>>,
+    eclipse_occluders: Query<
+        (Entity, &UniversalPosition, &CelestialBody),
+        (Without<PrimaryStar>, Without<EarthSurfaceBody>),
+    >,
     bow_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipFloodlight>>,
     belly_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipBellyFloodlight>>,
     mut surface_mats: Option<ResMut<Assets<EarthSurfaceMaterial>>>,
@@ -1549,6 +1669,25 @@ pub fn earth_optics_system(
     let c_unit_f32 = c_unit_f64.as_vec3();
     let cam_dist_f32 = cam_dist_f64 as f32;
 
+    // Detect active celestial eclipse occluders on Terra (e.g. Luna casting a real total solar eclipse!)
+    let earth_occ_bodies: Vec<crate::lighting::SolarOccluderBody<'_>> = eclipse_occluders
+        .iter()
+        .map(|(ent, upos, body)| crate::lighting::SolarOccluderBody {
+            entity: ent,
+            position: upos.0,
+            radius_m: body.physical_radius,
+            atmosphere: None,
+            ring: None,
+        })
+        .collect();
+    let earth_eclipse_occs = crate::lighting::find_body_eclipse_occluders(
+        earth_entity,
+        earth_upos.0,
+        r_earth_f64,
+        DVec3::ZERO,
+        &earth_occ_bodies,
+    );
+
     // 1. Update Earth Surface Shader
     if let Some(ref mut mats) = surface_mats {
         if mats.get(&surf_mat_handle.0).is_some() {
@@ -1632,6 +1771,10 @@ pub fn earth_optics_system(
                     });
                     Vec4::new(t_noon.x, t_noon.y, t_noon.z, 0.0)
                 },
+                eclipse_occ0_rel_and_r: earth_eclipse_occs[0].rel_and_radius,
+                eclipse_occ0_params: earth_eclipse_occs[0].params,
+                eclipse_occ1_rel_and_r: earth_eclipse_occs[1].rel_and_radius,
+                eclipse_occ1_params: earth_eclipse_occs[1].params,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 mats,
@@ -1705,6 +1848,10 @@ pub fn earth_optics_system(
                         bow_power.z,
                         bow_cos_inner,
                     ),
+                    eclipse_occ0_rel_and_r: earth_eclipse_occs[0].rel_and_radius,
+                    eclipse_occ0_params: earth_eclipse_occs[0].params,
+                    eclipse_occ1_rel_and_r: earth_eclipse_occs[1].rel_and_radius,
+                    eclipse_occ1_params: earth_eclipse_occs[1].params,
                 };
                 crate::raytrace::update_material_uniform_if_changed(
                     mats,

@@ -1,4 +1,5 @@
 use bevy::math::DVec3;
+use bevy::pbr::{CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::prelude::*;
 use bevy::render::view::RenderLayers;
 use crate::coords::UniversalPosition;
@@ -17,14 +18,13 @@ pub struct PulsingBeacon {
     pub frequency: f32,
 }
 
-/// World-space directional sunlight (Layer 0: planets, moons, rings, stations).
+/// Single unified physical solar ray light (`RenderLayers::from_layers(&[0, 1])`):
+/// illuminates local 3D meshes (ship hull, cockpit, Station Alpha) with exact analytical finite-disk
+/// eclipses, Bruneton/Hillaire atmospheric RGB transmittance, planetary ring shadows, relativistic
+/// aberration/Doppler, and crisp tight-cascade local self-shadows.
+/// (All planets, moons, rings, atmospheres, and Sol evaluate their own per-pixel ray-traced shaders.)
 #[derive(Component)]
 pub struct SunDirectionalLight;
-
-/// Ship-only directional sunlight (Layer 1: shuttle hull & cockpit).
-/// Eclipsed smoothly to 0 lux in planetary umbra without turning off sunlight on the Moon/planets.
-#[derive(Component)]
-pub struct ShipSunDirectionalLight;
 
 /// Marker component for the dynamic Relativistic Cosmic Searchlight directional light,
 /// which shines intense blueshifted starlight onto the shuttle as velocity approaches c.
@@ -410,31 +410,29 @@ pub fn spawn_world(
         active_epoch.julian_date_at_t0(),
         j2000_days
     );
-    // 1a. Dynamic World Sun Directional Light (Layer 0: illuminates planets, moons, rings, stations;
-    // never darkened when the player's ship ducks into a planet's shadow)
+    // 1a. Unified Physical Solar Ray Light (Layers 0 & 1: Corvette hull + Station Alpha):
+    // Driven by `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
+    // atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity & aberration),
+    // with a tight single 260 m shadow cascade for crisp real ship/station self-shadows on any GPU.
     commands.spawn((
         SunDirectionalLight,
-        RenderLayers::layer(0),
+        RenderLayers::from_layers(&[0, 1]),
         DirectionalLight {
             illuminance: 4_500.0,
             color: Color::srgb(1.0, 1.0, 1.0),
-            shadows_enabled: false,
+            shadows_enabled: true,
+            shadow_depth_bias: 0.05,
+            shadow_normal_bias: 2.2,
             ..default()
         },
-        Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-
-    // 1b. Dynamic Ship Sun Directional Light (Layer 1: illuminates only the player's ship;
-    // smoothly eclipsed to 0 lux in planetary umbra so the hull goes dark while the Moon stays sunlit)
-    commands.spawn((
-        ShipSunDirectionalLight,
-        RenderLayers::layer(1),
-        DirectionalLight {
-            illuminance: 4_500.0,
-            color: Color::srgb(1.0, 1.0, 1.0),
-            shadows_enabled: false,
+        CascadeShadowConfigBuilder {
+            num_cascades: 2,
+            minimum_distance: 0.1,
+            first_cascade_far_bound: 45.0,
+            maximum_distance: 260.0,
             ..default()
-        },
+        }
+        .build(),
         Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -614,6 +612,7 @@ fn spawn_shuttle(
         for &[x, y, z] in &LEFT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
+                NotShadowCaster,
                 RenderLayers::layer(1),
                 Mesh3d(slat_mesh.clone()),
                 MeshMaterial3d(engine_slat_material.clone()),
@@ -639,6 +638,7 @@ fn spawn_shuttle(
         for &[x, y, z] in &RIGHT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
+                NotShadowCaster,
                 RenderLayers::layer(1),
                 Mesh3d(slat_mesh.clone()),
                 MeshMaterial3d(engine_slat_material.clone()),
@@ -688,6 +688,7 @@ fn spawn_shuttle(
             // Visible LED emitter strip mesh
             parent.spawn((
                 ShipFloodlightLed,
+                NotShadowCaster,
                 RenderLayers::layer(1),
                 Mesh3d(floodlight_led_mesh.clone()),
                 MeshMaterial3d(floodlight_led_material.clone()),
@@ -1143,8 +1144,10 @@ pub fn solar_proximity_illuminance_factor(dist_au: f64) -> f32 {
     (base * interstellar_atten) as f32
 }
 
-/// Dynamically aligns the primary DirectionalLight to shine from Sol towards the player's shuttle,
-/// taking relativistic aberration, Doppler shift, and canopy visor transmittance into account.
+/// Dynamically aligns the single unified physical `SunDirectionalLight` using
+/// `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
+/// atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity,
+/// relativistic aberration, Doppler shift, and canopy visor transmittance).
 pub fn sun_light_tracking_system(
     sol_query: Query<
         &UniversalPosition,
@@ -1164,24 +1167,28 @@ pub fn sun_light_tracking_system(
             Entity,
             &UniversalPosition,
             &crate::celestial::CelestialBody,
+            Option<&crate::celestial::NavTarget>,
             Option<&crate::celestial::EarthSurfaceBody>,
+            Option<&Transform>,
         ),
-        (With<crate::celestial::KeplerOrbit>, Without<Shuttle>),
+        (
+            With<crate::celestial::KeplerOrbit>,
+            Without<Shuttle>,
+            Without<SunDirectionalLight>,
+            Without<CosmicSearchlightDirectionalLight>,
+        ),
     >,
-    atmo_shells_query: Query<&Parent, With<crate::celestial::PlanetaryAtmosphere>>,
+    rings_query: Query<(&Parent, &crate::celestial::PlanetaryRing)>,
+    atmo_luts: Option<Res<crate::atmosphere::AtmosphereLutBank>>,
     visor: Res<crate::celestial::CanopyVisorState>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
     mut light_query: Query<
         (&mut Transform, &mut DirectionalLight),
-        (With<SunDirectionalLight>, Without<ShipSunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>),
-    >,
-    mut ship_light_query: Query<
-        (&mut Transform, &mut DirectionalLight),
-        (With<ShipSunDirectionalLight>, Without<SunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>),
+        (With<SunDirectionalLight>, Without<CosmicSearchlightDirectionalLight>),
     >,
     mut searchlight_query: Query<
         (&mut Transform, &mut DirectionalLight),
-        (With<CosmicSearchlightDirectionalLight>, Without<SunDirectionalLight>, Without<ShipSunDirectionalLight>),
+        (With<CosmicSearchlightDirectionalLight>, Without<SunDirectionalLight>),
     >,
     ambient_light: Option<ResMut<AmbientLight>>,
 ) {
@@ -1203,12 +1210,7 @@ pub fn sun_light_tracking_system(
         let aberration_on = optics.as_ref().map(|o| o.aberration_enabled).unwrap_or(false);
         let doppler_on = optics.as_ref().map(|o| o.doppler_enabled).unwrap_or(false);
 
-        // 1. Relativistic Aberration (Ship Hull Only — Layer 1) vs Rest-Frame Planetary Sunlight (Layer 0):
-        // Whether a crater on Luna or a canyon on Mars is sunlit or in shadow is a Lorentz-invariant
-        // physical event independent of the player's speed/braking. Therefore Layer 0 (planets, moons,
-        // rings) MUST be lit along the true physical rest-frame solar vector (-sun_dir_rest), while
-        // Layer 1 (player shuttle hull) receives relativistically aberrated sunlight (-apparent_to_sol)
-        // matching Sol's apparent position in the moving ship's sky.
+        // 1. Relativistic Aberration for incoming direct solar ray at the observer's local frame
         let apparent_to_sol = if aberration_on {
             if let Some(rel) = rel_state_opt {
                 if rel.rapidity.length_squared() > 1e-10 {
@@ -1222,14 +1224,7 @@ pub fn sun_light_tracking_system(
         } else {
             sun_dir_rest
         };
-
-        // Layer 0 (Planets & Moons): strictly rest-frame solar ray direction so terminators never shift with ship speed!
-        let world_sun_ray_dir = -sun_dir_rest.as_vec3();
-        light_tf.translation = -world_sun_ray_dir * 150.0;
-        *light_tf = light_tf.looking_to(world_sun_ray_dir, Vec3::Y);
-
-        // Layer 1 (Player Ship Hull): aberrated solar ray direction matching Sol's apparent sky position
-        let ship_sun_ray_dir = -apparent_to_sol.normalize().as_vec3();
+        let solar_ray_dir = -apparent_to_sol.normalize().as_vec3();
 
         let visor_dim = visor.mode.transmittance().clamp(0.15, 1.0);
 
@@ -1261,183 +1256,129 @@ pub fn sun_light_tracking_system(
             1.0
         };
 
-        // 3. Planetary Solar Eclipse / Shadow Occlusion + Atmospheric Refraction ("Blood Moon" Reddening):
-        // - Airless bodies (Luna, Mercury, etc.) cast a crisp dark shadow (`occlusion_factor -> 0`).
-        // - Atmospheric worlds (Terra, Mars, Venus, Titan) refract grazing sunlight through their
-        //   limb while Rayleigh scattering strips blue/green light, bathing ships inside the umbra
-        //   in a dim copper-red sunset glow (the same physics that turns the Moon red during a lunar eclipse!).
-        let mut occlusion_factor = 1.0f32;
-        let mut atmospheric_eclipse_red = 0.0f32;
-        let ray_origin = shuttle_upos.0;
-        let ray_dir = sun_dir_rest; // Unit vector from shuttle towards Sol
-
-        for (body_ent, body_upos, body, earth_opt) in occluders_query.iter() {
-            let to_body = body_upos.0 - ray_origin;
-            let proj = to_body.dot(ray_dir);
-
-            // Only bodies between the shuttle and Sol can cast an eclipse shadow on the shuttle.
-            // Measure perpendicular distance from the closer ray endpoint (shuttle or Sol) to avoid
-            // `to_body.length_squared() - proj * proj` f64 cancellation at kly interstellar scales.
-            if proj > 0.0 && proj < dist_to_sol {
-                let anchor_rel = if proj > dist_to_sol * 0.5 {
-                    body_upos.0 - sol_upos.0
+        // 3. Unified Physical Solar Ray Trace (finite-disk eclipses + real Bruneton/Hillaire
+        //    atmospheric RGB transmittance + Snell refraction + Saturn/Uranus ring shadows)
+        let occluders: Vec<crate::lighting::SolarOccluderBody<'_>> = occluders_query
+            .iter()
+            .map(|(body_ent, body_upos, body, nav_opt, earth_opt, tf_opt)| {
+                let atmo = if earth_opt.is_some() {
+                    atmo_luts.as_deref().map(|b| &b.terra)
                 } else {
-                    to_body
+                    nav_opt.and_then(|n| {
+                        crate::lighting::lookup_body_atmosphere(atmo_luts.as_deref(), &n.name)
+                    })
                 };
-                let perp_vec = anchor_rel - ray_dir * anchor_rel.dot(ray_dir);
-                let perp_dist_sq = perp_vec.length_squared();
-                let r = body.physical_radius;
-                let penumbra = (r * 0.05).max(10_000.0);
-                let outer_r = r + penumbra;
+                let ring = rings_query
+                    .iter()
+                    .find(|(p, _)| p.get() == body_ent)
+                    .map(|(_, r)| {
+                        let inv_rot = tf_opt
+                            .map(|tf| tf.rotation.inverse().as_dquat())
+                            .unwrap_or(bevy::math::DQuat::IDENTITY);
+                        (
+                            (r.inner_mult as f64) * body.physical_radius,
+                            (r.outer_mult as f64) * body.physical_radius,
+                            0.85_f32,
+                            inv_rot,
+                        )
+                    });
+                crate::lighting::SolarOccluderBody {
+                    entity: body_ent,
+                    position: body_upos.0,
+                    radius_m: body.physical_radius,
+                    atmosphere: atmo,
+                    ring,
+                }
+            })
+            .collect();
 
-                if perp_dist_sq < outer_r * outer_r {
-                    let perp_dist = perp_dist_sq.max(0.0).sqrt();
-                    let shadow = if perp_dist <= r {
-                        0.0f32
-                    } else {
-                        let t = ((perp_dist - r) / penumbra).clamp(0.0, 1.0) as f32;
-                        t * t * (3.0 - 2.0 * t)
-                    };
-                    let has_atmosphere = earth_opt.is_some()
-                        || atmo_shells_query.iter().any(|p| p.get() == body_ent);
-                    if has_atmosphere && shadow < 1.0 {
-                        // Exact physical Snell horizontal refraction cone:
-                        // Earth's double horizontal refraction is 2 * 34 arcmin ≈ 1.13° (0.0198 rad).
-                        // A solar ray grazing the planet's limb `(perp = r)` can only reach `(proj, perp_dist)`
-                        // if the required inward bend angle `atan((r - perp_dist) / proj) < 1.13°`.
-                        // - Close behind Earth (e.g. LEO / 2,871 km deep in night): θ_bend >> 1.13° -> 0.0 (pitch-black umbra!)
-                        // - Right at orbital sunset (grazing within 1.13° of limb): warm copper-red sunset!
-                        // - Beyond ~321,000 km (Luna's 384,400 km orbit): opposite refraction cones cross -> Blood Moon!
-                        const MAX_REFRACT_RAD: f64 = 0.0198; // ~1.13 deg physical double horizontal refraction
-                        let inward_offset = (r - perp_dist).max(0.0);
-                        let bend_angle = (inward_offset / proj.max(1.0)).atan();
-                        if bend_angle < MAX_REFRACT_RAD {
-                            let u = (bend_angle / MAX_REFRACT_RAD).clamp(0.0, 1.0) as f32;
-                            // Rays bending closer to 1.13° pass deeper through dense sea-level air (higher extinction)
-                            let refract_trans = (1.0 - u) * (1.0 - u);
-                            let umbra_depth = 1.0 - shadow;
-                            let red_glow = 0.075 * umbra_depth * refract_trans;
-                            atmospheric_eclipse_red = atmospheric_eclipse_red.max(red_glow);
-                        }
-                    }
-                    occlusion_factor = occlusion_factor.min(shadow);
-                    if occlusion_factor <= 0.0 && !has_atmosphere {
-                        break;
-                    }
+        let ray_eval =
+            crate::lighting::eval_solar_ray_at_point(shuttle_upos.0, sol_upos.0, &occluders);
+        let peak_t = ray_eval.rgb_transmittance.max_element();
+        let base_sol_lux = 4_500.0 * visor_dim * proximity_factor;
+        let sol_lux = base_sol_lux * beaming * peak_t;
+
+        // Check luminous compact stars (Neutron Stars) for stronger local stellar illumination
+        let mut best_ns: Option<(DVec3, f64, f32)> = None;
+        for (ns_upos, compact) in compact_stars_query.iter() {
+            if compact.kind != crate::gr::CompactObjectKind::NeutronStar {
+                continue;
+            }
+            let to_ns = crate::coords::relative_pos_compensated(
+                ns_upos.0,
+                shuttle_upos.0,
+                shuttle_residual,
+            );
+            let d_ns = to_ns.length().max(11_500.0);
+            let ns_eq_au = d_ns / 132_000_000.0;
+            let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
+            let ns_lux = (4_500.0 * visor_dim * ns_prox).clamp(0.0, 5_800.0);
+            if ns_lux > sol_lux && ns_lux > 1.0 {
+                if best_ns.map_or(true, |(_, _, prev)| ns_lux > prev) {
+                    best_ns = Some((to_ns / d_ns, d_ns, ns_lux));
                 }
             }
         }
 
-        let world_illuminance = 4_500.0 * visor_dim * proximity_factor;
-        // Layer 0 (Solar System planets, moons, rings): strictly rest-frame white sunlight & rest-frame
-        // illuminance — NEVER modulated by Sol's Doppler/beaming relative to the ship! Sunlight strikes
-        // each planet in its own rest frame (5,778 K white), and each body's material (`celestial_optics_system`)
-        // applies the exact per-body Doppler shift & beaming for reflected photons traveling from that
-        // planet toward the ship (so approaching outer planets with Sol behind you brighten & blueshift
-        // instead of being redshifted to darkness!).
-        light.color = Color::WHITE;
-        light.illuminance = world_illuminance;
-
-        // Layer 1 (Player Ship): receives direct relativistic Doppler color, beaming, aberration,
-        // planetary eclipse shadow, AND copper-red refracted sunset glow from Sol — OR, when near
-        // a luminous Neutron Star (e.g. RX J1856.5-3754 at 401 ly, where 1 AU-equivalent daylight
-        // occurs at d_eq ≈ 132,000 km), dynamically switches to the Neutron Star's intense sapphire-white light!
-        if let Ok((mut ship_tf, mut ship_light)) = ship_light_query.get_single_mut() {
-            let eff_factor = (occlusion_factor + atmospheric_eclipse_red).clamp(0.0, 1.0);
-            let sol_ship_lux = world_illuminance * beaming * eff_factor;
-
-            // Check luminous compact stars (Neutron Stars) for stronger local stellar illumination on the hull
-            let mut best_ns: Option<(DVec3, f64, f32)> = None;
-            for (ns_upos, compact) in compact_stars_query.iter() {
-                if compact.kind != crate::gr::CompactObjectKind::NeutronStar {
-                    continue;
-                }
-                let to_ns = crate::coords::relative_pos_compensated(
-                    ns_upos.0,
-                    shuttle_upos.0,
-                    shuttle_residual,
-                );
-                let d_ns = to_ns.length().max(11_500.0);
-                // Real RX J1856.5-3754 optical 1-AU-equivalent distance: d_eq ≈ 132,000 km (0.44 ls).
-                // Keep PBR lux in Sol's physical exposure range (<= 5,800 lux) so metallic hull
-                // reflections preserve the Neutron Star's true sapphire-blue color instead of clipping white!
-                let ns_eq_au = d_ns / 132_000_000.0;
-                let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
-                let ns_lux = (4_500.0 * visor_dim * ns_prox).clamp(0.0, 5_800.0);
-                if ns_lux > sol_ship_lux && ns_lux > 1.0 {
-                    if best_ns.map_or(true, |(_, _, prev)| ns_lux > prev) {
-                        best_ns = Some((to_ns / d_ns, d_ns, ns_lux));
-                    }
-                }
-            }
-
-            if let Some((ns_dir_rest, _d_ns, ns_base_lux)) = best_ns {
-                let apparent_to_ns = if aberration_on {
-                    if let Some(rel) = rel_state_opt {
-                        if rel.rapidity.length_squared() > 1e-10 {
-                            crate::relativity::aberrate_direction_from_rapidity(ns_dir_rest, rel.rapidity)
-                        } else {
-                            ns_dir_rest
-                        }
+        if let Some((ns_dir_rest, _d_ns, ns_base_lux)) = best_ns {
+            let apparent_to_ns = if aberration_on {
+                if let Some(rel) = rel_state_opt {
+                    if rel.rapidity.length_squared() > 1e-10 {
+                        crate::relativity::aberrate_direction_from_rapidity(ns_dir_rest, rel.rapidity)
                     } else {
                         ns_dir_rest
                     }
                 } else {
                     ns_dir_rest
-                };
-                // True rest-frame sapphire-blue emission color of the 700,000 K Neutron Star crust
-                // (`blackbody_star_doppler` returns a *relative* ratio = (1,1,1) at d=1, so multiplying
-                // by `ns_rest_col` with NO `beta > 0.001` threshold guarantees 100% smooth continuity!)
-                let ns_rest_col = LinearRgba::new(0.40, 0.70, 1.0, 1.0);
-                let (ns_col, ns_beaming) = if doppler_on {
-                    if let Some(rel) = rel_state_opt {
-                        let d = if rel.rapidity.length_squared() > 1e-12 {
-                            crate::relativity::relativistic_doppler_factor_from_rapidity(
-                                ns_dir_rest,
-                                rel.rapidity,
-                            ) as f32
-                        } else {
-                            1.0_f32
-                        };
-                        let (shift_c, b) = crate::relativity::blackbody_star_doppler(28_000.0, d);
-                        let tinted = LinearRgba::new(
-                            ns_rest_col.red * shift_c.red,
-                            ns_rest_col.green * shift_c.green,
-                            ns_rest_col.blue * shift_c.blue,
-                            1.0,
-                        );
-                        (tinted, b.clamp(0.0, 4.0))
+                }
+            } else {
+                ns_dir_rest
+            };
+            let ns_rest_col = LinearRgba::new(0.40, 0.70, 1.0, 1.0);
+            let (ns_col, ns_beaming) = if doppler_on {
+                if let Some(rel) = rel_state_opt {
+                    let d = if rel.rapidity.length_squared() > 1e-12 {
+                        crate::relativity::relativistic_doppler_factor_from_rapidity(
+                            ns_dir_rest,
+                            rel.rapidity,
+                        ) as f32
                     } else {
-                        (ns_rest_col, 1.0)
-                    }
+                        1.0_f32
+                    };
+                    let (shift_c, b) = crate::relativity::blackbody_star_doppler(28_000.0, d);
+                    let tinted = LinearRgba::new(
+                        ns_rest_col.red * shift_c.red,
+                        ns_rest_col.green * shift_c.green,
+                        ns_rest_col.blue * shift_c.blue,
+                        1.0,
+                    );
+                    (tinted, b.clamp(0.0, 4.0))
                 } else {
                     (ns_rest_col, 1.0)
-                };
-                let ship_ns_ray_dir = -apparent_to_ns.normalize().as_vec3();
-                ship_tf.translation = -ship_ns_ray_dir * 150.0;
-                *ship_tf = ship_tf.looking_to(ship_ns_ray_dir, Vec3::Y);
-                ship_light.color = Color::LinearRgba(ns_col);
-                ship_light.illuminance = (ns_base_lux * ns_beaming).clamp(0.0, 6_500.0);
+                }
             } else {
-                ship_tf.translation = -ship_sun_ray_dir * 150.0;
-                *ship_tf = ship_tf.looking_to(ship_sun_ray_dir, Vec3::Y);
-                let eclipse_col = if atmospheric_eclipse_red > 1e-4 && eff_factor > 1e-5 {
-                    let red_weight = (atmospheric_eclipse_red / eff_factor).clamp(0.0, 1.0);
-                    // Deep copper-red Rayleigh-filtered refracted sunset (Blood Moon spectrum)
-                    let copper_r = light_col.red * 1.0;
-                    let copper_g = light_col.green * 0.22;
-                    let copper_b = light_col.blue * 0.05;
-                    LinearRgba::new(
-                        light_col.red * (1.0 - red_weight) + copper_r * red_weight,
-                        light_col.green * (1.0 - red_weight) + copper_g * red_weight,
-                        light_col.blue * (1.0 - red_weight) + copper_b * red_weight,
-                        1.0,
-                    )
-                } else {
-                    light_col
-                };
-                ship_light.color = Color::LinearRgba(eclipse_col);
-                ship_light.illuminance = sol_ship_lux;
+                (ns_rest_col, 1.0)
+            };
+            let ns_ray_dir = -apparent_to_ns.normalize().as_vec3();
+            light_tf.translation = -ns_ray_dir * 150.0;
+            *light_tf = light_tf.looking_to(ns_ray_dir, Vec3::Y);
+            light.color = Color::LinearRgba(ns_col);
+            light.illuminance = (ns_base_lux * ns_beaming).clamp(0.0, 6_500.0);
+        } else {
+            light_tf.translation = -solar_ray_dir * 150.0;
+            *light_tf = light_tf.looking_to(solar_ray_dir, Vec3::Y);
+            if peak_t <= 1e-6 {
+                light.color = Color::LinearRgba(light_col);
+                light.illuminance = 0.0;
+            } else {
+                let tint = ray_eval.rgb_transmittance / peak_t;
+                light.color = Color::LinearRgba(LinearRgba::new(
+                    light_col.red * tint.x,
+                    light_col.green * tint.y,
+                    light_col.blue * tint.z,
+                    1.0,
+                ));
+                light.illuminance = sol_lux;
             }
         }
 
@@ -1647,45 +1588,24 @@ mod tests {
             DirectionalLight::default(),
             Transform::default(),
         )).id();
-        let ship_light_ent = app.world_mut().spawn((
-            ShipSunDirectionalLight,
-            DirectionalLight::default(),
-            Transform::default(),
-        )).id();
 
         app.add_systems(Update, sun_light_tracking_system);
         app.update();
 
         let light_tf = app.world().get::<Transform>(light_ent).unwrap();
         let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
-        let ship_light_tf = app.world().get::<Transform>(ship_light_ent).unwrap();
 
-        // Layer 0 (planets & moons): terminator MUST remain strictly rest-frame (+X, zero Z aberration)
-        // so lunar/Martian shadows never shift when the ship accelerates or brakes!
-        let world_forward = light_tf.forward();
+        // Unified physical solar ray light receives relativistically aberrated sunlight matching Sol's apparent sky position!
+        let ray_forward = light_tf.forward();
         assert!(
-            world_forward.x > 0.999 && world_forward.z.abs() < 1e-4,
-            "Layer 0 planetary sunlight must stay strictly observer-independent rest-frame (+X), got {:?}",
-            world_forward
-        );
-
-        // Layer 1 (player ship hull): receives relativistically aberrated sunlight matching Sol's apparent sky position!
-        let ship_forward = ship_light_tf.forward();
-        assert!(
-            ship_forward.z > 0.5,
-            "Layer 1 ship hull sunlight ray must shine towards +Z due to aberration at 0.8c, got {}",
-            ship_forward.z
+            ray_forward.z > 0.5,
+            "Unified solar ray light must shine towards +Z due to aberration at 0.8c, got {}",
+            ray_forward.z
         );
         assert!(light.illuminance > 0.0, "Light illuminance must be positive");
-        assert_eq!(
-            light.color,
-            Color::WHITE,
-            "Layer 0 planetary sunlight must stay rest-frame white so per-body reflected Doppler is never double-shifted or redshifted by Sol!"
-        );
+        let transverse_lux = light.illuminance;
 
-        // Now fly directly AWAY from Sol (+X at 0.9c, e.g. approaching an outer planet like Mars/Jupiter):
-        // Layer 0 (planets) MUST stay bright rest-frame white (full rest-frame illuminance) while
-        // Layer 1 (ship hull) dims & redshifts due to Sol receding directly aft!
+        // Now fly directly AWAY from Sol (+X at 0.9c): direct sunlight on the local ship dims & redshifts!
         let beta_away = 0.9f64;
         let zeta_away = beta_away.atanh();
         let gamma_away = 1.0 / (1.0 - beta_away * beta_away).sqrt();
@@ -1698,19 +1618,12 @@ mod tests {
         }
         app.update();
 
-        let world_light_away = app.world().get::<DirectionalLight>(light_ent).unwrap();
-        let ship_light_away = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
-        assert_eq!(world_light_away.color, Color::WHITE);
+        let light_away = app.world().get::<DirectionalLight>(light_ent).unwrap();
         assert!(
-            world_light_away.illuminance > 4_000.0,
-            "Layer 0 planetary sunlight must NOT dim when flying away from Sol toward an outer planet! got {} lux",
-            world_light_away.illuminance
-        );
-        assert!(
-            ship_light_away.illuminance < world_light_away.illuminance * 0.05,
-            "Layer 1 ship hull sunlight must dim strongly when Sol is receding directly aft at 0.9c (ship={} vs world={})",
-            ship_light_away.illuminance,
-            world_light_away.illuminance
+            light_away.illuminance < transverse_lux * 0.05,
+            "Unified solar ray light must dim strongly when Sol is receding directly aft at 0.9c (away={} vs transverse={})",
+            light_away.illuminance,
+            transverse_lux
         );
     }
 
@@ -1758,6 +1671,9 @@ mod tests {
     fn test_sun_light_planetary_eclipse_occlusion() {
         let mut app = App::new();
         app.insert_resource(crate::celestial::CanopyVisorState::default());
+        let mut images = Assets::<Image>::default();
+        let lut_bank = crate::atmosphere::AtmosphereLutBank::build(&mut images);
+        app.insert_resource(lut_bank);
 
         // Sol at origin (0, 0, 0)
         app.world_mut().spawn((
@@ -1765,27 +1681,22 @@ mod tests {
             crate::celestial::CelestialBody { physical_radius: 696_340_000.0, mass_kg: 1.989e30 },
         ));
 
-        // Earth between Sol and Shuttle at X = 10_000_000.0 with radius 6_371_000.0
+        // Earth at 1 AU (149,597,870.7 km) with radius 6,371 km
+        let earth_x = 149_597_870_700.0;
         app.world_mut().spawn((
-            UniversalPosition(DVec3::new(10_000_000.0, 0.0, 0.0)),
+            UniversalPosition(DVec3::new(earth_x, 0.0, 0.0)),
             crate::celestial::CelestialBody { physical_radius: 6_371_000.0, mass_kg: 5.972e24 },
             crate::celestial::KeplerOrbit::default(),
         ));
 
-        // Shuttle at X = 20_000_000.0 (directly behind Earth in umbra)
+        // Shuttle 10,000 km directly behind Earth (deep inside airless umbra)
         let shuttle_ent = app.world_mut().spawn((
             Shuttle::default(),
-            UniversalPosition(DVec3::new(20_000_000.0, 0.0, 0.0)),
+            UniversalPosition(DVec3::new(earth_x + 10_000_000.0, 0.0, 0.0)),
         )).id();
 
-        let world_light_ent = app.world_mut().spawn((
+        let light_ent = app.world_mut().spawn((
             SunDirectionalLight,
-            DirectionalLight::default(),
-            Transform::default(),
-        )).id();
-
-        let ship_light_ent = app.world_mut().spawn((
-            ShipSunDirectionalLight,
             DirectionalLight::default(),
             Transform::default(),
         )).id();
@@ -1793,21 +1704,20 @@ mod tests {
         app.add_systems(Update, sun_light_tracking_system);
         app.update();
 
-        // Shuttle is in full umbra: ship sunlight MUST be 0.0, while world sunlight stays lit so the Moon & planets stay visible!
-        let ship_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
-        let world_light = app.world().get::<DirectionalLight>(world_light_ent).unwrap();
-        assert_eq!(ship_light.illuminance, 0.0, "Ship sunlight illuminance must be 0 in complete planetary umbra");
-        assert!(world_light.illuminance > 0.0, "World sunlight must remain illuminated for distant moons/planets when ship is behind Earth");
+        // Airless umbra -> unified sunlight illuminance must be 0.0
+        let umbra_light = app.world().get::<DirectionalLight>(light_ent).unwrap();
+        assert_eq!(umbra_light.illuminance, 0.0, "Unified solar light must be 0 in complete planetary umbra");
 
-        // Move shuttle well out of Earth's shadow (Y = 50_000_000.0)
-        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 = DVec3::new(20_000_000.0, 50_000_000.0, 0.0);
+        // Move shuttle well out of Earth's shadow (Y = 50,000 km)
+        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 =
+            DVec3::new(earth_x + 10_000_000.0, 50_000_000.0, 0.0);
         app.update();
 
-        let ship_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
-        assert!(ship_light.illuminance > 0.0, "Ship sunlight illuminance must be positive when line of sight to Sol is clear");
-        let full_sun_lux = ship_light.illuminance;
+        let sunlit = app.world().get::<DirectionalLight>(light_ent).unwrap();
+        assert!(sunlit.illuminance > 0.0, "Unified solar light must be positive when line of sight to Sol is clear");
+        let full_sun_lux = sunlit.illuminance;
 
-        // Now mark the occluding planet as an atmospheric world (Terra):
+        // Now mark the occluding planet as atmospheric Terra (using real Bruneton/Hillaire LUT!):
         // 1. Close behind Earth's solid bulk (10,000 km behind center -> required bend = 32.5° >> 1.13°):
         //    ZERO light may pass through solid Earth!
         let occluder_ent = app
@@ -1815,10 +1725,11 @@ mod tests {
             .query_filtered::<Entity, With<crate::celestial::KeplerOrbit>>()
             .single(app.world());
         app.world_mut().entity_mut(occluder_ent).insert(crate::celestial::EarthSurfaceBody);
-        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 = DVec3::new(20_000_000.0, 0.0, 0.0);
+        app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 =
+            DVec3::new(earth_x + 10_000_000.0, 0.0, 0.0);
         app.update();
 
-        let deep_umbra_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        let deep_umbra_light = app.world().get::<DirectionalLight>(light_ent).unwrap();
         assert_eq!(
             deep_umbra_light.illuminance, 0.0,
             "Light must NOT pass through solid Earth when Sol is >1.13° behind limb (got {} lux)",
@@ -1826,22 +1737,22 @@ mod tests {
         );
 
         // 2. Out at Lunar Eclipse distance (384,400 km behind Earth's center -> bend = 0.95° < 1.13°):
-        //    Earth's refracted sunset cones cross and cast dim copper-red Blood-Moon light!
+        //    Terra's real Bruneton/Hillaire limb transmittance casts dim crimson-red Blood-Moon light!
         app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 =
-            DVec3::new(10_000_000.0 + 384_400_000.0, 0.0, 0.0);
+            DVec3::new(earth_x + 384_400_000.0, 0.0, 0.0);
         app.update();
 
-        let eclipse_light = app.world().get::<DirectionalLight>(ship_light_ent).unwrap();
+        let eclipse_light = app.world().get::<DirectionalLight>(light_ent).unwrap();
         let eclipse_col = eclipse_light.color.to_linear();
         assert!(
             eclipse_light.illuminance > 0.0 && eclipse_light.illuminance < full_sun_lux * 0.15,
-            "Atmospheric refraction at Lunar Eclipse distance must cast dim copper-red light (0 < {} < {})",
+            "Atmospheric refraction at Lunar Eclipse distance must cast dim red light (0 < {} < {})",
             eclipse_light.illuminance,
             full_sun_lux * 0.15
         );
         assert!(
-            eclipse_col.red > eclipse_col.green * 3.0 && eclipse_col.red > eclipse_col.blue * 10.0,
-            "Atmospheric eclipse light must be deep copper-red, got {:?}",
+            eclipse_col.red > eclipse_col.green * 2.5 && eclipse_col.red > eclipse_col.blue * 10.0,
+            "Real Bruneton/Hillaire atmospheric eclipse light must be crimson-red, got {:?}",
             eclipse_col
         );
     }

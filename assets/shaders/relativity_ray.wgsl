@@ -447,3 +447,70 @@ fn project_obs_depth(
     let clip_pos = clip_from_world * vec4<f32>(p_vis, 1.0);
     return clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
 }
+
+// Exact analytical finite-solar-disk circle-circle overlap visibility fraction in [0, 1].
+fn eval_solar_disk_visibility_wgsl(alpha: f32, r_occ: f32, r_sun: f32) -> f32 {
+    let rs = max(r_sun, 1e-6);
+    let ro = max(r_occ, 0.0);
+    if alpha >= ro + rs || ro <= 0.0 {
+        return 1.0;
+    }
+    if alpha + rs <= ro {
+        return 0.0;
+    }
+    if alpha + ro <= rs {
+        return clamp(1.0 - (ro * ro) / (rs * rs), 0.0, 1.0);
+    }
+    let d = max(alpha, 1e-6);
+    let a1 = clamp((d * d + rs * rs - ro * ro) / (2.0 * d * rs), -1.0, 1.0);
+    let a2 = clamp((d * d + ro * ro - rs * rs) / (2.0 * d * ro), -1.0, 1.0);
+    let rad = max((-d + rs + ro) * (d + rs - ro) * (d - rs + ro) * (d + rs + ro), 0.0);
+    let overlap = rs * rs * acos(a1) + ro * ro * acos(a2) - 0.5 * sqrt(rad);
+    return clamp(1.0 - overlap / (3.14159265359 * rs * rs), 0.0, 1.0);
+}
+
+// Per-pixel analytical celestial eclipse shadow (returns RGB solar transmission).
+// Handles exact finite-disk umbra/penumbra (e.g. Luna on Terra, Io on Jupiter, Mars on Phobos)
+// AND physical Snell-refracted copper-red "Blood Moon" umbra glow when the occluder has an atmosphere!
+// `occ_rel_and_r`: xyz = occluder_center - body_center (m), w = occluder_radius (m; <= 0 disables)
+// `occ_params`:    x = solar angular radius (rad), y = occluder atmosphere height (m; 0 = airless)
+fn eval_celestial_eclipse_rgb(
+    p_rel_body: vec3<f32>,
+    sun_dir: vec3<f32>,
+    occ_rel_and_r: vec4<f32>,
+    occ_params: vec4<f32>,
+) -> vec3<f32> {
+    let r_occ_m = occ_rel_and_r.w;
+    if r_occ_m <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+
+    let to_occ = occ_rel_and_r.xyz - p_rel_body;
+    let proj = dot(to_occ, sun_dir);
+    if proj <= 0.0 {
+        return vec3<f32>(1.0);
+    }
+
+    let dist_occ = length(to_occ);
+    let perp_vec = to_occ - sun_dir * proj;
+    let perp = length(perp_vec);
+    let r_sun_ang = max(occ_params.x, 1e-5);
+    let alpha = atan2(perp, proj);
+    let r_occ_ang = asin(clamp(r_occ_m / max(dist_occ, r_occ_m), 0.0, 1.0));
+    let vis = eval_solar_disk_visibility_wgsl(alpha, r_occ_ang, r_sun_ang);
+
+    var rgb = vec3<f32>(vis);
+    // Atmospheric occluder (e.g. Terra eclipsing Luna) refracts Rayleigh-reddened sunlight into the umbra
+    if occ_params.y > 0.0 && vis < 1.0 {
+        let inward = max(r_occ_m - perp, 0.0);
+        let bend = atan2(inward, max(proj, 1.0));
+        let max_refract = 0.0198;
+        if bend < max_refract {
+            let u = clamp(bend / max_refract, 0.0, 1.0);
+            let refract_t = (1.0 - u) * (1.0 - u);
+            let umbra = 1.0 - vis;
+            rgb += vec3<f32>(0.22, 0.040, 0.008) * (umbra * refract_t);
+        }
+    }
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}

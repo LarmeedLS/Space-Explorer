@@ -9,6 +9,7 @@
     apply_retarded_spin_twist,
     eval_ship_spotlight_geom,
     finish_regolith_spotlight_lit,
+    eval_celestial_eclipse_rgb,
     project_obs_depth,
 }
 #import space_explorer::spectral::{
@@ -48,6 +49,11 @@ struct PlanetRaytraceUniformData {
     belly_spot_pos_inv_range_sq: vec4<f32>,
     belly_spot_dir_cos_outer: vec4<f32>,
     belly_spot_power_cos_inner: vec4<f32>,
+    // Primary & secondary analytical celestial eclipse occluders (e.g. Terra Blood Moon on Luna, Io on Jupiter)
+    eclipse_occ0_rel_and_r: vec4<f32>,
+    eclipse_occ0_params: vec4<f32>,
+    eclipse_occ1_rel_and_r: vec4<f32>,
+    eclipse_occ1_params: vec4<f32>,
 }
 
 struct PlanetFragOut {
@@ -144,10 +150,10 @@ fn fragment(
     var diffuse_lit = terminator_wrap * lommel;
 
     // Optional analytical planetary ring shadow (e.g. Saturn's rings casting shadow onto Saturn's clouds)
+    let p_local = u_hit * (r_ref / max(inv_scale, vec3<f32>(1e-4)));
     let r_ring_in = planet.ring_shadow_params.x;
     if r_ring_in > 0.0 && ndotl_raw > -0.02 {
         let r_ring_out = planet.ring_shadow_params.y;
-        let p_local = u_hit * (r_ref / max(inv_scale, vec3<f32>(1e-4)));
         let sun_local = normalize(quat_rotate(planet.inv_rot_quat, sun_dir));
         if abs(sun_local.y) > 1e-4 {
             let t_ring = -p_local.y / sun_local.y;
@@ -165,6 +171,14 @@ fn fragment(
         }
     }
 
+    // Real analytical celestial-to-celestial eclipse shadows (Blood Moon on Luna, Galilean shadows on Jupiter, etc.)
+    var eclipse_rgb = vec3<f32>(1.0);
+    if terminator_wrap > 0.0 {
+        let p_rel_body = quat_rotate(planet.rot_quat, p_local);
+        eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_body, sun_dir, planet.eclipse_occ0_rel_and_r, planet.eclipse_occ0_params)
+            * eval_celestial_eclipse_rgb(p_rel_body, sun_dir, planet.eclipse_occ1_rel_and_r, planet.eclipse_occ1_params);
+    }
+
     // Subtle specular sheen for icy worlds (Europa, Enceladus) & smooth gas giants
     // Only evaluate specular power & Doppler tint on lit hemisphere when specular energy is non-negligible
     var spec_lit = vec3<f32>(0.0);
@@ -176,14 +190,14 @@ fn fragment(
         let spec_scalar = pow(ndoth, spec_pow) * spec_weight * terminator_wrap * sun_scale * visor_tint;
         if spec_scalar > 1e-4 {
             let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
-            spec_lit = white_doppler * spec_scalar;
+            spec_lit = white_doppler * eclipse_rgb * spec_scalar;
         }
     }
 
     // Subtle cosmic starlight ambient floor so unlit night hemispheres stay dimly legible
     let ambient_floor = planet.doppler_params.w;
     let ambient = albedo_shifted * vec3<f32>(ambient_floor * 0.85, ambient_floor * 0.95, ambient_floor * 1.25) * visor_tint;
-    let day_contrib = albedo_shifted * (diffuse_lit * 1.12 * sun_scale * visor_tint) + spec_lit + ambient;
+    let day_contrib = albedo_shifted * eclipse_rgb * (diffuse_lit * 1.12 * sun_scale * visor_tint) + spec_lit + ambient;
 
     // 5. Ship bow & ventral belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
     //    Check range/cone geometry FIRST so spectral_reflected_sunlight_rgb only runs inside the beam!

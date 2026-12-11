@@ -7,6 +7,7 @@
     project_obs_depth,
 }
 #import space_explorer::spectral::spectral_solar_blackbody_chroma
+#import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
 
 struct SolarCoronaUniform {
     // rgb: rest-frame HDR corona color, a: overall corona strength (0.0 in SolarFilter mode)
@@ -23,6 +24,12 @@ struct SolarCoronaUniform {
     flight_dir_and_beta: vec4<f32>,
     // x: gamma (>= 1.0), y: visor_mode, z: reserved, w: reserved
     doppler_params: vec4<f32>,
+    // Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
+    atmo_cam_rel_and_h: vec4<f32>,
+    // Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
+    atmo_unit_and_dist: vec4<f32>,
+    // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+    atmo_radii_and_active: vec4<f32>,
 };
 
 struct CoronaFragOut {
@@ -31,6 +38,8 @@ struct CoronaFragOut {
 }
 
 @group(2) @binding(0) var<uniform> uniforms: SolarCoronaUniform;
+@group(2) @binding(1) var atmo_transmittance_tex: texture_2d<f32>;
+@group(2) @binding(2) var atmo_transmittance_sampler: sampler;
 
 @fragment
 fn fragment(
@@ -120,6 +129,28 @@ fn fragment(
             beaming = clamp(pow(d_pixel, 1.25), 1.0, 3.5);
         }
         corona_hdr = chroma * (base_peak * beaming);
+    }
+
+    // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening for Sol's corona
+    if uniforms.atmo_radii_and_active.z > 0.5 {
+        let atmo_t = eval_ray_atmosphere_transmittance(
+            atmo_transmittance_tex,
+            atmo_transmittance_sampler,
+            uniforms.atmo_cam_rel_and_h.xyz,
+            rd,
+            uniforms.atmo_radii_and_active.x,
+            uniforms.atmo_radii_and_active.y,
+            uniforms.atmo_cam_rel_and_h.w,
+            uniforms.atmo_unit_and_dist.xyz,
+            uniforms.atmo_unit_and_dist.w,
+            dist_m,
+        );
+        if atmo_t.w <= 0.001 {
+            discard;
+        }
+        let t_lum = dot(atmo_t.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let chroma_t = (atmo_t.rgb / max(t_lum, 1e-4)) * smoothstep(0.0, 1e-4, t_lum);
+        corona_hdr = corona_hdr * (chroma_t * atmo_t.w);
     }
 
     // 4. Read-only Reversed-Z depth test so foreground planets/moons cleanly eclipse Sol's corona!

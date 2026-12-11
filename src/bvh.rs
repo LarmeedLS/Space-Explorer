@@ -89,6 +89,12 @@ mod gpu_bvh_types {
         pub belly_spot_pos_inv_range_sq: Vec4,
         pub belly_spot_dir_cos_outer: Vec4,
         pub belly_spot_power_cos_inner: Vec4,
+        /// Primary analytical eclipse occluder (e.g. Mars eclipsing Phobos & Deimos)
+        pub eclipse_occ0_rel_and_r: Vec4,
+        pub eclipse_occ0_params: Vec4,
+        /// Secondary analytical eclipse occluder
+        pub eclipse_occ1_rel_and_r: Vec4,
+        pub eclipse_occ1_params: Vec4,
     }
 }
 

@@ -8,6 +8,7 @@ mod coords;
 mod ephemeris;
 mod flight;
 mod gr;
+mod lighting;
 mod navigation;
 mod perf;
 mod radar;
@@ -269,6 +270,8 @@ fn main() {
         .init_resource::<crate::perf::PerfTelemetryState>()
         // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
         .init_resource::<crate::atmosphere::AtmosphereLutBank>()
+        // Compact 2048px shadow map for single-cascade real local shadows on ship hull & stations (~8 MB VRAM)
+        .insert_resource(bevy::pbr::DirectionalLightShadowMap { size: 2048 })
         // Space vacuum background color
         .insert_resource(ClearColor(Color::srgb(0.005, 0.007, 0.015)))
         // Subtle cosmos starlight ambient light
@@ -644,8 +647,8 @@ fn setup_camera(mut commands: Commands) {
         ..default()
     });
 
-    // Camera 0 (Layer 0 — Celestial Universe): renders planets, moons, rings, stars & CMB into the shared
-    // HDR color + reversed-Z depth buffer using un-eclipsed world sunlight (`SunDirectionalLight`).
+    // Camera 0 (Layer 0 — Celestial Universe): renders ray-traced planets, moons, rings, stars & CMB
+    // (plus Station Alpha) into the shared HDR color + reversed-Z depth buffer.
     // Skips tonemapping/upscaling so Camera 1 composites the ship and runs Bloom + ACES + FXAA once.
     commands.spawn((
         Camera3d::default(),
@@ -657,14 +660,16 @@ fn setup_camera(mut commands: Commands) {
             ..default()
         },
         Msaa::Off,
+        bevy::pbr::ShadowFilteringMethod::Gaussian,
         projection.clone(),
         Tonemapping::None,
         SpaceCamera::default(),
         initial_tf,
     ));
 
-    // Camera 1 (Layer 1 — Player Ship): renders only the shuttle on top of Camera 0's shared HDR buffer
-    // and loaded depth buffer using eclipse-occluded ship sunlight (`ShipSunDirectionalLight`), then runs
+    // Camera 1 (Layer 1 — Player Ship): renders the Corvette on top of Camera 0's shared HDR buffer
+    // and loaded depth buffer using the same unified physical `SunDirectionalLight` (while isolating
+    // high-power Layer-0 bow floodlights from over-exposing the ship's own nose), then runs
     // Bloom, ACES Tonemapping, FXAA, and UI cleanly in a single pass with zero extra VRAM.
     commands.spawn((
         Camera3d {
@@ -680,6 +685,7 @@ fn setup_camera(mut commands: Commands) {
             ..default()
         },
         Msaa::Off,
+        bevy::pbr::ShadowFilteringMethod::Gaussian,
         Fxaa::default(),
         projection,
         Tonemapping::AcesFitted,

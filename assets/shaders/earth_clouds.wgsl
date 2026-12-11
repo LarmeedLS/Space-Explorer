@@ -7,6 +7,7 @@
     quat_rotate,
     sphere_uv_and_grads,
     eval_ship_spotlight_geom,
+    eval_celestial_eclipse_rgb,
     project_obs_depth,
 }
 #import space_explorer::spectral::{
@@ -37,6 +38,11 @@ struct EarthCloudsUniformData {
     bow_spot_pos_inv_range_sq: vec4<f32>,
     bow_spot_dir_cos_outer: vec4<f32>,
     bow_spot_power_cos_inner: vec4<f32>,
+    // Primary & secondary analytical celestial eclipse occluders
+    eclipse_occ0_rel_and_r: vec4<f32>,
+    eclipse_occ0_params: vec4<f32>,
+    eclipse_occ1_rel_and_r: vec4<f32>,
+    eclipse_occ1_params: vec4<f32>,
 }
 
 struct CloudFragOut {
@@ -126,8 +132,14 @@ fn fragment(
     let day_lit = smoothstep(-0.14, 0.22, ndotl) * (0.20 + 0.80 * max(ndotl, 0.0));
     let twilight = exp(-pow((ndotl + 0.01) / 0.14, 2.0));
     let cloud_sun_col = mix(vec3<f32>(1.0, 0.99, 0.98), vec3<f32>(1.0, 0.46, 0.20), twilight * 0.72);
+    var eclipse_rgb = vec3<f32>(1.0);
+    if ndotl > -0.14 {
+        let p_rel_earth = N * r_clouds;
+        eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_earth, sun_dir, clouds.eclipse_occ0_rel_and_r, clouds.eclipse_occ0_params)
+            * eval_celestial_eclipse_rgb(p_rel_earth, sun_dir, clouds.eclipse_occ1_rel_and_r, clouds.eclipse_occ1_params);
+    }
 
-    let day_rgb = cloud_sun_col * (day_lit * sun_scale * 1.12) * doppler_visor;
+    let day_rgb = cloud_sun_col * eclipse_rgb * (day_lit * sun_scale * 1.12) * doppler_visor;
 
     // Subtle night-side city light diffusion glowing softly through clouds (16K night_tex gated to night side!)
     let night_mask = smoothstep(0.05, -0.18, ndotl);

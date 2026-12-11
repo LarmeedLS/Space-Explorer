@@ -8,6 +8,7 @@
     sphere_uv_and_grads,
     apply_retarded_spin_twist,
     eval_ship_spotlight_geom,
+    eval_celestial_eclipse_rgb,
     project_obs_depth,
 }
 #import space_explorer::spectral::{
@@ -53,6 +54,11 @@ struct EarthSurfaceUniformData {
     doppler_params: vec4<f32>,
     // XYZ = precomputed Terra noon solar transmittance T(r_earth, mu=1), W = pad
     t_noon_and_pad: vec4<f32>,
+    // Primary & secondary analytical celestial eclipse occluders (e.g. Luna's real solar eclipse on Terra)
+    eclipse_occ0_rel_and_r: vec4<f32>,
+    eclipse_occ0_params: vec4<f32>,
+    eclipse_occ1_rel_and_r: vec4<f32>,
+    eclipse_occ1_params: vec4<f32>,
 }
 
 struct EarthFragOut {
@@ -260,9 +266,14 @@ fn fragment(
     let t_noon = max(earth.t_noon_and_pad.xyz, vec3<f32>(0.05));
     var t_sun_raw = vec3<f32>(0.0);
     var sun_trans_col = vec3<f32>(0.0);
+    var eclipse_rgb = vec3<f32>(1.0);
     if ndotl_geom > -0.08 {
         t_sun_raw = sample_transmittance_lut(transmittance_tex, transmittance_sampler, r_earth, max(ndotl_geom, 0.0), r_earth, r_atmo);
         sun_trans_col = clamp(t_sun_raw / t_noon, vec3<f32>(0.0), vec3<f32>(1.15));
+        let p_rel_earth = N_geom * r_earth;
+        eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_earth, sun_dir, earth.eclipse_occ0_rel_and_r, earth.eclipse_occ0_params)
+            * eval_celestial_eclipse_rgb(p_rel_earth, sun_dir, earth.eclipse_occ1_rel_and_r, earth.eclipse_occ1_params);
+        sun_trans_col *= eclipse_rgb;
     }
 
     // 5. Physical Ocean Lighting: Sun-Glint + Subsurface Marine Scatter + Fresnel Daytime Sky Reflection
@@ -279,7 +290,7 @@ fn fragment(
     let ocean_sun_level = day_sky_vis * mix(0.35, 1.0, solar_grazing);
     let ocean_subsurface = vec3<f32>(0.026, 0.105, 0.245)
         * (ocean_mask * ocean_sun_level * cloud_shadow)
-        * doppler_visor * sun_scale;
+        * eclipse_rgb * doppler_visor * sun_scale;
 
     // Physical Fresnel ocean sky reflection tinted by real solar transmittance (aerial perspective is now
     // computed purely in `earth_atmosphere.wgsl` via physical optical depth — zero duplicate fake haze!)
@@ -291,7 +302,7 @@ fn fragment(
         let sky_reflect_col = mix(vec3<f32>(0.18, 0.44, 0.90), sun_trans_col * vec3<f32>(0.85, 0.48, 0.26), 1.0 - clamp(t_sun_raw.b / max(t_noon.b, 0.05), 0.0, 1.0));
         ocean_sky_reflect = sky_reflect_col
             * (fresnel_water * 0.56 * ocean_mask * day_sky_vis * mix(1.0, 0.65, cloud_here))
-            * doppler_visor * sun_scale;
+            * eclipse_rgb * doppler_visor * sun_scale;
     }
 
     // Tiny isotropic starlight ambient + soft blue-violet civil-twilight sky bounce

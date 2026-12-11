@@ -9,6 +9,7 @@
     project_obs_depth,
 }
 #import space_explorer::spectral::spectral_solar_blackbody_chroma
+#import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
 
 struct SolarUniform {
     // rgb: rest-frame solar HDR color (5,778 K white-gold or H-Alpha / visor-scaled)
@@ -30,6 +31,12 @@ struct SolarUniform {
     flight_dir_and_beta: vec4<f32>,
     // xyz: observed Penrose center unit direction (for far star PSF), w: gamma (>= 1.0)
     obs_center_and_gamma: vec4<f32>,
+    // Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
+    atmo_cam_rel_and_h: vec4<f32>,
+    // Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
+    atmo_unit_and_dist: vec4<f32>,
+    // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+    atmo_radii_and_active: vec4<f32>,
 };
 
 struct SunFragOut {
@@ -40,6 +47,8 @@ struct SunFragOut {
 @group(2) @binding(0) var<uniform> uniforms: SolarUniform;
 @group(2) @binding(1) var photosphere_texture: texture_2d<f32>;
 @group(2) @binding(2) var photosphere_sampler: sampler;
+@group(2) @binding(3) var atmo_transmittance_tex: texture_2d<f32>;
+@group(2) @binding(4) var atmo_transmittance_sampler: sampler;
 
 // Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for Sol
 fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
@@ -141,7 +150,32 @@ fn fragment(
         uniforms.flight_dir_and_beta.w,
         uniforms.obs_center_and_gamma.w,
     );
-    let sol_hdr = eval_sol_spectral_hdr(uniforms.hdr_color.rgb, visor_mode, rest_temp_k, d_pixel);
+    var sol_hdr = eval_sol_spectral_hdr(uniforms.hdr_color.rgb, visor_mode, rest_temp_k, d_pixel);
+
+    // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening when viewing Sol through
+    //     a foreground planet's atmosphere (Terra, Mars, Venus, Titan, Uranus, Neptune).
+    //     Pre-compensates AtmosphereShellMaterial's scalar `dst * luma(T)` blend so the final
+    //     composited pixel equals exact per-channel RGB Beer-Lambert radiative transfer `inscatter + sol * T`!
+    if uniforms.atmo_radii_and_active.z > 0.5 {
+        let atmo_t = eval_ray_atmosphere_transmittance(
+            atmo_transmittance_tex,
+            atmo_transmittance_sampler,
+            uniforms.atmo_cam_rel_and_h.xyz,
+            rest_dir,
+            uniforms.atmo_radii_and_active.x,
+            uniforms.atmo_radii_and_active.y,
+            uniforms.atmo_cam_rel_and_h.w,
+            uniforms.atmo_unit_and_dist.xyz,
+            uniforms.atmo_unit_and_dist.w,
+            dist_m,
+        );
+        if atmo_t.w <= 0.001 {
+            discard;
+        }
+        let t_lum = dot(atmo_t.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let chroma_t = (atmo_t.rgb / max(t_lum, 1e-4)) * smoothstep(0.0, 1e-4, t_lum);
+        sol_hdr = sol_hdr * (chroma_t * atmo_t.w);
+    }
 
     // Premultiplied compositing (`final = out.rgb + dst * (1 - out.a)`):
     // - On the true physical 696,340 km solar disk (`hit_disk == true`): `alpha = 1.0` (100% opaque

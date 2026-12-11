@@ -138,11 +138,18 @@ mod solar_materials {
         pub flight_dir_and_beta: Vec4,
         /// xyz: observed Penrose center unit direction (for far PSF), w: gamma (>= 1.0)
         pub obs_center_and_gamma: Vec4,
+        /// Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
+        pub atmo_cam_rel_and_h: Vec4,
+        /// Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
+        pub atmo_unit_and_dist: Vec4,
+        /// Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+        pub atmo_radii_and_active: Vec4,
     }
 
     /// Custom GPU Material for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`):
     /// - Un-aberrates every pixel ray and intersects true 1:1 696,340 km Sol (expands unboundedly when receding!)
     /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` with per-pixel CIE 1931 Planck Doppler
+    /// - Evaluates exact per-pixel Bruneton/Hillaire RGB atmospheric transmittance for physical red/orange sunsets
     /// - Smoothly transitions into an anti-aliased Gaussian star PSF far away, eliminating sub-pixel blinking
     #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
     pub struct SolarPhotosphereMaterial {
@@ -151,6 +158,9 @@ mod solar_materials {
         #[texture(1)]
         #[sampler(2)]
         pub photosphere_texture: Handle<Image>,
+        #[texture(3)]
+        #[sampler(4)]
+        pub atmo_transmittance_lut: Handle<Image>,
     }
 
     impl Material for SolarPhotosphereMaterial {
@@ -194,6 +204,12 @@ mod solar_materials {
         pub flight_dir_and_beta: Vec4,
         /// x: gamma (>= 1.0), y: visor_mode, z: reserved, w: reserved
         pub doppler_params: Vec4,
+        /// Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
+        pub atmo_cam_rel_and_h: Vec4,
+        /// Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
+        pub atmo_unit_and_dist: Vec4,
+        /// Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+        pub atmo_radii_and_active: Vec4,
     }
 
     /// Custom GPU Material for Sol's per-pixel relativistic volumetric corona (`assets/shaders/solar_corona.wgsl`)
@@ -201,6 +217,9 @@ mod solar_materials {
     pub struct SolarCoronaMaterial {
         #[uniform(0)]
         pub uniform_data: SolarCoronaUniformData,
+        #[texture(1)]
+        #[sampler(2)]
+        pub atmo_transmittance_lut: Handle<Image>,
     }
 
     impl Material for SolarCoronaMaterial {
@@ -349,6 +368,13 @@ mod solar_materials {
         pub belly_spot_pos_inv_range_sq: Vec4,
         pub belly_spot_dir_cos_outer: Vec4,
         pub belly_spot_power_cos_inner: Vec4,
+        /// Primary analytical celestial eclipse occluder: xyz = occ_center - body_center (m), w = R_occ (m; 0 = off)
+        pub eclipse_occ0_rel_and_r: Vec4,
+        /// Primary eclipse params: x = r_sun_ang (rad), y = occ_atmo_height (m), z = pad, w = pad
+        pub eclipse_occ0_params: Vec4,
+        /// Secondary analytical celestial eclipse occluder (e.g. double Jovian moon transit)
+        pub eclipse_occ1_rel_and_r: Vec4,
+        pub eclipse_occ1_params: Vec4,
     }
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
@@ -462,6 +488,12 @@ mod solar_materials {
         pub doppler_params: Vec4,
         /// XYZ = precomputed Terra noon solar transmittance `T(r_earth, mu=1)` (clamped >= 0.05), W = pad
         pub t_noon_and_pad: Vec4,
+        /// Primary analytical eclipse occluder (e.g. Luna casting a real total solar eclipse on Terra)
+        pub eclipse_occ0_rel_and_r: Vec4,
+        pub eclipse_occ0_params: Vec4,
+        /// Secondary analytical eclipse occluder
+        pub eclipse_occ1_rel_and_r: Vec4,
+        pub eclipse_occ1_params: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -528,6 +560,12 @@ mod solar_materials {
         pub bow_spot_pos_inv_range_sq: Vec4,
         pub bow_spot_dir_cos_outer: Vec4,
         pub bow_spot_power_cos_inner: Vec4,
+        /// Primary analytical eclipse occluder (e.g. Luna's eclipse shadow gliding across Terra's clouds)
+        pub eclipse_occ0_rel_and_r: Vec4,
+        pub eclipse_occ0_params: Vec4,
+        /// Secondary analytical eclipse occluder
+        pub eclipse_occ1_rel_and_r: Vec4,
+        pub eclipse_occ1_params: Vec4,
     }
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer
