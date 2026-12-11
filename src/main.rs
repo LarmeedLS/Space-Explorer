@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod atmosphere;
 mod bvh;
 mod camera;
@@ -18,6 +20,7 @@ mod world;
 use bevy::core_pipeline::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::core_pipeline::fxaa::Fxaa;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
 use bevy::render::settings::{PowerPreference, RenderCreation, WgpuSettings};
 use bevy::render::RenderPlugin;
@@ -64,7 +67,105 @@ use world::{
     ship_flashlight_update_system, spawn_world, sun_light_tracking_system, ShipFlashlightState,
 };
 
+#[derive(Resource, Default)]
+struct ActiveLogFilePath(Option<std::path::PathBuf>);
+
+/// On Windows release builds (`windows_subsystem = "windows"`), double-clicking the executable
+/// will not spawn a console window. When launched from CMD, PowerShell, or Windows Terminal,
+/// attaching to the parent console restores live terminal log output automatically.
+#[cfg(windows)]
+fn attach_parent_console_if_present() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: Standard Win32 kernel32 call. Returns 0 cleanly when there is no parent console
+    // (e.g. launched from Explorer or a Start Menu shortcut), leaving redirected pipes intact.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Computes candidate file paths for the session log file in priority order.
+/// Returns an empty list if file logging is explicitly disabled via `SPACE_LOG_FILE=off`.
+fn resolve_log_file_candidates(
+    env_override: Option<&str>,
+    is_cargo_run: bool,
+    exe_dir: Option<&std::path::Path>,
+    temp_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed == "0"
+        {
+            return Vec::new();
+        }
+        if !trimmed.is_empty() {
+            return vec![std::path::PathBuf::from(trimmed)];
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(2);
+    if !is_cargo_run {
+        if let Some(dir) = exe_dir {
+            candidates.push(dir.join("space_explorer.log"));
+        }
+    }
+    candidates.push(temp_dir.join("space_explorer.log"));
+    candidates
+}
+
+fn open_session_log_file() -> Option<(std::path::PathBuf, std::fs::File)> {
+    let env_override = std::env::var("SPACE_LOG_FILE").ok();
+    let is_cargo_run = std::env::var_os("CARGO_MANIFEST_DIR").is_some();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
+    let temp_dir = std::env::temp_dir();
+
+    let candidates = resolve_log_file_candidates(
+        env_override.as_deref(),
+        is_cargo_run,
+        exe_dir,
+        &temp_dir,
+    );
+
+    for path in candidates {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(file) = std::fs::File::create(&path) {
+            return Some((path, file));
+        }
+    }
+    None
+}
+
+fn file_log_layer(app: &mut App) -> Option<BoxedLayer> {
+    let (path, file) = open_session_log_file()?;
+    app.insert_resource(ActiveLogFilePath(Some(path)));
+    Some(Box::new(
+        bevy::log::tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file)),
+    ))
+}
+
+fn log_session_file_path_system(log_path: Option<Res<ActiveLogFilePath>>) {
+    if let Some(Some(path)) = log_path.as_ref().map(|r| r.0.as_ref()) {
+        info!("Session log file: {}", path.display());
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_present();
+
     // If launched directly without cargo run or BEVY_ASSET_ROOT, check if ./assets exists in the current working directory
     if std::env::var("BEVY_ASSET_ROOT").is_err() && std::env::var("CARGO_MANIFEST_DIR").is_err() {
         if std::path::Path::new("assets").is_dir() {
@@ -73,9 +174,13 @@ fn main() {
     }
 
     App::new()
-        // Default plugins with NVIDIA HighPerformance Vulkan preference and window settings
+        // Default plugins with NVIDIA HighPerformance Vulkan preference, window settings, and simultaneous file logging
         .add_plugins(
             DefaultPlugins
+                .set(LogPlugin {
+                    custom_layer: file_log_layer,
+                    ..default()
+                })
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Space-Explorer".into(),
@@ -208,6 +313,7 @@ fn main() {
         .add_systems(
             Startup,
             (
+                log_session_file_path_system,
                 setup_window_cursor,
                 set_window_icon_system,
                 spawn_world,
@@ -693,6 +799,49 @@ mod tests {
                 .expect("assets/icons/icon.png must decode cleanly");
             assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
             assert!(winit::window::Icon::from_rgba(rgba, w, h).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_resolve_log_file_candidates_portable_cargo_and_override() {
+        let exe_dir = std::path::Path::new("/opt/space-explorer");
+        let temp_dir = std::path::Path::new("/tmp");
+
+        // Portable release prefers <exe_dir>/space_explorer.log then falls back to temp_dir
+        let portable = resolve_log_file_candidates(None, false, Some(exe_dir), temp_dir);
+        assert_eq!(
+            portable,
+            vec![
+                std::path::PathBuf::from("/opt/space-explorer/space_explorer.log"),
+                std::path::PathBuf::from("/tmp/space_explorer.log"),
+            ]
+        );
+
+        // Cargo run skips exe_dir (target/) and writes directly to temp_dir
+        let cargo_run = resolve_log_file_candidates(None, true, Some(exe_dir), temp_dir);
+        assert_eq!(
+            cargo_run,
+            vec![std::path::PathBuf::from("/tmp/space_explorer.log")]
+        );
+
+        // Explicit env override uses exact custom path
+        let custom = resolve_log_file_candidates(
+            Some("/var/log/custom_space.log"),
+            false,
+            Some(exe_dir),
+            temp_dir,
+        );
+        assert_eq!(
+            custom,
+            vec![std::path::PathBuf::from("/var/log/custom_space.log")]
+        );
+
+        // Explicit disable values return empty candidate list
+        for off in ["off", "OFF", "none", "false", "0"] {
+            assert!(
+                resolve_log_file_candidates(Some(off), false, Some(exe_dir), temp_dir).is_empty(),
+                "SPACE_LOG_FILE={off} should disable file logging"
+            );
         }
     }
 }

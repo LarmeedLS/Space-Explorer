@@ -24,6 +24,33 @@ export PATH="${HOME}/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:${HO
 
 DIST_DIR="/tmp/dist"
 TARGET_DIR="/tmp/dist-target"
+PROJECT_VERSION="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/version\s*=\s*"([^"]+)"/\1/')"
+
+update_sha256_manifest() {
+    local archive_path="$1"
+    local archive_dir
+    archive_dir="$(dirname "${archive_path}")"
+    local archive_name
+    archive_name="$(basename "${archive_path}")"
+    local manifest="${archive_dir}/SHA256.txt"
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        log_warn "sha256sum not found; skipping SHA256.txt generation."
+        return 0
+    fi
+
+    local entry
+    entry="$(cd "${archive_dir}" && sha256sum "${archive_name}")"
+
+    if [ -f "${manifest}" ]; then
+        grep -Fv " ${archive_name}" "${manifest}" > "${manifest}.tmp" 2>/dev/null || true
+        printf '%s\n' "${entry}" >> "${manifest}.tmp"
+        mv -f "${manifest}.tmp" "${manifest}"
+    else
+        printf '%s\n' "${entry}" > "${manifest}"
+    fi
+    log_info "Updated checksum manifest: ${manifest}"
+}
 
 log_info() {
     echo -e "${BLUE}${BOLD}[INFO]${RESET} $1"
@@ -114,8 +141,14 @@ build_linux() {
     cp -f "${PROJECT_ROOT}/tools/install_desktop.sh" "${bundle_dir}/install_desktop.sh"
     chmod +x "${bundle_dir}/install_desktop.sh"
 
+    # Bundle Linux auto-updater and release version metadata
+    cp -f "${PROJECT_ROOT}/tools/update.sh" "${bundle_dir}/update.sh"
+    chmod +x "${bundle_dir}/update.sh"
+    printf '%s\n' "${PROJECT_VERSION}" > "${bundle_dir}/VERSION.txt"
+
     local archive="${DIST_DIR}/Space-Explorer-Linux-x86_64.7z"
     compress_7z "${archive}" "${bundle_dir}"
+    update_sha256_manifest "${archive}"
     log_success "Linux release packaging complete!"
 }
 
@@ -162,8 +195,14 @@ build_windows() {
         fi
     done
 
+    # Bundle Windows auto-updater and release version metadata
+    cp -f "${PROJECT_ROOT}/tools/update.ps1" "${bundle_dir}/update.ps1"
+    cp -f "${PROJECT_ROOT}/tools/update.bat" "${bundle_dir}/update.bat"
+    printf '%s\n' "${PROJECT_VERSION}" > "${bundle_dir}/VERSION.txt"
+
     local archive="${DIST_DIR}/Space-Explorer-Windows-x86_64.7z"
     compress_7z "${archive}" "${bundle_dir}"
+    update_sha256_manifest "${archive}"
     log_success "Windows release packaging complete!"
 }
 

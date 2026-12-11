@@ -55,6 +55,7 @@ jobs:
           REQUIRED_ASSETS=(
             "Space-Explorer-Linux-v${VERSION}.7z"
             "Space-Explorer-Windows-v${VERSION}.7z"
+            "SHA256.txt"
           )
 
           echo "Detected project version: ${VERSION}"
@@ -174,6 +175,11 @@ jobs:
           cp -f tools/install_desktop.sh "${BUNDLE_DIR}/install_desktop.sh"
           chmod +x "${BUNDLE_DIR}/install_desktop.sh"
 
+          cp -f tools/update.sh "${BUNDLE_DIR}/update.sh"
+          chmod +x "${BUNDLE_DIR}/update.sh"
+
+          printf '%s\n' "${VERSION}" > "${BUNDLE_DIR}/VERSION.txt"
+
           # Standard high-efficiency 7-Zip LZMA2 solid compression
           ARCHIVE_NAME="Space-Explorer-Linux-v${VERSION}.7z"
           7z a -t7z -m0=lzma2 -mx=9 -mmt=on "${ARCHIVE_NAME}" "${BUNDLE_DIR}"
@@ -244,6 +250,10 @@ jobs:
             fi
           done
 
+          cp -f tools/update.ps1 "${BUNDLE_DIR}/update.ps1"
+          cp -f tools/update.bat "${BUNDLE_DIR}/update.bat"
+          printf '%s\n' "${VERSION}" > "${BUNDLE_DIR}/VERSION.txt"
+
           # Standard high-efficiency 7-Zip LZMA2 solid compression
           ARCHIVE_NAME="Space-Explorer-Windows-v${VERSION}.7z"
           7z a -t7z -m0=lzma2 -mx=9 -mmt=on "${ARCHIVE_NAME}" "${BUNDLE_DIR}"
@@ -312,6 +322,16 @@ jobs:
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Generate SHA256.txt checksums
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare-release.outputs.version }}"
+          sha256sum \
+            "Space-Explorer-Linux-v${VERSION}.7z" \
+            "Space-Explorer-Windows-v${VERSION}.7z" \
+            > SHA256.txt
+          cat SHA256.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -324,5 +344,6 @@ jobs:
           files: |
             Space-Explorer-Linux-v${{ needs.prepare-release.outputs.version }}.7z
             Space-Explorer-Windows-v${{ needs.prepare-release.outputs.version }}.7z
+            SHA256.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -203,6 +203,8 @@ Space-Explorer/
 │   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & dual-layer solar/NS lighting
 ├── tools/
 │   ├── install_desktop.sh   # Linux .desktop & Wayland taskbar icon installer
+│   ├── update.sh            # Portable Linux auto-updater (GitHub Releases + SHA256.txt + atomic swap)
+│   ├── update.ps1 / .bat    # Portable Windows auto-updater (7-Zip / Win11 tar + SHA256.txt + atomic swap)
 │   ├── version.sh           # Version bump, CHANGELOG editor & interactive Git release workflow
 │   ├── package.sh           # Standalone Linux/Windows 7z release bundler
 │   ├── compare_perf.py      # Side-by-side FPS, 1% low & frametime benchmark comparison table
@@ -218,7 +220,9 @@ Space-Explorer/
 
 ## Releases & Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release history. Pushing a new version bumped with `./run.sh version patch|minor|major` automatically builds Linux and Windows `.7z` archives via GitHub Actions and publishes the matching `CHANGELOG.md` section on the GitHub Releases page.
+See [CHANGELOG.md](CHANGELOG.md) for release history. Pushing a new version bumped with `./run.sh version patch|minor|major` automatically builds Linux and Windows `.7z` archives (with `VERSION.txt`, `SHA256.txt`, and bundled `update.sh` / `update.bat` auto-updaters) via GitHub Actions and publishes the matching `CHANGELOG.md` section on the GitHub Releases page.
+
+Portable releases can be updated in-place by running `./update.sh` (Linux) or double-clicking `update.bat` (Windows). Session logs are automatically exported to `space_explorer.log` alongside the executable (or in the OS temp directory when launched from a read-only folder or `cargo run`).
 
 ---
 
