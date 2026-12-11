@@ -3,6 +3,13 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.2] - 2026-12-11
+
+### Features
+- **Updater**:
+  - Added scripts (update.*) to update the game without going manually to the GitHub release page.
+  - In game update pannel to update it from there.
+
 ## [v0.7.1] - 2026-12-10
 
 ### Performance & Optimizations
