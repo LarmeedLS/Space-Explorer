@@ -10,7 +10,7 @@ use super::{
     PrimaryStar, RelativisticOpticsBody, RelativisticPlanetMaterial, RelativisticRingMaterial,
     SolarCorona, SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial,
     SolarUniformData, ASTRONOMICAL_UNIT, SOLAR_CORONA_SCALE,
-    sol_corona_visor_base_hdr, sol_visor_base_hdr,
+    sol_corona_visor_base_hdr, sol_visor_base_hdr, surface_thermal_profile_for_body,
 };
 
 /// Frame-exact aggregated ship bow & ventral belly spotlight uniforms for ray-traced planetary shaders
@@ -172,6 +172,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             Option<&'static AxialRotation>,
             &'static MeshMaterial3d<RelativisticPlanetMaterial>,
             &'static RelativisticOpticsBody,
+            Option<&'static super::NavTarget>,
         ),
         Without<PrimaryStar>,
     >,
@@ -189,6 +190,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static crate::bvh::RayTracedBvhBody,
             &'static MeshMaterial3d<crate::bvh::BvhMeshRaytraceMaterial>,
             &'static RelativisticOpticsBody,
+            Option<&'static super::NavTarget>,
         ),
         Without<PrimaryStar>,
     >,
@@ -706,7 +708,7 @@ pub fn celestial_optics_system(
 
     // 3. Update All Per-Pixel Relativistic Ray-Traced Planets, Moons & Triaxial Ellipsoids (`assets/shaders/planet_raytrace.wgsl`)
     if let Some(ref mut planet_mats) = mats.planet {
-        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, axial_opt, mat_handle, body_optics) in
+        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, axial_opt, mat_handle, body_optics, nav_opt) in
             queries.planet.iter()
         {
             let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
@@ -862,6 +864,10 @@ pub fn celestial_optics_system(
                 eclipse_occ0_params: planet_occs[0].params,
                 eclipse_occ1_rel_and_r: planet_occs[1].rel_and_radius,
                 eclipse_occ1_params: planet_occs[1].params,
+                thermal_profile: surface_thermal_profile_for_body(
+                    nav_opt.map(|n| n.name),
+                    body_optics.rest_temperature_k,
+                ),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 planet_mats,
@@ -886,6 +892,7 @@ pub fn celestial_optics_system(
             bvh_body,
             mat_handle,
             body_optics,
+            nav_opt,
         ) in queries.bvh.iter()
         {
             let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
@@ -1026,6 +1033,10 @@ pub fn celestial_optics_system(
                 eclipse_occ0_params: bvh_occs[0].params,
                 eclipse_occ1_rel_and_r: bvh_occs[1].rel_and_radius,
                 eclipse_occ1_params: bvh_occs[1].params,
+                thermal_profile: surface_thermal_profile_for_body(
+                    nav_opt.map(|n| n.name),
+                    body_optics.rest_temperature_k,
+                ),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 bvh_mats,

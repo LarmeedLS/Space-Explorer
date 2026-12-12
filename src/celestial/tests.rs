@@ -2209,3 +2209,62 @@ fn test_step4_bvh_mesh_raytracing_and_cosmic_sky_continuum() {
     let cmb_wgsl = std::fs::read_to_string("assets/shaders/cmb.wgsl").unwrap();
     assert!(cmb_wgsl.contains("space_explorer::cosmic_sky"));
 }
+
+#[test]
+fn test_per_pixel_surface_thermal_profiles_and_shaders() {
+    // 1. Extreme airless diurnal contrast: Mercury (100 K night vs 700 K subsolar) & Luna (100 K vs 390 K)
+    let mercury = surface_thermal_profile_for_body(Some("Mercury"), 440.0);
+    assert_eq!(mercury.x, 100.0);
+    assert_eq!(mercury.y, 700.0);
+    assert!(mercury.z > 0.0 && mercury.w == 0.0);
+
+    let luna = surface_thermal_profile_for_body(Some("Luna"), 250.0);
+    assert_eq!(luna.x, 100.0);
+    assert_eq!(luna.y, 390.0);
+    assert_eq!(luna.w, 0.0);
+
+    // 2. Dense isothermal greenhouse atmospheres: Venus (~734..738 K) & Titan (~91..95 K)
+    let venus = surface_thermal_profile_for_body(Some("Venus"), 737.0);
+    assert!((venus.y - venus.x) < 10.0 && venus.x > 730.0);
+    assert_eq!(venus.w, 3.0);
+
+    let titan = surface_thermal_profile_for_body(Some("Titan"), 94.0);
+    assert!((titan.y - titan.x) < 10.0 && titan.w == 3.0);
+
+    // 3. Gas & ice giants: belt/zone style = 1.0
+    for giant in ["Jupiter", "Saturn", "Uranus", "Neptune"] {
+        let p = surface_thermal_profile_for_body(Some(giant), 120.0);
+        assert!(p.y > p.x, "{giant} warm belts must exceed cool zones");
+        assert_eq!(p.w, 1.0, "{giant} must use gas/ice giant thermal style");
+    }
+
+    // 4. Volcanic tidal-heated moon: Io style = 2.0
+    let io = surface_thermal_profile_for_body(Some("Io"), 130.0);
+    assert_eq!(io.w, 2.0);
+    assert!(io.y > io.x);
+
+    // 5. Fallback preserves valid monotonic bounds for unnamed/custom bodies
+    let fallback = surface_thermal_profile_for_body(None, 200.0);
+    assert!(fallback.x >= 10.0 && fallback.y > fallback.x);
+    assert_eq!(fallback.w, 0.0);
+
+    // 6. Verify all 6 WGSL shaders expose & wire the per-pixel thermal functions
+    let spectral = std::fs::read_to_string("assets/shaders/spectral.wgsl").unwrap();
+    assert!(spectral.contains("fn eval_local_planet_temperature"));
+    assert!(spectral.contains("fn eval_terra_local_temperature"));
+
+    let earth_surf = std::fs::read_to_string("assets/shaders/earth_surface.wgsl").unwrap();
+    assert!(earth_surf.contains("eval_terra_local_temperature"));
+
+    let earth_clouds = std::fs::read_to_string("assets/shaders/earth_clouds.wgsl").unwrap();
+    assert!(earth_clouds.contains("t_cloud"));
+
+    let planet = std::fs::read_to_string("assets/shaders/planet_raytrace.wgsl").unwrap();
+    assert!(planet.contains("thermal_profile: vec4<f32>") && planet.contains("eval_local_planet_temperature"));
+
+    let bvh = std::fs::read_to_string("assets/shaders/bvh_mesh_raytrace.wgsl").unwrap();
+    assert!(bvh.contains("thermal_profile: vec4<f32>") && bvh.contains("eval_local_planet_temperature"));
+
+    let ring = std::fs::read_to_string("assets/shaders/planet_ring.wgsl").unwrap();
+    assert!(ring.contains("t_ring"));
+}

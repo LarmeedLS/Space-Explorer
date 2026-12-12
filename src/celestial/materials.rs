@@ -375,6 +375,9 @@ mod solar_materials {
         /// Secondary analytical celestial eclipse occluder (e.g. double Jovian moon transit)
         pub eclipse_occ1_rel_and_r: Vec4,
         pub eclipse_occ1_params: Vec4,
+        /// Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad),
+        /// w = style (0 = rocky/icy diurnal, 1 = gas/ice giant belts & zones, 2 = volcanic Io, 3 = greenhouse)
+        pub thermal_profile: Vec4,
     }
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
@@ -631,6 +634,54 @@ pub struct CelestialMaterialAssets<'w> {
     pub planet: ResMut<'w, Assets<RelativisticPlanetMaterial>>,
     pub ring: ResMut<'w, Assets<RelativisticRingMaterial>>,
     pub gr_compact: ResMut<'w, Assets<crate::gr::GrCompactObjectMaterial>>,
+}
+
+/// Returns the physical per-pixel surface thermal profile `(t_night_k, t_subsolar_k, lag_rad, style_flags)`
+/// for a celestial body so relativistic Doppler blueshift reveals realistic regional surface temperatures:
+/// - `style = 0.0`: rocky / airless / icy diurnal Stefan-Boltzmann radiative equilibrium + albedo absorption
+/// - `style = 1.0`: gas / ice giant (darker cloud belts probe deeper warmer levels, bright zones are cooler)
+/// - `style = 2.0`: tidal-heated volcanic moon (Io: cold sulfur plains + scorching ~1,150 K dark calderas)
+/// - `style = 3.0`: dense greenhouse / internal-heat isothermal body (Venus, Titan, Planet Nine)
+pub fn surface_thermal_profile_for_body(name: Option<&str>, rest_temp_k: f32) -> Vec4 {
+    match name {
+        Some("Mercury") => Vec4::new(100.0, 700.0, 0.14, 0.0),
+        Some("Venus") => Vec4::new(734.0, 738.0, 0.25, 3.0),
+        Some("Luna") | Some("Moon") => Vec4::new(100.0, 390.0, 0.12, 0.0),
+        Some("Mars") => Vec4::new(150.0, 298.0, 0.28, 0.0),
+        Some("Phobos") => Vec4::new(110.0, 295.0, 0.12, 0.0),
+        Some("Deimos") => Vec4::new(110.0, 285.0, 0.12, 0.0),
+        Some("Ceres") => Vec4::new(110.0, 235.0, 0.15, 0.0),
+        Some("Jupiter") => Vec4::new(122.0, 168.0, 0.20, 1.0),
+        Some("Io") => Vec4::new(95.0, 135.0, 0.12, 2.0),
+        Some("Europa") => Vec4::new(50.0, 132.0, 0.14, 0.0),
+        Some("Ganymede") => Vec4::new(70.0, 152.0, 0.14, 0.0),
+        Some("Callisto") => Vec4::new(80.0, 165.0, 0.14, 0.0),
+        Some("Saturn") => Vec4::new(90.0, 135.0, 0.20, 1.0),
+        Some("Titan") => Vec4::new(91.0, 95.0, 0.30, 3.0),
+        Some("Enceladus") => Vec4::new(40.0, 85.0, 0.14, 0.0),
+        Some("Iapetus") => Vec4::new(65.0, 130.0, 0.14, 0.0),
+        Some("Mimas") | Some("Methone") | Some("Tethys") | Some("Dione") | Some("Rhea") => {
+            Vec4::new(50.0, 100.0, 0.14, 0.0)
+        }
+        Some("Uranus") => Vec4::new(53.0, 76.0, 0.20, 1.0),
+        Some("Miranda") | Some("Ariel") | Some("Umbriel") | Some("Titania") | Some("Oberon") => {
+            Vec4::new(42.0, 82.0, 0.14, 0.0)
+        }
+        Some("Neptune") => Vec4::new(50.0, 72.0, 0.20, 1.0),
+        Some("Proteus") | Some("Nereid") => Vec4::new(36.0, 64.0, 0.14, 0.0),
+        Some("Triton") => Vec4::new(34.0, 42.0, 0.14, 0.0),
+        Some("Pluto") => Vec4::new(33.0, 58.0, 0.16, 0.0),
+        Some("Charon") => Vec4::new(30.0, 53.0, 0.14, 0.0),
+        Some("Haumea") | Some("Makemake") | Some("Eris") | Some("Gonggong") => {
+            Vec4::new(24.0, 48.0, 0.14, 0.0)
+        }
+        Some("Sedna") | Some("Farfarout") => Vec4::new(10.0, 26.0, 0.14, 0.0),
+        Some("Planet Nine") => Vec4::new(24.0, 27.0, 0.20, 3.0),
+        _ => {
+            let t = rest_temp_k.max(10.0);
+            Vec4::new((t * 0.58).max(10.0), (t * 1.32).max(t), 0.15, 0.0)
+        }
+    }
 }
 
 /// Marker component on Earth's surface entity (uses `EarthSurfaceMaterial`)

@@ -112,7 +112,12 @@ fn fragment(
         ring.flight_dir_and_gamma.w,
     );
     let albedo_shifted = spectral_reflected_sunlight_rgb(tex_sample.rgb, d_pixel);
-    let thermal_pixel = spectral_planet_thermal_rgb(ring.doppler_params.x, d_pixel) * visor_tint;
+    // Per-pixel ring ice temperature: sunlit ring ice (~105..115 K) vs planet-shadowed ring umbra (~60 K)
+    var thermal_pixel = vec3<f32>(0.0);
+    if d_pixel * (ring.doppler_params.x * 1.10) > 800.0 {
+        let t_ring = mix(ring.doppler_params.x * 0.55, ring.doppler_params.x * 1.05, shadow);
+        thermal_pixel = spectral_planet_thermal_rgb(t_ring, d_pixel) * visor_tint;
+    }
 
     let final_rgb = albedo_shifted * (scatter_lit * 1.15 * sun_scale * visor_tint) + thermal_pixel;
 

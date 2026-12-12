@@ -14,6 +14,7 @@
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
     spectral_planet_thermal_rgb,
+    eval_terra_local_temperature,
 }
 #import space_explorer::atmosphere_common::{
     sample_transmittance_lut,
@@ -237,7 +238,13 @@ fn fragment(
         white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
     }
     let doppler_visor = white_doppler * visor_tint;
-    let thermal_pixel = spectral_planet_thermal_rgb(earth.doppler_params.y, d_pixel) * visor_tint;
+    // Per-pixel Terra thermal model (real seasonal tilt, oceans vs land, hot deserts, polar ice, afternoon lag)
+    var thermal_pixel = vec3<f32>(0.0);
+    if d_pixel * 345.0 > 800.0 {
+        let sun_local = normalize(quat_rotate(earth.inv_rot_quat, sun_dir));
+        let t_local = eval_terra_local_temperature(n_local, sun_local, ocean_mask, day_albedo);
+        thermal_pixel = spectral_planet_thermal_rgb(t_local, d_pixel) * visor_tint;
+    }
 
     // Cloud density directly overhead & slightly parallax-shifted opposite Sol (gated to pixels that use them!)
     let cloud_uv = vec2<f32>(uv.x + cloud_offset, uv.y);

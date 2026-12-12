@@ -95,6 +95,8 @@ mod gpu_bvh_types {
         /// Secondary analytical eclipse occluder
         pub eclipse_occ1_rel_and_r: Vec4,
         pub eclipse_occ1_params: Vec4,
+        /// Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad), w = style
+        pub thermal_profile: Vec4,
     }
 }
 

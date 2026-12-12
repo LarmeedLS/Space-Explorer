@@ -14,6 +14,7 @@
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
     spectral_planet_thermal_rgb,
+    eval_local_planet_temperature,
 }
 
 // 32-byte Jacco Bikker flat BVH2 node (matches src/bvh.rs::GpuBvhNode)
@@ -56,6 +57,8 @@ struct BvhRaytraceUniformData {
     eclipse_occ0_params: vec4<f32>,
     eclipse_occ1_rel_and_r: vec4<f32>,
     eclipse_occ1_params: vec4<f32>,
+    // Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad), w = style
+    thermal_profile: vec4<f32>,
 }
 
 struct BvhFragOut {
@@ -326,9 +329,6 @@ fn fragment(
     );
     let albedo_shifted = spectral_reflected_sunlight_rgb(albedo, d_pixel);
     let albedo_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
-    let thermal_emissivity = 0.92 + 0.16 * clamp(albedo_luma, 0.0, 1.0);
-    let thermal_pixel = spectral_planet_thermal_rgb(mesh_u.doppler_params.y, d_pixel)
-        * (visor_tint * thermal_emissivity);
 
     // 5. Solar illumination + REAL ray-traced crater self-shadowing across Phobos & Deimos!
     let ndotl_raw = dot(N_world, sun_dir);
@@ -349,6 +349,24 @@ fn fragment(
         let p_rel_body = quat_rotate(mesh_u.rot_quat, P_local);
         eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_body, sun_dir, mesh_u.eclipse_occ0_rel_and_r, mesh_u.eclipse_occ0_params)
             * eval_celestial_eclipse_rgb(p_rel_body, sun_dir, mesh_u.eclipse_occ1_rel_and_r, mesh_u.eclipse_occ1_params);
+    }
+
+    // Per-pixel rocky diurnal temperature modulated by real BVH crater self-shadowing & planetary eclipses
+    var thermal_pixel = vec3<f32>(0.0);
+    if d_pixel * (mesh_u.thermal_profile.y * 1.12) > 800.0 {
+        let sun_local = normalize(quat_rotate(mesh_u.inv_rot_quat, sun_dir));
+        let eclipse_lum = dot(eclipse_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let shadow_vis = shadow_factor * (0.55 + 0.45 * eclipse_lum);
+        let t_local = eval_local_planet_temperature(
+            n_local,
+            sun_local,
+            albedo_luma,
+            mesh_u.thermal_profile,
+            shadow_vis,
+        );
+        let thermal_emissivity = 0.92 + 0.16 * clamp(albedo_luma, 0.0, 1.0);
+        thermal_pixel = spectral_planet_thermal_rgb(t_local, d_pixel)
+            * (visor_tint * thermal_emissivity);
     }
 
     let ambient_floor = mesh_u.doppler_params.w;

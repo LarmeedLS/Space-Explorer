@@ -358,6 +358,137 @@ fn spectral_planet_thermal_rgb(rest_temp_k: f32, total_doppler: f32) -> vec3<f32
     return spectral_blackbody_rgb(t_eff) * (intensity_fade * beaming_mult);
 }
 
+// Analytical per-pixel surface temperature (K) for planets, moons & irregular BVH bodies.
+// `thermal_profile = (t_night_k, t_subsolar_k, lag_rad, style_flags)`:
+// - style 0.0: rocky / airless / icy diurnal Stefan-Boltzmann radiative equilibrium + albedo absorption
+// - style 1.0: gas / ice giant (darker cloud belts probe deeper warmer levels, bright zones are cooler)
+// - style 2.0: volcanic moon (Io: cold sulfur plains + scorching ~1,150 K dark silicate volcanic calderas)
+// - style 3.0: dense greenhouse / internal-heat atmosphere (Venus, Titan, Planet Nine)
+fn eval_local_planet_temperature(
+    n_local: vec3<f32>,
+    sun_local: vec3<f32>,
+    albedo_luma: f32,
+    thermal_profile: vec4<f32>,
+    shadow_vis: f32,
+) -> f32 {
+    let t_night = thermal_profile.x;
+    let t_sub = thermal_profile.y;
+    let lag = thermal_profile.z;
+    let style = thermal_profile.w;
+
+    // Rotate sun_local by +lag around body-local +Y to align with the afternoon thermal-inertia peak
+    let c_lag = cos(lag);
+    let s_lag = sin(lag);
+    let sun_lag = vec3<f32>(
+        sun_local.x * c_lag + sun_local.z * s_lag,
+        sun_local.y,
+        -sun_local.x * s_lag + sun_local.z * c_lag,
+    );
+    let ndotl_lag = dot(n_local, sun_lag);
+    let lat_abs = abs(n_local.y);
+    // Approximate perceptual lightness from linear albedo luminance in a single sqrt
+    let luma_srgb = sqrt(max(albedo_luma, 0.0));
+
+    if style > 2.5 {
+        // Dense greenhouse (Venus, Titan, Planet Nine): nearly isothermal with subtle equatorial/day warmth
+        let eq_warm = 1.0 - 0.35 * lat_abs * lat_abs;
+        let day_blend = 0.5 + 0.5 * ndotl_lag;
+        return mix(t_night, t_sub, clamp(0.65 * eq_warm + 0.35 * day_blend, 0.0, 1.0));
+    }
+
+    if style > 0.5 && style < 1.5 {
+        // Gas & ice giants (Jupiter, Saturn, Uranus, Neptune):
+        // Darker belts probe deeper, warmer pressure levels; bright ammonia/methane zones sit higher & colder.
+        let zone_cool = smoothstep(0.30, 0.78, luma_srgb);
+        let belt_temp = mix(t_sub, t_night, zone_cool);
+        let eq_mod = mix(1.03, 0.94, lat_abs * lat_abs);
+        let sun_mod = 1.0 + 0.025 * max(ndotl_lag, 0.0);
+        return clamp(belt_temp * eq_mod * sun_mod, t_night * 0.90, t_sub * 1.06);
+    }
+
+    // Rocky / airless / icy diurnal Stefan-Boltzmann radiative equilibrium + asymmetric dusk cooling gradient:
+    // Smooths out the infinite derivative of x^0.25 at ndotl = 0 and models subsurface regolith thermal
+    // inertia so the evening/dusk hemisphere cools gradually into night while pre-dawn stays cold.
+    let vis = clamp(shadow_vis, 0.0, 1.0);
+    let insol = max(ndotl_lag, 0.0) * vis;
+    let sb_floor = 0.39763536; // pow(0.025, 0.25)
+    let sb_inv_span = 1.6431952; // 1.0 / (pow(1.025, 0.25) - pow(0.025, 0.25))
+    let sb_day = clamp((sqrt(sqrt(insol + 0.025)) - sb_floor) * sb_inv_span, 0.0, 1.0);
+
+    // Prograde evening/dusk axis perpendicular to sun_local in the equatorial plane
+    let dusk_raw = vec3<f32>(sun_local.z, 0.0, -sun_local.x);
+    let dusk_len = length(dusk_raw);
+    let evening = select(
+        0.5,
+        clamp(dot(n_local, dusk_raw / max(dusk_len, 1e-4)) * 0.5 + 0.5, 0.0, 1.0),
+        dusk_len > 1e-4,
+    );
+    let dusk_cool = smoothstep(-0.70, 0.12, ndotl_lag) * mix(0.06, 0.30, evening) * clamp(vis, 0.45, 1.0);
+    let day_factor = clamp(sb_day + dusk_cool * (1.0 - sb_day), 0.0, 1.0);
+
+    // Darker regolith (lunar maria, Iapetus Cassini Regio, Pluto Cthulhu Macula) absorbs more sunlight
+    // than bright icy highlands -> hotter sunlit ground, cooler frost plains.
+    let absorption_mod = mix(1.09, 0.93, clamp((luma_srgb - 0.15) / 0.70, 0.0, 1.0));
+    let polar_cool = mix(1.0, 0.88, smoothstep(0.68, 1.0, lat_abs));
+    var t_local = mix(t_night, t_sub * absorption_mod, day_factor) * polar_cool;
+
+    if style > 1.5 && style < 2.5 {
+        // Io: tidal-heated dark silicate volcanic calderas/paterae (Loki Patera, Pele, Tvashtar, Pillan)
+        // reach ~1,380 K molten silicate crust temperatures! Taper polar dust caps (|lat| > ~65 deg).
+        let lat_gate = smoothstep(0.92, 0.78, lat_abs);
+        let caldera_mask = smoothstep(0.355, 0.255, luma_srgb) * lat_gate;
+        t_local = mix(t_local, 1380.0, caldera_mask);
+    }
+
+    return max(t_local, 5.0);
+}
+
+// Analytical per-pixel surface temperature (K) for Terra:
+// Combines real-time seasonal axial tilt (`sun_local.y`), latitude gradient, high ocean thermal inertia,
+// scorching subtropical deserts (Sahara, Arabia, Outback), freezing polar snow/ice caps, and afternoon lag.
+fn eval_terra_local_temperature(
+    n_local: vec3<f32>,
+    sun_local: vec3<f32>,
+    ocean_mask: f32,
+    day_albedo: vec3<f32>,
+) -> f32 {
+    // 0.35 rad (~1.3 hr) afternoon thermal-inertia lag around Terra's +Y spin axis
+    let c_lag = 0.9393727;
+    let s_lag = 0.3428978;
+    let sun_lag = vec3<f32>(
+        sun_local.x * c_lag + sun_local.z * s_lag,
+        sun_local.y,
+        -sun_local.x * s_lag + sun_local.z * c_lag,
+    );
+    let ndotl_lag = dot(n_local, sun_lag);
+
+    // Real astronomical seasons from Terra's 23.44 deg obliquity encoded in `sun_local.y`
+    let lat_abs = abs(n_local.y);
+    let lat_eff = clamp(abs(n_local.y - 0.55 * sun_local.y), 0.0, 1.0);
+
+    // Oceans: high heat capacity -> smooth ~301 K tropical to ~272 K polar with tiny ±1.5 K diurnal swing
+    let lat_safe = max(lat_eff, 1e-5);
+    let ocean_t = mix(301.0, 272.0, pow(lat_safe, 1.65)) + 1.5 * ndotl_lag;
+
+    // Land: strong latitude & seasonal gradient + biome classification from linear day albedo
+    let c_min = min(day_albedo.r, min(day_albedo.g, day_albedo.b));
+    let c_max = max(day_albedo.r, max(day_albedo.g, day_albedo.b));
+    let snow_mask = smoothstep(0.28, 0.55, c_min) * smoothstep(0.24, 0.06, c_max - c_min);
+    let sub_tropic = smoothstep(0.06, 0.18, lat_abs) * smoothstep(0.70, 0.50, lat_abs);
+    let sand_chroma = smoothstep(0.01, 0.10, day_albedo.r - day_albedo.g)
+        * smoothstep(0.01, 0.08, day_albedo.g - day_albedo.b)
+        * smoothstep(0.05, 0.18, day_albedo.r);
+    let desert_mask = sub_tropic * sand_chroma * (1.0 - snow_mask);
+
+    let land_base = mix(302.0, 226.0, pow(lat_safe, 1.45));
+    let diurnal_amp = mix(11.0, 20.0, desert_mask) * (1.0 - 0.45 * snow_mask);
+    let desert_day_boost = desert_mask * (18.0 * max(ndotl_lag, 0.0) - 4.0 * max(-ndotl_lag, 0.0));
+    let snow_cool = -18.0 * snow_mask;
+    let land_t = clamp(land_base + diurnal_amp * ndotl_lag + desert_day_boost + snow_cool, 205.0, 340.0);
+
+    return mix(land_t, ocean_t, clamp(ocean_mask, 0.0, 1.0));
+}
+
 // Continuous relativistic optical star beaming progression:
 // - Receding (D < 1): exact D^3 dimming into ruby red -> infrared.
 // - Approaching (D > 1): smooth D^3 rise into sustained blazing sapphire-blue Rayleigh-Jeans

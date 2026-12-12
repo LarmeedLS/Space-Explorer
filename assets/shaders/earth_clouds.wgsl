@@ -125,10 +125,17 @@ fn fragment(
     );
     let white_doppler = spectral_reflected_sunlight_rgb(vec3<f32>(1.0), d_pixel);
     let doppler_visor = white_doppler * visor_tint;
-    let thermal_pixel = spectral_planet_thermal_rgb(288.0, d_pixel) * visor_tint;
 
     // Smooth solar terminator across cloud tops with soft sunset/sunrise warmth
     let ndotl = dot(N, sun_dir);
+    // Per-pixel cloud-top thermal temperature (cooler high-altitude & polar cloud tops: 214..264 K)
+    var thermal_pixel = vec3<f32>(0.0);
+    if d_pixel * 275.0 > 800.0 {
+        let sun_local = normalize(quat_rotate(clouds.inv_rot_quat, sun_dir));
+        let lat_eff = clamp(abs(n_local.y - 0.55 * sun_local.y), 1e-5, 1.0);
+        let t_cloud = mix(264.0, 214.0, pow(lat_eff, 1.35)) - 18.0 * density + 6.0 * max(ndotl, 0.0);
+        thermal_pixel = spectral_planet_thermal_rgb(t_cloud, d_pixel) * visor_tint;
+    }
     let day_lit = smoothstep(-0.14, 0.22, ndotl) * (0.20 + 0.80 * max(ndotl, 0.0));
     let twilight = exp(-pow((ndotl + 0.01) / 0.14, 2.0));
     let cloud_sun_col = mix(vec3<f32>(1.0, 0.99, 0.98), vec3<f32>(1.0, 0.46, 0.20), twilight * 0.72);

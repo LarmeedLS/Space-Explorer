@@ -15,6 +15,7 @@
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
     spectral_planet_thermal_rgb,
+    eval_local_planet_temperature,
 }
 
 struct PlanetRaytraceUniformData {
@@ -54,6 +55,8 @@ struct PlanetRaytraceUniformData {
     eclipse_occ0_params: vec4<f32>,
     eclipse_occ1_rel_and_r: vec4<f32>,
     eclipse_occ1_params: vec4<f32>,
+    // Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad), w = style
+    thermal_profile: vec4<f32>,
 }
 
 struct PlanetFragOut {
@@ -133,11 +136,7 @@ fn fragment(
         planet.doppler_params.x,
     );
     let albedo_shifted = spectral_reflected_sunlight_rgb(albedo, d_pixel);
-    // Subtle physical IR emissivity variation across dark maria vs bright highlands (+/-8%)
     let albedo_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
-    let thermal_emissivity = 0.92 + 0.16 * clamp(albedo_luma, 0.0, 1.0);
-    let thermal_pixel = spectral_planet_thermal_rgb(planet.doppler_params.y, d_pixel)
-        * (visor_tint * thermal_emissivity);
 
     // 4. Observer-independent solar illumination (Lorentz-invariant day/night terminator)
     let ndotl_raw = dot(N_world, sun_dir);
@@ -177,6 +176,27 @@ fn fragment(
         let p_rel_body = quat_rotate(planet.rot_quat, p_local);
         eclipse_rgb = eval_celestial_eclipse_rgb(p_rel_body, sun_dir, planet.eclipse_occ0_rel_and_r, planet.eclipse_occ0_params)
             * eval_celestial_eclipse_rgb(p_rel_body, sun_dir, planet.eclipse_occ1_rel_and_r, planet.eclipse_occ1_params);
+    }
+
+    // Per-pixel physical thermal emission (diurnal Stefan-Boltzmann, gas-giant belts/zones, volcanic Io calderas,
+    // dense greenhouses) — gated so rest-frame overhead is 0 ms except Io's scorching dark volcanic paterae!
+    var thermal_pixel = vec3<f32>(0.0);
+    let is_volcanic = planet.thermal_profile.w > 1.5 && planet.thermal_profile.w < 2.5;
+    let t_max_est = select(planet.thermal_profile.y * 1.12, 1400.0, is_volcanic);
+    if d_pixel * t_max_est > 800.0 {
+        let sun_local = normalize(quat_rotate(planet.inv_rot_quat, sun_dir));
+        let eclipse_lum = dot(eclipse_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let shadow_vis = 0.65 + 0.35 * eclipse_lum;
+        let t_local = eval_local_planet_temperature(
+            n_local_geom,
+            sun_local,
+            albedo_luma,
+            planet.thermal_profile,
+            shadow_vis,
+        );
+        let thermal_emissivity = 0.92 + 0.16 * clamp(albedo_luma, 0.0, 1.0);
+        thermal_pixel = spectral_planet_thermal_rgb(t_local, d_pixel)
+            * (visor_tint * thermal_emissivity);
     }
 
     // Subtle specular sheen for icy worlds (Europa, Enceladus) & smooth gas giants
