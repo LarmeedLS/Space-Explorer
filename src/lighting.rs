@@ -9,7 +9,10 @@
 //!   Galilean moons on Jupiter, Mars on Phobos/Deimos, etc.)
 
 use bevy::math::{DQuat, DVec3, Vec4};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderRef, ShaderType};
+use bevy::render::storage::ShaderStorageBuffer;
 
 use crate::atmosphere::{AtmosphereLutBank, AtmosphereProfile, BakedAtmosphereLuts, TransmittanceGrid};
 
@@ -503,9 +506,13 @@ pub struct RelativisticSkyLighting {
 /// Evaluates RGB sky-ray transmittance in `[0, 1]` from `origin` along rest-frame unit direction `d_rest`
 /// against pre-filtered nearby celestial occluders (solid planets/moons/horizons, Bruneton/Hillaire
 /// atmospheric limb chords, and Saturn/Uranus planetary rings).
+///
+/// Uses a finite angular bundle footprint (`r_ray_ang`) via `eval_solar_disk_visibility` so each of the
+/// 32 sky rays transitions smoothly from `1.0 -> 0.0` as a planet's limb sweeps across it (zero popping!).
 #[inline]
 fn eval_sky_ray_transmittance(
     d_rest: DVec3,
+    r_ray_ang: f64,
     active_occs: &[(&SolarOccluderBody<'_>, DVec3, f64, f64)],
 ) -> DVec3 {
     let mut trans = DVec3::ONE;
@@ -526,38 +533,51 @@ fn eval_sky_ray_transmittance(
             continue;
         }
 
-        // Inside this body's atmosphere shell: use exact Bruneton/Hillaire LUT + solid horizon cutoff
+        // Inside this body's atmosphere shell: smooth horizon transition + Bruneton/Hillaire LUT
         if dist_body < r_outer {
             if let Some(atmo) = occ.atmosphere {
                 let up = (-to_body) / dist_body;
                 let mu = up.dot(d_rest).clamp(-1.0, 1.0);
                 let h_cur = (dist_body - occ.radius_m).max(0.0);
                 let sin_h = (h_cur * (dist_body + occ.radius_m)).sqrt() / dist_body;
-                if mu <= -sin_h {
+                let alpha_above = mu.asin() - (-sin_h).asin();
+                let vis = ((alpha_above + r_ray_ang) / (2.0 * r_ray_ang)).clamp(0.0, 1.0);
+                let smooth_vis = vis * vis * (3.0 - 2.0 * vis);
+                if smooth_vis <= 1e-5 {
                     return DVec3::ZERO;
                 }
+                let sample_mu = mu.max(-sin_h + 0.002);
+                let sin_sample = (1.0 - sample_mu * sample_mu).max(0.0).sqrt();
+                let tangent_dir = (d_rest - up * mu).normalize_or_zero();
+                let sample_dir = up * sample_mu + tangent_dir * sin_sample;
                 let t_atmo = eval_atmosphere_ray_transmittance_cpu(
                     &atmo.profile,
                     &atmo.transmittance_grid,
                     -to_body,
-                    d_rest,
+                    sample_dir,
                     1.0e18,
                 );
-                trans *= t_atmo;
+                trans *= t_atmo * smooth_vis;
                 continue;
             }
         }
 
         let proj = to_body.dot(d_rest);
-        if proj <= 0.0 {
+        let r_occ_ang = (occ.radius_m / dist_body.max(occ.radius_m)).clamp(0.0, 1.0).asin();
+        let perp = (to_body - d_rest * proj).length();
+        let alpha = perp.atan2(proj);
+        if alpha >= r_occ_ang + r_ray_ang + 0.03 {
             continue;
         }
-        let perp_sq = (to_body - d_rest * proj).length_squared();
-        if perp_sq <= occ.radius_m * occ.radius_m {
+
+        let disk_vis = eval_solar_disk_visibility(alpha, r_occ_ang, r_ray_ang);
+        if disk_vis <= 1e-5 {
             return DVec3::ZERO;
         }
+        trans *= disk_vis;
+
         if let Some(atmo) = occ.atmosphere {
-            if perp_sq < r_outer * r_outer {
+            if proj > 0.0 && perp > occ.radius_m && perp < r_outer {
                 let t_atmo = eval_atmosphere_ray_transmittance_cpu(
                     &atmo.profile,
                     &atmo.transmittance_grid,
@@ -653,7 +673,8 @@ pub fn evaluate_relativistic_sky_lighting(
     let t2 = flight_dir.cross(t1).normalize();
 
     let u_beta = ((beta as f32 - 0.40) / 0.60).clamp(0.0, 1.0);
-    let star_peak_lux = u_beta.powf(5.0) * 3_800.0;
+    // Balanced diffuse sky-beam lux (per-pixel specular sky & star reflections live in ship_sky_ibl.wgsl!)
+    let star_peak_lux = u_beta.powf(5.0) * 2_900.0;
     let d_apex = (gamma * (1.0 + beta)).max(1.0) as f32;
 
     // 32 deterministic Fibonacci rays: 1 exact forward apex + 24 forward-cone rays + 7 flank/aft rays.
@@ -717,8 +738,10 @@ pub fn evaluate_relativistic_sky_lighting(
         let cont_hdr = crate::stars::eval_cosmic_continuum_cpu(d_rest.as_vec3(), d_local, 1.0);
         let cont_lux_rgb = cont_hdr * (420.0 * sample_w);
 
-        // 3. Analytical rest-frame occlusion by planets, moons, rings, atmospheres & black hole horizons
-        let trans = eval_sky_ray_transmittance(d_rest, &active_occs).as_vec3();
+        // 3. Analytical rest-frame occlusion with continuous bundle angular footprint (0.14 rad)
+        //    so planetary limbs fade the sky beam smoothly instead of stepping discretely ray-by-ray!
+        let r_ray_ang = if i == 0 { 0.09 } else { 0.16 };
+        let trans = eval_sky_ray_transmittance(d_rest, r_ray_ang, &active_occs).as_vec3();
 
         unocc_star_weight_sum += base_star_w;
         let ray_star_unocc = star_chroma * (base_star_w * star_uv_ease * star_peak_lux);
@@ -784,6 +807,117 @@ pub fn evaluate_relativistic_sky_lighting(
         ambient_color,
         ambient_brightness,
     }
+}
+
+#[allow(dead_code)]
+mod ship_sky_material {
+    use super::*;
+
+    /// GPU uniform data for per-pixel ray-traced relativistic sky, individual star catalog,
+    /// cosmic continuum (CIB/CMB/synchrotron), and planetshine reflections on the shuttle hull
+    /// (`assets/shaders/ship_sky_ibl.wgsl`).
+    #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+    pub struct ShipSkyReflectionUniform {
+        /// xyz = relative rapidity for ray un-aberration (0 when F4 OFF), w = beta (0 when F5 OFF)
+        pub aber_rapidity_and_beta: Vec4,
+        /// xyz = unit flight direction, w = gamma (>= 1.0)
+        pub flight_dir_and_gamma: Vec4,
+        /// xyz = unit rest direction from shuttle toward Sol, w = solar proximity illuminance factor
+        pub sun_dir_and_intensity: Vec4,
+        /// x = canopy visor transmittance (0.15..1.0), y = doppler_enabled (1/0), z = aberration_enabled (1/0), w = sky_exposure (0..1)
+        pub flags_and_visor: Vec4,
+        /// Nearest occluder #0 (planet/moon/BH): xyz = unit dir from shuttle toward center, w = sin(ang_radius) = R / dist (0 = none)
+        pub occ0_dir_and_sin_r: Vec4,
+        /// Nearest occluder #0 planetshine bounce: rgb = linear surface albedo tint, a = bounce weight (0 for black hole)
+        pub occ0_albedo_and_lit: Vec4,
+        /// Second-nearest occluder #1
+        pub occ1_dir_and_sin_r: Vec4,
+        pub occ1_albedo_and_lit: Vec4,
+    }
+
+    /// `MaterialExtension` adding real per-pixel ray-traced relativistic sky, star catalog, CMB, and
+    /// planet-occluded planetshine reflections directly onto Bevy's `StandardMaterial` PBR ship hull.
+    #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+    pub struct ShipRelativisticSkyExtension {
+        #[uniform(100)]
+        pub uniform_data: ShipSkyReflectionUniform,
+        #[storage(101, read_only)]
+        pub star_cells: Handle<ShaderStorageBuffer>,
+        #[storage(102, read_only)]
+        pub star_entries: Handle<ShaderStorageBuffer>,
+    }
+
+    impl MaterialExtension for ShipRelativisticSkyExtension {
+        fn fragment_shader() -> ShaderRef {
+            "shaders/ship_sky_ibl.wgsl".into()
+        }
+    }
+}
+
+pub use ship_sky_material::{ShipRelativisticSkyExtension, ShipSkyReflectionUniform};
+
+/// Type alias for the shuttle's extended PBR material with per-pixel ray-traced sky & planetshine reflections.
+pub type ShipRelativisticSkyMaterial = ExtendedMaterial<StandardMaterial, ShipRelativisticSkyExtension>;
+
+/// Approximate linear rest-frame planetshine bounce tint `(rgb, weight)` for a named celestial body.
+/// Returns weight `0.0` for dark black hole horizons so they cast a pure black reflection silhouette.
+pub fn planetshine_bounce_for_body(name: Option<&str>, is_black_hole: bool) -> Vec4 {
+    if is_black_hole {
+        return Vec4::ZERO;
+    }
+    match name {
+        Some("Terra") => Vec4::new(0.28, 0.52, 0.88, 1.0),
+        Some("Venus") => Vec4::new(0.95, 0.84, 0.62, 1.0),
+        Some("Mars") => Vec4::new(0.76, 0.36, 0.22, 0.85),
+        Some("Jupiter") => Vec4::new(0.84, 0.68, 0.52, 0.95),
+        Some("Saturn") => Vec4::new(0.88, 0.78, 0.56, 0.90),
+        Some("Uranus") => Vec4::new(0.55, 0.82, 0.88, 0.85),
+        Some("Neptune") => Vec4::new(0.26, 0.48, 0.92, 0.85),
+        Some("Titan") => Vec4::new(0.82, 0.58, 0.24, 0.85),
+        Some("Io") => Vec4::new(0.88, 0.78, 0.34, 0.80),
+        Some("Europa") | Some("Enceladus") => Vec4::new(0.82, 0.86, 0.92, 0.90),
+        Some("Luna") | Some("Mercury") => Vec4::new(0.42, 0.41, 0.40, 0.65),
+        _ => Vec4::new(0.45, 0.45, 0.48, 0.65),
+    }
+}
+
+/// Packs the 2 largest-angular-radius celestial occluders around `origin` for per-pixel GPU
+/// reflection occlusion and planetshine bounce in `assets/shaders/ship_sky_ibl.wgsl`.
+pub fn pack_ship_reflection_occluders(
+    origin: DVec3,
+    candidates: &[(DVec3, f64, Vec4)],
+) -> [(Vec4, Vec4); 2] {
+    let mut best: [(f64, Vec4, Vec4); 2] = [
+        (0.0, Vec4::ZERO, Vec4::ZERO),
+        (0.0, Vec4::ZERO, Vec4::ZERO),
+    ];
+
+    for &(pos, radius_m, albedo_lit) in candidates {
+        if radius_m <= 0.0 {
+            continue;
+        }
+        let to_body = pos - origin;
+        let dist = to_body.length();
+        if dist <= 1.0 {
+            continue;
+        }
+        let sin_r = (radius_m / dist).clamp(0.0, 0.9999);
+        // Ignore negligible bodies (< ~0.15 deg angular radius)
+        if sin_r < 0.0025 {
+            continue;
+        }
+        let dir = (to_body / dist).as_vec3();
+        let dir_sin = Vec4::new(dir.x, dir.y, dir.z, sin_r as f32);
+
+        if sin_r > best[0].0 {
+            best[1] = best[0];
+            best[0] = (sin_r, dir_sin, albedo_lit);
+        } else if sin_r > best[1].0 {
+            best[1] = (sin_r, dir_sin, albedo_lit);
+        }
+    }
+
+    [(best[0].1, best[0].2), (best[1].1, best[1].2)]
 }
 
 #[cfg(test)]
@@ -1069,5 +1203,48 @@ mod tests {
             cmb_lit.color,
             cmb_lit.illuminance_lux
         );
+    }
+
+    #[test]
+    fn test_ship_reflection_occluders_and_wgsl_shader_contract() {
+        let terra_r = 6_371_000.0;
+        let luna_r = 1_737_400.0;
+        let bh_r = 73_800.0;
+        let candidates = vec![
+            (
+                DVec3::new(0.0, -10_000_000.0, 0.0),
+                terra_r,
+                planetshine_bounce_for_body(Some("Terra"), false),
+            ),
+            (
+                DVec3::new(30_000_000.0, 0.0, 0.0),
+                luna_r,
+                planetshine_bounce_for_body(Some("Luna"), false),
+            ),
+            (
+                DVec3::new(0.0, 0.0, -500_000.0),
+                bh_r,
+                planetshine_bounce_for_body(None, true),
+            ),
+        ];
+        let [(occ0_dir_sin, occ0_alb), (occ1_dir_sin, occ1_alb)] =
+            pack_ship_reflection_occluders(DVec3::ZERO, &candidates);
+
+        // Terra has largest angular radius (0.6371), BH is second (0.1476), Luna is third (0.0579)
+        assert!((occ0_dir_sin.w - 0.6371).abs() < 1e-3);
+        assert!(occ0_dir_sin.y < -0.99);
+        assert!(occ0_alb.z > occ0_alb.x && occ0_alb.w > 0.5, "Terra planetshine must be blue-tinted");
+
+        assert!((occ1_dir_sin.w - (bh_r / 500_000.0) as f32).abs() < 1e-3);
+        assert_eq!(occ1_alb.w, 0.0, "Black hole silhouette must emit zero planetshine bounce");
+
+        // Verify ship_sky_ibl.wgsl exists and binds uniform(100) + star storage(101, 102)
+        let wgsl = std::fs::read_to_string("assets/shaders/ship_sky_ibl.wgsl").unwrap();
+        assert!(wgsl.contains("@group(2) @binding(100)"));
+        assert!(wgsl.contains("@group(2) @binding(101)"));
+        assert!(wgsl.contains("@group(2) @binding(102)"));
+        assert!(wgsl.contains("eval_ship_relativistic_sky_reflection"));
+        assert!(wgsl.contains("sample_reflected_catalog_stars"));
+        assert!(wgsl.contains("eval_cosmic_continuum"));
     }
 }

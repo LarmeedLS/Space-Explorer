@@ -9,6 +9,7 @@ mod update_prompt;
 pub use formatting::{
     exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg,
     format_beta_tape_readout, format_delta_to_c, format_minimal_beta_pct, format_speed_near_c,
+    format_time_scale,
 };
 pub use hud_full::{
     canopy_visor_ui_system, crosshair_hover_system, setup_ui, ship_flashlight_ui_system,

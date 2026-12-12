@@ -93,10 +93,11 @@ fn fragment(in: CmbVertexOutput) -> @location(0) vec4<f32> {
                 let inner_glare = exp(-pow(theta / 0.036, 2.0)) * 0.55;
                 let outer_scatter = exp(-theta / 0.052) * 0.14 * smoothstep(0.28, 0.04, theta);
 
-                // Broadband synchrotron white core + cool sapphire CMB Rayleigh-Jeans outer scatter
-                let white_core = vec3<f32>(1.0, 0.98, 0.96) * apex_lum;
-                let blue_rim = mix(apex_hdr, vec3<f32>(0.42, 0.70, 1.0) * apex_lum, 0.55);
-                let glare_rgb = (white_core * core + mix(white_core, blue_rim, 0.45) * inner_glare + blue_rim * outer_scatter) * comp_t;
+                // Diffraction glare inherits the TRUE spectral color of the forward apex (`apex_hdr`),
+                // with only subtle overexposed-center highlight desaturation — never painting fake blue
+                // over a 1,500..4,500 K crimson/golden-orange CMB orb!
+                let core_col = mix(apex_hdr, vec3<f32>(1.0, 0.99, 0.97) * apex_lum, 0.25);
+                let glare_rgb = (core_col * core + apex_hdr * (inner_glare + outer_scatter)) * comp_t;
                 hdr_rgb = max(hdr_rgb, glare_rgb);
             }
         }

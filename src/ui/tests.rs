@@ -615,6 +615,9 @@ fn test_autopilot_banner_full_minimal_and_hidden_modes() {
 
 #[test]
 fn test_format_time_scale_extreme_slow_mo_and_fast_forward() {
+    assert_eq!(format_time_scale(0.000001), "0.000001×");
+    assert_eq!(format_time_scale(0.000005), "0.000005×");
+    assert_eq!(format_time_scale(0.00001), "0.00001×");
     assert_eq!(format_time_scale(0.00005), "0.00005×");
     assert_eq!(format_time_scale(0.0001), "0.0001×");
     assert_eq!(format_time_scale(0.0005), "0.0005×");
@@ -624,4 +627,15 @@ fn test_format_time_scale_extreme_slow_mo_and_fast_forward() {
     assert_eq!(format_time_scale(0.25), "0.25×");
     assert_eq!(format_time_scale(1.0), "1.0×");
     assert_eq!(format_time_scale(100.0), "100.0×");
+    assert_eq!(format_time_scale(0.00000025), "0.00000025×");
+    assert_eq!(format_time_scale(1e-12), "1.0e-12×");
+
+    // Every configured preset in TIME_SCALE_PRESETS must show at least one non-zero digit
+    for &preset in crate::relativity::TIME_SCALE_PRESETS {
+        let formatted = format_time_scale(preset);
+        assert!(
+            formatted.chars().any(|c| matches!(c, '1'..='9')),
+            "Preset {preset} formatted with no visible non-zero digit: '{formatted}'"
+        );
+    }
 }

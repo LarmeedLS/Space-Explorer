@@ -263,6 +263,12 @@ fn main() {
             shadows_enabled: false,
             ..default()
         })
+        // Per-pixel GPU ray-traced relativistic sky, star catalog, CMB & planetshine reflections on the shuttle hull
+        .add_plugins(MaterialPlugin::<crate::lighting::ShipRelativisticSkyMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: true,
+            ..default()
+        })
         // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()

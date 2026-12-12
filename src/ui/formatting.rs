@@ -110,19 +110,32 @@ pub fn format_minimal_beta_pct(beta: f64, gamma: f64) -> String {
     }
 }
 
-pub(crate) fn format_time_scale(scale: f64) -> String {
-    if scale < 0.0001 {
-        format!("{:.5}×", scale)
-    } else if scale < 0.001 {
-        format!("{:.4}×", scale)
-    } else if scale < 0.01 {
-        format!("{:.3}×", scale)
-    } else if scale < 1.0 {
-        format!("{:.2}×", scale)
-    } else if (scale - scale.round()).abs() < 1e-4 {
-        format!("{:.1}×", scale)
+pub fn format_time_scale(scale: f64) -> String {
+    if !scale.is_finite() || scale <= 0.0 {
+        return "0.0×".to_string();
+    }
+    if scale >= 1.0 {
+        if (scale - scale.round()).abs() < 1e-4 {
+            return format!("{:.1}×", scale);
+        }
+        return format!("{:.2}×", scale);
+    }
+    if scale >= 0.01 {
+        return format!("{:.2}×", scale);
+    }
+    // Automatically compute the exact number of decimals needed so the leading non-zero digit
+    // (and any second significant digit like 0.00025) is always visible for any slow-mo preset!
+    let leading_decimals = (-scale.log10()).ceil().max(2.0) as usize;
+    if leading_decimals <= 9 {
+        let scaled = scale * 10_f64.powi(leading_decimals as i32);
+        let decimals = if (scaled - scaled.round()).abs() > 1e-4 {
+            leading_decimals + 1
+        } else {
+            leading_decimals
+        };
+        format!("{:.*}×", decimals, scale)
     } else {
-        format!("{:.2}×", scale)
+        format!("{:.1e}×", scale)
     }
 }
 

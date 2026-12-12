@@ -444,8 +444,8 @@ pub fn spawn_world(
             illuminance: 0.0,
             color: Color::srgb(0.35, 0.65, 1.0),
             shadows_enabled: false,
-            shadow_depth_bias: 0.05,
-            shadow_normal_bias: 2.2,
+            shadow_depth_bias: 0.16,
+            shadow_normal_bias: 3.2,
             ..default()
         },
         CascadeShadowConfigBuilder {
@@ -1206,6 +1206,7 @@ pub fn sun_light_tracking_system(
         (With<CosmicSearchlightDirectionalLight>, Without<SunDirectionalLight>),
     >,
     ambient_light: Option<ResMut<AmbientLight>>,
+    mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
 ) {
     let Ok(sol_upos) = sol_query.get_single() else {
         return;
@@ -1273,9 +1274,22 @@ pub fn sun_light_tracking_system(
 
         // 3. Unified Physical Solar Ray Trace (finite-disk eclipses + real Bruneton/Hillaire
         //    atmospheric RGB transmittance + Snell refraction + Saturn/Uranus ring shadows)
+        let mut refl_candidates: Vec<(DVec3, f64, Vec4)> = Vec::new();
+        let mut terra_pos_opt: Option<DVec3> = None;
         let occluders: Vec<crate::lighting::SolarOccluderBody<'_>> = occluders_query
             .iter()
             .map(|(body_ent, body_upos, body, nav_opt, earth_opt, tf_opt)| {
+                let body_name = if earth_opt.is_some() {
+                    terra_pos_opt = Some(body_upos.0);
+                    Some("Terra")
+                } else {
+                    nav_opt.map(|n| n.name)
+                };
+                refl_candidates.push((
+                    body_upos.0,
+                    body.physical_radius,
+                    crate::lighting::planetshine_bounce_for_body(body_name, false),
+                ));
                 let atmo = if earth_opt.is_some() {
                     atmo_luts.as_deref().map(|b| &b.terra)
                 } else {
@@ -1419,13 +1433,19 @@ pub fn sun_light_tracking_system(
             let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
             // Photon-capture shadow radius (3*sqrt(3)/2 * r_s) for black holes / collapsed stars,
             // or physical crust radius for neutron stars
-            let shadow_r =
-                if compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys {
-                    (2.598_076_211_353_316 * r_s).max(r_phys)
-                } else {
-                    r_phys
-                };
+            let is_bh_shadow =
+                compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+            let shadow_r = if is_bh_shadow {
+                (2.598_076_211_353_316 * r_s).max(r_phys)
+            } else {
+                r_phys
+            };
             if shadow_r > 0.0 {
+                refl_candidates.push((
+                    compact_upos.0,
+                    shadow_r,
+                    crate::lighting::planetshine_bounce_for_body(None, is_bh_shadow),
+                ));
                 sky_occluders.push(crate::lighting::SolarOccluderBody {
                     entity: Entity::PLACEHOLDER,
                     position: compact_upos.0,
@@ -1465,6 +1485,73 @@ pub fn sun_light_tracking_system(
         if let Some(mut ambient) = ambient_light {
             ambient.color = Color::LinearRgba(sky_lit.ambient_color);
             ambient.brightness = sky_lit.ambient_brightness;
+        }
+
+        // 5. Update Per-Pixel GPU Ray-Traced Relativistic Sky, Star Catalog, CMB & Planetshine Reflections
+        //    on the Shuttle's Extended PBR Materials (`assets/shaders/ship_sky_ibl.wgsl`, change-gated!)
+        if let Some(ref mut sky_mats) = ship_sky_mats {
+            let flight_dir_f32 = if rap.length_squared() > 1e-12 {
+                rap.normalize().as_vec3()
+            } else if vel.length_squared() > 1e-6 {
+                vel.normalize().as_vec3()
+            } else {
+                Vec3::NEG_Z
+            };
+            let aber_rap_f32 = if aberration_on {
+                rap.as_vec3()
+            } else {
+                Vec3::ZERO
+            };
+            let sky_exposure = if let (Some(t_pos), Some(bank)) = (terra_pos_opt, atmo_luts.as_deref()) {
+                crate::stars::compute_daytime_sky_star_visibility(
+                    shuttle_upos.0,
+                    t_pos,
+                    &bank.terra.profile,
+                )
+            } else {
+                1.0
+            };
+            let [(occ0_dir_sin, occ0_alb), (occ1_dir_sin, occ1_alb)] =
+                crate::lighting::pack_ship_reflection_occluders(shuttle_upos.0, &refl_candidates);
+            let sun_dir_f32 = sun_dir_rest.as_vec3();
+            let new_u = crate::lighting::ShipSkyReflectionUniform {
+                aber_rapidity_and_beta: Vec4::new(
+                    aber_rap_f32.x,
+                    aber_rap_f32.y,
+                    aber_rap_f32.z,
+                    if doppler_on { beta as f32 } else { 0.0 },
+                ),
+                flight_dir_and_gamma: Vec4::new(
+                    flight_dir_f32.x,
+                    flight_dir_f32.y,
+                    flight_dir_f32.z,
+                    (gamma as f32).max(1.0),
+                ),
+                sun_dir_and_intensity: Vec4::new(
+                    sun_dir_f32.x,
+                    sun_dir_f32.y,
+                    sun_dir_f32.z,
+                    proximity_factor,
+                ),
+                flags_and_visor: Vec4::new(
+                    visor_dim,
+                    if doppler_on { 1.0 } else { 0.0 },
+                    if aberration_on { 1.0 } else { 0.0 },
+                    sky_exposure,
+                ),
+                occ0_dir_and_sin_r: occ0_dir_sin,
+                occ0_albedo_and_lit: occ0_alb,
+                occ1_dir_and_sin_r: occ1_dir_sin,
+                occ1_albedo_and_lit: occ1_alb,
+            };
+            let any_changed = sky_mats
+                .iter()
+                .any(|(_, m)| m.extension.uniform_data != new_u);
+            if any_changed {
+                for (_, m) in sky_mats.iter_mut() {
+                    m.extension.uniform_data = new_u;
+                }
+            }
         }
     }
 }
@@ -1518,6 +1605,14 @@ pub fn configure_ship_materials_system(
     children_query: Query<&Children>,
     unconfigured_meshes: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Without<ShipMaterialConfigured>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
+    star_catalog_gpu: Option<Res<crate::stars::StarCatalogGpuBuffers>>,
+    mut upgraded_cache: Local<
+        std::collections::HashMap<
+            AssetId<StandardMaterial>,
+            Handle<crate::lighting::ShipRelativisticSkyMaterial>,
+        >,
+    >,
 ) {
     for root in ship_root_query.iter() {
         let mut stack = vec![root];
@@ -1529,6 +1624,7 @@ pub fn configure_ship_materials_system(
             }
 
             if let Ok((mesh_entity, mat_handle)) = unconfigured_meshes.get(entity) {
+                let mut cloned_base: Option<StandardMaterial> = None;
                 if let Some(mat) = materials.get_mut(&mat_handle.0) {
                     mat.double_sided = true;
                     mat.cull_mode = None;
@@ -1545,10 +1641,47 @@ pub fn configure_ship_materials_system(
                     } else {
                         mat.emissive = LinearRgba::BLACK;
                     }
+                    cloned_base = Some(mat.clone());
                 }
-                commands
-                    .entity(mesh_entity)
-                    .insert((ShipMaterialConfigured, RenderLayers::layer(1)));
+
+                // Upgrade hull StandardMaterial -> ExtendedMaterial with per-pixel ray-traced
+                // relativistic sky, star catalog, CMB & planetshine reflections (`ship_sky_ibl.wgsl`)!
+                if let (Some(base), Some(ref mut sky_mats), Some(ref star_gpu)) = (
+                    cloned_base,
+                    ship_sky_mats.as_mut(),
+                    star_catalog_gpu.as_ref(),
+                ) {
+                    let ext_handle = upgraded_cache
+                        .entry(mat_handle.0.id())
+                        .or_insert_with(|| {
+                            sky_mats.add(crate::lighting::ShipRelativisticSkyMaterial {
+                                base,
+                                extension: crate::lighting::ShipRelativisticSkyExtension {
+                                    uniform_data: crate::lighting::ShipSkyReflectionUniform {
+                                        flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+                                        sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+                                        flags_and_visor: Vec4::new(1.0, 1.0, 1.0, 1.0),
+                                        ..default()
+                                    },
+                                    star_cells: star_gpu.star_cells.clone(),
+                                    star_entries: star_gpu.star_entries.clone(),
+                                },
+                            })
+                        })
+                        .clone();
+                    commands
+                        .entity(mesh_entity)
+                        .remove::<MeshMaterial3d<StandardMaterial>>()
+                        .insert((
+                            MeshMaterial3d(ext_handle),
+                            ShipMaterialConfigured,
+                            RenderLayers::layer(1),
+                        ));
+                } else {
+                    commands
+                        .entity(mesh_entity)
+                        .insert((ShipMaterialConfigured, RenderLayers::layer(1)));
+                }
             }
         }
     }
