@@ -128,7 +128,15 @@ fn fragment(
         } else {
             beaming = clamp(pow(d_pixel, 1.25), 1.0, 3.5);
         }
-        corona_hdr = chroma * (base_peak * beaming);
+        var final_chroma = chroma;
+        var final_peak = base_peak * beaming;
+        if t_eff > 6500.0 {
+            let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
+            let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
+            final_chroma = mix(final_chroma, vec3<f32>(0.02, 0.22, 1.0), blue_t);
+            final_peak = mix(final_peak, min(final_peak, 11.0), blue_t);
+        }
+        corona_hdr = final_chroma * final_peak;
     }
 
     // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening for Sol's corona

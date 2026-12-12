@@ -72,14 +72,19 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
         let cap = select(4.5, 2.2, visor_mode > 1.5);
         beaming = clamp(pow(d_pixel, 1.35), 1.0, cap);
     }
-    // Preserve electric sapphire-blue saturation under high-gamma blueshift (> 9,000 K)
-    var out_col = chroma * (base_peak * beaming);
-    if t_eff > 9000.0 && visor_mode < 1.5 {
-        let blue_t = smoothstep(9000.0, 22000.0, t_eff);
-        let sapphire = vec3<f32>(0.18, 0.45, 1.0) * (base_peak * beaming);
-        out_col = mix(out_col, sapphire, blue_t * 0.55);
+    // Preserve vivid electric sapphire-blue saturation under ACES Fitted tonemapping + Bloom
+    // above 6,500 K (matches cosmic_sky.wgsl & sol_doppler_hdr_color so a 20,000..40,000 K
+    // blueshifted Sol unmistakably glows electric blue instead of clipping all channels to white!)
+    var final_chroma = chroma;
+    var final_peak = base_peak * beaming;
+    if t_eff > 6500.0 && visor_mode < 1.5 {
+        let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
+        let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
+        final_chroma = mix(final_chroma, vec3<f32>(0.02, 0.22, 1.0), blue_t);
+        let blue_cap = select(26.0, 9.5, visor_mode > 0.5);
+        final_peak = mix(final_peak, min(final_peak, blue_cap), blue_t);
     }
-    return out_col;
+    return final_chroma * final_peak;
 }
 
 @fragment

@@ -362,6 +362,65 @@ impl SpectralClass {
     }
 }
 
+/// Light-years per parsec (`1 pc = 3.261563777 ly`)
+pub const PC_TO_LY: f32 = 3.261_563_8;
+
+/// Embedded compact binary real-star catalog (`assets/data/real_stars.bin`, ~178 KiB):
+/// ~9,133 real Hipparcos / Yale Bright Star Catalog / Gliese stars (`V <= 6.5` plus all stars within 30 ly),
+/// built offline via `tools/build_star_catalog.py`.
+const REAL_STARS_BIN: &[u8] = include_bytes!("../assets/data/real_stars.bin");
+
+/// Single real astronomical star parsed from `assets/data/real_stars.bin`.
+#[derive(Clone, Copy, Debug)]
+pub struct RealStarRecord {
+    /// 3D J2000 Heliocentric Ecliptic position in light-years (`icrs_j2000_to_bevy_position` frame)
+    pub pos_ly: Vec3,
+    /// Absolute visual magnitude `M_V` consistent with `pos_ly.length()` and apparent visual magnitude `V`
+    pub abs_mag: f32,
+    /// Effective blackbody photosphere temperature (K) via Ballesteros `(B-V)` calibration
+    pub temp_k: f32,
+}
+
+impl RealStarRecord {
+    /// Computes exact apparent visual magnitude `V` as observed from any 3D heliocentric position `obs_pos_ly`.
+    #[inline]
+    pub fn apparent_mag_from(&self, obs_pos_ly: Vec3) -> f32 {
+        let dist_ly = (self.pos_ly - obs_pos_ly).length().max(1e-4);
+        let dist_pc = dist_ly / PC_TO_LY;
+        self.abs_mag + 5.0 * (dist_pc / 10.0).log10()
+    }
+}
+
+/// Parses the embedded binary real-star catalog (`assets/data/real_stars.bin`) in `< 0.2 ms` with
+/// zero runtime disk I/O (100% self-contained inside portable Linux & Windows release executables).
+pub fn load_real_star_catalog() -> Vec<RealStarRecord> {
+    let bytes = REAL_STARS_BIN;
+    if bytes.len() < 16 || &bytes[0..4] != b"SPST" {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if version != 1 || bytes.len() < 16 + count * 20 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 16 + i * 20;
+        let px = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let py = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        let pz = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+        let abs_mag = f32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+        let temp_k = f32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
+        out.push(RealStarRecord {
+            pos_ly: Vec3::new(px, py, pz),
+            abs_mag,
+            temp_k,
+        });
+    }
+    out
+}
+
 /// Cube-map spatial bucket grid resolution per face (`6 * 32 * 32 = 6,144` cells)
 pub const STAR_GRID_RES: usize = 32;
 
@@ -1318,5 +1377,71 @@ mod tests {
             near_gal_plane > near_gal_poles * 3,
             "Milky Way belt ({near_gal_plane}) must be >3x denser than galactic poles ({near_gal_poles})"
         );
+    }
+
+    #[test]
+    fn test_real_hipparcos_star_catalog_binary_and_landmarks() {
+        let stars = load_real_star_catalog();
+        assert!(
+            stars.len() > 9_000,
+            "Real naked-eye + nearby catalog must contain >9,000 stars, got {}",
+            stars.len()
+        );
+        for s in &stars {
+            assert!(
+                s.pos_ly.is_finite() && s.pos_ly.length() > 0.5,
+                "Every real star must have finite non-zero 3D light-year position: {:?}",
+                s
+            );
+            assert!(
+                s.abs_mag.is_finite() && s.temp_k >= 2_400.0 && s.temp_k <= 32_000.0,
+                "Every real star must have physical magnitude & temperature: {:?}",
+                s
+            );
+        }
+
+        // Brightest star (index 0) must be Sirius (V ~ -1.44, d ~ 8.60 ly, T ~ 10,000 K)
+        let sirius = stars[0];
+        let sirius_v = sirius.apparent_mag_from(Vec3::ZERO);
+        let sirius_d = sirius.pos_ly.length();
+        assert!((sirius_v - (-1.44)).abs() < 0.08, "Sirius V should be ~-1.44, got {sirius_v}");
+        assert!((sirius_d - 8.60).abs() < 0.25, "Sirius distance should be ~8.60 ly, got {sirius_d}");
+        assert!(sirius.temp_k > 9_000.0 && sirius.temp_k < 11_000.0);
+
+        // Verify iconic landmark stars match exact J2000 sky positions, distances, magnitudes & colors:
+        // (name, ra_deg, dec_deg, expected_v, expected_dist_ly, min_temp_k, max_temp_k)
+        let landmarks: [(&str, f64, f64, f32, f32, f32, f32); 7] = [
+            ("Sirius", 101.287, -16.716, -1.44, 8.60, 9_000.0, 11_000.0),
+            ("Polaris", 37.954, 89.264, 1.97, 432.6, 5_200.0, 6_600.0),
+            ("Betelgeuse", 88.793, 7.407, 0.45, 498.0, 3_200.0, 4_200.0),
+            ("Rigel", 78.634, -8.202, 0.18, 862.8, 9_500.0, 14_000.0),
+            ("Vega", 279.235, 38.784, 0.03, 25.04, 9_000.0, 11_000.0),
+            ("Antares", 247.352, -26.432, 1.06, 553.8, 2_900.0, 3_800.0),
+            ("Proxima Centauri", 217.429, -62.679, 11.01, 4.23, 2_800.0, 3_800.0),
+        ];
+
+        for (name, ra_deg, dec_deg, exp_v, exp_d, t_min, t_max) in landmarks {
+            let target_dir =
+                crate::ephemeris::icrs_j2000_to_bevy_position(ra_deg, dec_deg, 1.0).as_vec3();
+            let found = stars.iter().find(|s| {
+                let d_dir = s.pos_ly.normalize();
+                let ang_err_deg = (d_dir - target_dir).length().to_degrees();
+                let v = s.apparent_mag_from(Vec3::ZERO);
+                ang_err_deg < 0.25 && (v - exp_v).abs() < 0.25
+            });
+            let s = found.unwrap_or_else(|| {
+                panic!("Landmark star {name} (V={exp_v}, RA={ra_deg}, Dec={dec_deg}) missing from real_stars.bin")
+            });
+            let d = s.pos_ly.length();
+            assert!(
+                (d - exp_d).abs() / exp_d < 0.08,
+                "{name} distance mismatch: got {d:.2} ly, expected ~{exp_d:.2} ly"
+            );
+            assert!(
+                s.temp_k >= t_min && s.temp_k <= t_max,
+                "{name} temperature out of range: got {} K, expected [{t_min}, {t_max}]",
+                s.temp_k
+            );
+        }
     }
 }
