@@ -436,7 +436,7 @@ pub fn spawn_world(
         Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // 1c. Dynamic Cosmic Searchlight Directional Light (Relativistic Starfield Beaming on both universe & ship)
+    // 1c. Dynamic Relativistic Sky Directional Light (physically integrated & planet-occluded sky beaming + self-shadows)
     commands.spawn((
         CosmicSearchlightDirectionalLight,
         RenderLayers::from_layers(&[0, 1]),
@@ -444,8 +444,18 @@ pub fn spawn_world(
             illuminance: 0.0,
             color: Color::srgb(0.35, 0.65, 1.0),
             shadows_enabled: false,
+            shadow_depth_bias: 0.05,
+            shadow_normal_bias: 2.2,
             ..default()
         },
+        CascadeShadowConfigBuilder {
+            num_cascades: 2,
+            minimum_distance: 0.1,
+            first_cascade_far_bound: 45.0,
+            maximum_distance: 260.0,
+            ..default()
+        }
+        .build(),
         Transform::from_xyz(0.0, 0.0, -150.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -1399,75 +1409,62 @@ pub fn sun_light_tracking_system(
             }
         }
 
-        // 4. Relativistic Cosmic Searchlight Directional Light & Ambient Illumination:
-        // In the resting celestial frame, background starlight is subtle, isotropic, and neutral-white.
-        // As beta exceeds ~0.40 and approaches 1.0, relativistic aberration compresses stars into a forward cone
-        // and Doppler effect blueshifts their radiation.
-        // Below beta = 0.50 (cone > 105°), starlight remains subtle and diffuse.
-        // At beta = 0.80 (cone ~ 73°), starlight provides gentle, moody contouring (~200 lux) without specular blowout.
-        // Only as beta approaches 0.96+ (cone < 30°) and 0.99+ (cone < 15°) does it intensify into a powerful beam.
-        let searchlight_lux = if doppler_on && rel_state_opt.map_or(false, |r| r.beta > 0.40) {
-            let rel = rel_state_opt.unwrap();
-            let beta = rel.beta as f32;
-            let flight_dir = if rel.velocity.length_squared() > 1e-6 {
-                rel.velocity.normalize().as_vec3()
-            } else {
-                -Vec3::Z
-            };
-
-            // Incoming starlight arrives from the forward flight direction towards the craft
-            let searchlight_ray_dir = -flight_dir;
-
-            // Normalized relativistic compression factor u in [0.0, 1.0] from beta = 0.40 to 1.0
-            let u = ((beta - 0.40) / 0.60).clamp(0.0, 1.0);
-            // Power curve (u^8.0) ensures soft starlight (~230 lux) at beta = 0.80 and exponential surge toward c
-            let beam_factor = u.powf(8.0);
-            let lux = (beam_factor * 6_000.0 * visor_dim).clamp(0.0, 6_000.0);
-
-            if let Ok((mut s_tf, mut s_light)) = searchlight_query.get_single_mut() {
-                s_tf.translation = -searchlight_ray_dir * 150.0;
-                *s_tf = s_tf.looking_to(searchlight_ray_dir, Vec3::Y);
-                s_light.illuminance = lux;
-
-                // Color transition matching the Doppler shift of the Milky Way star catalog:
-                // At low beta: Average resting starlight (creamy diamond white, ~6,000 K)
-                // At beta ~ 0.80: Pale diamond with subtle cyan tinge
-                // At beta ~ 0.95: Electric cyan-blue
-                // At beta ~ 1.00: Deep electric sapphire blue
-                let r = (1.00 * (1.0 - u) + 0.18 * u).max(0.05);
-                let g = (0.94 * (1.0 - u) + 0.48 * u).max(0.10);
-                let b = 0.88 * (1.0 - u) + 1.85 * u;
-                s_light.color = Color::LinearRgba(LinearRgba::new(r, g, b, 1.0));
+        // 4. Physically Integrated & Planet-Occluded Relativistic Sky Illumination on the Ship:
+        //    Traces a 32-ray importance-sampled bundle over the relativistic aberration cone against
+        //    every nearby planet, moon, ring system, atmosphere, and compact-object shadow horizon.
+        //    Hiding behind Terra/Luna/Jupiter/Gaia BH1 cleanly blocks the relativistic sky beam!
+        let mut sky_occluders = occluders;
+        for (compact_upos, compact, body_opt) in compact_stars_query.iter() {
+            let r_s = compact.schwarzschild_radius_m(c_now);
+            let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+            // Photon-capture shadow radius (3*sqrt(3)/2 * r_s) for black holes / collapsed stars,
+            // or physical crust radius for neutron stars
+            let shadow_r =
+                if compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys {
+                    (2.598_076_211_353_316 * r_s).max(r_phys)
+                } else {
+                    r_phys
+                };
+            if shadow_r > 0.0 {
+                sky_occluders.push(crate::lighting::SolarOccluderBody {
+                    entity: Entity::PLACEHOLDER,
+                    position: compact_upos.0,
+                    radius_m: shadow_r,
+                    atmosphere: None,
+                    ring: None,
+                });
             }
+        }
 
-            lux
-        } else {
-            if let Ok((_, mut s_light)) = searchlight_query.get_single_mut() {
-                s_light.illuminance = 0.0;
+        let (rap, vel, beta, gamma) = rel_state_opt
+            .map(|r| (r.rapidity, r.velocity, r.beta, r.gamma))
+            .unwrap_or((DVec3::ZERO, DVec3::ZERO, 0.0, 1.0));
+        let sky_lit = crate::lighting::evaluate_relativistic_sky_lighting(
+            shuttle_upos.0,
+            rap,
+            vel,
+            beta,
+            gamma,
+            aberration_on,
+            doppler_on,
+            visor_dim,
+            &sky_occluders,
+        );
+
+        if let Ok((mut s_tf, mut s_light)) = searchlight_query.get_single_mut() {
+            s_light.illuminance = sky_lit.illuminance_lux;
+            s_light.color = Color::LinearRgba(sky_lit.color);
+            // Dynamically enable local ship self-shadows ONLY while the sky beam is active (0 ms cost at rest!)
+            s_light.shadows_enabled = sky_lit.illuminance_lux > 5.0;
+            if sky_lit.illuminance_lux > 0.0 {
+                s_tf.translation = -sky_lit.light_ray_dir * 150.0;
+                *s_tf = s_tf.looking_to(sky_lit.light_ray_dir, Vec3::Y);
             }
-            0.0
-        };
+        }
 
         if let Some(mut ambient) = ambient_light {
-            let base_ambient = LinearRgba::new(0.35, 0.45, 0.65, 1.0);
-            let rest_ambient = 4.0;
-            if doppler_on && rel_state_opt.map_or(false, |r| r.beta > 0.40) {
-                let beta = rel_state_opt.unwrap().beta as f32;
-                let u = ((beta - 0.40) / 0.60).clamp(0.0, 1.0);
-                let color_t = u.powf(2.0);
-                let ambient_blue = LinearRgba::new(
-                    base_ambient.red * (1.0 - 0.45 * color_t),
-                    base_ambient.green * (1.0 - 0.15 * color_t) + 0.10 * color_t,
-                    base_ambient.blue * (1.0 + 0.6 * color_t),
-                    1.0,
-                );
-                ambient.color = Color::LinearRgba(ambient_blue);
-                // Ambient brightness scales gently with forward searchlight
-                ambient.brightness = ((rest_ambient + searchlight_lux * 0.015) * visor_dim).clamp(1.0, 120.0);
-            } else {
-                ambient.color = Color::LinearRgba(base_ambient);
-                ambient.brightness = rest_ambient * visor_dim;
-            }
+            ambient.color = Color::LinearRgba(sky_lit.ambient_color);
+            ambient.brightness = sky_lit.ambient_brightness;
         }
     }
 }
@@ -1850,6 +1847,30 @@ mod tests {
 
         let s_light = app.world().get::<DirectionalLight>(searchlight_ent).unwrap();
         assert_eq!(s_light.illuminance, 0.0, "Searchlight illuminance must be 0.0 lux at beta = 0.15");
+        assert!(!s_light.shadows_enabled, "Sky beam self-shadows must turn off at rest for 0 ms GPU cost");
+
+        // Now fly at beta = 0.90 directly toward an occluding planet (Terra at 100 km ahead) -> beam MUST be blocked!
+        let mut rel_state = app.world_mut().query::<&mut RelativisticState>().single_mut(app.world_mut());
+        rel_state.beta = beta;
+        rel_state.rapidity = rap;
+        rel_state.velocity = v;
+        rel_state.gamma = gamma;
+        app.world_mut().spawn((
+            UniversalPosition(DVec3::new(0.0, 0.0, 100_000_000.0 - 6_471_000.0)),
+            crate::celestial::CelestialBody {
+                physical_radius: 6_371_000.0,
+                mass_kg: 5.972e24,
+            },
+            crate::celestial::KeplerOrbit::circular(None, 1.496e11, 0.0, 31_557_600.0, 0.0),
+        ));
+        app.update();
+
+        let s_light_occ = app.world().get::<DirectionalLight>(searchlight_ent).unwrap();
+        assert!(
+            s_light_occ.illuminance < 100.0,
+            "Planet blocking ~80° of the forward aberration cone must cut >93% of relativistic sky glow, got {} lux",
+            s_light_occ.illuminance
+        );
     }
 
     #[test]

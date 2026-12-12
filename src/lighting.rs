@@ -481,6 +481,311 @@ pub fn lookup_body_atmosphere<'a>(
     lut_bank.and_then(|b| b.for_planet_opt(name))
 }
 
+/// Result of physically integrating the unoccluded relativistic sky (blueshifted Milky Way stars +
+/// 20 K galactic dust CIB + 2.7255 K CMB + synchrotron radio) against all nearby celestial occluders.
+#[derive(Clone, Copy, Debug)]
+pub struct RelativisticSkyLighting {
+    /// Unit direction the net unoccluded relativistic sky beam travels TOWARD the ship (`-obs_sky_dir`).
+    pub light_ray_dir: Vec3,
+    /// Physical linear RGB color of the integrated unoccluded sky beam.
+    pub color: LinearRgba,
+    /// Physical directional illuminance (lux) hitting the ship hull (`0.0` when sub-relativistic or occluded).
+    pub illuminance_lux: f32,
+    /// Unoccluded fraction `[0, 1]` of the relativistic sky flux (attenuates ambient light in planetary shadow).
+    #[allow(dead_code)]
+    pub unoccluded_sky_fraction: f32,
+    /// Physical ambient sky tint matching the unoccluded relativistic sky.
+    pub ambient_color: LinearRgba,
+    /// Physical ambient sky brightness (drops cleanly in planetary shadow — zero fake blue glow behind planets!).
+    pub ambient_brightness: f32,
+}
+
+/// Evaluates RGB sky-ray transmittance in `[0, 1]` from `origin` along rest-frame unit direction `d_rest`
+/// against pre-filtered nearby celestial occluders (solid planets/moons/horizons, Bruneton/Hillaire
+/// atmospheric limb chords, and Saturn/Uranus planetary rings).
+#[inline]
+fn eval_sky_ray_transmittance(
+    d_rest: DVec3,
+    active_occs: &[(&SolarOccluderBody<'_>, DVec3, f64, f64)],
+) -> DVec3 {
+    let mut trans = DVec3::ONE;
+    for &(occ, to_body, dist_body, r_outer) in active_occs {
+        if let Some((r_in, r_out, strength, inv_rot)) = occ.ring {
+            if dist_body < r_out * 25.0 {
+                let ring_t = eval_ring_shadow_transmission(
+                    -to_body, d_rest, r_in, r_out, strength, inv_rot,
+                ) as f64;
+                trans *= ring_t;
+            }
+        }
+
+        if dist_body <= occ.radius_m {
+            if to_body.dot(d_rest) > 0.0 {
+                return DVec3::ZERO;
+            }
+            continue;
+        }
+
+        // Inside this body's atmosphere shell: use exact Bruneton/Hillaire LUT + solid horizon cutoff
+        if dist_body < r_outer {
+            if let Some(atmo) = occ.atmosphere {
+                let up = (-to_body) / dist_body;
+                let mu = up.dot(d_rest).clamp(-1.0, 1.0);
+                let h_cur = (dist_body - occ.radius_m).max(0.0);
+                let sin_h = (h_cur * (dist_body + occ.radius_m)).sqrt() / dist_body;
+                if mu <= -sin_h {
+                    return DVec3::ZERO;
+                }
+                let t_atmo = eval_atmosphere_ray_transmittance_cpu(
+                    &atmo.profile,
+                    &atmo.transmittance_grid,
+                    -to_body,
+                    d_rest,
+                    1.0e18,
+                );
+                trans *= t_atmo;
+                continue;
+            }
+        }
+
+        let proj = to_body.dot(d_rest);
+        if proj <= 0.0 {
+            continue;
+        }
+        let perp_sq = (to_body - d_rest * proj).length_squared();
+        if perp_sq <= occ.radius_m * occ.radius_m {
+            return DVec3::ZERO;
+        }
+        if let Some(atmo) = occ.atmosphere {
+            if perp_sq < r_outer * r_outer {
+                let t_atmo = eval_atmosphere_ray_transmittance_cpu(
+                    &atmo.profile,
+                    &atmo.transmittance_grid,
+                    -to_body,
+                    d_rest,
+                    1.0e18,
+                );
+                trans *= t_atmo;
+            }
+        }
+    }
+    trans
+}
+
+/// Physically integrates the unoccluded relativistic sky (blueshifted Milky Way starfield + 20 K galactic
+/// dust CIB + 2.7255 K CMB + synchrotron radio) using a deterministic 32-ray importance-sampled bundle
+/// tested analytically against every nearby planet, moon, ring system, and compact-object horizon.
+///
+/// - Completely eliminates fake blue light bleeding through planets when hidden behind Terra/Luna/Jupiter.
+/// - Dynamically tilts the resultant light direction toward the unoccluded arc of the sky near horizons.
+/// - Shifts hull color authentically from Milky Way sapphire-blue stars -> crimson/orange/white CMB -> synchrotron.
+pub fn evaluate_relativistic_sky_lighting(
+    origin: DVec3,
+    rapidity: DVec3,
+    velocity: DVec3,
+    beta: f64,
+    gamma: f64,
+    aberration_on: bool,
+    doppler_on: bool,
+    visor_dim: f32,
+    occluders: &[SolarOccluderBody<'_>],
+) -> RelativisticSkyLighting {
+    // 1. Pre-filter nearby occluders (angular radius > ~0.1 deg or within ring range) & compute resting sky solid angle
+    let mut active_occs: Vec<(&SolarOccluderBody<'_>, DVec3, f64, f64)> = Vec::new();
+    let mut blocked_solid_frac = 0.0_f64;
+
+    for occ in occluders {
+        if occ.radius_m <= 0.0 {
+            continue;
+        }
+        let to_body = occ.position - origin;
+        let dist = to_body.length();
+        let atmo_h = occ.atmosphere.map_or(0.0, |a| a.profile.atmosphere_height_m);
+        let r_outer = occ.radius_m + atmo_h;
+        let ring_reach = occ.ring.map_or(0.0, |(_, r_out, _, _)| r_out * 25.0);
+
+        if dist < r_outer * 600.0 || dist < ring_reach {
+            active_occs.push((occ, to_body, dist, r_outer));
+            let sin_ang = (occ.radius_m / dist.max(occ.radius_m)).clamp(0.0, 1.0);
+            let cos_ang = (1.0 - sin_ang * sin_ang).max(0.0).sqrt();
+            // Fraction of full 4pi sphere blocked by this globe (0.50 when sitting right on surface)
+            blocked_solid_frac += 0.5 * (1.0 - cos_ang);
+        }
+    }
+
+    let base_ambient = LinearRgba::new(0.35, 0.45, 0.65, 1.0);
+    let rest_sky_vis = (1.0 - blocked_solid_frac.min(0.85)) as f32;
+    let rest_ambient = 4.0 * rest_sky_vis;
+
+    let flight_dir = if rapidity.length_squared() > 1e-12 {
+        rapidity.normalize()
+    } else if velocity.length_squared() > 1e-6 {
+        velocity.normalize()
+    } else {
+        DVec3::NEG_Z
+    };
+
+    if !doppler_on || beta <= 0.40 {
+        return RelativisticSkyLighting {
+            light_ray_dir: (-flight_dir).as_vec3(),
+            color: LinearRgba::new(0.35, 0.65, 1.0, 1.0),
+            illuminance_lux: 0.0,
+            unoccluded_sky_fraction: rest_sky_vis,
+            ambient_color: base_ambient,
+            ambient_brightness: (rest_ambient * visor_dim).clamp(0.5, 120.0),
+        };
+    }
+
+    let eff_rapidity = if rapidity.length_squared() > 1e-12 {
+        rapidity
+    } else {
+        let b_safe = beta.clamp(0.0, 0.999_999_999_999);
+        flight_dir * b_safe.atanh()
+    };
+
+    // Orthonormal basis around forward flight vector
+    let up_hint = if flight_dir.y.abs() > 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let t1 = flight_dir.cross(up_hint).normalize();
+    let t2 = flight_dir.cross(t1).normalize();
+
+    let u_beta = ((beta as f32 - 0.40) / 0.60).clamp(0.0, 1.0);
+    let star_peak_lux = u_beta.powf(5.0) * 3_800.0;
+    let d_apex = (gamma * (1.0 + beta)).max(1.0) as f32;
+
+    // 32 deterministic Fibonacci rays: 1 exact forward apex + 24 forward-cone rays + 7 flank/aft rays.
+    // Sampling in rest-frame cos(theta_rest) automatically matches the Lorentz aberration Jacobian at ANY gamma!
+    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
+    const N_FWD: usize = 24;
+    const N_AFT: usize = 7;
+
+    let mut unocc_star_weight_sum = 0.0_f32;
+    let mut occ_star_rgb = Vec3::ZERO;
+    let mut occ_cont_rgb = Vec3::ZERO;
+    let mut unocc_flux_sum = 0.0_f32;
+    let mut occ_flux_sum = 0.0_f32;
+    let mut weighted_obs_dir = Vec3::ZERO;
+
+    for i in 0..(1 + N_FWD + N_AFT) {
+        let (cos_t, phi, sample_w) = if i == 0 {
+            (1.0_f64, 0.0_f64, 0.08_f32)
+        } else if i <= N_FWD {
+            let k = (i - 1) as f64;
+            // Smoothly cover forward rest hemisphere [0.992 .. 0.04] (the entire relativistic searchlight cone)
+            let frac = (k + 0.5) / (N_FWD as f64);
+            let ct = 0.992 - frac * 0.952;
+            (ct, (i as f64) * GOLDEN_ANGLE, (0.92 / N_FWD as f32))
+        } else {
+            let k = (i - 1 - N_FWD) as f64;
+            let frac = (k + 0.5) / (N_AFT as f64);
+            let ct = -0.08 - frac * 0.74;
+            (ct, (i as f64) * GOLDEN_ANGLE, (0.18 / N_AFT as f32))
+        };
+
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let d_rest = (flight_dir * cos_t + (t1 * phi.cos() + t2 * phi.sin()) * sin_t).normalize();
+
+        let d_local =
+            crate::relativity::relativistic_doppler_factor_from_rapidity(d_rest, eff_rapidity)
+                as f32;
+        let d_obs = if aberration_on {
+            crate::relativity::aberrate_direction_from_rapidity(d_rest, eff_rapidity)
+        } else {
+            d_rest
+        };
+
+        // 1. Milky Way starfield spectral flux along this rest ray
+        let gal_sin_b = d_rest.as_vec3().dot(crate::stars::GALACTIC_NORTH).abs();
+        let gal_density = 0.48 + 0.52 * (-gal_sin_b * gal_sin_b * 14.0).exp();
+        let d_rel = (d_local / d_apex).clamp(0.0, 1.0);
+        let base_star_w = sample_w * gal_density * d_rel.powi(3);
+        // Visible starlight tapers smoothly above D > 90 as optical stars shift into EUV & CMB takes over
+        let star_uv_ease = 1.0 / (1.0 + ((d_local - 90.0).max(0.0) / 110.0).powi(2));
+
+        let t_star = (d_local * 5_800.0).clamp(1_000.0, 24_000.0);
+        let bb = crate::relativity::blackbody_temperature_to_linear_rgb(t_star);
+        let blue_t = ((t_star.ln() - 6_500.0_f32.ln()) / (18_000.0_f32.ln() - 6_500.0_f32.ln()))
+            .clamp(0.0, 1.0);
+        let blue_smooth = blue_t * blue_t * (3.0 - 2.0 * blue_t);
+        let star_chroma = Vec3::new(bb.red, bb.green, bb.blue)
+            .lerp(Vec3::new(0.20, 0.52, 1.0), blue_smooth * 0.72);
+
+        // 2. Real cosmic electromagnetic continuum (20 K CIB dust + 2.7255 K CMB + synchrotron radio)
+        let cont_hdr = crate::stars::eval_cosmic_continuum_cpu(d_rest.as_vec3(), d_local, 1.0);
+        let cont_lux_rgb = cont_hdr * (420.0 * sample_w);
+
+        // 3. Analytical rest-frame occlusion by planets, moons, rings, atmospheres & black hole horizons
+        let trans = eval_sky_ray_transmittance(d_rest, &active_occs).as_vec3();
+
+        unocc_star_weight_sum += base_star_w;
+        let ray_star_unocc = star_chroma * (base_star_w * star_uv_ease * star_peak_lux);
+        let ray_total_unocc = ray_star_unocc + cont_lux_rgb;
+        let ray_total_occ = ray_total_unocc * trans;
+
+        occ_star_rgb += ray_star_unocc * trans;
+        occ_cont_rgb += cont_lux_rgb * trans;
+
+        let luma_w = Vec3::new(0.2126, 0.7152, 0.0722);
+        let u_lum = ray_total_unocc.dot(luma_w).max(0.0);
+        let o_lum = ray_total_occ.dot(luma_w).max(0.0);
+        unocc_flux_sum += u_lum;
+        occ_flux_sum += o_lum;
+        weighted_obs_dir += d_obs.as_vec3() * o_lum;
+    }
+
+    // Normalize starlight integral so open space produces exact `star_peak_lux` while occluded sky scales cleanly
+    let star_norm = if unocc_star_weight_sum > 1e-6 {
+        1.0 / unocc_star_weight_sum
+    } else {
+        0.0
+    };
+    let total_occ_rgb = occ_star_rgb * star_norm + occ_cont_rgb;
+    let peak_lux_raw = total_occ_rgb.max_element().max(0.0);
+    let illuminance_lux = (peak_lux_raw * visor_dim).clamp(0.0, 5_800.0);
+
+    let beam_color = if peak_lux_raw > 1e-5 {
+        let norm_rgb = total_occ_rgb / peak_lux_raw;
+        LinearRgba::new(norm_rgb.x, norm_rgb.y, norm_rgb.z, 1.0)
+    } else {
+        LinearRgba::new(0.35, 0.65, 1.0, 1.0)
+    };
+
+    let sky_dir = if weighted_obs_dir.length_squared() > 1e-10 {
+        weighted_obs_dir.normalize()
+    } else {
+        flight_dir.as_vec3()
+    };
+
+    let cone_vis = if unocc_flux_sum > 1e-6 {
+        (occ_flux_sum / unocc_flux_sum).clamp(0.0, 1.0)
+    } else {
+        rest_sky_vis
+    };
+
+    // Ambient sky light tracks the ACTUAL unoccluded sky color & visibility — no fake blue glow in shadow!
+    let ambient_tint_t = (cone_vis * u_beta.powi(2)).clamp(0.0, 1.0);
+    let ambient_color = LinearRgba::new(
+        base_ambient.red * (1.0 - ambient_tint_t) + beam_color.red * 0.65 * ambient_tint_t,
+        base_ambient.green * (1.0 - ambient_tint_t) + beam_color.green * 0.72 * ambient_tint_t,
+        base_ambient.blue * (1.0 - ambient_tint_t) + beam_color.blue * 0.85 * ambient_tint_t,
+        1.0,
+    );
+    let ambient_brightness =
+        ((rest_ambient + illuminance_lux * 0.014 * cone_vis) * visor_dim).clamp(0.5, 95.0);
+
+    RelativisticSkyLighting {
+        light_ray_dir: -sky_dir,
+        color: beam_color,
+        illuminance_lux,
+        unoccluded_sky_fraction: cone_vis,
+        ambient_color,
+        ambient_brightness,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +921,153 @@ mod tests {
         assert!(
             occs[0].params.y > 50_000.0,
             "Terra's 100 km atmosphere height must be forwarded for Blood Moon reddening"
+        );
+    }
+
+    #[test]
+    fn test_relativistic_sky_lighting_occlusion_horizon_tilt_and_cmb_shift() {
+        let mut images = Assets::<Image>::default();
+        let bank = AtmosphereLutBank::build(&mut images);
+        let terra_r = bank.terra.profile.planet_radius_m;
+
+        // Flying at beta = 0.90 along -Z
+        let beta = 0.90_f64;
+        let gamma = 1.0 / (1.0 - beta * beta).sqrt();
+        let rap = DVec3::new(0.0, 0.0, -beta.atanh());
+        let vel = DVec3::new(0.0, 0.0, -beta * crate::relativity::REAL_C);
+
+        // 1. Open space: strong forward sapphire-cyan starlight (> 1,000 lux) shining along +Z
+        let open = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap,
+            vel,
+            beta,
+            gamma,
+            true,
+            true,
+            1.0,
+            &[],
+        );
+        assert!(
+            open.illuminance_lux > 1_000.0 && open.illuminance_lux < 4_500.0,
+            "Open space at 0.9c should yield crisp forward starlight, got {} lux",
+            open.illuminance_lux
+        );
+        assert!(open.light_ray_dir.z > 0.95, "Open space beam must arrive from -Z (traveling +Z)");
+        assert!(open.color.blue >= open.color.red, "Blueshifted starlight must be blue-shifted");
+
+        // 2. Terra directly ahead at low altitude (100 km): completely blocks forward aberration cone!
+        let terra_ahead = vec![SolarOccluderBody {
+            entity: Entity::from_raw(10),
+            position: DVec3::new(0.0, 0.0, -(terra_r + 100_000.0)),
+            radius_m: terra_r,
+            atmosphere: Some(&bank.terra),
+            ring: None,
+        }];
+        let blocked = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap,
+            vel,
+            beta,
+            gamma,
+            true,
+            true,
+            1.0,
+            &terra_ahead,
+        );
+        assert!(
+            blocked.illuminance_lux < open.illuminance_lux * 0.05,
+            "Terra blocking the forward cone must eliminate fake blue glow (open={}, blocked={})",
+            open.illuminance_lux,
+            blocked.illuminance_lux
+        );
+        assert!(
+            blocked.ambient_brightness < open.ambient_brightness * 0.35,
+            "Ambient brightness must drop cleanly in planetary shadow (open={}, blocked={})",
+            open.ambient_brightness,
+            blocked.ambient_brightness
+        );
+
+        // 3. Grazing over an airless horizon at 1 km altitude (horizon ~ 1 deg below horizontal):
+        //    lower half of forward cone is blocked -> ~50% flux, and net light tilts downward (-Y) from upper sky!
+        let airless_below = vec![SolarOccluderBody {
+            entity: Entity::from_raw(11),
+            position: DVec3::new(0.0, -(terra_r + 1_000.0), 0.0),
+            radius_m: terra_r,
+            atmosphere: None,
+            ring: None,
+        }];
+        let horizon = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap,
+            vel,
+            beta,
+            gamma,
+            true,
+            true,
+            1.0,
+            &airless_below,
+        );
+        assert!(
+            horizon.illuminance_lux > open.illuminance_lux * 0.35
+                && horizon.illuminance_lux < open.illuminance_lux * 0.65,
+            "Airless planet covering lower hemisphere at 1 km altitude should transmit ~50% of beam (open={}, horizon={})",
+            open.illuminance_lux,
+            horizon.illuminance_lux
+        );
+        assert!(
+            horizon.light_ray_dir.y < -0.02,
+            "Unoccluded upper sky arc must tilt incoming light ray downward (-Y), got {:?}",
+            horizon.light_ray_dir
+        );
+
+        // With Terra's 100 km atmosphere at 1 km altitude, horizontal Rayleigh extinction dims the beam further!
+        let terra_atmo_below = vec![SolarOccluderBody {
+            entity: Entity::from_raw(12),
+            position: DVec3::new(0.0, -(terra_r + 1_000.0), 0.0),
+            radius_m: terra_r,
+            atmosphere: Some(&bank.terra),
+            ring: None,
+        }];
+        let horizon_atmo = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap,
+            vel,
+            beta,
+            gamma,
+            true,
+            true,
+            1.0,
+            &terra_atmo_below,
+        );
+        assert!(
+            horizon_atmo.illuminance_lux < horizon.illuminance_lux * 0.75,
+            "Sea-level horizontal airmass must attenuate grazing sky light (airless={}, atmo={})",
+            horizon.illuminance_lux,
+            horizon_atmo.illuminance_lux
+        );
+
+        // 4. Extreme Lorentz factor (gamma = 300, CMB ~ 1,635 K ember): warm crimson-orange hull light!
+        let gamma_cmb = 300.0_f64;
+        let beta_cmb = (1.0 - 1.0 / (gamma_cmb * gamma_cmb)).sqrt();
+        let rap_cmb = DVec3::new(0.0, 0.0, -gamma_cmb.acosh());
+        let vel_cmb = DVec3::new(0.0, 0.0, -beta_cmb * crate::relativity::REAL_C);
+        let cmb_lit = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap_cmb,
+            vel_cmb,
+            beta_cmb,
+            gamma_cmb,
+            true,
+            true,
+            1.0,
+            &[],
+        );
+        assert!(
+            cmb_lit.color.red > cmb_lit.color.blue && cmb_lit.illuminance_lux > 500.0,
+            "At gamma=300, igniting 1,635 K CMB must warm the ship light to crimson/orange (col={:?}, lux={})",
+            cmb_lit.color,
+            cmb_lit.illuminance_lux
         );
     }
 }
