@@ -20,8 +20,10 @@
 //      pinpoint, producing an authentic glowing relativistic disk/halo dead ahead!
 // =============================================================================
 
-// J2000 Galactic North Pole unit vector (aligned with Milky Way plane)
-const GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, -0.198076, 0.455984);
+// Exact J2000 Galactic North Pole (`b = +90 deg`) & Galactic Center (`l = 0, b = 0`, Sgr A*)
+// in Bevy's J2000 Heliocentric Ecliptic frame (tilted 60.19 deg from the Solar System ecliptic +Y).
+const GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, 0.497147, 0.000352);
+const GALACTIC_CENTER_DIR: vec3<f32> = vec3<f32>(-0.054876, -0.096477, 0.993821);
 
 // True 16-band CIE 1931 Planck blackbody color with ACES-preserving sapphire blue above 6,500 K
 // so ultra-hot CMB (> 8,000 K) retains vivid electric-blue chromaticity under HDR Bloom.

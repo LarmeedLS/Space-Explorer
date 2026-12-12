@@ -18,6 +18,16 @@ use std::f32::consts::PI;
 #[derive(Component)]
 pub struct ProceduralStarfield;
 
+/// Exact J2000 Galactic North Pole (`b = +90°`, RA 192.85948°, Dec +27.12825°) expressed in
+/// Bevy's J2000 Heliocentric Ecliptic frame (`icrs_j2000_to_bevy_position`), tilted 60.19° from `+Y`.
+pub const GALACTIC_NORTH: Vec3 = Vec3::new(-0.867666, 0.497147, 0.000352);
+
+/// Exact J2000 Galactic Center (`l = 0°, b = 0°`, toward Sagittarius A*) in Bevy's J2000 Ecliptic frame.
+pub const GALACTIC_CENTER_DIR: Vec3 = Vec3::new(-0.054876, -0.096477, 0.993821);
+
+/// Exact J2000 Galactic East / rotation direction (`l = 90°, b = 0°`, toward Cygnus; `GALACTIC_NORTH × GALACTIC_CENTER_DIR`).
+pub const GALACTIC_EAST_DIR: Vec3 = Vec3::new(0.494109, 0.862286, 0.110991);
+
 /// Tag component for the true Cosmic Microwave Background (CMB) thermal blackbody dome.
 /// In the cosmic rest frame, the CMB is isotropic 2.7255 K microwave radiation (invisible).
 /// At extreme relativistic Lorentz factors (gamma > 90), Doppler boosting shifts the forward apex
@@ -131,7 +141,6 @@ pub fn eval_cosmic_continuum_cpu(rest_dir: Vec3, d_local: f32, visor_scale: f32)
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    const GALACTIC_NORTH: Vec3 = Vec3::new(-0.867666, -0.198076, 0.455984);
     let gal_sin_b = rest_dir.normalize_or_zero().dot(GALACTIC_NORTH).abs();
     let gal_plane = 0.28 + 0.72 * (-gal_sin_b * gal_sin_b * 18.0).exp();
 
@@ -471,11 +480,12 @@ pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
             (t, p)
         };
 
-        let dir = Vec3::new(
-            phi.sin() * theta.cos(),
-            phi.cos(),
-            phi.sin() * theta.sin(),
-        )
+        // Express star direction in the true 60.2°-tilted J2000 Galactic basis
+        // (GALACTIC_CENTER_DIR = l=0°, GALACTIC_EAST_DIR = l=90°, GALACTIC_NORTH = b=+90°)
+        let sin_phi = phi.sin();
+        let dir = (GALACTIC_CENTER_DIR * (sin_phi * theta.cos())
+            + GALACTIC_EAST_DIR * (sin_phi * theta.sin())
+            + GALACTIC_NORTH * phi.cos())
         .normalize();
 
         let spec_class = SpectralClass::sample_realistic(rand_f32());
@@ -1262,5 +1272,51 @@ mod tests {
         // Ultra-relativistic synchrotron radio stays brilliant diamond white at d_local = 1e6
         let synch = eval_cosmic_continuum_cpu(Vec3::NEG_Z, 1_000_000.0, 1.0);
         assert!(synch.x > 5.0 && synch.y > 5.0 && synch.z > 5.0 && synch.is_finite());
+    }
+
+    #[test]
+    fn test_galactic_basis_matches_j2000_ecliptic_frame() {
+        // 1. Unit length & mutual orthogonality
+        assert!((GALACTIC_NORTH.length() - 1.0).abs() < 1e-5);
+        assert!((GALACTIC_CENTER_DIR.length() - 1.0).abs() < 1e-5);
+        assert!((GALACTIC_EAST_DIR.length() - 1.0).abs() < 1e-5);
+        assert!(GALACTIC_NORTH.dot(GALACTIC_CENTER_DIR).abs() < 1e-4);
+        assert!(GALACTIC_NORTH.dot(GALACTIC_EAST_DIR).abs() < 1e-4);
+        assert!(GALACTIC_CENTER_DIR.dot(GALACTIC_EAST_DIR).abs() < 1e-4);
+        assert!(
+            (GALACTIC_NORTH.cross(GALACTIC_CENTER_DIR) - GALACTIC_EAST_DIR).length() < 1e-4,
+            "Galactic basis must be right-handed: NGP x GC = l=90°"
+        );
+
+        // 2. Exact 60.19° tilt between Milky Way plane and Solar System ecliptic (+Y)
+        let tilt_deg = GALACTIC_NORTH.dot(Vec3::Y).acos().to_degrees();
+        assert!(
+            (tilt_deg - 60.19).abs() < 0.05,
+            "Galactic North Pole must be tilted ~60.19° from Ecliptic North, got {tilt_deg}°"
+        );
+
+        // 3. Exact agreement with ephemeris::icrs_j2000_to_bevy_position for NGP & Sagittarius A*
+        let ngp_eph = crate::ephemeris::icrs_j2000_to_bevy_position(192.85948, 27.12825, 1.0);
+        let ngp_err_deg = (GALACTIC_NORTH.as_dvec3() - ngp_eph).length().to_degrees();
+        assert!(ngp_err_deg < 0.01, "GALACTIC_NORTH must match J2000 NGP (<0.01°), got {ngp_err_deg}°");
+
+        let sgra_eph = crate::ephemeris::icrs_j2000_to_bevy_position(266.41683, -29.00781, 1.0);
+        let sgra_err_deg = (GALACTIC_CENTER_DIR.as_dvec3() - sgra_eph).length().to_degrees();
+        assert!(sgra_err_deg < 0.10, "GALACTIC_CENTER_DIR must point at Sagittarius A* (<0.10°), got {sgra_err_deg}°");
+
+        // 4. Verify 12k star catalog is genuinely concentrated along the tilted Milky Way plane
+        let stars = generate_12k_star_catalog();
+        let near_gal_plane = stars
+            .iter()
+            .filter(|s| s.dir.dot(GALACTIC_NORTH).abs() < 0.25)
+            .count();
+        let near_gal_poles = stars
+            .iter()
+            .filter(|s| s.dir.dot(GALACTIC_NORTH).abs() > 0.75)
+            .count();
+        assert!(
+            near_gal_plane > near_gal_poles * 3,
+            "Milky Way belt ({near_gal_plane}) must be >3x denser than galactic poles ({near_gal_poles})"
+        );
     }
 }

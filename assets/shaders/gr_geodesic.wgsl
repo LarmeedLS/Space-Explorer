@@ -111,8 +111,8 @@ fn gr_rk4_step(s: GeodesicState, dt: f32, h2: f32, spin: f32) -> GeodesicState {
     return out;
 }
 
-/// J2000 Galactic North Pole unit vector (aligns Milky Way star belt across the unified sky)
-const GR_GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, -0.198076, 0.455984);
+/// Exact J2000 Galactic North Pole unit vector in Bevy's J2000 Ecliptic frame (tilted 60.19 deg from +Y)
+const GR_GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, 0.497147, 0.000352);
 
 /// Mutually tilted irrational orthonormal 3x3 rotations for each starfield octave so integer
 /// 3D shell slices NEVER align with +-X/+-Y/+-Z or with each other (eliminates concentric rings
