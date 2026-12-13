@@ -23,14 +23,16 @@ struct StarfieldUniform {
     visor_mode: u32,
     /// X = physical eye/camera star exposure visibility in `[0, 1]` (fades smoothly in bright sunlit atmospheres), Y = gravitational sky blueshift (>= 1.0)
     sky_exposure: vec4<f32>,
+    /// XYZ = ship's 3D heliocentric J2000 Ecliptic position in light-years (real-time 3D parallax & 1/d^2 flux!)
+    ship_pos_ly: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> uniforms: StarfieldUniform;
 
 struct StarVertexInput {
     @builtin(instance_index) instance_index: u32,
-    @location(0) position: vec3<f32>, // x: offset_x, y: offset_y, z: brightness
-    @location(1) normal: vec3<f32>,   // rest unit direction n_0
+    @location(0) position: vec3<f32>, // x: quad_sign_x [-1,1], y: quad_sign_y [-1,1], z: absolute magnitude M_V
+    @location(1) normal: vec3<f32>,   // 3D J2000 Ecliptic position in light-years (relative to Sol)
     @location(2) uv: vec2<f32>,       // billboard quad uv [-1, 1]
     @location(5) color: vec4<f32>,    // rgb: rest blackbody color, a: rest temperature in Kelvin
 };
@@ -41,12 +43,53 @@ struct StarVertexOutput {
     @location(1) uv: vec2<f32>,
 };
 
+// Maps real-time apparent visual magnitude V = M_V + 5*log10(d_pc / 10) to HDR (brightness, ang_rad).
+// Matches `src/stars.rs::apparent_mag_to_brightness_and_ang_rad` bit-for-bit across Earth's sky
+// and smoothly scales up if the ship flies close (< 1 ly) to a star or dims far-behind faint stars.
+fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> vec2<f32> {
+    if (v_mag <= 6.8) {
+        // Exact Pogson flux^0.38: (10^(-0.4*(V-4.0)))^0.38 = 2^(-0.5049331*(V-4.0))
+        let p = exp2(clamp(-0.5049331 * (v_mag - 4.0), -20.0, 20.0));
+        let brightness = clamp(3.1 * p, 1.15, 65.0);
+        let mag_t = clamp((6.8 - v_mag) / 8.24, 0.0, 1.0);
+        var ang_rad = 0.00034 + 0.00114 * pow(mag_t, 1.55);
+        // Smooth optical beacon bloom expansion when passing very close to a bright star (V < -1.44)
+        if (v_mag < -1.44) {
+            let extra = clamp((-1.44 - v_mag) / 10.0, 0.0, 1.0);
+            ang_rad += 0.0038 * extra * extra;
+        }
+        return vec2<f32>(brightness, ang_rad);
+    } else {
+        // Faint Milky Way & telescopic stars (V > 6.8): 10^(-0.4*(V-6.8)) = 2^(-1.3287712*(V-6.8))
+        let fade = exp2(clamp(-1.3287712 * (v_mag - 6.8), -30.0, 0.0));
+        let brightness = clamp(1.15 * fade, 0.0, 1.15);
+        let ang_rad = clamp(0.00027 + 0.00007 * fade, 0.00026, 0.00034);
+        return vec2<f32>(brightness, ang_rad);
+    }
+}
+
 @vertex
 fn vertex(in: StarVertexInput) -> StarVertexOutput {
     var out: StarVertexOutput;
     out.uv = in.uv;
 
-    let n0 = normalize(in.normal);
+    // 1. True 3D Interstellar Parallax & exact 1/d^2 Pogson apparent magnitude from ship's 3D position!
+    let delta_ly = in.normal - uniforms.ship_pos_ly.xyz;
+    let dist_ly = max(length(delta_ly), 1e-4);
+    let n0 = delta_ly / dist_ly;
+    // V = M_V + 5 * log10(dist_ly / 32.61563777) = M_V + 1.50514998 * log2(dist_ly) - 7.5671019
+    let v_mag = in.position.z + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;
+    let mag_props = apparent_mag_to_brightness_and_ang_rad(v_mag);
+    let brightness = mag_props.x;
+    let ang_rad = mag_props.y;
+
+    // Cull completely invisible faint stars (V > ~13.0) in the vertex shader -> 0 fragment cost!
+    if (brightness < 0.004) {
+        out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
     var obs_dir = n0;
     if (uniforms.aberration_enabled != 0u && length(uniforms.rapidity) > 5e-5) {
         obs_dir = aberrate_dir_from_rapidity(n0, uniforms.rapidity);
@@ -69,20 +112,17 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     // (`2.8 px` quad diameter) and conserve integrated flux via `aa_flux` so sub-pixel stars
     // NEVER pop, disappear, or strobe — neither at the aberration apex nor far off-axis!
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
-    let base_half_size = abs(in.position.x);
-    let ang_rad = base_half_size / max(uniforms.sphere_radius, 1.0);
     let natural_px = ang_rad * size_comp * px_per_rad;
     let clamped_px = max(natural_px, 1.40);
-    let aa_expand = clamped_px / max(natural_px, 1e-4);
     let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
     let aa_flux = pow(aa_ratio, 1.55);
 
-    // Quad vertex offset: in.position.x = offset_x, in.position.y = offset_y, in.position.z = brightness
+    // Quad vertex offset: in.position.xy = corner signs [-1, 1] scaled by effective world half-size
     let star_center = obs_dir * uniforms.sphere_radius;
-    let final_scale = size_comp * aa_expand;
+    let world_half_size = (clamped_px / px_per_rad) * uniforms.sphere_radius;
     let local_pos = star_center
-        + right_vec * (in.position.x * final_scale)
-        + up_vec * (in.position.y * final_scale);
+        + right_vec * (in.position.x * world_half_size)
+        + up_vec * (in.position.y * world_half_size);
 
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local_pos, 1.0));
@@ -95,7 +135,6 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     var shifted_col = in.color.rgb;
     var beaming = 1.0;
     let rest_temp = in.color.a;
-    let brightness = in.position.z;
 
     let grav_blueshift = max(uniforms.sky_exposure.y, 1.0);
     if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1e-5 || grav_blueshift > 1.00005)) {

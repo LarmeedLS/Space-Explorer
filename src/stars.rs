@@ -233,7 +233,7 @@ pub struct RelativisticStarMaterial {
     pub uniform_data: StarfieldUniformData,
 }
 
-/// 48-byte uniform buffer sent to GPU every frame (updated in-place via queue.write_buffer)
+/// 64-byte uniform buffer sent to GPU every frame (updated in-place via queue.write_buffer)
 #[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
 pub struct StarfieldUniformData {
     #[allow(dead_code)]
@@ -252,9 +252,14 @@ pub struct StarfieldUniformData {
     pub doppler_enabled: u32,
     #[allow(dead_code)]
     pub visor_mode: u32,
-    /// X = physical eye/camera star visibility `[0, 1]` (fades smoothly in bright daytime planetary skies)
+    /// X = physical eye/camera star visibility `[0, 1]` (fades smoothly in bright daytime planetary skies),
+    /// Y = observer gravitational sky blueshift (`>= 1.0`).
     #[allow(dead_code)]
     pub sky_exposure: Vec4,
+    /// XYZ = ship's 3D heliocentric J2000 Ecliptic position in light-years (`shuttle_upos / LIGHT_YEAR_METERS`),
+    /// W = reserved (0.0 for Sol-origin catalog; supports local cluster offsets in Step 3.3).
+    #[allow(dead_code)]
+    pub ship_pos_ly: Vec4,
 }
 
 impl Material for RelativisticStarMaterial {
@@ -523,23 +528,43 @@ pub fn star_dir_to_cube_cell_idx(d: Vec3) -> usize {
 
 /// Maps apparent visual magnitude `V` (Pogson scale: Sirius = -1.44, Vega = 0.03, Polaris = 1.97,
 /// naked-eye limit = 6.5) to balanced HDR billboard `(brightness, ang_rad)`.
+/// Matches `assets/shaders/starfield.wgsl::apparent_mag_to_brightness_and_ang_rad` bit-for-bit!
 #[inline]
 pub fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> (f32, f32) {
     if v_mag <= 6.8 {
-        let flux_rel = 10.0_f32.powf(-0.4 * (v_mag - 4.0));
-        let p = flux_rel.powf(0.38);
-        let brightness = (3.1 * p).clamp(1.15, 22.0);
+        let p = (-0.504_933_1 * (v_mag - 4.0)).clamp(-20.0, 20.0).exp2();
+        let brightness = (3.1 * p).clamp(1.15, 65.0);
         // Smooth angular disk size: Sirius ~0.00148 rad, 1st-mag ~0.00095 rad, 6th-mag ~0.00037 rad
         let mag_t = ((6.8 - v_mag) / 8.24).clamp(0.0, 1.0);
-        let ang_rad = 0.00034 + 0.00114 * mag_t.powf(1.55);
+        let mut ang_rad = 0.00034 + 0.00114 * mag_t.powf(1.55);
+        if v_mag < -1.44 {
+            let extra = ((-1.44 - v_mag) / 10.0).clamp(0.0, 1.0);
+            ang_rad += 0.0038 * extra * extra;
+        }
         (brightness, ang_rad)
     } else {
         // Faint Milky Way & telescopic stars (V > 6.8): crisp pinpoint dust-of-stars
-        let fade = 10.0_f32.powf(-0.4 * (v_mag - 6.8));
-        let brightness = (1.15 * fade).clamp(0.02, 1.15);
+        let fade = (-1.328_771_2 * (v_mag - 6.8)).clamp(-30.0, 0.0).exp2();
+        let brightness = (1.15 * fade).clamp(0.0, 1.15);
         let ang_rad = (0.00027 + 0.00007 * fade).clamp(0.00026, 0.00034);
         (brightness, ang_rad)
     }
+}
+
+/// Evaluates a 3D catalog star's real-time direction, apparent magnitude `V`, HDR `brightness`, and
+/// billboard `ang_rad` as seen from any 3D observer position `observer_pos_ly` (CPU mirror of `starfield.wgsl`!).
+#[inline]
+pub fn evaluate_3d_star_apparent(
+    star_pos_ly: Vec3,
+    abs_mag: f32,
+    observer_pos_ly: Vec3,
+) -> (Vec3, f32, f32, f32) {
+    let delta_ly = star_pos_ly - observer_pos_ly;
+    let dist_ly = delta_ly.length().max(1e-4);
+    let dir = delta_ly / dist_ly;
+    let v_mag = abs_mag + 1.505_149_98 * dist_ly.max(0.0005).log2() - 7.567_101_9;
+    let (brightness, ang_rad) = apparent_mag_to_brightness_and_ang_rad(v_mag);
+    (dir, v_mag, brightness, ang_rad)
 }
 
 /// Converts a star's physical effective photosphere temperature (K) into peak-normalized linear RGB.
@@ -828,19 +853,18 @@ pub fn spawn_procedural_starfield(
     let sphere_radius = 400_000.0f32;
 
     for (i, star) in catalog.iter().enumerate() {
-        let star_radius = star.ang_rad * sphere_radius;
         let base_idx = (i * 4) as u32;
 
-        // Position: stores [offset_x, offset_y, brightness]
-        positions.push([-star_radius, -star_radius, star.brightness]);
-        positions.push([star_radius, -star_radius, star.brightness]);
-        positions.push([star_radius, star_radius, star.brightness]);
-        positions.push([-star_radius, star_radius, star.brightness]);
+        // Position: stores [quad_sign_x, quad_sign_y, abs_mag] (true 3D 1/d^2 brightness & size computed in GPU vertex shader!)
+        positions.push([-1.0, -1.0, star.abs_mag]);
+        positions.push([1.0, -1.0, star.abs_mag]);
+        positions.push([1.0, 1.0, star.abs_mag]);
+        positions.push([-1.0, 1.0, star.abs_mag]);
 
-        // Normal: stores unit rest direction n_0
-        let dir_arr = star.dir.to_array();
+        // Normal: stores exact 3D J2000 Ecliptic position in light-years relative to Sol (0 bytes extra VRAM!)
+        let pos_arr = star.pos_ly.to_array();
         for _ in 0..4 {
-            normals.push(dir_arr);
+            normals.push(pos_arr);
         }
 
         // Color: stores [r, g, b, rest_temp_kelvin]
@@ -1127,6 +1151,9 @@ pub fn starfield_optics_system(
         .as_ref()
         .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
         .unwrap_or(1.0);
+    let ship_pos_ly = shuttle_upos_opt
+        .map(|u| (u.0 / crate::gr::LIGHT_YEAR_METERS).as_vec3())
+        .unwrap_or(Vec3::ZERO);
 
     let new_u = StarfieldUniformData {
         rapidity,
@@ -1138,6 +1165,7 @@ pub fn starfield_optics_system(
         doppler_enabled: if optics.doppler_enabled { 1 } else { 0 },
         visor_mode,
         sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
+        ship_pos_ly: ship_pos_ly.extend(0.0),
     };
     crate::raytrace::update_material_uniform_if_changed(
         &mut star_materials,
@@ -1356,6 +1384,7 @@ mod tests {
             doppler_enabled: 1,
             visor_mode: 0,
             sky_exposure: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            ship_pos_ly: Vec4::ZERO,
         };
         assert_eq!(uniform.aberration_enabled, 1);
         assert_eq!(uniform.doppler_enabled, 1);
@@ -1764,5 +1793,63 @@ mod tests {
         assert!(cmb_wgsl.contains("eval_diffuse_milky_way("));
         assert!(cmb_wgsl.contains("mw_center_and_bulge"));
         assert!(gr_wgsl.contains("eval_diffuse_milky_way("));
+    }
+
+    #[test]
+    fn test_step31_3d_interstellar_parallax_and_inverse_square_flux() {
+        let catalog = build_3d_galaxy_star_catalog();
+        // Index 0 is Sirius (d ~ 8.60 ly, V ~ -1.44)
+        let sirius = catalog[0];
+        let (dir_sol, v_sol, b_sol, r_sol) =
+            evaluate_3d_star_apparent(sirius.pos_ly, sirius.abs_mag, Vec3::ZERO);
+        assert!((dir_sol - sirius.dir).length() < 1e-5);
+        assert!((v_sol - (-1.44)).abs() < 0.08, "Sirius at Sol V={v_sol}");
+        assert!((b_sol - sirius.brightness).abs() < 1e-3);
+        assert!((r_sol - sirius.ang_rad).abs() < 1e-5);
+
+        // Displace ship 10 ly perpendicular to Sirius -> huge >45 deg 3D parallax!
+        let perp = sirius.dir.cross(Vec3::Y).normalize();
+        let obs_10ly = perp * 10.0;
+        let (dir_10ly, v_10ly, _b_10ly, _) =
+            evaluate_3d_star_apparent(sirius.pos_ly, sirius.abs_mag, obs_10ly);
+        let sirius_parallax_deg = dir_sol.dot(dir_10ly).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            sirius_parallax_deg > 45.0 && sirius_parallax_deg < 55.0,
+            "10 ly lateral travel must shift Sirius (8.6 ly) by ~49 deg, got {sirius_parallax_deg:.2} deg"
+        );
+        assert!(v_10ly > v_sol, "Moving farther from Sirius (8.6 -> 13.2 ly) must dim it");
+
+        // A distant Galactic Bulge star (~26,670 ly) barely shifts (< 0.05 deg) at 10 ly displacement!
+        let bulge_star = catalog
+            .iter()
+            .find(|s| s.pos_ly.length() > 20_000.0)
+            .expect("Catalog must contain distant bulge stars");
+        let (b_dir0, _, _, _) =
+            evaluate_3d_star_apparent(bulge_star.pos_ly, bulge_star.abs_mag, Vec3::ZERO);
+        let (b_dir10, _, _, _) =
+            evaluate_3d_star_apparent(bulge_star.pos_ly, bulge_star.abs_mag, obs_10ly);
+        let bulge_parallax_deg = b_dir0.dot(b_dir10).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            bulge_parallax_deg < 0.05,
+            "Distant bulge star must shift < 0.05 deg over 10 ly, got {bulge_parallax_deg:.4} deg"
+        );
+
+        // Flying to 0.1 ly from Proxima Centauri (4.23 ly, V=11.01 from Sol) brightens it into a blazing ~2.9 mag star!
+        let proxima = catalog
+            .iter()
+            .find(|s| s.pos_ly.length() < 4.5 && s.abs_mag > 14.0)
+            .expect("Proxima Centauri must be in catalog");
+        let (_, v_prox_sol, b_prox_sol, _) =
+            evaluate_3d_star_apparent(proxima.pos_ly, proxima.abs_mag, Vec3::ZERO);
+        let obs_near_prox = proxima.pos_ly - proxima.dir * 0.1;
+        let (_, v_prox_near, b_prox_near, _) =
+            evaluate_3d_star_apparent(proxima.pos_ly, proxima.abs_mag, obs_near_prox);
+        assert!(v_prox_sol > 10.0 && v_prox_near < 3.5, "Proxima V: {v_prox_sol:.2} -> {v_prox_near:.2}");
+        assert!(b_prox_near > b_prox_sol * 50.0, "Proxima must brighten dramatically up close!");
+
+        // Verify WGSL shader contract for Step 3.1
+        let star_wgsl = include_str!("../assets/shaders/starfield.wgsl");
+        assert!(star_wgsl.contains("ship_pos_ly"));
+        assert!(star_wgsl.contains("apparent_mag_to_brightness_and_ang_rad"));
     }
 }
