@@ -470,7 +470,7 @@ fn main() {
             PostUpdate,
             (
                 starfield_optics_system,
-                real_cmb_system,
+                real_cmb_system.after(starfield_optics_system),
                 celestial_optics_system,
                 earth_optics_system,
                 crate::gr::gr_compact_optics_system,

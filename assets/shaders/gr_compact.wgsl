@@ -10,6 +10,7 @@
     spectral_star_rgb,
     star_relativistic_beaming,
 }
+#import space_explorer::cosmic_sky::eval_diffuse_milky_way
 #import space_explorer::gr_geodesic::{
     GeodesicState,
     gr_fbm3,
@@ -37,6 +38,10 @@ struct GrCompactUniformData {
     time_visor_gr_spin: vec4<f32>,
     // XYZ = ship bow headlight world forward dir, W = close-range photon-ring boomerang strength (0 = OFF)
     headlight_dir_and_intensity: vec4<f32>,
+    // XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor [0, 1]
+    mw_center_and_bulge: vec4<f32>,
+    // X = diffuse Milky Way visibility, Y = apparent galactic plane tilt sin(b_offset), Z = doppler_enabled
+    mw_vis_tilt_doppler: vec4<f32>,
 }
 
 struct GrFragOut {
@@ -126,35 +131,55 @@ fn sample_exact_12k_catalog(
     let d = normalize(lensed_world);
     let cell_idx = star_dir_to_cube_cell_idx(d);
     let cell = star_cells[cell_idx];
-    if cell.count == 0u {
-        return vec3<f32>(0.0);
-    }
 
     let gamma_safe = max(gamma, 1.0);
     let size_comp = clamp(1.0 / (1.0 + 0.085 * log(gamma_safe)), 0.58, 1.0);
-    let sr_rad_scale = select(1.0, clamp(d_sky_sr, 0.25, 4.0), beta > 1e-5);
-    let has_shift = beta > 1e-5 || g_obs > 1.001;
+    let mw_doppler_on = gr.mw_vis_tilt_doppler.z > 0.5;
+    let has_shift = mw_doppler_on && (beta > 1e-5 || g_obs > 1.00005);
     let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.001), has_shift);
     let doppler = min(raw_doppler, 24.0);
 
     let beaming = select(1.0, star_relativistic_beaming(raw_doppler), has_shift);
+    let sat_t = smoothstep(0.0, 0.35, abs(log(max(doppler, 0.001))));
+    let sat_boost = mix(1.0, 1.85, sat_t);
 
-    var acc = vec3<f32>(0.0);
-    for (var k = 0u; k < cell.count; k = k + 1u) {
-        let s = star_entries[cell.start + k];
-        let brightness = length(s.dir_bright_and_rad.xyz);
-        let n0 = s.dir_bright_and_rad.xyz / max(brightness, 1e-6);
-        let ang_rad_eff = max(s.dir_bright_and_rad.w * size_comp * sr_rad_scale, 1e-5);
-        let diff = d - n0;
-        let dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
-        if dist_sq < 1.0 {
-            var col = s.color_and_temp.rgb;
-            if has_shift {
-                col = spectral_star_rgb(doppler * s.color_and_temp.a, 2.0);
+    // Exact same Nyquist screen-space anti-aliasing as `starfield.wgsl` (`1.40 px` minimum radius
+    // + `pow(aa_ratio, 1.55)` flux conservation + Gaussian Airy PSF) -> ZERO star flickering inside
+    // Einstein rings AND 1:1 star brightness/density continuity across the lensing boundary!
+    let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
+
+    // Gravitationally lensed diffuse Milky Way band + Great Rift dust lane (1:1 match with cmb.wgsl!)
+    var acc = eval_diffuse_milky_way(
+        d,
+        raw_doppler,
+        mw_doppler_on,
+        gr.mw_vis_tilt_doppler.x,
+        gr.mw_center_and_bulge.xyz,
+        gr.mw_center_and_bulge.w,
+        gr.mw_vis_tilt_doppler.y,
+    );
+
+    if cell.count > 0u {
+        for (var k = 0u; k < cell.count; k = k + 1u) {
+            let s = star_entries[cell.start + k];
+            let brightness = length(s.dir_bright_and_rad.xyz);
+            let n0 = s.dir_bright_and_rad.xyz / max(brightness, 1e-6);
+            let natural_px = (s.dir_bright_and_rad.w * size_comp) * px_per_rad;
+            let clamped_px = max(natural_px, 1.40);
+            let ang_rad_eff = min(clamped_px / px_per_rad, 0.0034);
+            let diff = d - n0;
+            let dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
+            if dist_sq < 1.0 {
+                let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
+                let aa_flux = pow(aa_ratio, 1.55);
+                var col = s.color_and_temp.rgb;
+                if has_shift {
+                    col = spectral_star_rgb(doppler * s.color_and_temp.a, sat_boost);
+                }
+                let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
+                let star_hdr = min(col * (beaming * brightness * aa_flux * star_visor_tint), vec3<f32>(120.0));
+                acc += star_hdr * falloff;
             }
-            let falloff = exp(-1.85 * dist_sq) * (1.0 - dist_sq);
-            let star_hdr = min(col * (beaming * brightness * star_visor_tint), vec3<f32>(120.0));
-            acc += star_hdr * falloff;
         }
     }
     return acc;
@@ -499,7 +524,9 @@ fn fragment(
             // so real background stars bend continuously with ZERO two-layer overlap and ZERO seam!
             let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
             let inside_env = dist_u <= r_bound_u;
-            let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
+            // C2-smooth quintic radial deflection taper across [0.38..0.98 r_bound] -> zero optical crease!
+            let df_t = clamp((0.98 - b_u / max(r_bound_u, 1e-4)) / 0.60, 0.0, 1.0);
+            let deflect_fade = select(df_t * df_t * df_t * (df_t * (df_t * 6.0 - 15.0) + 10.0), 1.0, inside_env);
             let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
             let d_sky_sr = select(
                 1.0,
@@ -543,8 +570,8 @@ fn fragment(
                 hl_boomerang = vec3<f32>(0.92, 0.97, 1.0) * ((ring_glow + resolved_glow) * hl_strength);
             }
 
-            // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
-            let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
+            // 1:1 exact catalog match at `r_bound_u`: wide smooth alpha feather with ZERO boundary ring!
+            let lens_alpha = select(smoothstep(r_bound_u * 0.995, r_bound_u * 0.88, b_u), 1.0, inside_env);
             let disk_opacity = 1.0 - disk_trans;
             out_alpha = max(lens_alpha, disk_opacity);
             let add_peak = max(ring_col.r + hl_boomerang.r, max(ring_col.g + hl_boomerang.g, ring_col.b + hl_boomerang.b));
@@ -691,7 +718,9 @@ fn fragment(
         } else {
             let escaped_world = normalize(quat_rotate(gr.rot_quat, escaped_dir_local));
             let inside_env = dist_u <= r_bound_u;
-            let deflect_fade = select(smoothstep(r_bound_u * 0.99, r_bound_u * 0.65, b_u), 1.0, inside_env);
+            // C2-smooth quintic radial deflection taper across [0.38..0.98 r_bound] -> zero optical crease!
+            let df_t = clamp((0.98 - b_u / max(r_bound_u, 1e-4)) / 0.60, 0.0, 1.0);
+            let deflect_fade = select(df_t * df_t * df_t * (df_t * (df_t * 6.0 - 15.0) + 10.0), 1.0, inside_env);
             let lensed_world = normalize(mix(rd_world, escaped_world, deflect_fade));
             let d_sky_sr = select(
                 1.0,
@@ -712,8 +741,8 @@ fn fragment(
                 star_visor_tint,
             );
 
-            // 1:1 exact catalog match at `r_bound_u`: seamless single-layer handoff with ZERO fade seam!
-            let lens_alpha = select(smoothstep(r_bound_u, r_bound_u * 0.94, b_u), 1.0, inside_env);
+            // 1:1 exact catalog match at `r_bound_u`: wide smooth alpha feather with ZERO boundary ring!
+            let lens_alpha = select(smoothstep(r_bound_u * 0.995, r_bound_u * 0.88, b_u), 1.0, inside_env);
 
             // Razor-tight blazing limb magnetospheric corona ONLY (zero thick outer fog; drives real GPU Bloom!)
             let halo_r = max(min_r - r_solid_u, 0.0) / max(r_solid_u, 1.0);

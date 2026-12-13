@@ -44,7 +44,7 @@ pub struct RealCmbMaterial {
     pub uniform_data: CmbUniformData,
 }
 
-/// 32-byte 16-byte-aligned uniform buffer for the GPU CMB shader
+/// 80-byte 16-byte-aligned uniform buffer for the unified Diffuse Milky Way & Cosmic Continuum sky dome
 #[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
 pub struct CmbUniformData {
     pub flight_dir: Vec3,
@@ -56,6 +56,13 @@ pub struct CmbUniformData {
     /// XYZ = precomputed forward-apex cosmic continuum HDR (`eval_cosmic_continuum(flight_dir, d_apex, visor_scale)`),
     /// W = smooth glare blend factor `comp_t` (`0.0` for `gamma <= 120`, `1.0` for `gamma >= 3000`).
     pub apex_hdr_and_comp_t: Vec4,
+    /// XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor `[0, 1]`.
+    pub mw_center_and_bulge: Vec4,
+    /// X = diffuse Milky Way exposure visibility (`star_vis * mw_visor_tint * height_atten`),
+    /// Y = observer gravitational sky blueshift (`>= 1.0`),
+    /// Z = apparent galactic plane vertical tilt `sin(b_offset)` from Z height above disk,
+    /// W = `1.0` if relativistic Doppler shift is enabled, `0.0` otherwise.
+    pub mw_exposure_and_flags: Vec4,
 }
 
 impl Material for RealCmbMaterial {
@@ -68,7 +75,11 @@ impl Material for RealCmbMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Add
+        // Render in the Opaque pass (same as RelativisticStarMaterial) BEFORE transparent GR lensing
+        // halos and planetary rings! Specialize() keeps additive (One, One) blending + depth_write=false
+        // + GreaterEqual depth test at Z=0 so opaque foreground planets occlude it while GR lensing
+        // halos cleanly replace the unbent Milky Way via premultiplied alpha with zero double-add seam!
+        AlphaMode::Opaque
     }
 
     fn specialize(
@@ -749,8 +760,8 @@ pub fn build_star_catalog_gpu_buffers(
         };
         let t1 = star.dir.cross(up_hint).normalize();
         let t2 = star.dir.cross(t1).normalize();
-        // Border-safe padding (matches max 4.0x relativistic radius scaling across any cell/face seam!)
-        let pad = (star.ang_rad * 4.2).max(0.0025);
+        // Border-safe padding (covers Nyquist 1.40 px anti-aliased stars down to 720p across cell/face seams!)
+        let pad = (star.ang_rad * 4.2).max(0.0036);
 
         let mut touched: [usize; 9] = [0; 9];
         let mut touched_len = 0usize;
@@ -890,6 +901,13 @@ pub fn spawn_procedural_starfield(
             visor_scale: 1.0,
             aberration_enabled: 1,
             apex_hdr_and_comp_t: Vec4::ZERO,
+            mw_center_and_bulge: Vec4::new(
+                GALACTIC_CENTER_DIR.x,
+                GALACTIC_CENTER_DIR.y,
+                GALACTIC_CENTER_DIR.z,
+                0.0,
+            ),
+            mw_exposure_and_flags: Vec4::new(1.0, 1.0, 0.0, 1.0),
         },
     });
 
@@ -1141,10 +1159,56 @@ pub fn starfield_optics_system(
 /// - 90 <= gamma < 250 (500 K <= T_apex < 1,360 K): Faint deep red / ruby ember forward dome.
 /// - 250 <= gamma < 600 (1,360 K <= T_apex < 3,270 K): Warm fiery incandescent orange/yellow dome.
 /// - gamma >= 600 (T_apex >= 3,270 K): Brilliant stellar white and sapphire blue thermal cap.
+/// Computes 3D Galactocentric viewing parameters for the diffuse Milky Way band from the ship's
+/// heliocentric J2000 Ecliptic position `ship_pos_ly` (in light-years):
+/// Returns `(gc_dir_from_ship, bulge_wrap_0_to_1, plane_tilt_sin, height_attenuation)`.
+pub fn compute_milky_way_3d_view(ship_pos_ly: bevy::math::DVec3) -> (Vec3, f32, f32, f32) {
+    const GC_DIST_LY: f64 = 26_670.0;
+    let gc_pos_ly = GALACTIC_CENTER_DIR.as_dvec3() * GC_DIST_LY;
+    let to_gc_ly = gc_pos_ly - ship_pos_ly;
+    let r_gc_ly = to_gc_ly.length();
+    let gc_dir = if r_gc_ly > 1e-3 {
+        (to_gc_ly / r_gc_ly).as_vec3()
+    } else {
+        GALACTIC_CENTER_DIR
+    };
+
+    // Height above the 60.19 deg tilted Milky Way midplane (in light-years)
+    let z_gal_ly = ship_pos_ly.dot(GALACTIC_NORTH.as_dvec3());
+
+    // Inside 14,000 ly of Sagittarius A*, the warm golden Galactic Bulge smoothly expands to wrap 360 deg
+    let t_bulge = ((14_000.0 - r_gc_ly) / (14_000.0 - 1_200.0)).clamp(0.0, 1.0) as f32;
+    let bulge_wrap = t_bulge * t_bulge * (3.0 - 2.0 * t_bulge);
+
+    // Flying thousands of light-years above/below the galactic disk tilts the apparent equator accordingly
+    let plane_tilt_sin = (-z_gal_ly / r_gc_ly.max(5_000.0)).clamp(-0.75, 0.75) as f32;
+
+    // Gentle attenuation if traveling deep into the intergalactic halo (> 4,000 ly above disk or > 45 kly out)
+    let z_atten = (-((z_gal_ly.abs() - 4_000.0).max(0.0) / 35_000.0)).exp() as f32;
+    let r_atten = (-((r_gc_ly - 45_000.0).max(0.0) / 60_000.0)).exp() as f32;
+    let height_atten = (z_atten * r_atten).clamp(0.18, 1.0);
+
+    (gc_dir, bulge_wrap, plane_tilt_sin, height_atten)
+}
+
+/// Dynamically updates the unified Diffuse Milky Way Band & Cosmic Microwave Background (CMB) sky dome.
+///
+/// Always renders the subtle 3D-aware diffuse Milky Way band + Great Rift dust lane whenever space is
+/// visible (fading smoothly to zero in sunlit planetary atmospheres), and layers on the relativistic
+/// 20 K CIB Dust -> 2.7255 K CMB -> Synchrotron Radio continuum above gamma ~ 12.
 pub fn real_cmb_system(
-    shuttle_query: Query<(&crate::relativity::RelativisticState, &Transform), With<crate::flight::Shuttle>>,
+    shuttle_query: Query<
+        (
+            &crate::relativity::RelativisticState,
+            &Transform,
+            Option<&crate::coords::UniversalPosition>,
+        ),
+        With<crate::flight::Shuttle>,
+    >,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     visor: Res<crate::celestial::CanopyVisorState>,
+    starfield_query: Query<&MeshMaterial3d<RelativisticStarMaterial>, With<ProceduralStarfield>>,
+    star_materials: Res<Assets<RelativisticStarMaterial>>,
     cmb_query: Query<
         (Entity, &Visibility, &MeshMaterial3d<RealCmbMaterial>),
         With<RealCmbDome>,
@@ -1152,25 +1216,42 @@ pub fn real_cmb_system(
     mut cmb_materials: ResMut<Assets<RealCmbMaterial>>,
     mut commands: Commands,
 ) {
-    let Ok((rel_state, shuttle_tf)) = shuttle_query.get_single() else {
+    let Ok((rel_state, shuttle_tf, shuttle_upos_opt)) = shuttle_query.get_single() else {
         return;
     };
     let Ok((cmb_ent, visibility, mat_handle)) = cmb_query.get_single() else {
         return;
     };
 
-    if !optics.doppler_enabled || rel_state.beta < 0.1 || rel_state.gamma < 1.0 {
-        if *visibility != Visibility::Hidden {
-            commands.entity(cmb_ent).insert(Visibility::Hidden);
-        }
-        return;
-    }
+    // Reuse exact daytime atmospheric sky exposure & gravitational sky blueshift from starfield_optics_system
+    let (star_vis, grav_blueshift) = starfield_query
+        .get_single()
+        .ok()
+        .and_then(|h| star_materials.get(&h.0))
+        .map(|m| (m.uniform_data.sky_exposure.x, m.uniform_data.sky_exposure.y.max(1.0)))
+        .unwrap_or((1.0, 1.0));
+
+    let ship_pos_ly = shuttle_upos_opt
+        .map(|u| u.0 / crate::gr::LIGHT_YEAR_METERS)
+        .unwrap_or(bevy::math::DVec3::ZERO);
+    let (gc_dir, bulge_wrap, plane_tilt_sin, height_atten) = compute_milky_way_3d_view(ship_pos_ly);
+
+    let mw_visor_tint = match visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => 1.0,
+        crate::celestial::CanopyVisorMode::Polarized => 0.85,
+        crate::celestial::CanopyVisorMode::SolarFilter => 0.25,
+    };
+    let mw_vis = (star_vis * mw_visor_tint * height_atten).clamp(0.0, 1.0);
 
     // Forward peak Doppler factor: D_apex = gamma * (1 + beta)
     let d_apex = (rel_state.gamma * (1.0 + rel_state.beta)) as f32;
-    // Cosmic sky continuum activates once 20 K Warm Galactic Dust (CIB) crosses ~480 K (gamma >= 12),
-    // followed by 2.7255 K CMB (gamma >= 92) and Milky Way Synchrotron Radio (gamma >= 2,000+).
-    if d_apex * 20.0 < 480.0 {
+    let cmb_active = optics.doppler_enabled
+        && rel_state.beta >= 0.1
+        && rel_state.gamma >= 1.0
+        && (d_apex * grav_blueshift * 20.0 >= 480.0);
+
+    // Hide the dome completely inside bright daytime planetary skies when neither Milky Way nor CMB is visible
+    if !cmb_active && mw_vis <= 1e-4 {
         if *visibility != Visibility::Hidden {
             commands.entity(cmb_ent).insert(Visibility::Hidden);
         }
@@ -1198,12 +1279,12 @@ pub fn real_cmb_system(
     let gamma_f32 = rel_state.gamma as f32;
     let safe_gamma = gamma_f32.clamp(1.0, 1.0e12);
     let safe_d_apex = d_apex.clamp(1.0, 2.0e12);
-    let apex_hdr_and_comp_t = if optics.aberration_enabled && safe_gamma > 120.0 {
+    let apex_hdr_and_comp_t = if optics.doppler_enabled && optics.aberration_enabled && safe_gamma > 120.0 {
         let t = ((safe_gamma.ln() - 120.0_f32.ln()) / (3000.0_f32.ln() - 120.0_f32.ln()))
             .clamp(0.0, 1.0);
         let comp_t = t * t * (3.0 - 2.0 * t);
         if comp_t > 1e-4 {
-            let apex_hdr = eval_cosmic_continuum_cpu(flight_dir_n, safe_d_apex, visor_scale);
+            let apex_hdr = eval_cosmic_continuum_cpu(flight_dir_n, safe_d_apex * grav_blueshift, visor_scale);
             Vec4::new(apex_hdr.x, apex_hdr.y, apex_hdr.z, comp_t)
         } else {
             Vec4::ZERO
@@ -1220,6 +1301,13 @@ pub fn real_cmb_system(
         visor_scale,
         aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
         apex_hdr_and_comp_t,
+        mw_center_and_bulge: Vec4::new(gc_dir.x, gc_dir.y, gc_dir.z, bulge_wrap),
+        mw_exposure_and_flags: Vec4::new(
+            mw_vis,
+            grav_blueshift,
+            plane_tilt_sin,
+            if optics.doppler_enabled { 1.0 } else { 0.0 },
+        ),
     };
     crate::raytrace::update_material_uniform_if_changed(
         &mut cmb_materials,
@@ -1629,5 +1717,52 @@ mod tests {
                 s.temp_k
             );
         }
+    }
+
+    #[test]
+    fn test_step23_diffuse_milky_way_3d_view_and_shader_contracts() {
+        // 1. At Sol (0, 0, 0): Galactic Center direction matches GALACTIC_CENTER_DIR, zero bulge wrap, zero tilt
+        let (gc_sol, wrap_sol, tilt_sol, atten_sol) =
+            compute_milky_way_3d_view(bevy::math::DVec3::ZERO);
+        assert!((gc_sol - GALACTIC_CENTER_DIR).length() < 1e-5);
+        assert_eq!(wrap_sol, 0.0);
+        assert!(tilt_sol.abs() < 1e-6);
+        assert!((atten_sol - 1.0).abs() < 1e-6);
+
+        // 2. Right near Sagittarius A* (26,670 ly toward Galactic Center): full 360-deg bulge wrap!
+        let sgra_pos = GALACTIC_CENTER_DIR.as_dvec3() * 26_670.0;
+        let (_gc_core, wrap_core, tilt_core, atten_core) =
+            compute_milky_way_3d_view(sgra_pos - GALACTIC_CENTER_DIR.as_dvec3() * 200.0);
+        assert!(
+            wrap_core > 0.99,
+            "Within 200 ly of Sgr A*, bulge_wrap must saturate near 1.0, got {wrap_core}"
+        );
+        assert!(tilt_core.abs() < 1e-4);
+        assert!((atten_core - 1.0).abs() < 1e-4);
+
+        // 3. Past Sagittarius A* (40,000 ly toward Galactic Center): Galactic Center swings behind ship!
+        let (gc_past, _wrap_past, _, _) =
+            compute_milky_way_3d_view(GALACTIC_CENTER_DIR.as_dvec3() * 40_000.0);
+        assert!(
+            gc_past.dot(-GALACTIC_CENTER_DIR) > 0.999,
+            "Flying past Sgr A* must flip Galactic Center direction behind ship, got {gc_past:?}"
+        );
+
+        // 4. High above the galactic plane (+20,000 ly along GALACTIC_NORTH): disk tilts downward & dims
+        let (_gc_halo, wrap_halo, tilt_halo, atten_halo) =
+            compute_milky_way_3d_view(GALACTIC_NORTH.as_dvec3() * 20_000.0);
+        assert_eq!(wrap_halo, 0.0);
+        assert!(tilt_halo < -0.4, "High above disk must tilt equator downward, got {tilt_halo}");
+        assert!(atten_halo < 0.85 && atten_halo > 0.18, "Halo height attenuation expected in (0.18, 0.85), got {atten_halo}");
+
+        // 5. Verify WGSL shader contracts for unified Milky Way band across cosmic_sky, cmb, and gr_compact
+        let cosmic_wgsl = include_str!("../assets/shaders/cosmic_sky.wgsl");
+        let cmb_wgsl = include_str!("../assets/shaders/cmb.wgsl");
+        let gr_wgsl = include_str!("../assets/shaders/gr_compact.wgsl");
+        assert!(cosmic_wgsl.contains("fn eval_diffuse_milky_way("));
+        assert!(cosmic_wgsl.contains("GALACTIC_EAST_DIR"));
+        assert!(cmb_wgsl.contains("eval_diffuse_milky_way("));
+        assert!(cmb_wgsl.contains("mw_center_and_bulge"));
+        assert!(gr_wgsl.contains("eval_diffuse_milky_way("));
     }
 }

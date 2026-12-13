@@ -98,9 +98,9 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let brightness = in.position.z;
 
     let grav_blueshift = max(uniforms.sky_exposure.y, 1.0);
-    if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1.5e-3 || grav_blueshift > 1.0015)) {
+    if (uniforms.doppler_enabled != 0u && (uniforms.beta > 1e-5 || grav_blueshift > 1.00005)) {
         var raw_doppler = grav_blueshift;
-        if (uniforms.beta > 1.5e-3) {
+        if (uniforms.beta > 1e-5) {
             let rap_len = length(uniforms.rapidity);
             var beta_hat = vec3<f32>(0.0, 0.0, -1.0);
             if (rap_len > 1e-6) {
@@ -115,7 +115,11 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
         }
         let doppler = min(raw_doppler, 24.0);
         let shifted_temp = doppler * rest_temp;
-        shifted_col = spectral_star_rgb(shifted_temp, 2.0);
+        // C1-smooth saturation ramp from rest-frame 1.0 (matches CPU-baked in.color.rgb!)
+        // to vivid 1.85 at strong relativistic shift — ZERO color pop at 450 km/s (0.15% c)!
+        let sat_t = smoothstep(0.0, 0.35, abs(log(max(doppler, 0.001))));
+        let sat_boost = mix(1.0, 1.85, sat_t);
+        shifted_col = spectral_star_rgb(shifted_temp, sat_boost);
 
         // Continuous relativistic optical luminosity progression (shared with gr_compact.wgsl)
         beaming = star_relativistic_beaming(raw_doppler);

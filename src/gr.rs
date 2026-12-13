@@ -314,6 +314,11 @@ mod gr_gpu_types {
         pub time_visor_gr_spin: Vec4,
         /// XYZ = ship bow headlight world forward dir, W = close-range photon-ring boomerang strength (0 = OFF)
         pub headlight_dir_and_intensity: Vec4,
+        /// XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor `[0, 1]`
+        pub mw_center_and_bulge: Vec4,
+        /// X = diffuse Milky Way exposure visibility, Y = apparent galactic plane tilt `sin(b_offset)`,
+        /// Z = `1.0` if Doppler shift is enabled (`0.0` otherwise), W = reserved
+        pub mw_vis_tilt_doppler: Vec4,
     }
 
     /// Custom Bevy Material rendering Black Holes, Neutron Stars, and Ellis Wormholes via
@@ -629,6 +634,16 @@ pub fn gr_compact_optics_system(
         .map(|tf| (true, tf.translation, tf.forward().as_vec3()))
         .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z));
     let visor_tint = visor.mode.transmittance();
+    let ship_pos_ly = shuttle_upos.0 / LIGHT_YEAR_METERS;
+    let (mw_gc_dir, mw_bulge_wrap, mw_plane_tilt_sin, mw_height_atten) =
+        crate::stars::compute_milky_way_3d_view(ship_pos_ly);
+    let mw_visor_tint = match visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => 1.0_f32,
+        crate::celestial::CanopyVisorMode::Polarized => 0.85_f32,
+        crate::celestial::CanopyVisorMode::SolarFilter => 0.25_f32,
+    };
+    let mw_vis = (mw_visor_tint * mw_height_atten).clamp(0.0, 1.0);
+    let mw_doppler_flag = if optics.doppler_enabled { 1.0_f32 } else { 0.0_f32 };
 
     let rel_zeta = rel_state.rapidity.length();
     let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
@@ -794,6 +809,13 @@ pub fn gr_compact_optics_system(
                 ship_fwd.z,
                 hl_boomerang_strength,
             ),
+            mw_center_and_bulge: Vec4::new(
+                mw_gc_dir.x,
+                mw_gc_dir.y,
+                mw_gc_dir.z,
+                mw_bulge_wrap,
+            ),
+            mw_vis_tilt_doppler: Vec4::new(mw_vis, mw_plane_tilt_sin, mw_doppler_flag, 0.0),
         };
         crate::raytrace::update_material_uniform_if_changed(
             gr_mats,
