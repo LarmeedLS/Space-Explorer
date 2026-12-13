@@ -144,8 +144,8 @@ pub fn compute_relativistic_circular_orbit_speed(
 /// For Artificial Stations / Probes (< 1 km radius, e.g. Station Alpha, ISS): 100 km standoff
 pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
     if body_radius > 2_000_000_000.0 {
-        // Supermassive Black Hole (e.g. Sagittarius A*, r_s ~12.7M km): safe 16 r_s orbit outside the accretion disk
-        body_radius * 16.0
+        // Supermassive Black Hole (e.g. Sagittarius A*, r_s ~12.7M km): safe 24 r_s orbit outside the sweeping 18 r_s accretion disk
+        body_radius * 24.0
     } else if body_radius > 500_000_000.0 {
         // Sol (Sun, radius ~696,340 km): ~5.5 light-seconds (~1.65 million km)
         body_radius * 2.4

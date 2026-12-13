@@ -188,12 +188,20 @@ pub fn effective_compact_geometry(
             let r_s = compact.schwarzschild_radius_m(c).max(1.0);
             let disk_bound = compact.accretion_outer_m * 1.65;
             let r_bound = disk_bound.max(r_s * 24.0);
+            // Supermassive BHs (Sagittarius A* 4.3e6 M_sun) host blazing EHT golden-white / molten-amber
+            // ADAF plasma (~4,800 K peak so approaching side glows brilliant solar-gold white and receding
+            // side glows fiery molten orange-red), whereas stellar-mass X-ray binary disks burn hotter (~7,500 K).
+            let disk_temp_k = if compact.mass_kg > 1.0e5 * SOLAR_MASS_KG {
+                4_800.0
+            } else {
+                7_500.0
+            };
             EffectiveCompactGeometry {
                 metric_r: r_s,
                 solid_r: r_s,
                 bound_r: r_bound,
                 effective_kind: CompactObjectKind::BlackHole,
-                theme_or_temp: 7_500.0,
+                theme_or_temp: disk_temp_k,
             }
         }
         CompactObjectKind::NeutronStar => {

@@ -41,6 +41,20 @@ pub fn add_compensated_dvec3(hi: &mut DVec3, lo: &mut DVec3, dx: DVec3) {
     *lo = DVec3::new(lx, ly, lz);
 }
 
+/// High-precision 106-bit sub-ULP position residual for orbiting bodies far from the universal origin
+/// (e.g., Star S2 orbiting Sagittarius A* at 26,670 ly where raw `f64` ULP is ~56 km).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct UniversalPositionResidual(pub DVec3);
+
+/// Error-free Knuth TwoSum for `DVec3`: returns `(hi, lo)` such that `hi + lo == a + b` to 106 bits!
+#[inline]
+pub fn two_sum_dvec3(a: DVec3, b: DVec3) -> (DVec3, DVec3) {
+    let (hx, lx) = two_sum_f64(a.x, b.x);
+    let (hy, ly) = two_sum_f64(a.y, b.y);
+    let (hz, lz) = two_sum_f64(a.z, b.z);
+    (DVec3::new(hx, hy, hz), DVec3::new(lx, ly, lz))
+}
+
 /// Computes the exact relative vector `target - (origin_hi + origin_lo)` without catastrophic
 /// ULP cancellation when `target` and `origin_hi` are both at kilolight-year coordinates.
 /// By Sterbenz's Lemma, `target_hi - origin_hi` is bit-exact when near the target, and subtracting
@@ -213,6 +227,7 @@ pub fn floating_origin_system(
         (
             Entity,
             &UniversalPosition,
+            Option<&UniversalPositionResidual>,
             &mut Transform,
             Option<&CelestialBody>,
             Option<&crate::celestial::BodyVelocity>,
@@ -238,6 +253,7 @@ pub fn floating_origin_system(
     for (
         entity,
         upos,
+        body_res_opt,
         mut transform,
         celestial,
         body_vel_opt,
@@ -250,7 +266,8 @@ pub fn floating_origin_system(
         wormhole_opt,
     ) in world_query.iter_mut()
     {
-        let relative_pos = relative_pos_compensated(upos.0, origin, origin_lo);
+        let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+        let relative_pos = relative_pos_compensated(upos.0, origin, origin_lo - body_lo);
         let dist = relative_pos.length();
 
         if dist < 0.001 {

@@ -127,6 +127,7 @@ fn sample_exact_12k_catalog(
     gamma: f32,
     beta: f32,
     star_visor_tint: f32,
+    total_deflect: f32,
 ) -> vec3<f32> {
     let d = normalize(lensed_world);
     let cell_idx = star_dir_to_cube_cell_idx(d);
@@ -144,9 +145,12 @@ fn sample_exact_12k_catalog(
     let sat_boost = mix(1.0, 1.85, sat_t);
 
     // Exact same Nyquist screen-space anti-aliasing as `starfield.wgsl` (`1.40 px` minimum radius
-    // + `pow(aa_ratio, 1.55)` flux conservation + Gaussian Airy PSF) -> ZERO star flickering inside
-    // Einstein rings AND 1:1 star brightness/density continuity across the lensing boundary!
+    // + `pow(aa_ratio, 1.55)` flux conservation + Gaussian Airy PSF), boosted by BOTH radial
+    // Einstein-ring compression (`1.0 + 2.4 * total_deflect`) AND forward relativistic aberration
+    // compression (`max(d_sky_sr, 1.0)`) so stars NEVER drop sub-pixel or flicker even at gamma > 10!
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
+    let aber_compress = select(1.0, max(d_sky_sr, 1.0), beta > 1e-5);
+    let lens_aa_min_px = 1.40 * (1.0 + 2.4 * clamp(total_deflect, 0.0, 2.5)) * min(aber_compress, 24.0);
 
     // Gravitationally lensed diffuse Milky Way band + Great Rift dust lane (1:1 match with cmb.wgsl!)
     var acc = eval_diffuse_milky_way(
@@ -165,12 +169,12 @@ fn sample_exact_12k_catalog(
             let brightness = length(s.dir_bright_and_rad.xyz);
             let n0 = s.dir_bright_and_rad.xyz / max(brightness, 1e-6);
             let natural_px = (s.dir_bright_and_rad.w * size_comp) * px_per_rad;
-            let clamped_px = max(natural_px, 1.40);
-            let ang_rad_eff = min(clamped_px / px_per_rad, 0.0034);
+            let clamped_px = max(natural_px, lens_aa_min_px);
+            let ang_rad_eff = min(clamped_px / px_per_rad, 0.0044);
             let diff = d - n0;
             let dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
             if dist_sq < 1.0 {
-                let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
+                let aa_ratio = clamp(natural_px / clamped_px, 0.04, 1.0);
                 let aa_flux = pow(aa_ratio, 1.55);
                 var col = s.color_and_temp.rgb;
                 if has_shift {
@@ -203,23 +207,25 @@ fn eval_accretion_disk(
         return vec4<f32>(0.0);
     }
 
-    // Smooth radial Novikov-Thorne profile: peaks near 1.6 * r_in, tapers cleanly at inner ISCO & outer edge
+    // Smooth radial Novikov-Thorne profile: blazing inner ISCO core (1.5..6 r_s) + sweeping outer disk (6..18 r_s)
     let r_norm = clamp((r - r_in_rs) / max(r_out_rs - r_in_rs, 0.1), 0.0, 1.0);
-    let inner_fade = smoothstep(0.0, 0.06, r_norm);
-    let outer_fade = pow(max(1.0 - r_norm, 0.0001), 1.65);
+    let inner_fade = smoothstep(0.0, 0.035, r_norm);
+    let outer_fade = pow(max(1.0 - r_norm, 0.0001), 2.15);
 
-    // Relativistic Keplerian angular velocity: faster near ISCO, shearing spiral plasma filaments!
-    let omega_orb = 0.35 / pow(max(r, 0.8), 1.5);
+    // Relativistic Keplerian angular velocity: faster near ISCO, smooth shearing spiral plasma filaments
+    // (no high-frequency zebra rings when flying right inside the disk!)
+    let omega_orb = 0.24 / pow(max(r, 0.8), 1.5);
     let phi = atan2(p_rs.z, p_rs.x);
-    let spiral_angle = phi + sim_time * omega_orb + 4.8 * log(max(r, 0.5));
+    let spiral_angle = phi + sim_time * omega_orb + 3.2 * log(max(r, 0.5));
     let n_coord = vec3<f32>(
-        cos(spiral_angle) * 2.2 + r * 0.45,
-        sin(spiral_angle) * 2.2 - r * 0.45,
-        r * 0.85,
+        cos(spiral_angle) * 1.65 + r * 0.22,
+        sin(spiral_angle) * 1.65 - r * 0.22,
+        r * 0.40,
     );
     let turb = gr_fbm3(n_coord);
-    let rings = 0.65 + 0.35 * sin(r * 5.2 + turb * 3.8);
-    let density = inner_fade * outer_fade * clamp(0.32 + 0.95 * turb * rings, 0.0, 1.0);
+    let fine = gr_fbm3(n_coord * 2.1 + vec3<f32>(7.3, -4.1, 2.9));
+    let spiral_bands = 0.72 + 0.28 * sin(r * 1.35 + turb * 4.2);
+    let density = inner_fade * outer_fade * clamp(0.40 + 0.75 * (0.65 * turb + 0.35 * fine) * spiral_bands, 0.0, 1.0);
 
     // Local orbital 3-velocity tangent to prograde circle around +Y spin axis:
     // v_orb / c = sqrt(0.5 / max(r - 1.0, 0.25)) clamped to realistic relativistic plasma speed (< 0.62c)
@@ -235,15 +241,17 @@ fn eval_accretion_disk(
     let g_emit = sqrt(max(1.0 - 1.0 / max(r, 1.005), 0.005));
     let g_total = clamp(d_sr * g_emit * g_obs * d_orb, 0.08, 12.0);
 
-    // Novikov-Thorne radial temperature falloff: T(r) ~ r^(-3/4)
-    let t_rest = peak_temp_k * pow(max(r_in_rs / max(r, r_in_rs), 0.02), 0.72) * (0.75 + 0.50 * turb);
+    // Novikov-Thorne radial temperature falloff: T(r) ~ r^(-3/4) (blazing inner core, molten amber outer sweep)
+    let t_rest = peak_temp_k * pow(max(r_in_rs / max(r, r_in_rs), 0.02), 0.62) * (0.80 + 0.42 * turb);
     let t_obs = clamp(t_rest * g_total, 450.0, 60000.0);
 
-    // CIE 1931 wavelength-accurate blackbody color + relativistic I_obs ~ g^3 beaming
-    let bb_col = spectral_star_rgb(t_obs, 1.8);
-    let beaming = clamp(g_total * g_total * g_total, 0.02, 18.0);
-    let emissive = bb_col * (density * beaming * 1.45);
-    let alpha = clamp(density * 0.92, 0.0, 0.96);
+    // CIE 1931 wavelength-accurate blackbody color + blinding multi-solar relativistic I_obs ~ g^3 beaming
+    // (approaching inner core blazes at 40..110 HDR driving blinding Bloom; [K] Solar Filter tames it cleanly!)
+    let bb_col = spectral_star_rgb(t_obs, 1.35);
+    let beaming = clamp(g_total * g_total * g_total, 0.04, 28.0);
+    let inner_incandescence = 1.0 + 3.4 * exp(-r_norm * 5.2);
+    let emissive = min(bb_col * (density * beaming * inner_incandescence * 22.0), vec3<f32>(140.0));
+    let alpha = clamp(density * 0.90, 0.0, 0.95);
     return vec4<f32>(emissive, alpha);
 }
 
@@ -419,6 +427,7 @@ fn fragment(
 
         var disk_accum = vec3<f32>(0.0);
         var disk_trans = 1.0;
+        var disk_first_travel_u = 1.0e12;
         var hit_horizon = false;
         var total_deflect = 0.0;
         var min_r = b_u;
@@ -426,6 +435,7 @@ fn fragment(
 
         if use_weak_field {
             escaped_dir_local = weak_field_einstein_deflect(rd_local, p_ca_u, b_u, r_bound_u);
+            total_deflect = acos(clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0));
         } else {
             var state: GeodesicState;
             state.pos = start_pos_u;
@@ -441,6 +451,7 @@ fn fragment(
             // outward-directed rays that climb cleanly past the photon sphere escape to the sky!
             let r_capture = select(1.00005, max(dist_u * 0.98, 0.04), inside_horizon);
             var escaped_ok = false;
+            var ray_travel_u = 0.0;
 
             for (var step = 0; step < 128; step = step + 1) {
                 let prev_pos = state.pos;
@@ -467,6 +478,7 @@ fn fragment(
                 state = gr_rk4_step(state, dt, h2, spin);
                 let step_dir = normalize(state.vel);
                 state.vel = step_dir;
+                let step_len_u = length(state.pos - prev_pos);
                 r_cur = length(state.pos);
 
                 // Exact equatorial accretion disk plane crossing check (only if object has an active disk!)
@@ -485,6 +497,9 @@ fn fragment(
                         g_obs,
                     );
                     if d_sample.a > 1e-4 {
+                        if disk_first_travel_u > 1.0e11 {
+                            disk_first_travel_u = ray_travel_u + step_len_u * frac;
+                        }
                         disk_accum += disk_trans * d_sample.rgb;
                         disk_trans *= (1.0 - d_sample.a);
                         if disk_trans < 0.01 {
@@ -492,6 +507,7 @@ fn fragment(
                         }
                     }
                 }
+                ray_travel_u += step_len_u;
             }
 
             if !escaped_ok && disk_trans >= 0.01 {
@@ -545,6 +561,7 @@ fn fragment(
                 gr.flight_dir_and_gamma.w,
                 gr.aber_rapidity_and_beta.w,
                 star_visor_tint,
+                total_deflect * deflect_fade,
             );
 
             // Exact Schwarzschild 360° photon-ring headlight boomerang (only possible outside photon sphere!)
@@ -581,8 +598,10 @@ fn fragment(
             let bg_contrib = lensed_sky * (disk_trans * lens_alpha);
             // Premultiplied output (`BlendFactor::One, OneMinusSrcAlpha`)
             out_rgb = (disk_accum + ring_col + hl_boomerang) * visor_tint + bg_contrib;
-            // Write far depth for pure lensing halo so foreground planets/ships stay in front
-            t_depth_m = select(1.0e14, max(dist_m - r_out_rs * metric_r, 0.5), disk_opacity > 0.25);
+            // Write exact physical depth of the accretion disk crossing (clamped >= 250 m so the ship's
+            // own hull & cockpit ALWAYS render cleanly in front of the plasma even when flying inside the disk!)
+            let exact_disk_depth_m = max(t_entry_m + disk_first_travel_u * metric_r, 250.0);
+            t_depth_m = select(1.0e14, exact_disk_depth_m, disk_opacity > 0.25 && disk_first_travel_u < 1.0e11);
         }
     }
     // =========================================================================
@@ -732,6 +751,7 @@ fn fragment(
                 ),
                 gr.aber_rapidity_and_beta.w > 1e-5,
             );
+            let ns_deflect = acos(clamp(dot(rd_local, escaped_dir_local), -1.0, 1.0));
             let lensed_sky = sample_exact_12k_catalog(
                 lensed_world,
                 d_sky_sr,
@@ -739,6 +759,7 @@ fn fragment(
                 gr.flight_dir_and_gamma.w,
                 gr.aber_rapidity_and_beta.w,
                 star_visor_tint,
+                ns_deflect * deflect_fade,
             );
 
             // 1:1 exact catalog match at `r_bound_u`: wide smooth alpha feather with ZERO boundary ring!

@@ -2952,6 +2952,113 @@ pub fn spawn_realistic_solar_system(
         MeshMaterial3d(gaia_bh1_mat),
         Transform::from_scale(Vec3::splat(gaia_bh1_rs as f32)),
     ));
+
+    // 20. SAGITTARIUS A* — Supermassive Black Hole at the Milky Way Galactic Center (26,670 ly / 8,178 pc)
+    //     ICRS J2000: RA 17h 45m 40.04s (266.41683°), Dec -29° 00' 28.1" (-29.00781°)
+    //     GRAVITY Collaboration (2022): M = 4.297 × 10^6 M_sun -> r_s = 12.69 million km (~18.2 R_sun),
+    //     shadow diameter ~66 million km (~0.44 AU). EHT (2022) favored high prograde Kerr spin (a* ~ 0.90)
+    //     with a warm golden-amber Advection-Dominated Accretion Flow (ADAF) ring, surrounded by our
+    //     4,000-star Bahcall-Wolf Nuclear Star Cluster!
+    let sgra_pos = crate::stars::sgra_universal_position_m();
+    let sgra_mass = 4.297e6 * crate::gr::SOLAR_MASS_KG;
+    let sgra_rs = crate::gr::schwarzschild_radius_m(sgra_mass, REAL_C); // ~12.69M km
+    let sgra_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
+        uniform_data: crate::gr::GrCompactUniformData::default(),
+        star_cells: star_catalog_gpu.star_cells.clone(),
+        star_entries: star_catalog_gpu.star_entries.clone(),
+    });
+    // Orient Sgr A*'s accretion disk at a dramatic ~32 deg viewing inclination from Sol's approach vector
+    let sgra_rot = Quat::from_euler(EulerRot::XYZ, 0.56, 0.35, -0.28);
+    let sgra_entity = commands
+        .spawn((
+            UniverseEntity,
+            UniversalPosition(sgra_pos),
+            BodyVelocity(DVec3::ZERO),
+            CelestialBody {
+                physical_radius: sgra_rs,
+                mass_kg: sgra_mass,
+            },
+            crate::raytrace::GravitatingCompactObject {
+                kind: crate::gr::CompactObjectKind::BlackHole,
+                mass_kg: sgra_mass,
+                kerr_spin: 0.90,
+                accretion_inner_m: sgra_rs * 1.55,
+                accretion_outer_m: sgra_rs * 18.0, // Sweeping ~228M km (~1.52 AU) relativistic accretion disk!
+            },
+            RayTracedCelestialBody {
+                envelope_multiplier: 30.5,
+            },
+            NavTarget {
+                name: "Sagittarius A*",
+                classification: "Supermassive Black Hole (4.30M M☉ • 26.7 kly)",
+                radius_m: sgra_rs,
+            },
+            Mesh3d(sphere_mesh.clone()),
+            MeshMaterial3d(sgra_mat),
+            Transform::from_rotation(sgra_rot).with_scale(Vec3::splat(sgra_rs as f32)),
+        ))
+        .id();
+
+    // 21. STAR S2 (S0-2) — Famous Relativistic B0-2V Star Orbiting Sagittarius A*!
+    //     GRAVITY Collaboration (2018/2020): P = 16.0518 yr, a = 970 AU, e = 0.8846 (pericenter ~112 AU
+    //     at ~7,650 km/s = 2.55% c!), M ≈ 14 M_sun, R ≈ 7.0 R_sun (4.87M km), T_eff ≈ 28,500 K.
+    let s2_radius = 7.0 * sol_radius; // ~4.87 million km B0V blue-white supergiant
+    let s2_mass = 14.0 * crate::gr::SOLAR_MASS_KG;
+    let s2_orbit = KeplerOrbit::eccentric(
+        Some(sgra_entity),
+        970.0 * super::ASTRONOMICAL_UNIT,
+        0.8846,
+        134.57_f64.to_radians(),
+        228.17_f64.to_radians(),
+        66.26_f64.to_radians(),
+        16.0518 * 365.25 * 86_400.0,
+        // Start near inbound leg (~18% past apocenter, heading toward dramatic 2.55% c pericenter plunge)
+        2.35,
+    );
+    let (s2_rel_pos, s2_rel_vel) = s2_orbit.evaluate_state_at_time(0.0);
+    let (s2_pos_hi, s2_pos_lo) = crate::coords::two_sum_dvec3(sgra_pos, s2_rel_pos);
+    let s2_mat = celestial_mats.sun.add(SolarPhotosphereMaterial {
+        uniform_data: SolarUniformData {
+            hdr_color: Vec4::new(14.0, 20.0, 42.0, 0.0),
+            sol_radii_and_psf: Vec4::new(s2_radius as f32, 0.001, 28_500.0, 0.0020),
+            inv_rot_quat: Vec4::W,
+            obs_center_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+            ..default()
+        },
+        photosphere_texture: sun_texture.clone(),
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+    });
+    commands.spawn((
+        UniverseEntity,
+        UniversalPosition(s2_pos_hi),
+        crate::coords::UniversalPositionResidual(s2_pos_lo),
+        BodyVelocity(s2_rel_vel),
+        s2_orbit,
+        CelestialBody {
+            physical_radius: s2_radius,
+            mass_kg: s2_mass,
+        },
+        AxialRotation {
+            speed_rad_per_sec: (std::f64::consts::TAU / (2.5 * 86_400.0)) as f32,
+        },
+        RayTracedCelestialBody {
+            envelope_multiplier: 1.0,
+        },
+        RelativisticOpticsBody {
+            base_color: LinearRgba::rgb(14.0, 20.0, 42.0),
+            base_emissive: LinearRgba::BLACK,
+            is_emissive_star: true,
+            rest_temperature_k: 28_500.0,
+        },
+        NavTarget {
+            name: "Star S2",
+            classification: "B0V Star (Sgr A* Orbit • e=0.885 • 2.55% c)",
+            radius_m: s2_radius,
+        },
+        Mesh3d(sphere_mesh.clone()),
+        MeshMaterial3d(s2_mat),
+        Transform::from_scale(Vec3::splat(s2_radius as f32)),
+    ));
 }
 
 /// Generates a flat ring annulus mesh with inner and outer radii multipliers

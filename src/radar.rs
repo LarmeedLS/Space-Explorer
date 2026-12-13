@@ -567,7 +567,7 @@ pub fn update_orbital_radar_system(
         };
         let zoom_factor = step_base.powf(-scroll_delta as f64);
         let min_radius = 0.15 * ASTRONOMICAL_UNIT;
-        let max_radius = 3_000.0 * crate::navigation::LIGHT_YEAR_METERS;
+        let max_radius = 40_000.0 * crate::navigation::LIGHT_YEAR_METERS;
         radar.target_radius_m = (radar.target_radius_m * zoom_factor).clamp(min_radius, max_radius);
     }
 
@@ -602,8 +602,10 @@ pub fn update_orbital_radar_system(
                 ((dist_au * 1.35).max(150.0), "TRANS-NEPTUNIAN")
             } else if dist_au < crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT {
                 (dist_au * 1.35, "OORT CLOUD")
-            } else {
+            } else if dist_au < 15_000.0 * (crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT) {
                 (dist_au * 1.35, "INTERSTELLAR SPACE")
+            } else {
+                (dist_au * 1.35, "GALACTIC CORE")
             };
             radar.target_radius_m = target_r_au * ASTRONOMICAL_UNIT;
             if radar.tier_name != name {
@@ -919,14 +921,22 @@ pub fn update_orbital_radar_system(
         radar_state.orbit_cache.copy_from_slice(&radar_state.static_bg);
         let cache_buf = &mut radar_state.orbit_cache;
 
-        // 5.4 Planetary Orbits (Realistic Keplerian Elliptical Trajectories)
+        // 5.4 Planetary & Stellar Orbits (Realistic Keplerian Elliptical Trajectories around their parent)
         for (ent, _target, _pos, orbit) in orbiting_bodies_query.iter() {
+            let parent_pos = orbit
+                .parent
+                .and_then(|p| all_targets_query.get(p).ok().map(|(_, _, p_pos)| p_pos.0))
+                .unwrap_or(DVec3::ZERO);
             let a = orbit.semi_major_axis;
             let e = orbit.eccentricity;
+            let parent_dist_px = (parent_pos.length() / view_radius_m) * (RADAR_MAX_R as f64);
             let r_min_px = ((a * (1.0 - e)) / view_radius_m) * (RADAR_MAX_R as f64);
             let r_max_px = ((a * (1.0 + e)) / view_radius_m) * (RADAR_MAX_R as f64);
 
-            if r_max_px >= 1.2 && r_min_px <= (RADAR_MAX_R as f64) * 1.85 {
+            if r_max_px >= 1.2
+                && (parent_dist_px - r_max_px) <= (RADAR_MAX_R as f64) * 1.85
+                && (parent_dist_px > 1.0 || r_min_px <= (RADAR_MAX_R as f64) * 1.85)
+            {
                 let is_targeted = Some(ent) == targeted_entity;
                 let orbit_color = if is_targeted {
                     [65, 215, 255, 190] // Glowing bright cyan for targeted destination orbit
@@ -940,7 +950,7 @@ pub fn update_orbital_radar_system(
 
                 for i in 0..steps {
                     let e_anom = (i as f64) * 2.0 * PI / (steps as f64);
-                    let pt = orbit.position_at_eccentric_anomaly(e_anom);
+                    let pt = parent_pos + orbit.position_at_eccentric_anomaly(e_anom);
                     let px = (RADAR_CX as f64 + (pt.x / view_radius_m) * (RADAR_MAX_R as f64)).round() as i32;
                     let py = (RADAR_CY as f64 + (pt.z / view_radius_m) * (RADAR_MAX_R as f64)).round() as i32;
 

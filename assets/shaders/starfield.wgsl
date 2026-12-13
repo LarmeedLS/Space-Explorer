@@ -50,13 +50,13 @@ fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> vec2<f32> {
     if (v_mag <= 6.8) {
         // Exact Pogson flux^0.38: (10^(-0.4*(V-4.0)))^0.38 = 2^(-0.5049331*(V-4.0))
         let p = exp2(clamp(-0.5049331 * (v_mag - 4.0), -20.0, 20.0));
-        let brightness = clamp(3.1 * p, 1.15, 65.0);
+        let brightness = clamp(3.1 * p, 1.15, 28.0);
         let mag_t = clamp((6.8 - v_mag) / 8.24, 0.0, 1.0);
         var ang_rad = 0.00034 + 0.00114 * pow(mag_t, 1.55);
-        // Smooth optical beacon bloom expansion when passing very close to a bright star (V < -1.44)
+        // Gentle optical beacon growth when passing very close to a bright star (V < -1.44)
         if (v_mag < -1.44) {
             let extra = clamp((-1.44 - v_mag) / 10.0, 0.0, 1.0);
-            ang_rad += 0.0038 * extra * extra;
+            ang_rad += 0.00080 * extra * extra;
         }
         return vec2<f32>(brightness, ang_rad);
     } else {
@@ -80,15 +80,16 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     // V = M_V + 5 * log10(dist_ly / 32.61563777) = M_V + 1.50514998 * log2(dist_ly) - 7.5671019
     let v_mag = in.position.z + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;
     let mag_props = apparent_mag_to_brightness_and_ang_rad(v_mag);
-    let brightness = mag_props.x;
+    let raw_brightness = mag_props.x;
     let ang_rad = mag_props.y;
 
-    // Cull completely invisible faint stars (V > ~13.0) in the vertex shader -> 0 fragment cost!
-    if (brightness < 0.004) {
+    // Smoothly feather very faint stars instead of a hard pop at 0.004 (prevents threshold flicker!)
+    if (raw_brightness < 0.002) {
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec4<f32>(0.0);
         return out;
     }
+    let brightness = raw_brightness * smoothstep(0.002, 0.015, raw_brightness);
 
     var obs_dir = n0;
     if (uniforms.aberration_enabled != 0u && length(uniforms.rapidity) > 5e-5) {

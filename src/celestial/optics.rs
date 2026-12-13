@@ -142,9 +142,9 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static RelativisticOpticsBody,
             &'static CelestialBody,
             Option<&'static UniversalPosition>,
+            Option<&'static crate::coords::UniversalPositionResidual>,
             Option<&'static BodyVelocity>,
         ),
-        With<PrimaryStar>,
     >,
     pub corona: Query<
         'w,
@@ -389,11 +389,6 @@ pub fn celestial_optics_system(
     };
 
     let star_dist_au = (dist_to_sol / ASTRONOMICAL_UNIT).max(0.1);
-    let star_lum_scale = if star_dist_au > 1.0 {
-        (1.0 / star_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * sol_interstellar_vis
-    } else {
-        1.0
-    };
 
     // Smooth corona distance attenuation: full close-up corona (< 4 AU), soft outer-system halo (0.35),
     // fading physically to 0.0 beyond naked-eye interstellar visibility (~75 ly).
@@ -480,16 +475,10 @@ pub fn celestial_optics_system(
             (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, None)
         };
 
-    // 1. Update Sol Photosphere per-pixel relativistic ray-traced GPU shader (`assets/shaders/sun.wgsl`)
+    // 1. Update Star Photospheres (Sol & Star S2) per-pixel relativistic ray-traced GPU shader (`sun.wgsl`)
     if let Some(ref mut sun_mats) = mats.sun {
-        let base = sol_visor_base_hdr(visor.mode);
-        let effective_base = LinearRgba::new(
-            base.red * star_lum_scale,
-            base.green * star_lum_scale,
-            base.blue * star_lum_scale,
-            1.0,
-        );
-        for (sol_ent, sol_tf_opt, mat_handle, body_optics, body, upos_opt, vel_opt) in
+        let base_sol = sol_visor_base_hdr(visor.mode);
+        for (sol_ent, sol_tf_opt, mat_handle, body_optics, body, upos_opt, body_res_opt, vel_opt) in
             queries.sun.iter()
         {
             if sun_mats.get(&mat_handle.0).is_none() {
@@ -497,15 +486,63 @@ pub fn celestial_optics_system(
             }
             let sol_tf = sol_tf_opt.copied().unwrap_or(Transform::IDENTITY);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
+            let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let (rel_rapidity, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(Some(sol_ent), body_vel);
 
             let r_sol_f64 = body.physical_radius.max(1.0);
-            let ro_f64 = cam_pos.as_dvec3() - (body_pos - shuttle_upos.0);
+            let raw_rel = crate::coords::relative_pos_compensated(
+                body_pos,
+                shuttle_upos.0,
+                shuttle.position_residual - body_lo,
+            );
+            let ro_f64 = cam_pos.as_dvec3() - raw_rel;
             let cam_dist_f64 = ro_f64.length().max(1.0);
             let h_sol_f64 = cam_dist_f64 - r_sol_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+
+            // Per-star distance luminosity scaling so BOTH Sol (at 0 ly) and Star S2 (at 26,670 ly)
+            // shine brightly in their own systems and fade cleanly beyond 75 ly!
+            let this_dist_ly = cam_dist_f64 / LIGHT_YEAR_M;
+            let this_interstellar_vis = if this_dist_ly <= 5.0 {
+                1.0_f32
+            } else if this_dist_ly >= 75.0 {
+                0.0_f32
+            } else {
+                let t = ((75.0 - this_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
+                t * t * (3.0 - 2.0 * t)
+            };
+            let this_dist_au = (cam_dist_f64 / ASTRONOMICAL_UNIT).max(0.1);
+            let this_lum_scale = if this_dist_au > 1.0 {
+                (1.0 / this_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * this_interstellar_vis
+            } else {
+                1.0
+            };
+
+            // Preserve exact calibrated Sol tint at 5,778 K; tint hot B/O stars (e.g. Star S2 at 28,500 K)
+            // with their real CIE 1931 Planckian sapphire-blue-white photosphere!
+            let effective_base = if body_optics.rest_temperature_k > 8_000.0
+                && visor.mode != CanopyVisorMode::SolarFilter
+            {
+                let bb = crate::relativity::blackbody_temperature_to_linear_rgb(
+                    body_optics.rest_temperature_k,
+                );
+                let peak = base_sol.red.max(base_sol.green).max(base_sol.blue);
+                LinearRgba::new(
+                    bb.red * peak * this_lum_scale,
+                    bb.green * peak * this_lum_scale,
+                    bb.blue * peak * this_lum_scale,
+                    1.0,
+                )
+            } else {
+                LinearRgba::new(
+                    base_sol.red * this_lum_scale,
+                    base_sol.green * this_lum_scale,
+                    base_sol.blue * this_lum_scale,
+                    1.0,
+                )
+            };
 
             let (obs_center_dir, alpha_prime_sol) =
                 if optics.aberration_enabled && rel_rapidity.length_squared() > 1e-18 && h_sol_f64 > 0.0 {

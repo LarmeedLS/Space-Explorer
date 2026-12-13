@@ -219,6 +219,7 @@ pub fn navigation_targeting_system(
         Entity,
         &NavTarget,
         &UniversalPosition,
+        Option<&crate::coords::UniversalPositionResidual>,
         Option<&crate::celestial::RelativisticOpticsBody>,
         Option<&crate::celestial::BodyVelocity>,
         Option<&crate::celestial::EllipsoidRadii>,
@@ -237,6 +238,7 @@ pub fn navigation_targeting_system(
         Entity,
         &NavTarget,
         &UniversalPosition,
+        Option<&crate::coords::UniversalPositionResidual>,
         Option<&crate::celestial::RelativisticOpticsBody>,
         Option<&crate::celestial::BodyVelocity>,
         Option<&crate::celestial::EllipsoidRadii>,
@@ -249,7 +251,7 @@ pub fn navigation_targeting_system(
     }
 
     // Sort targets by astronomical hierarchy: Sol -> Mercury -> Venus -> Earth -> Luna -> Mars ...
-    sort_nav_targets(&mut targets, |t| (t.0, t.1.name, t.7, t.2.0.length()));
+    sort_nav_targets(&mut targets, |t| (t.0, t.1.name, t.8, t.2.0.length()));
 
     let in_autonomous_flight = shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive
         || shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz;
@@ -364,7 +366,7 @@ pub fn navigation_targeting_system(
         if idx >= targets.len() {
             nav.selected_index = Some(0);
         }
-        let (target_ent, target, target_upos, target_optics, target_vel_opt, target_ellipsoid_opt, target_tf_opt, _target_orbit, _target_body) = targets[nav.selected_index.unwrap_or(0)];
+        let (target_ent, target, target_upos, target_res_opt, target_optics, target_vel_opt, target_ellipsoid_opt, target_tf_opt, _target_orbit, _target_body) = targets[nav.selected_index.unwrap_or(0)];
         nav.target_entity = Some(target_ent);
         nav.target_name = target.name.to_string();
         nav.target_class = target.classification.to_string();
@@ -372,10 +374,11 @@ pub fn navigation_targeting_system(
         let target_vel = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
         nav.target_speed = target_vel.length();
 
+        let target_lo = target_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
         let rel_pos = crate::coords::relative_pos_compensated(
             target_upos.0,
             shuttle_upos.0,
-            shuttle.position_residual,
+            shuttle.position_residual - target_lo,
         );
         let dist = rel_pos.length();
         nav.distance_m = dist;
@@ -542,12 +545,13 @@ pub fn navigation_targeting_system(
     let mut fallback_alt = None;
     let mut fallback_radius = 0.0;
 
-    for (ent, target, pos, _, _, ellipsoid_opt, tf_opt, _, body_opt) in targets.iter() {
+    for (ent, target, pos, res_opt, _, _, ellipsoid_opt, tf_opt, _, body_opt) in targets.iter() {
         if target.radius_m > 0.0 {
+            let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let rel = -crate::coords::relative_pos_compensated(
                 pos.0,
                 shuttle_upos.0,
-                shuttle.position_residual,
+                shuttle.position_residual - body_lo,
             );
             let d = rel.length();
             let effective_r = if let (Some(ellipsoid), Some(tf)) = (ellipsoid_opt, tf_opt) {

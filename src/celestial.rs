@@ -763,7 +763,16 @@ pub fn axial_rotation_system(
 pub fn planet_orbit_system(
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
     parent_query: Query<(&UniversalPosition, Option<&BodyVelocity>), (With<CelestialBody>, Without<KeplerOrbit>)>,
-    mut orbiting_query: Query<(Entity, &KeplerOrbit, &mut UniversalPosition, Option<&mut BodyVelocity>), Without<SatelliteOrbit>>,
+    mut orbiting_query: Query<
+        (
+            Entity,
+            &KeplerOrbit,
+            &mut UniversalPosition,
+            Option<&mut crate::coords::UniversalPositionResidual>,
+            Option<&mut BodyVelocity>,
+        ),
+        Without<SatelliteOrbit>,
+    >,
 ) {
     let t = if let Ok(rel) = shuttle_query.get_single() {
         rel.coordinate_time
@@ -771,7 +780,7 @@ pub fn planet_orbit_system(
         0.0
     };
 
-    for (_entity, orbit, mut upos, mut body_vel) in orbiting_query.iter_mut() {
+    for (_entity, orbit, mut upos, mut upos_res, mut body_vel) in orbiting_query.iter_mut() {
         let (parent_pos, parent_vel) = if let Some(parent_ent) = orbit.parent {
             if let Ok((p_pos, p_vel)) = parent_query.get(parent_ent) {
                 (p_pos.0, p_vel.map(|v| v.0).unwrap_or(DVec3::ZERO))
@@ -783,7 +792,11 @@ pub fn planet_orbit_system(
         };
 
         let (rel_pos, rel_vel) = orbit.evaluate_state_at_time(t);
-        upos.0 = parent_pos + rel_pos;
+        let (hi, lo) = crate::coords::two_sum_dvec3(parent_pos, rel_pos);
+        upos.0 = hi;
+        if let Some(ref mut res) = upos_res {
+            res.0 = lo;
+        }
 
         if let Some(ref mut bv) = body_vel {
             bv.0 = parent_vel + rel_vel;

@@ -50,9 +50,9 @@ struct SunFragOut {
 @group(2) @binding(3) var atmo_transmittance_tex: texture_2d<f32>;
 @group(2) @binding(4) var atmo_transmittance_sampler: sampler;
 
-// Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for Sol
+// Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for stars (Sol & Star S2)
 fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
-    if abs(d_pixel - 1.0) < 1e-4 {
+    if abs(d_pixel - 1.0) < 1e-6 {
         return base_hdr;
     }
     let t_eff = d_pixel * rest_temp_k;
@@ -72,16 +72,18 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
         let cap = select(4.5, 2.2, visor_mode > 1.5);
         beaming = clamp(pow(d_pixel, 1.35), 1.0, cap);
     }
-    // Preserve vivid electric sapphire-blue saturation under ACES Fitted tonemapping + Bloom
-    // above 6,500 K (matches cosmic_sky.wgsl & sol_doppler_hdr_color so a 20,000..40,000 K
-    // blueshifted Sol unmistakably glows electric blue instead of clipping all channels to white!)
+    // Preserve vivid electric sapphire-blue saturation under ACES Fitted tonemapping + Bloom ONLY
+    // as a C1-smooth function of relativistic blueshift (`d_pixel > 1.0`) — anchored cleanly to
+    // exact `rest_tint` at `d_pixel == 1.0` so hot B0V stars like Star S2 (28,500 K) NEVER snap blue
+    // at 30 km/s or show a white `|D-1| < 1e-4` stripe across their photosphere!
     var final_chroma = chroma;
     var final_peak = base_peak * beaming;
-    if t_eff > 6500.0 && visor_mode < 1.5 {
+    if d_pixel > 1.0 && t_eff > 6500.0 && visor_mode < 1.5 {
+        let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
         let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
-        let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
-        final_chroma = mix(final_chroma, vec3<f32>(0.02, 0.22, 1.0), blue_t);
-        let blue_cap = select(26.0, 9.5, visor_mode > 0.5);
+        let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
+        final_chroma = mix(final_chroma, vec3<f32>(0.06, 0.28, 1.0), blue_t);
+        let blue_cap = select(28.0, 10.5, visor_mode > 0.5);
         final_peak = mix(final_peak, min(final_peak, blue_cap), blue_t);
     }
     return final_chroma * final_peak;
