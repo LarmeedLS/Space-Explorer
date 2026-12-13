@@ -54,7 +54,10 @@ use navigation::{
 };
 use radar::update_orbital_radar_system;
 use relativity::{relativistic_config_system, RelativisticConfig, RelativisticOpticsConfig};
-use stars::{real_cmb_system, starfield_optics_system, starfield_tracking_system};
+use stars::{
+    real_cmb_system, star_catalog_lensing_rebucket_system, starfield_optics_system,
+    starfield_tracking_system,
+};
 use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
     hud_display_input_system, hud_display_update_system, setup_loading_screen, setup_ui,
@@ -471,6 +474,8 @@ fn main() {
             (
                 starfield_optics_system,
                 real_cmb_system.after(starfield_optics_system),
+                star_catalog_lensing_rebucket_system
+                    .before(crate::gr::gr_compact_optics_system),
                 celestial_optics_system,
                 earth_optics_system,
                 crate::gr::gr_compact_optics_system,

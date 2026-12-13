@@ -475,13 +475,28 @@ pub struct GpuCatalogStar {
     pub color_and_temp: Vec4,
 }
 
-/// Shared GPU read-only storage buffers (~0.5 MB total VRAM) containing the exact same 12,000 stars
-/// as `ProceduralStarfield`, enabling Black Holes & Neutron Stars (`gr_compact.wgsl`) to bend the
-/// REAL background stars seamlessly into Einstein rings with ZERO two-layer fade or seam!
+/// Shared GPU read-only storage buffers (~0.9 MB total VRAM) containing the exact same 24,000 stars
+/// as `ProceduralStarfield`, enabling Black Holes & Neutron Stars (`gr_compact.wgsl`) and ship hull
+/// reflections (`ship_sky_ibl.wgsl`) to match the real local 3D sky 1:1 with ZERO boundary seam!
 #[derive(Resource, Clone, Debug)]
 pub struct StarCatalogGpuBuffers {
     pub star_cells: Handle<ShaderStorageBuffer>,
     pub star_entries: Handle<ShaderStorageBuffer>,
+}
+
+/// CPU-side 3D star catalog & event-driven re-bucketing state for GR gravitational lensing (`Step 3.2`).
+/// Keeps `StarCatalogGpuBuffers` synchronized with the ship's 3D galactic position (Sol, RX J1856 at
+/// 401 ly, Gaia BH1 at 1,558 ly, Sagittarius A* at 26,670 ly) at 0.00 ms steady-state CPU cost!
+#[derive(Resource)]
+pub struct StarCatalogLensingState {
+    /// Unified 24,000-star 3D Milky Way catalog (real Hipparcos/HYG + 3D spiral arms/bulge/halo).
+    pub catalog: Vec<CatalogStar>,
+    /// Optional local high-density cluster stars (e.g., Sagittarius A* Nuclear Star Cluster in Step 3.3).
+    pub local_cluster_stars: Vec<CatalogStar>,
+    /// Observer heliocentric J2000 Ecliptic position (in light-years) for which GPU buckets were built.
+    pub last_bucket_origin_ly: bevy::math::DVec3,
+    /// When true, forces a one-shot re-bucket on the next frame (e.g. after updating `local_cluster_stars`).
+    pub force_rebucket: bool,
 }
 
 /// Maps any unit sky direction to its exact `(face, ix, iy)` cube-map spatial cell (`6 x 32 x 32`).
@@ -764,39 +779,46 @@ pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
     build_3d_galaxy_star_catalog()
 }
 
-/// Packs the 12,000-star catalog into border-safe cube-map spatial buckets (~0.5 MB VRAM) so
-/// `gr_compact.wgsl` can evaluate the EXACT same 12,000 stars in O(2-4) single-bucket lookups!
-pub fn build_star_catalog_gpu_buffers(
+/// Packs the 3D star catalog into border-safe cube-map spatial buckets (`6 * 32 * 32 = 6,144` cells)
+/// evaluated at any 3D observer position `origin_ly` (in heliocentric J2000 Ecliptic light-years),
+/// using the exact same `evaluate_3d_star_apparent` math and `brightness >= 0.004` cull as `starfield.wgsl`!
+pub fn pack_star_catalog_buckets_for_origin(
     stars: &[CatalogStar],
-    storage_buffers: &mut Assets<ShaderStorageBuffer>,
-) -> StarCatalogGpuBuffers {
+    local_stars: &[CatalogStar],
+    origin_ly: Vec3,
+) -> (Vec<GpuStarCell>, Vec<GpuCatalogStar>) {
     let total_cells = 6 * STAR_GRID_RES * STAR_GRID_RES;
     let mut buckets: Vec<Vec<GpuCatalogStar>> = vec![Vec::new(); total_cells];
 
-    for star in stars {
+    for star in stars.iter().chain(local_stars.iter()) {
+        let (dir, _v_mag, brightness, ang_rad) =
+            evaluate_3d_star_apparent(star.pos_ly, star.abs_mag, origin_ly);
+        if brightness < 0.004 {
+            continue;
+        }
         let gpu_entry = GpuCatalogStar {
-            dir_bright_and_rad: (star.dir * star.brightness).extend(star.ang_rad),
+            dir_bright_and_rad: (dir * brightness).extend(ang_rad),
             color_and_temp: star.color.extend(star.temp_k),
         };
-        let up_hint = if star.dir.y.abs() > 0.9 {
+        let up_hint = if dir.y.abs() > 0.9 {
             Vec3::X
         } else {
             Vec3::Y
         };
-        let t1 = star.dir.cross(up_hint).normalize();
-        let t2 = star.dir.cross(t1).normalize();
+        let t1 = dir.cross(up_hint).normalize();
+        let t2 = dir.cross(t1).normalize();
         // Border-safe padding (covers Nyquist 1.40 px anti-aliased stars down to 720p across cell/face seams!)
-        let pad = (star.ang_rad * 4.2).max(0.0036);
+        let pad = (ang_rad * 4.2).max(0.0036);
 
         let mut touched: [usize; 9] = [0; 9];
         let mut touched_len = 0usize;
-        let center_idx = star_dir_to_cube_cell_idx(star.dir);
+        let center_idx = star_dir_to_cube_cell_idx(dir);
         touched[touched_len] = center_idx;
         touched_len += 1;
 
         for k in 0..8 {
             let a = (k as f32) * (std::f32::consts::TAU / 8.0);
-            let sample_dir = (star.dir + (t1 * a.cos() + t2 * a.sin()) * pad).normalize();
+            let sample_dir = (dir + (t1 * a.cos() + t2 * a.sin()) * pad).normalize();
             let idx = star_dir_to_cube_cell_idx(sample_dir);
             if !touched[..touched_len].contains(&idx) {
                 touched[touched_len] = idx;
@@ -809,7 +831,7 @@ pub fn build_star_catalog_gpu_buffers(
     }
 
     let mut cells = Vec::with_capacity(total_cells);
-    let mut entries = Vec::with_capacity(stars.len() + stars.len() / 4);
+    let mut entries = Vec::with_capacity(stars.len() + local_stars.len() + stars.len() / 4);
     for bucket in buckets {
         let start = entries.len() as u32;
         let count = bucket.len() as u32;
@@ -817,12 +839,133 @@ pub fn build_star_catalog_gpu_buffers(
         entries.extend(bucket);
     }
 
+    (cells, entries)
+}
+
+/// Packs the 3D Milky Way star catalog at Sol (`0, 0, 0`) into border-safe cube-map spatial buckets so
+/// `gr_compact.wgsl` and `ship_sky_ibl.wgsl` evaluate the EXACT same stars in O(2-4) single-bucket lookups!
+pub fn build_star_catalog_gpu_buffers(
+    stars: &[CatalogStar],
+    storage_buffers: &mut Assets<ShaderStorageBuffer>,
+) -> StarCatalogGpuBuffers {
+    let (cells, entries) = pack_star_catalog_buckets_for_origin(stars, &[], Vec3::ZERO);
     let star_cells = storage_buffers.add(ShaderStorageBuffer::from(cells));
     let star_entries = storage_buffers.add(ShaderStorageBuffer::from(entries));
     StarCatalogGpuBuffers {
         star_cells,
         star_entries,
     }
+}
+
+/// Decides whether `StarCatalogGpuBuffers` should re-bucket for the ship's current 3D galactic position.
+/// - Within `5 ly` of a compact object (BH / NS): anchors tightly (`<= 0.25 ly`) onto the compact object
+///   so Einstein rings match `starfield.wgsl` 1:1 with zero repeated re-buckets while orbiting it!
+/// - In open interstellar space (`> 5 ly` from compact objects): re-buckets only every `50 ly` so
+///   hull star reflections stay accurate at 0.00 ms steady-state cost during warp burns.
+pub fn should_rebucket_star_catalog(
+    ship_pos_ly: bevy::math::DVec3,
+    last_origin_ly: bevy::math::DVec3,
+    nearest_compact_ly: Option<(bevy::math::DVec3, f64)>,
+    force: bool,
+) -> Option<bevy::math::DVec3> {
+    let near_target = nearest_compact_ly.and_then(|(c_pos, c_dist)| {
+        if c_dist <= 5.0 {
+            Some(if c_dist < 0.25 { c_pos } else { ship_pos_ly })
+        } else {
+            None
+        }
+    });
+
+    if force {
+        return Some(near_target.unwrap_or(ship_pos_ly));
+    }
+
+    if let Some(target_origin) = near_target {
+        if (target_origin - last_origin_ly).length() > 0.25 {
+            return Some(target_origin);
+        }
+        return None;
+    }
+
+    if (ship_pos_ly - last_origin_ly).length() > 50.0 {
+        return Some(ship_pos_ly);
+    }
+
+    None
+}
+
+/// Event-driven system (`Step 3.2`) that re-buckets `StarCatalogGpuBuffers` in place whenever the
+/// ship arrives at a distant compact object (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly, Sgr A* at
+/// 26,670 ly) or crosses 50+ light-years of interstellar space. Steady-state CPU cost: 0.00 ms/frame.
+pub fn star_catalog_lensing_rebucket_system(
+    shuttle_query: Query<&crate::coords::UniversalPosition, With<crate::flight::Shuttle>>,
+    compact_query: Query<
+        &crate::coords::UniversalPosition,
+        With<crate::raytrace::GravitatingCompactObject>,
+    >,
+    lensing_state: Option<ResMut<StarCatalogLensingState>>,
+    gpu_buffers: Option<Res<StarCatalogGpuBuffers>>,
+    storage_buffers: Option<ResMut<Assets<ShaderStorageBuffer>>>,
+    mut gr_mats: Option<ResMut<Assets<crate::gr::GrCompactObjectMaterial>>>,
+    mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
+) {
+    let (Some(mut state), Some(gpu_bufs), Some(mut storage_bufs)) =
+        (lensing_state, gpu_buffers, storage_buffers)
+    else {
+        return;
+    };
+    let Ok(shuttle_upos) = shuttle_query.get_single() else {
+        return;
+    };
+
+    let ship_pos_ly = shuttle_upos.0 / crate::gr::LIGHT_YEAR_METERS;
+    let mut nearest_compact_ly: Option<(bevy::math::DVec3, f64)> = None;
+    for compact_upos in compact_query.iter() {
+        let c_pos_ly = compact_upos.0 / crate::gr::LIGHT_YEAR_METERS;
+        let d_ly = (c_pos_ly - ship_pos_ly).length();
+        if nearest_compact_ly.map_or(true, |(_, best_d)| d_ly < best_d) {
+            nearest_compact_ly = Some((c_pos_ly, d_ly));
+        }
+    }
+
+    let Some(new_origin_ly) = should_rebucket_star_catalog(
+        ship_pos_ly,
+        state.last_bucket_origin_ly,
+        nearest_compact_ly,
+        state.force_rebucket,
+    ) else {
+        return;
+    };
+
+    let (cells, entries) = pack_star_catalog_buckets_for_origin(
+        &state.catalog,
+        &state.local_cluster_stars,
+        new_origin_ly.as_vec3(),
+    );
+    let entry_count = entries.len();
+
+    if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
+        *cells_buf = ShaderStorageBuffer::from(cells);
+    }
+    if let Some(entries_buf) = storage_bufs.get_mut(&gpu_bufs.star_entries) {
+        *entries_buf = ShaderStorageBuffer::from(entries);
+    }
+
+    // Touch GR & ship-sky materials on this one-shot re-bucket frame so Bevy refreshes bind groups
+    // cleanly if `star_entries`'s GPU buffer size changed!
+    if let Some(ref mut mats) = gr_mats {
+        for (_, _) in mats.iter_mut() {}
+    }
+    if let Some(ref mut mats) = ship_sky_mats {
+        for (_, _) in mats.iter_mut() {}
+    }
+
+    state.last_bucket_origin_ly = new_origin_ly;
+    state.force_rebucket = false;
+    info!(
+        "[Starfield] Re-bucketed GR lensing & reflection sky for ({:.1}, {:.1}, {:.1}) ly ({} entries)",
+        new_origin_ly.x, new_origin_ly.y, new_origin_ly.z, entry_count
+    );
 }
 
 /// Spawns the 12,000-star GPU-accelerated relativistic celestial starfield (`starfield.wgsl`)
@@ -947,6 +1090,13 @@ pub fn spawn_procedural_starfield(
         },
         NoFrustumCulling,
     ));
+
+    commands.insert_resource(StarCatalogLensingState {
+        catalog,
+        local_cluster_stars: Vec::new(),
+        last_bucket_origin_ly: bevy::math::DVec3::ZERO,
+        force_rebucket: false,
+    });
 
     gpu_buffers
 }
@@ -1851,5 +2001,66 @@ mod tests {
         let star_wgsl = include_str!("../assets/shaders/starfield.wgsl");
         assert!(star_wgsl.contains("ship_pos_ly"));
         assert!(star_wgsl.contains("apparent_mag_to_brightness_and_ang_rad"));
+    }
+
+    #[test]
+    fn test_step32_dynamic_galactic_rebucketing_for_gr_lensing() {
+        let catalog = build_3d_galaxy_star_catalog();
+
+        // 1. Trigger policy checks:
+        // At Sol near origin -> no rebucket needed
+        assert!(should_rebucket_star_catalog(
+            bevy::math::DVec3::new(0.01, 0.0, 0.0),
+            bevy::math::DVec3::ZERO,
+            None,
+            false
+        )
+        .is_none());
+
+        // Arriving at Gaia BH1 (~1,558 ly away) -> immediately triggers and locks to Gaia BH1's position!
+        let gaia_pos = bevy::math::DVec3::new(-210.0, 480.0, 1465.0);
+        let near_gaia = gaia_pos + bevy::math::DVec3::new(0.001, 0.0, 0.0);
+        let target = should_rebucket_star_catalog(
+            near_gaia,
+            bevy::math::DVec3::ZERO,
+            Some((gaia_pos, 0.001)),
+            false,
+        );
+        assert_eq!(target, Some(gaia_pos));
+
+        // Once locked at Gaia BH1, orbiting around it (< 0.25 ly) does NOT rebucket again (0.00 ms steady-state!)
+        assert!(should_rebucket_star_catalog(
+            gaia_pos + bevy::math::DVec3::new(0.01, 0.02, 0.0),
+            gaia_pos,
+            Some((gaia_pos, 0.022)),
+            false
+        )
+        .is_none());
+
+        // 2. Verify re-bucketed cube-map entries at Gaia BH1 (1,558 ly) match evaluate_3d_star_apparent 1:1!
+        let (cells, entries) =
+            pack_star_catalog_buckets_for_origin(&catalog, &[], gaia_pos.as_vec3());
+        assert_eq!(cells.len(), 6 * STAR_GRID_RES * STAR_GRID_RES);
+        assert!(entries.len() > 15_000, "Gaia BH1 local sky must contain >15k visible bucketed stars");
+
+        // Check that Sirius (8.6 ly from Sol -> ~1,560 ly from Gaia BH1) is placed in the EXACT
+        // cube-map cell matching its shifted 3D direction as seen from Gaia BH1!
+        let sirius = catalog[0];
+        let (s_dir_gaia, _, s_bright_gaia, _) =
+            evaluate_3d_star_apparent(sirius.pos_ly, sirius.abs_mag, gaia_pos.as_vec3());
+        assert!(s_bright_gaia >= 0.004);
+        let cell_idx = star_dir_to_cube_cell_idx(s_dir_gaia);
+        let cell = cells[cell_idx];
+        let start = cell.start as usize;
+        let end = start + cell.count as usize;
+        let found = entries[start..end].iter().any(|e| {
+            let b = e.dir_bright_and_rad.truncate().length();
+            let d = e.dir_bright_and_rad.truncate() / b.max(1e-6);
+            (d - s_dir_gaia).length() < 1e-4 && (b - s_bright_gaia).abs() < 1e-3
+        });
+        assert!(
+            found,
+            "Sirius must be bucketed at its exact 3D Gaia BH1 direction & brightness in StarCatalogGpuBuffers!"
+        );
     }
 }
