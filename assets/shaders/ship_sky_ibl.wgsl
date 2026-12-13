@@ -313,7 +313,22 @@ fn fragment(
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
         let refl_rgb = eval_ship_relativistic_sky_reflection(pbr_input);
-        out.color = vec4<f32>(out.color.rgb + refl_rgb, out.color.a);
+        let raw_lit = out.color.rgb + refl_rgb;
+        // Soft-shoulder non-emissive hull specular highlights right below Bevy's Bloom threshold (1.8)
+        // so bright solar reflections on the metallic nose stay crisp white without spawning a giant
+        // 500px grey Bloom halo/visor smudge over background stars! Emissive LEDs/HUDs stay untouched.
+        let peak_lit = max(raw_lit.r, max(raw_lit.g, raw_lit.b));
+        let emissive_peak = max(
+            pbr_input.material.emissive.r,
+            max(pbr_input.material.emissive.g, pbr_input.material.emissive.b),
+        );
+        if peak_lit > 1.35 && emissive_peak < 0.05 {
+            let excess = peak_lit - 1.35;
+            let knee_peak = 1.35 + (excess / (1.0 + excess * 2.6));
+            out.color = vec4<f32>(raw_lit * (knee_peak / peak_lit), out.color.a);
+        } else {
+            out.color = vec4<f32>(raw_lit, out.color.a);
+        }
     } else {
         out.color = pbr_input.material.base_color;
     }

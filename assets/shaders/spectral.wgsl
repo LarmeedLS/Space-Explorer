@@ -197,8 +197,17 @@ fn spectral_star_rgb(temp_k: f32, sat_boost: f32) -> vec3<f32> {
     return sat_rgb * (peak_orig / peak_sat);
 }
 
+// Physical broadband Near-IR -> Mid-IR reflectance tail:
+// Planetary regolith, dust, and cloud decks retain substantial SWIR reflectance (1..4 um)
+// before gradually rolling off across thermal mid-IR (4..18 um), preventing sunlit planets
+// from artificially blacking out under strong blueshift before their own thermal IR glows.
+fn nir_reflectance_tail(lambda_nm: f32) -> f32 {
+    let dl = max(lambda_nm - 780.0, 0.0);
+    return (0.48 + 0.52 * exp(-dl / 1800.0)) * exp(-dl / 18000.0);
+}
+
 // Smooth physical RGB-to-spectrum reflectance uplifting R(λ) across UV (200 nm),
-// Visible (380-700 nm), and Near-IR (700-1400 nm) with zero-waste NIR/UV fast paths.
+// Visible (380-700 nm), and Near/Mid-IR (700-18000 nm) with zero-waste NIR/UV fast paths.
 fn uplift_albedo_spectrum_fast(
     albedo_rgb: vec3<f32>,
     lambda_nm: f32,
@@ -206,7 +215,7 @@ fn uplift_albedo_spectrum_fast(
     uv_level: f32,
 ) -> f32 {
     if (lambda_nm >= 780.0) {
-        return clamp(nir_level * exp(-(lambda_nm - 780.0) / 700.0), 0.0, 1.5);
+        return clamp(nir_level * nir_reflectance_tail(lambda_nm), 0.0, 1.5);
     }
     if (lambda_nm <= 320.0) {
         return clamp(uv_level * smoothstep(180.0, 340.0, lambda_nm), 0.0, 1.5);
@@ -269,7 +278,7 @@ fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) ->
             let b_shift = planck_band_radiance(p_lut[i], inv_t_shift, x_ref_shift);
             var refl_shift = c_val;
             if (lambda_emit > 780.0) {
-                refl_shift = c_val * exp(-(lambda_emit - 780.0) / 700.0);
+                refl_shift = c_val * nir_reflectance_tail(lambda_emit);
             } else if (lambda_emit < 340.0) {
                 let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_emit);
                 let uv_rolloff = smoothstep(180.0, 340.0, lambda_emit);
@@ -335,7 +344,10 @@ fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) ->
         }
         return spectral_rgb * clamp(beaming * ir_fade, 0.0, 1.0);
     } else {
-        return spectral_rgb * clamp(beaming, 1.0, 6.0);
+        // Exact D^3 beaming up to 6.0x (D ~ 1.817), then smooth logarithmic growth so
+        // blueshifted planets stay brighter than rest frame without ACES whitewash.
+        let beam_cap = 6.0 + 1.8 * log(max(d / 1.8171206, 1.0));
+        return spectral_rgb * clamp(beaming, 1.0, beam_cap);
     }
 }
 

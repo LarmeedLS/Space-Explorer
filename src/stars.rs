@@ -157,19 +157,14 @@ pub fn eval_cosmic_continuum_cpu(rest_dir: Vec3, d_local: f32, visor_scale: f32)
     }
 
     // 2. 2.7255 K Cosmic Microwave Background (CMB)
+    //    Uses exact CIE 1931 Planck blackbody chromaticity (matches cosmic_sky.wgsl):
+    //    crimson -> orange -> solar white (5,778 K) -> icy blue-white Rayleigh-Jeans limit (~0.29, 0.43, 1.0).
     let safe_d = d_local.clamp(1e-6, 2.0e12);
     let cmb_temp_k = safe_d * 2.7255;
     if cmb_temp_k > 500.0 {
         let t_clamped = cmb_temp_k.min(1.0e6);
         let lin = crate::relativity::blackbody_temperature_to_linear_rgb(t_clamped);
-        let mut bb_rgb = Vec3::new(lin.red, lin.green, lin.blue);
-        if t_clamped > 6500.0 {
-            let log_t = ((t_clamped.ln() - 6500.0_f32.ln())
-                / (16000.0_f32.ln() - 6500.0_f32.ln()))
-            .clamp(0.0, 1.0);
-            let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
-            bb_rgb = bb_rgb.lerp(Vec3::new(0.0, 0.16, 1.0), blue_t);
-        }
+        let bb_rgb = Vec3::new(lin.red, lin.green, lin.blue);
         let cmb_rj_floor = 1.0
             - 0.72 * smoothstep(40000.0_f32.ln(), 1_200_000.0_f32.ln(), cmb_temp_k.max(1.0).ln());
         let radiance = cmb_blackbody_hdr_radiance(t_clamped) * cmb_rj_floor * visor_scale;
@@ -424,11 +419,23 @@ pub fn load_real_star_catalog() -> Vec<RealStarRecord> {
 /// Cube-map spatial bucket grid resolution per face (`6 * 32 * 32 = 6,144` cells)
 pub const STAR_GRID_RES: usize = 32;
 
-/// Single star in the unified 12,000-star catalog shared 1:1 between the open-sky billboard mesh
-/// (`starfield.wgsl`) and the curved-spacetime GR gravitational lensing shader (`gr_compact.wgsl`).
+/// Distance from Sol to the Milky Way Galactic Center (Sagittarius A*) in light-years (`~8.178 kpc`).
+pub const GALACTIC_CENTER_DIST_LY: f32 = 26_670.0;
+
+/// Total unified 3D Milky Way star count (9,133 real Hipparcos/HYG/Gliese + 14,867 3D disk/bulge/halo).
+pub const TOTAL_GALAXY_STAR_COUNT: usize = 24_000;
+
+/// Single star in the unified 24,000-star 3D Milky Way catalog shared 1:1 between the open-sky
+/// billboard mesh (`starfield.wgsl`), ship reflections (`ship_sky_ibl.wgsl`), and curved-spacetime
+/// GR gravitational lensing (`gr_compact.wgsl`).
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogStar {
+    /// Unit rest direction as seen from Sol (origin)
     pub dir: Vec3,
+    /// True 3D J2000 Heliocentric Ecliptic position in light-years (for 3D parallax & Galactic Center travel)
+    pub pos_ly: Vec3,
+    /// Absolute visual magnitude `M_V` consistent with `pos_ly.length()`
+    pub abs_mag: f32,
     pub ang_rad: f32,
     pub color: Vec3,
     pub temp_k: f32,
@@ -503,12 +510,71 @@ pub fn star_dir_to_cube_cell_idx(d: Vec3) -> usize {
     (face * STAR_GRID_RES + iy) * STAR_GRID_RES + ix
 }
 
-/// Generates the deterministic 12,000-star Milky Way + halo catalog (Morgan-Keenan OBAFGKM spectra).
-pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
-    let star_count = 12_000usize;
-    let mut stars = Vec::with_capacity(star_count);
+/// Maps apparent visual magnitude `V` (Pogson scale: Sirius = -1.44, Vega = 0.03, Polaris = 1.97,
+/// naked-eye limit = 6.5) to balanced HDR billboard `(brightness, ang_rad)`.
+#[inline]
+pub fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> (f32, f32) {
+    if v_mag <= 6.8 {
+        let flux_rel = 10.0_f32.powf(-0.4 * (v_mag - 4.0));
+        let p = flux_rel.powf(0.38);
+        let brightness = (3.1 * p).clamp(1.15, 22.0);
+        // Smooth angular disk size: Sirius ~0.00148 rad, 1st-mag ~0.00095 rad, 6th-mag ~0.00037 rad
+        let mag_t = ((6.8 - v_mag) / 8.24).clamp(0.0, 1.0);
+        let ang_rad = 0.00034 + 0.00114 * mag_t.powf(1.55);
+        (brightness, ang_rad)
+    } else {
+        // Faint Milky Way & telescopic stars (V > 6.8): crisp pinpoint dust-of-stars
+        let fade = 10.0_f32.powf(-0.4 * (v_mag - 6.8));
+        let brightness = (1.15 * fade).clamp(0.02, 1.15);
+        let ang_rad = (0.00027 + 0.00007 * fade).clamp(0.00026, 0.00034);
+        (brightness, ang_rad)
+    }
+}
 
-    // Deterministic xorshift64* PRNG for consistent, rich starfield across runs
+/// Converts a star's physical effective photosphere temperature (K) into peak-normalized linear RGB.
+#[inline]
+fn star_temperature_to_linear_rgb(temp_k: f32) -> Vec3 {
+    let lin = crate::relativity::blackbody_temperature_to_linear_rgb(temp_k.clamp(2_400.0, 32_000.0));
+    let v = Vec3::new(lin.red, lin.green, lin.blue);
+    let peak = v.max_element().max(1e-4);
+    v / peak
+}
+
+/// Builds the unified 24,000-star 3D Milky Way catalog:
+/// - **9,133 real Hipparcos / Yale Bright Star / Gliese stars** (`assets/data/real_stars.bin`),
+///   sorted brightest-first (Sirius at index 0) with exact J2000 Ecliptic 3D positions, real
+///   visual magnitudes (instant constellations: Orion, Ursa Major, Cassiopeia, Scorpius, Crux),
+///   and real Ballesteros `(B-V)` blackbody colors.
+/// - **14,867 deterministic 3D Milky Way structural stars** anchored on Sagittarius A* (`26,670 ly`)
+///   along the real 60.2°-tilted galactic plane: 4 logarithmic spiral arms + exponential thin disk (55%),
+///   central barred Galactic Bulge (35%, rich warm K/M giants), and spherical Galactic Halo (10%).
+pub fn build_3d_galaxy_star_catalog() -> Vec<CatalogStar> {
+    let real_stars = load_real_star_catalog();
+    let total_count = TOTAL_GALAXY_STAR_COUNT.max(real_stars.len());
+    let mut stars = Vec::with_capacity(total_count);
+
+    // 1. Insert all real Hipparcos / Yale / Gliese stars first (brightest first -> never truncated in GPU buckets!)
+    for rs in &real_stars {
+        let dir = rs.pos_ly.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            continue;
+        }
+        let v_mag = rs.apparent_mag_from(Vec3::ZERO);
+        let (brightness, ang_rad) = apparent_mag_to_brightness_and_ang_rad(v_mag);
+        let color = star_temperature_to_linear_rgb(rs.temp_k);
+        stars.push(CatalogStar {
+            dir,
+            pos_ly: rs.pos_ly,
+            abs_mag: rs.abs_mag,
+            ang_rad,
+            color,
+            temp_k: rs.temp_k,
+            brightness,
+        });
+    }
+
+    // 2. Augment with deterministic 3D Galactocentric Milky Way stars (disk + 4 spiral arms + central bulge + halo)
+    let proc_count = total_count.saturating_sub(stars.len());
     let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut rand_f32 = || -> f32 {
         rng_state ^= rng_state >> 12;
@@ -517,66 +583,149 @@ pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
         let out = rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
         ((out >> 32) as u32 as f32) / (u32::MAX as f32)
     };
+    let rand_gauss = |r: &mut dyn FnMut() -> f32| -> f32 {
+        // Box-Muller approximate Gaussian via sum of 3 uniforms (zero-trig, fast, bounded in [-1.5, 1.5])
+        (r() + r() + r()) - 1.5
+    };
 
-    let sphere_radius = 400_000.0f32;
-    // Finer, crisper star radii (~0.70x original) so distant Sol's realistic pinpoint stands out
-    // cleanly above background stars from Saturn/Sedna while staying >= 1.3 px (zero flicker!)
-    let star_base_scale = 400_000.0 / 55_000.0 * 4.2;
+    // Galactocentric right-handed basis centered on Sagittarius A*:
+    // g_x = -GALACTIC_CENTER_DIR (Sol sits at +26,670 ly along g_x)
+    // g_y = GALACTIC_EAST_DIR (l = 90 deg, Cygnus / galactic rotation)
+    // g_z = GALACTIC_NORTH (b = +90 deg, tilted 60.19 deg from Solar System ecliptic)
+    let gc_pos_ly = GALACTIC_CENTER_DIR * GALACTIC_CENTER_DIST_LY;
+    let g_x = -GALACTIC_CENTER_DIR;
+    let g_y = GALACTIC_EAST_DIR;
+    let g_z = GALACTIC_NORTH;
 
-    for _ in 0..star_count {
-        // Galactic distribution: 65% concentrated along galactic plane, 35% spherical halo
-        let is_galactic_plane = rand_f32() < 0.65;
-        let (theta, phi) = if is_galactic_plane {
-            let t = rand_f32() * 2.0 * PI;
-            let b = (rand_f32() - 0.5 + rand_f32() - 0.5) * 0.45;
-            let p = PI / 2.0 - b;
-            (t, p)
+    // Real Milky Way central bar is angled ~27 deg from the Sun-Galactic Center line
+    let bar_angle = 27.0_f32.to_radians();
+    let bar_cos = bar_angle.cos();
+    let bar_sin = bar_angle.sin();
+
+    for i in 0..proc_count {
+        let pop_r = rand_f32();
+        let (gx, gy, gz, is_bulge, is_halo) = if pop_r < 0.55 {
+            // 55%: 4 Logarithmic Spiral Arms + Thin Disk (R = 3,200..48,000 ly)
+            let u_r = rand_f32().clamp(1e-4, 0.9999);
+            let r_disk = (3_200.0 + (-u_r.ln()) * 13_500.0).min(48_000.0);
+            let theta = if rand_f32() < 0.72 {
+                // 4 major spiral arms (pitch angle ~12.5 deg -> k = cot(12.5 deg) ~ 4.51)
+                let arm_idx = (i & 3) as f32;
+                let arm_base = arm_idx * std::f32::consts::FRAC_PI_2;
+                let wind = 4.51 * (r_disk / 4_000.0).max(0.5).ln();
+                let spread = rand_gauss(&mut rand_f32) * 0.28;
+                arm_base + wind + spread
+            } else {
+                rand_f32() * std::f32::consts::TAU
+            };
+            // Realistic thin disk (~650 ly) + thick Milky Way disk (~2,400 ly) so the Milky Way band
+            // spans its authentic ~12..18 deg width across Earth's sky rather than a razor-thin line!
+            let is_thick_disk = rand_f32() < 0.42;
+            let z_scale = if is_thick_disk {
+                1_950.0 + (r_disk / 48_000.0) * 950.0
+            } else {
+                620.0 + (r_disk / 48_000.0) * 480.0
+            };
+            let gz = rand_gauss(&mut rand_f32) * z_scale;
+            (r_disk * theta.cos(), r_disk * theta.sin(), gz, false, false)
+        } else if pop_r < 0.90 {
+            // 35%: Central Barred Galactic Bulge centered on Sagittarius A* (warm golden K/M giants!)
+            let u_rad = rand_f32().clamp(1e-4, 0.9999);
+            let radial = ((-u_rad.ln()) * 0.52).min(2.5);
+            let phi = rand_f32() * std::f32::consts::TAU;
+            let cos_th = 2.0 * rand_f32() - 1.0;
+            let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
+            let bx = radial * 8_200.0 * sin_th * phi.cos();
+            let by = radial * 4_200.0 * sin_th * phi.sin();
+            let bz = radial * 3_400.0 * cos_th;
+            let gx = bx * bar_cos - by * bar_sin;
+            let gy = bx * bar_sin + by * bar_cos;
+            (gx, gy, bz, true, false)
         } else {
-            let u = rand_f32();
-            let v = rand_f32();
-            let t = u * 2.0 * PI;
-            let p = (2.0 * v - 1.0).clamp(-1.0, 1.0).acos();
-            (t, p)
+            // 10%: Spherical Galactic Halo (6,000..58,000 ly)
+            let r_halo = 6_000.0 + rand_f32().powf(1.35) * 52_000.0;
+            let phi = rand_f32() * std::f32::consts::TAU;
+            let cos_th = 2.0 * rand_f32() - 1.0;
+            let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
+            (
+                r_halo * sin_th * phi.cos(),
+                r_halo * sin_th * phi.sin(),
+                r_halo * cos_th,
+                false,
+                true,
+            )
         };
 
-        // Express star direction in the true 60.2°-tilted J2000 Galactic basis
-        // (GALACTIC_CENTER_DIR = l=0°, GALACTIC_EAST_DIR = l=90°, GALACTIC_NORTH = b=+90°)
-        let sin_phi = phi.sin();
-        let dir = (GALACTIC_CENTER_DIR * (sin_phi * theta.cos())
-            + GALACTIC_EAST_DIR * (sin_phi * theta.sin())
-            + GALACTIC_NORTH * phi.cos())
-        .normalize();
+        let mut pos_ly = gc_pos_ly + g_x * gx + g_y * gy + g_z * gz;
+        // Keep the immediate 35 ly Solar neighborhood purely from real Hipparcos/Gliese data
+        if pos_ly.length() < 35.0 {
+            pos_ly = pos_ly.normalize_or_zero().max(Vec3::splat(1e-3)).normalize() * 120.0;
+        }
+        let dist_ly = pos_ly.length();
+        let dir = pos_ly / dist_ly;
 
-        let spec_class = SpectralClass::sample_realistic(rand_f32());
-        let temp_k = spec_class.temperature_kelvin() * (0.95 + rand_f32() * 0.10);
-        let base_col = spec_class.blackbody_color();
-
-        let mag_rnd = rand_f32();
-        let brightness = if mag_rnd < 0.02 {
-            9.0 + rand_f32() * 5.0
-        } else if mag_rnd < 0.15 {
-            4.2 + rand_f32() * 2.8
+        // Population-authentic stellar temperatures:
+        // Bulge & Halo are rich in warm evolved golden/amber K/M giants; Spiral Arms host hot O/B/A tracers too!
+        let sr = rand_f32();
+        let spec_class = if is_bulge {
+            if sr < 0.03 {
+                SpectralClass::A
+            } else if sr < 0.14 {
+                SpectralClass::F
+            } else if sr < 0.36 {
+                SpectralClass::G
+            } else if sr < 0.74 {
+                SpectralClass::K
+            } else {
+                SpectralClass::M
+            }
+        } else if is_halo {
+            if sr < 0.15 {
+                SpectralClass::F
+            } else if sr < 0.50 {
+                SpectralClass::G
+            } else if sr < 0.85 {
+                SpectralClass::K
+            } else {
+                SpectralClass::M
+            }
         } else {
-            2.0 + rand_f32() * 1.5
+            SpectralClass::sample_realistic(sr)
         };
+        let temp_k = spec_class.temperature_kelvin() * (0.94 + rand_f32() * 0.12);
+        let color = star_temperature_to_linear_rgb(temp_k);
 
-        let star_radius = if mag_rnd < 0.02 {
-            (13.0 + rand_f32() * 5.5) * star_base_scale
-        } else if mag_rnd < 0.15 {
-            (7.6 + rand_f32() * 3.2) * star_base_scale
+        // Background Milky Way apparent magnitude from Earth in V = 5.4..8.2 so the starry ribbon &
+        // Sagittarius Bulge shimmer richly WITHOUT drowning out the real 1st..4th mag constellations!
+        let m_rnd = rand_f32();
+        let v_from_earth = if is_bulge {
+            5.5 + m_rnd.powf(0.82) * 2.4
+        } else if is_halo {
+            6.1 + m_rnd * 2.1
         } else {
-            (4.5 + rand_f32() * 1.4) * star_base_scale
+            5.4 + m_rnd.powf(0.78) * 2.6
         };
+        let dist_pc = (dist_ly / PC_TO_LY).max(1.0);
+        let abs_mag = v_from_earth - 5.0 * (dist_pc / 10.0).log10();
+        let (brightness, ang_rad) = apparent_mag_to_brightness_and_ang_rad(v_from_earth);
 
         stars.push(CatalogStar {
             dir,
-            ang_rad: star_radius / sphere_radius,
-            color: Vec3::new(base_col.red, base_col.green, base_col.blue),
+            pos_ly,
+            abs_mag,
+            ang_rad,
+            color,
             temp_k,
             brightness,
         });
     }
+
     stars
+}
+
+/// Legacy alias returning the unified 24,000-star real Hipparcos + 3D Milky Way catalog.
+pub fn generate_12k_star_catalog() -> Vec<CatalogStar> {
+    build_3d_galaxy_star_catalog()
 }
 
 /// Packs the 12,000-star catalog into border-safe cube-map spatial buckets (~0.5 MB VRAM) so
@@ -650,7 +799,11 @@ pub fn spawn_procedural_starfield(
     cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
     storage_buffers: &mut ResMut<Assets<ShaderStorageBuffer>>,
 ) -> StarCatalogGpuBuffers {
-    let catalog = generate_12k_star_catalog();
+    let catalog = build_3d_galaxy_star_catalog();
+    info!(
+        "[Starfield] Built {}-star 3D Milky Way catalog (real Hipparcos/HYG/Gliese + 3D spiral arms & Sagittarius bulge)",
+        catalog.len()
+    );
     let gpu_buffers = build_star_catalog_gpu_buffers(&catalog, storage_buffers);
     commands.insert_resource(gpu_buffers.clone());
 
@@ -1267,13 +1420,25 @@ mod tests {
             d_1deg * 2.7255
         );
         assert!(d_90deg * 2.7255 < 1e-4, "90 deg flank at gamma=17.6M must be pitch black");
-        assert!(d_180deg * 2.7255 < 1e-4, "180 deg aft at gamma=17.6M must be pitch black");
+        assert!(
+            d_180deg * 2.7255 < 1e-4,
+            "At gamma=17.6M with aberration ON, 180 deg aft must be pitch black"
+        );
+
+        // 6. Hot blueshifted CMB (~22,700 K at D = 8,335) must preserve true CIE 1931 Rayleigh-Jeans
+        //    icy blue-white proportions (R > 0.25*B, G > 0.40*B), never artificial #0000FF (R == 0)!
+        let hot_cmb = eval_cosmic_continuum_cpu(Vec3::NEG_Z, 8335.0, 1.0);
+        assert!(
+            hot_cmb.z > 10.0 && hot_cmb.x > 0.25 * hot_cmb.z && hot_cmb.y > 0.40 * hot_cmb.z,
+            "22,700 K CMB must be true icy blue-white Rayleigh-Jeans (not #0000FF), got {:?}",
+            hot_cmb
+        );
     }
 
     #[test]
     fn test_shared_12k_star_catalog_cube_buckets_and_recovery() {
-        let catalog = generate_12k_star_catalog();
-        assert_eq!(catalog.len(), 12_000);
+        let catalog = build_3d_galaxy_star_catalog();
+        assert_eq!(catalog.len(), TOTAL_GALAXY_STAR_COUNT);
         let mut storage_buffers = Assets::<ShaderStorageBuffer>::default();
         let gpu = build_star_catalog_gpu_buffers(&catalog, &mut storage_buffers);
 
@@ -1293,9 +1458,30 @@ mod tests {
         let entry_bytes = entries_buf.data.as_ref().map(|d| d.len()).unwrap_or(0);
         let entry_count = entry_bytes / std::mem::size_of::<GpuCatalogStar>();
         assert!(
-            entry_count >= 12_000 && entry_count < 25_000,
-            "Border-padded star entries must be compact (< 0.8 MB VRAM), got {} entries",
+            entry_count >= TOTAL_GALAXY_STAR_COUNT && entry_count < 60_000,
+            "Border-padded star entries must stay compact (< 2.0 MB VRAM), got {} entries",
             entry_count
+        );
+
+        // Verify Sirius (index 0) is the brightest star in the entire catalog
+        assert!(
+            catalog[0].brightness >= 18.0 && catalog[0].ang_rad > 0.0012,
+            "Sirius must stand out as the brightest star in the sky: {:?}",
+            catalog[0]
+        );
+
+        // Verify Sagittarius Galactic Bulge is genuinely denser than the Galactic Anticenter!
+        let toward_gc = catalog
+            .iter()
+            .filter(|s| s.dir.dot(GALACTIC_CENTER_DIR) > 0.85)
+            .count();
+        let toward_anticenter = catalog
+            .iter()
+            .filter(|s| s.dir.dot(-GALACTIC_CENTER_DIR) > 0.85)
+            .count();
+        assert!(
+            toward_gc > toward_anticenter * 3,
+            "Sagittarius Galactic Bulge ({toward_gc}) must be >3x denser than Galactic Anticenter ({toward_anticenter})"
         );
 
         // Verify cube-face mapping covers all 6 cardinal directions distinctly & stays in bounds

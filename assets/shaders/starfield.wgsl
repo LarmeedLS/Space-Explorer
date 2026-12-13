@@ -1,5 +1,6 @@
 #import bevy_pbr::{
     mesh_functions,
+    mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
 }
 #import space_explorer::spectral::{
@@ -64,11 +65,24 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let gamma_safe = max(uniforms.gamma, 1.0);
     let size_comp = clamp(1.0 / (1.0 + 0.085 * log(gamma_safe)), 0.58, 1.0);
 
+    // Nyquist-safe screen-space anti-aliasing: enforce a minimum 1.40-pixel Gaussian radius
+    // (`2.8 px` quad diameter) and conserve integrated flux via `aa_flux` so sub-pixel stars
+    // NEVER pop, disappear, or strobe — neither at the aberration apex nor far off-axis!
+    let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
+    let base_half_size = abs(in.position.x);
+    let ang_rad = base_half_size / max(uniforms.sphere_radius, 1.0);
+    let natural_px = ang_rad * size_comp * px_per_rad;
+    let clamped_px = max(natural_px, 1.40);
+    let aa_expand = clamped_px / max(natural_px, 1e-4);
+    let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
+    let aa_flux = pow(aa_ratio, 1.55);
+
     // Quad vertex offset: in.position.x = offset_x, in.position.y = offset_y, in.position.z = brightness
     let star_center = obs_dir * uniforms.sphere_radius;
+    let final_scale = size_comp * aa_expand;
     let local_pos = star_center
-        + right_vec * (in.position.x * size_comp)
-        + up_vec * (in.position.y * size_comp);
+        + right_vec * (in.position.x * final_scale)
+        + up_vec * (in.position.y * final_scale);
 
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local_pos, 1.0));
@@ -115,7 +129,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     }
 
     let star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
-    let rgb = min(shifted_col * (beaming * brightness * visor_tint * star_exposure), vec3<f32>(120.0));
+    let rgb = min(shifted_col * (beaming * brightness * aa_flux * visor_tint * star_exposure), vec3<f32>(120.0));
     out.color = vec4<f32>(rgb, 1.0);
 
     return out;
@@ -123,11 +137,11 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
 
 @fragment
 fn fragment(in: StarVertexOutput) -> @location(0) vec4<f32> {
-    // Crisp circular optical Airy point-spread function (restores the sparkling diamond-star look!)
+    // Nyquist-smooth circular optical Airy/Gaussian point-spread function (zero sub-pixel flicker!)
     let dist_sq = dot(in.uv, in.uv);
     if (dist_sq > 1.0) {
         discard;
     }
-    let falloff = exp(-1.85 * dist_sq) * (1.0 - dist_sq);
+    let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
     return vec4<f32>(in.color.rgb * falloff, 1.0);
 }

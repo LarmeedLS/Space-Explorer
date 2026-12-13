@@ -992,7 +992,8 @@ pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> 
         let veg_nir = (albedo_rgb.y - albedo_rgb.z).max(0.0) * 0.45;
         let nir_level = (albedo_rgb.x + veg_nir).clamp(0.01, 1.0);
         let nir_blend = smoothstep(660.0, 780.0, lambda_nm);
-        let nir_tail = (-(lambda_nm - 780.0).max(0.0) / 700.0).exp();
+        let dl = (lambda_nm - 780.0).max(0.0);
+        let nir_tail = (0.48 + 0.52 * (-dl / 1800.0).exp()) * (-dl / 18000.0).exp();
         let uv_level = albedo_rgb.z.clamp(0.01, 1.0);
         let uv_blend = 1.0 - smoothstep(320.0, 410.0, lambda_nm);
         let uv_rolloff = smoothstep(180.0, 340.0, lambda_nm);
@@ -1049,7 +1050,8 @@ pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> 
         };
         spectral_rgb * (beaming * ir_fade).clamp(0.0, 1.0)
     } else {
-        spectral_rgb * beaming.clamp(1.0, 6.0)
+        let beam_cap = 6.0 + 1.8 * (d / 1.817_120_6).max(1.0).ln();
+        spectral_rgb * beaming.clamp(1.0, beam_cap)
     }
 }
 
@@ -2079,5 +2081,23 @@ mod tests {
             "Rayleigh blue sky at D=1.25 must stay monotonic blue (no fake NIR magenta band), got {:?}",
             shifted
         );
+
+        // 4. Strong blueshift (D = 5.27 at 93.05% c and D = 8.0) on sunlit Jupiter clouds must
+        //    stay brighter in perceived luminance than at rest (no premature darkening before thermal IR!)
+        let jupiter_cloud = Vec3::new(0.55, 0.45, 0.33);
+        let luma = |c: Vec3| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+        let rest_y = luma(jupiter_cloud);
+        for &d in &[2.0_f32, 5.27, 8.0] {
+            let shifted_jup = spectral_reflected_sunlight_rgb(jupiter_cloud, d);
+            let shifted_y = luma(shifted_jup);
+            assert!(
+                shifted_y > rest_y && shifted_jup.z > shifted_jup.y && shifted_jup.y > shifted_jup.x,
+                "Sunlit Jupiter at D={} must stay brighter icy blue-white than rest (rest Y={:.3}, got {:?} Y={:.3})",
+                d,
+                rest_y,
+                shifted_jup,
+                shifted_y
+            );
+        }
     }
 }

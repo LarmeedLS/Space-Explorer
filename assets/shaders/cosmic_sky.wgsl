@@ -25,17 +25,12 @@
 const GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, 0.497147, 0.000352);
 const GALACTIC_CENTER_DIR: vec3<f32> = vec3<f32>(-0.054876, -0.096477, 0.993821);
 
-// True 16-band CIE 1931 Planck blackbody color with ACES-preserving sapphire blue above 6,500 K
-// so ultra-hot CMB (> 8,000 K) retains vivid electric-blue chromaticity under HDR Bloom.
+// True 16-band CIE 1931 Planck blackbody color for the CMB:
+// Naturally progresses from ruby crimson (800 K) -> fiery orange -> solar white (5,778 K) ->
+// icy blue-white Rayleigh-Jeans limit (~(0.29, 0.43, 1.0) above 20,000 K), matching Sol and
+// real O/B-type stars (white-hot center with sky-blue halo, never artificial #0000FF cobalt!).
 fn cmb_spectral_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
-    var rgb = spectral_blackbody_rgb(temp_kelvin);
-    if (temp_kelvin > 6500.0) {
-        let log_t = clamp((log(temp_kelvin) - log(6500.0)) / (log(16000.0) - log(6500.0)), 0.0, 1.0);
-        let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
-        let sapphire = vec3<f32>(0.0, 0.16, 1.0);
-        rgb = mix(rgb, sapphire, blue_t);
-    }
-    return rgb;
+    return spectral_blackbody_rgb(temp_kelvin);
 }
 
 // Solar-calibrated HDR radiance curve for CMB blackbody temperature
