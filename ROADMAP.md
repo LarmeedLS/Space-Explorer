@@ -4,21 +4,27 @@ This roadmap tracks completed milestones and planned future features for **Space
 
 ---
 
-## Completed Foundation (`v0.1` – `v0.7.1`)
+## Completed Foundation (`v0.1` – `v0.7.3`)
 
 - [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), dual Ship ($\tau$) / Universe ($t$) clocks, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus, and `[Shift+F]` momentum-preserving release.
-- [x] **True 1:1 Floating-Origin Solar System**: Real-time J2000 ephemeris, all planets, major moons, triaxial ellipsoids (Haumea), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), and smooth planetary touchdown/liftoff.
-- [x] **Per-Pixel Relativistic Ray-Tracing & Precomputed Atmospheres**: 16-band CIE 1931 wavelength-spectral Doppler optics, Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs, Canopy Visor (`[K]`), and 3-band cosmic continuum (20 K Galactic Dust, 2.7255 K CMB, Milky Way Synchrotron Radio up to $\gamma = 10^{12}$).
-- [x] **General Relativity & Compact Objects**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`) and Black Hole (**Gaia BH1**, `1,558 ly`) at ICRS J2000 coordinates, RK4 Schwarzschild/Kerr gravitational lensing of the unified 12,000-star catalog, gravitational time dilation ($\gamma_{\text{grav}}$), tidal gradient telemetry, and interstellar radar zoom (`3,000 ly`).
-- [x] **GPU/CPU Performance & Modular Architecture (`v0.7.1`)**: Unconditional back-face proxy culling, change-gated GPU uniform updates, zero-trig algebraic Lorentz aberration & LUT Doppler, analytical weak-field GR lensing fast path, parallel `Update`/`PostUpdate` ECS DAGs & `ComputeTaskPool` LUT baking, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, deduplicated WGSL shader libraries, and modular `flight/`, `celestial/`, and `ui/` splits.
+- [x] **True 1:1 Floating-Origin Solar System & Galactic Landmarks**: Real-time J2000 ephemeris, all planets, major moons, triaxial ellipsoids (Haumea), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), smooth planetary touchdown/liftoff, and 106-bit TwoSum residual coordinates out to `26.7 kly`.
+- [x] **Per-Pixel Relativistic Ray-Tracing, Unified Shadows & Surface Thermal Maps (`v0.7.0` – `v0.7.3`)**: 16-band CIE 1931 wavelength-spectral Doppler optics, per-pixel planetary temperature maps (polar ice, deserts, thermal gradients, lava hotspots), Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs, unified physical eclipses & ring shadows (`lighting.rs`), per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`), Canopy Visor (`[K]`), and 3-band cosmic continuum up to $\gamma = 10^{12}$.
+- [x] **General Relativity, Real 3D Milky Way & Sagittarius A\* (`v0.7.0` – `v0.7.3`)**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`), closest Black Hole (**Gaia BH1**, `1,558 ly`), **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, EHT-scaled ADAF accretion torus), orbiting **Star S2** (`16.05 yr`, `2.55% c`), a **24,000-star** real Hipparcos + 3D Milky Way catalog with 3D light-year vertex parallax & diffuse Milky Way/Great Rift dust lane, a **4,000-star** Nuclear Star Cluster with dynamic GR lensing re-bucketing, and galactic Orbital Radar zoom (`40 kly`).
+- [x] **GPU/CPU Performance, Modular Architecture & Auto-Updater (`v0.7.1` – `v0.7.2`)**: Back-face proxy culling, change-gated GPU uniform updates, zero-trig algebraic Lorentz aberration & LUT Doppler, analytical weak-field GR lensing fast path, parallel `Update`/`PostUpdate` ECS DAGs, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, modular `flight/`/`celestial/`/`ui/` splits, and cross-platform GitHub Release auto-updater (`update.sh` / `update.bat` + in-game update panel).
 
 ---
 
 ## Planned Features & Future Exploration
 
 ### 1. Interstellar & Galactic Scale
-- [ ] **Physical 3D Parallax Starfield & Galactic Center (`Sagittarius A*`)**:
-  - Replace the static distant celestial sphere with a hybrid 3D nearby stellar catalog / procedural 3D chunk grid (true 3D parallax as you travel light-years) plus an analytic 3D Milky Way disk/bulge density model centered on **Sagittarius A\*** (`~26,670 ly`).
+- [x] **Physical 3D Parallax Starfield & Galactic Center (`Sagittarius A*`) (`v0.7.3`)**:
+  - Real Hipparcos/HYG/Gliese star catalog + 3D Milky Way spiral arms/bulge (`24,000` stars), diffuse Milky Way band & Great Rift dust lane, real-time 3D light-year parallax, dynamic GR lensing re-bucketing, **Sagittarius A\*** (`26,670 ly`), **Star S2**, and a 4,000-star Nuclear Star Cluster.
+- [ ] **3D Volumetric Flared Relativistic Accretion Disk**:
+  - Upgrade Sagittarius A\*'s flat equatorial disk into a geometrically thick 3D volumetric flared plasma torus ($H/R \approx 0.3$) integrating turbulent glowing plasma clumps directly along curved RK4 geodesics.
+- [ ] **Optional 3D Constellation Lines & Famous Star Labels Toggle**:
+  - Toggleable HUD overlay projecting real constellation stick figures from 3D star coordinates (distorting live as you travel light-years from Earth) plus labels for famous stars.
+- [ ] **Single Unified Relativistic Sky & Geodesic Pass**:
+  - Unify background stars, diffuse Milky Way, CMB, and compact-object gravitational lensing into a single sky rendering pass to eliminate all two-layer handoff boundaries permanently.
 - [ ] **Visitable Neighboring Star Systems**:
   - Add nearby real star systems (e.g., **Proxima / Alpha Centauri**, **Sirius**) with navigable exoplanets at true astronomical coordinates.
 - [ ] **Traversable Wormholes**:

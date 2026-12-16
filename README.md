@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-green.svg)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-lightgrey.svg)](LICENSE)
 
-**Space-Explorer** is an interactive, physically grounded space simulator built in **Rust** with **Bevy**. It combines 6-DOF Newtonian flight, planetary surface landings, and **Einstein's Special & General Relativity** — letting you fly across a real-time 1:1 Solar System out to nearby interstellar compact objects while experiencing time dilation, relativistic light aberration, 16-band spectral Doppler shifts, precomputed planetary atmospheres, cosmic background radiation, and curved-spacetime gravitational lensing.
+**Space-Explorer** is an interactive, physically grounded space simulator built in **Rust** with **Bevy**. It combines 6-DOF Newtonian flight, planetary surface landings, and **Einstein's Special & General Relativity** — letting you fly across a real-time 1:1 Solar System all the way to the Galactic Center (**Sagittarius A\***) while experiencing time dilation, relativistic light aberration, 16-band spectral Doppler shifts, precomputed planetary atmospheres, cosmic background radiation, real 3D stellar parallax, and curved-spacetime gravitational lensing.
 
 > [!NOTE]
 > This project is developed with AI coding assistance (Antigravity-cli with models Gemini 3.8 and 4 Neon).
@@ -19,23 +19,24 @@
 - **Special & General Relativity Kinematics and Optics**:
   - **Proper Acceleration & Rapidity**: Velocity is integrated via rapidity $\boldsymbol{\zeta}$ so $\boldsymbol{\beta} = \mathbf{v}/c = \tanh(\boldsymbol{\zeta}) < 1$, strictly preventing superluminal speed.
   - **Dual Relativistic Time Dilation**: Tracks Ship Proper Time ($\tau$) vs. Universe Coordinate Time ($t$) combining kinematic Lorentz dilation ($\gamma = \cosh(\|\boldsymbol{\zeta}\|)$) and gravitational time dilation ($\gamma_{\text{grav}} = 1/\sqrt{1 - r_s/r}$).
-  - **16-Band Wavelength-Spectral Optics**: Per-pixel CIE 1931 spectral Doppler color shifting & beaming, exact relativistic light aberration, Penrose apparent geometry, and a unified 3-band cosmic continuum (**20 K Galactic Dust**, **2.7255 K CMB**, and broadband **Milky Way Synchrotron Radio** up to $\gamma = 10^{12}$).
-  - **Curved-Spacetime General Relativity (`gr_compact.wgsl`)**: Per-pixel 4th-order Runge-Kutta (RK4) Schwarzschild & Kerr geodesic ray-marching around **RX J1856.5-3754** (closest confirmed Neutron Star, `401 ly`) and **Gaia BH1** (closest confirmed Black Hole, `1,558 ly`) at real **ICRS J2000** coordinates — complete with Event Horizon shadows, photon rings, sweeping tilted pulsar beams, and tidal spaghettification telemetry.
+  - **16-Band Wavelength-Spectral Optics & Thermal Maps**: Per-pixel CIE 1931 spectral Doppler color shifting & beaming, localized per-pixel planetary surface temperatures (polar ice vs. deserts, Mercury/Luna thermal gradients, Jupiter bands, Io lava hotspots), exact relativistic light aberration, Penrose apparent geometry, and a unified 3-band cosmic continuum (**20 K Galactic Dust**, **2.7255 K CMB**, and broadband **Milky Way Synchrotron Radio** up to $\gamma = 10^{12}$).
+  - **Curved-Spacetime General Relativity (`gr_compact.wgsl`)**: Per-pixel 4th-order Runge-Kutta (RK4) Schwarzschild & Kerr geodesic ray-marching around **RX J1856.5-3754** (closest confirmed Neutron Star, `401 ly`), **Gaia BH1** (closest confirmed Black Hole, `1,558 ly`), and **Sagittarius A\*** (Milky Way Supermassive Black Hole, `4.30M M☉`, `26,670 ly`, with EHT-scaled relativistic ADAF accretion torus and orbiting **Star S2**) at real **ICRS J2000** coordinates — complete with Event Horizon shadows, photon rings, sweeping tilted pulsar beams, and tidal spaghettification telemetry.
 
 - **Per-Pixel Relativistic Ray-Tracing & 1:1 Floating-Origin Engine**:
-  - 64-bit double-precision universal coordinates (`UniversalPosition(DVec3)`) with Knuth TwoSum residual compensation across true 1:1 astronomical and kilolight-year scales (168 m spacecraft against real planetary radii, AU distances, and interstellar spans).
-  - Per-pixel analytical ray-tracing for **Sol** (photosphere & volumetric corona), **Terra** (16K day/night city lights, clouds, ocean glint, mountain relief), all planets, moons, rings, and GPU software-BVH ray-tracing for irregular 3D moon meshes (**Phobos** & **Deimos**).
+  - 64-bit double-precision universal coordinates (`UniversalPosition(DVec3)`) with 106-bit Knuth TwoSum residual compensation across true 1:1 astronomical and kilolight-year scales (168 m spacecraft against real planetary radii, AU distances, and `26.7 kly` Galactic Center orbits).
+  - Unified physical solar/stellar ray-tracing (`lighting.rs`) with analytical finite-disk eclipses, Bruneton–Hillaire atmospheric sunset/sunrise RGB reddening, planetary ring shadows, multi-star hull illumination (Sol, Star S2, Neutron Stars, accreting BH disks), and per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`).
+  - Per-pixel analytical ray-tracing for **Sol** & **Star S2**, **Terra** (16K day/night city lights, clouds, ocean glint, mountain relief), all planets, moons, rings, and GPU software-BVH ray-tracing for irregular 3D moon meshes (**Phobos** & **Deimos**).
   - Physically precomputed 2D transmittance & multi-scattering Rayleigh/Mie atmospheric LUTs (`atmosphere.rs`) for **Terra**, **Venus**, **Mars**, **Titan**, **Uranus**, and **Neptune**, with realistic daytime-sky star visibility masking and smooth surface touchdown/liftoff.
 
 - **Real-Time J2000 Cosmos & Hardware Scaling**:
-  - **Live J2000 Solar System & Interstellar Landmarks**: Offline analytical ephemeris initialized from your system UTC clock — Sol, Mercury, Venus, Terra & Luna, Mars (Phobos & Deimos), Ceres, Jupiter & Galilean moons, Saturn & Cassini-division rings/moons, Uranus, Neptune, Pluto/Charon, Haumea (triaxial ellipsoid), Eris, Planet Nine, Sedna, **RX J1856.5-3754**, and **Gaia BH1**.
+  - **Live J2000 Solar System & Galactic Landmarks**: Offline analytical ephemeris initialized from your system UTC clock — Sol, Mercury, Venus, Terra & Luna, Mars (Phobos & Deimos), Ceres, Jupiter & Galilean moons, Saturn & Cassini-division rings/moons, Uranus, Neptune, Pluto/Charon, Haumea (triaxial ellipsoid), Eris, Planet Nine, Sedna, **RX J1856.5-3754**, **Gaia BH1**, **Sagittarius A\***, and **Star S2**.
   - **Pre-Upload VRAM Auto-Gating & Dynamic Texture Streaming (<kbd>F12</kbd> / <kbd>Shift+F12</kbd>)**: Automatically probes GPU limits to scale textures (`16K` / `8K` / `4K` / `2K`) and stream maps on demand so the simulation runs smoothly on both high-end rigs and lower-tier hardware (`< 16 GB` RAM, `< 4 GB` VRAM, integrated GPUs).
-  - **Unified 12,000-Star Catalog**: Morgan-Keenan OBAFGKM starfield shared 1:1 via a compact `~0.5 MB` GPU spatial buffer between open space and GR lenses so real background stars bend seamlessly into Einstein rings.
+  - **Real 3D Hipparcos & Milky Way Starfield (`24,000 + 4,000` Stars)**: Combines ~9,250 real Hipparcos/HYG/Gliese stars (authentic constellations), a 3D Milky Way disk/spiral-arms/bulge aligned to the true `60.2°` galactic plane, a diffuse Milky Way band with Great Rift dust lane, and a 4,000-star Nuclear Star Cluster around Sagittarius A\* — featuring real-time 3D light-year vertex parallax and dynamic GPU spatial re-bucketing for exact Einstein rings anywhere in the galaxy.
 
 - **Flight Dynamics, Autopilots & Cockpit Avionics**:
   - True 6-DOF vacuum flight with toggleable Rotational SAS damping, `0.0001×–1000×` time scale, emergency retro-braking, and line-of-sight adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
   - **Autopilot Modes**: Target Focus (<kbd>F</kbd>), Force-Focus with free roll (<kbd>Ctrl+F</kbd>), momentum-preserving release (<kbd>Shift+F</kbd>), physical **Circular Orbit Insertion (<kbd>J</kbd>)**, predictive **Hyperdrive Warp (<kbd>H</kbd>)**, and **Lorentz Brachistochrone (<kbd>L</kbd>)**.
-  - **Cockpit HUD & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Orbital Radar (<kbd>N</kbd>)** zooming up to `3,000 ly`, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, and in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**.
+  - **Cockpit HUD & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Orbital Radar (<kbd>N</kbd>)** zooming up to `40 kly`, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, and in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**.
   - **Dual Camera System (<kbd>V</kbd>)**: First-person Cockpit and Third-person Chase cameras with free-look orbit, zoom, and terrain ground-clearance protection.
 
 ---
@@ -131,7 +132,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Cycle Target** | `T` / `Shift + T` | Cycles celestial bodies & compact objects in astronomical order |
 | **Target Nearest Body** | `Y` | Locks the closest celestial body |
 | **Point & Select / Clear Target** | `G` / `Middle Click` (`Shift + G` to clear) | Locks the body under the reticle or clears lock |
-| **Orbital Radar** | `N` / `Shift + N` | Toggles radar map / cycles zoom mode (scroll in `Tab` Free Mouse up to `3,000 ly`) |
+| **Orbital Radar** | `N` / `Shift + N` | Toggles radar map / cycles zoom mode (scroll in `Tab` Free Mouse up to `40 kly`) |
 
 ### 4. Camera & View Modes
 | Action | Key / Input | Notes |
@@ -175,10 +176,11 @@ Space-Explorer/
 │   └── release.yml          # Automated Linux/Windows 7z builds & CHANGELOG release publishing
 ├── assets/
 │   ├── audio/               # Looping soundtrack (scienceclic.ogg)
+│   ├── data/                # Real Hipparcos/HYG/Gliese binary star catalog (real_stars.bin)
 │   ├── fonts/               # UI fonts (DejaVu Sans & Mono)
 │   ├── icons/               # Window/taskbar PNG icon & Windows .exe ICO resource
 │   ├── models/              # Spacecraft & irregular moon 3D glTF models (ship, phobos, deimos)
-│   ├── shaders/             # Per-pixel ray-tracing, CIE 1931 spectral, LUT atmosphere & RK4 GR WGSL shaders
+│   ├── shaders/             # Per-pixel ray-tracing, CIE 1931 spectral, ship sky IBL, LUT atmosphere & RK4 GR WGSL shaders
 │   └── textures/planets/    # High-resolution planetary KTX2 textures & ring maps
 ├── src/
 │   ├── main.rs              # App entry, parallel Update/PostUpdate DAGs, Reversed-Z HDR camera
@@ -189,21 +191,22 @@ Space-Explorer/
 │   ├── raytrace.rs          # Shared ray-proxy culling, offscreen/uniform helpers & compact-object metadata
 │   ├── bvh.rs               # Software BVH builder & GPU storage buffers for irregular 3D moons
 │   ├── atmosphere.rs        # Precomputed 2D Rayleigh + Mie transmittance & multi-scattering LUTs
-│   ├── lighting.rs          # Unified physical solar ray engine (finite-disk eclipses, LUT reddening & ring shadows)
+│   ├── lighting.rs          # Unified physical solar/stellar ray engine, eclipses, ring shadows & ship sky IBL
 │   ├── ephemeris.rs         # Offline J2000 planetary ephemeris & ICRS coordinate transforms
-│   ├── coords.rs            # 64-bit UniversalPosition, TwoSum residuals & 1:1 floating origin
+│   ├── coords.rs            # 64-bit UniversalPosition, 106-bit TwoSum residuals & 1:1 floating origin
 │   ├── celestial.rs         # Celestial root module, Kepler orbits, axial rotation & visor input
 │   ├── celestial/           # materials.rs, optics.rs, solar_system.rs, textures.rs, tests.rs
 │   ├── camera.rs            # Cockpit & Chase cameras with landed surface elevation clamp
 │   ├── navigation.rs        # Targeting computer, local reference selection & HUD reticle
-│   ├── radar.rs             # Cached, throttled 2D Solar System & interstellar orbital radar (up to 3,000 ly)
-│   ├── stars.rs             # Unified 12,000-star GPU catalog, 3-band cosmic continuum & CMB dome
+│   ├── radar.rs             # Cached, throttled 2D Solar System & galactic orbital radar (up to 40 kly)
+│   ├── stars.rs             # Real 3D Hipparcos + Milky Way (24k) & Sgr A* Nuclear Cluster (4k), diffuse MW & CMB
 │   ├── ui.rs                # UI root module, HUD state/markers & change-gated mutation helpers
 │   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, update_prompt.rs, loading.rs, formatting.rs, tests.rs
 │   ├── updater.rs           # Background GitHub Release update checker & detached updater handoff
 │   ├── perf.rs              # Opt-in benchmark telemetry (FPS, 1% lows, frametimes, CPU/RAM/VRAM)
-│   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & unified physical solar/NS lighting
+│   └── world.rs             # Spacecraft scene assembly, line-of-sight floodlights & multi-star/sky lighting
 ├── tools/
+│   ├── build_star_catalog.py# Offline Hipparcos/HYG/Gliese -> assets/data/real_stars.bin generator
 │   ├── install_desktop.sh   # Linux .desktop & Wayland taskbar icon installer
 │   ├── update.sh            # Portable Linux auto-updater (GitHub Releases + SHA256.txt + atomic swap)
 │   ├── update.ps1 / .bat    # Portable Windows auto-updater (7-Zip / Win11 tar + SHA256.txt + atomic swap)

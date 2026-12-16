@@ -3,6 +3,33 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.3] - 2026-12-16
+
+### Features
+- **Sagittarius A\*, Star S2 & Galactic Center Nuclear Star Cluster**:
+  - Added **Sagittarius A\*** (`4.30 × 10⁶ M☉`, `r_s ≈ 12.7M km`, Kerr spin `a* = 0.90`) at true ICRS J2000 coordinates (`26,670 ly`), featuring an Event Horizon Telescope (EHT) / GRAVITY-scaled quiescent ADAF relativistic accretion torus (`1.55–12.0 r_s`, Keplerian orbital Doppler beaming & gravitational redshift), a solid-angle flux-conserving far-field optical PSF, and a **4,000-star Bahcall–Wolf Nuclear Star Cluster**.
+  - Added **Star S2** (`14 M☉`, `7 R☉`, `28,500 K` B0V star) on its real `16.05 yr` eccentric Keplerian orbit (`a = 970 AU`, `e = 0.8846`, reaching `2.55% c` at pericenter) with Planck visible-band luminosity scaling (`~3,000 L_V,☉`), a CIE inverse-square optical diffraction glare halo, 106-bit Knuth TwoSum residual coordinates for millimeter-smooth tracking at `26.7 kly`, and full spacecraft illumination + black-hole eclipse shadows.
+  - Expanded manual Orbital Radar zoom from `3,000 ly` up to **`40 kly`** with parented orbit rendering so Sagittarius A\* and Star S2 can be inspected across the galaxy.
+- **Real 3D Hipparcos Star Catalog, 3D Interstellar Parallax & Diffuse Milky Way Band**:
+  - Built an offline real-star catalog (`assets/data/real_stars.bin`, `tools/build_star_catalog.py`) combining ~9,250 real Hipparcos/HYG/Gliese stars (authentic real constellations & famous stars like Sirius, Rigel, Polaris, Betelgeuse, and the Southern Cross) with a 3D Milky Way disk, spiral arms, and galactic bulge (`24,000` stars total) aligned to the exact `60.2°` real galactic plane (`GALACTIC_NORTH`).
+  - Upgraded `starfield.wgsl` to real-time 3D light-year vertex parallax and $1/d^2$ Pogson flux so constellations visibly deform and stars brighten as you travel light-years across the galaxy, paired with event-driven GPU spatial re-bucketing (`star_catalog_lensing_rebucket_system`) so Einstein rings around RX J1856, Gaia BH1, and Sagittarius A\* bend the exact local 3D sky.
+  - Added a 3D-aware diffuse **Milky Way band and Great Rift dark dust lane** (`cosmic_sky.wgsl`, `cmb.wgsl`, `gr_compact.wgsl`) with continuous Planckian Doppler shifting.
+- **Unified Physical Solar/Stellar Ray-Tracing, Ship Sky Reflections & Surface Thermal Maps**:
+  - Replaced separate solar light sources with a single unified physical ray engine (`lighting.rs`) supporting exact finite-disk eclipses (Luna on Terra, Galilean moons on Jupiter, Sagittarius A\* on Star S2), Bruneton–Hillaire atmospheric sunset/sunrise RGB reddening on both Sol and the spacecraft hull, Saturn/Uranus ring shadows, and sharper local hull self-shadows.
+  - Generalized stellar illumination (`sun_light_tracking_system`) to dynamically light the spacecraft from **Sol**, **Star S2**, **Neutron Stars**, and close-range **accreting Black Hole disks**.
+  - Added planet-occluded relativistic sky illumination and per-pixel GPU ray-traced star, CMB, and sunlit planetshine hull reflections (`ship_sky_ibl.wgsl`), removing unoccluded front-cone blue reflections when hiding behind planets.
+  - Added per-pixel physical surface temperature models across all planets and moons (cold polar caps vs. warm equatorial deserts on Terra, smooth day-to-night thermal gradients on Mercury and Luna, warm gas-giant bands on Jupiter, and faint lava hotspots on Io) for realistic localized thermal blueshifting.
+
+### Bug Fixes
+- **Black Holes, Neutron Stars & Custom Speed of Light (`c`)**:
+  - Fixed dynamic `r_s(c)` geometry so lowering `c` smoothly scales Black Hole horizons and collapses Neutron Stars inside their own Event Horizons without clipping against static proxy meshes or losing Einstein rings.
+  - Unified null-geodesic RK4 integration continuously across `r = 1.0 r_s`, removing event-horizon crossing blackouts, artificial blue halos, and stretched background stars.
+  - Fixed accretion disk depth projection so plasma never clips in front of the ship hull at close range, and eliminated `r_bound` brightness jumps, visible lensing spheres, sub-pixel star flickering, and double-star duplication using exact SR aberration Jacobians and a strict 2-stage alpha/deflection handoff.
+- **Relativistic Optics, Starfield Anti-Aliasing & Proxy Geometry**:
+  - Fixed premature darkening of blueshifted reflected sunlight on planets (e.g., Jupiter), removed the artificial `#0000FF` cobalt override on CMB so heavily blueshifted CMB matches true CIE 1931 icy blue-white, and smoothed Doppler saturation ramps to fix color pops at `450 km/s` (Milky Way stars) and `30 km/s` (Star S2) as well as photosphere stripe artifacts.
+  - Added Nyquist `1.40 px` screen-space anti-aliasing in `starfield.wgsl` and `gr_compact.wgsl` (with expanded `0.0155 rad` cube-map padding) to stop star flickering at high Lorentz factors.
+  - Fixed diagonal shadow acne lines on the ship hull, lowered the exterior ray-proxy switchover threshold to `58°` to prevent low-poly silhouette clipping on rapidly receding stars (e.g., Star S2 at `0.96c`), and made extreme slow-motion HUD precision scale automatically.
+
 ## [v0.7.2] - 2026-12-11
 
 ### Features
