@@ -51,10 +51,11 @@ pub fn update_settings_overlay_system(
     pause: Res<SimulationPause>,
     nav: Res<crate::navigation::NavigationComputer>,
     audio_settings: Res<crate::AudioSettings>,
-    (hud_state, flashlight_state, texture_quality): (
+    (hud_state, flashlight_state, texture_quality, constellation_state): (
         Option<Res<HudDisplayState>>,
         Option<Res<crate::world::ShipFlashlightState>>,
         Option<Res<crate::celestial::TextureQualityConfig>>,
+        Option<Res<crate::constellations::ConstellationOverlayState>>,
     ),
     texture_streaming: Option<Res<crate::celestial::DynamicTextureStreamingConfig>>,
     ram_cache: Option<Res<crate::celestial::PlanetTextureRamCache>>,
@@ -250,6 +251,7 @@ pub fn update_settings_overlay_system(
                  AUTOPILOT HOMING:     {}\n\
                  NAVIGATION LOCK:      {}\n\
                  BOW FLOODLIGHTS:      {}\n\
+                 CONSTELLATION CHART:  {}\n\
                  HUD DISPLAY MODE:     {}\n\
                  AUDIO SOUNDTRACK:     {}\n\
                  DISPLAY REFRESH:      {}",
@@ -279,6 +281,7 @@ pub fn update_settings_overlay_system(
                 if shuttle.align_to_target { "ACTIVE CONTINUOUS (F)" } else { "STANDBY (F)" },
                 target_name,
                 format!("{} (B)", flashlight_state.as_ref().map_or("OFF", |f| f.mode.label())),
+                constellation_state.as_ref().map_or("OFF (Press U)", |c| c.mode.label()),
                 format!("{} (I / Shift+I / Ctrl+I)", hud_state.as_ref().map_or("MINIMAL", |h| h.mode.label())),
                 audio_str,
                 vsync_str,

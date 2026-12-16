@@ -4,6 +4,7 @@ mod atmosphere;
 mod bvh;
 mod camera;
 mod celestial;
+mod constellations;
 mod coords;
 mod ephemeris;
 mod flight;
@@ -324,6 +325,9 @@ fn main() {
         .init_resource::<StartupFullscreenState>()
         // Background GitHub Release update checker & confirmation panel state
         .init_resource::<updater::UpdateCheckState>()
+        // Optional 3D Constellation Lines & Famous Star Labels overlay ([U] to cycle)
+        .init_resource::<constellations::ConstellationOverlayState>()
+        .init_gizmo_group::<constellations::ConstellationGizmoGroup>()
         // Startup systems
         .add_systems(
             Startup,
@@ -335,6 +339,7 @@ fn main() {
                 spawn_world,
                 setup_ui,
                 setup_navigation_ui,
+                constellations::setup_constellation_overlay,
                 setup_loading_screen,
                 setup_update_prompt_ui,
                 setup_camera,
@@ -377,6 +382,7 @@ fn main() {
             Update,
             (
                 hud_display_input_system,
+                constellations::constellation_overlay_input_system,
                 ship_flashlight_input_system,
                 ship_flashlight_update_system,
                 ship_flashlight_ui_system,
@@ -488,6 +494,7 @@ fn main() {
             (
                 update_navigation_reticle_system,
                 crosshair_hover_system,
+                constellations::update_constellation_overlay_system,
             )
                 .chain()
                 .in_set(PostSimSet::Reticle),

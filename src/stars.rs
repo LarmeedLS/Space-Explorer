@@ -1042,7 +1042,7 @@ pub fn should_rebucket_star_catalog(
         return None;
     }
 
-    if (ship_pos_ly - last_origin_ly).length() > 50.0 {
+    if (ship_pos_ly - last_origin_ly).length() > 250.0 {
         return Some(ship_pos_ly);
     }
 
@@ -1051,9 +1051,16 @@ pub fn should_rebucket_star_catalog(
 
 /// Event-driven system (`Step 3.2`) that re-buckets `StarCatalogGpuBuffers` in place whenever the
 /// ship arrives at a distant compact object (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly, Sgr A* at
-/// 26,670 ly) or crosses 50+ light-years of interstellar space. Steady-state CPU cost: 0.00 ms/frame.
+/// 26,670 ly) or cruises 250+ light-years at sub-warp speed. Skips open-space re-bucketing during
+/// extreme Hyperdrive (`γ > 20`, `> 5 ly` from compact objects) so 26.7 kly warps run hitch-free!
 pub fn star_catalog_lensing_rebucket_system(
-    shuttle_query: Query<&crate::coords::UniversalPosition, With<crate::flight::Shuttle>>,
+    shuttle_query: Query<
+        (
+            &crate::coords::UniversalPosition,
+            Option<&crate::relativity::RelativisticState>,
+        ),
+        With<crate::flight::Shuttle>,
+    >,
     compact_query: Query<
         &crate::coords::UniversalPosition,
         With<crate::raytrace::GravitatingCompactObject>,
@@ -1069,7 +1076,7 @@ pub fn star_catalog_lensing_rebucket_system(
     else {
         return;
     };
-    let Ok(shuttle_upos) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, rel_opt)) = shuttle_query.get_single() else {
         return;
     };
 
@@ -1081,6 +1088,14 @@ pub fn star_catalog_lensing_rebucket_system(
         if nearest_compact_ly.map_or(true, |(_, best_d)| d_ly < best_d) {
             nearest_compact_ly = Some((c_pos_ly, d_ly));
         }
+    }
+
+    // During extreme Hyperdrive warp in open interstellar space (`> 5 ly` from any compact object),
+    // the sky is dominated by continuous CMB/CIB beaming — defer re-bucketing until arrival or slow-down!
+    let near_compact = nearest_compact_ly.map_or(false, |(_, d)| d <= 5.0);
+    let in_extreme_warp = rel_opt.map_or(false, |r| r.gamma > 20.0);
+    if !state.force_rebucket && !near_compact && in_extreme_warp {
+        return;
     }
 
     let Some(new_origin_ly) = should_rebucket_star_catalog(
