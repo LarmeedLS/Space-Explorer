@@ -502,22 +502,55 @@ pub fn celestial_optics_system(
             let h_sol_f64 = cam_dist_f64 - r_sol_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
-            // Per-star distance luminosity scaling so BOTH Sol (at 0 ly) and Star S2 (at 26,670 ly)
-            // shine brightly in their own systems and fade cleanly beyond 75 ly!
-            let this_dist_ly = cam_dist_f64 / LIGHT_YEAR_M;
-            let this_interstellar_vis = if this_dist_ly <= 5.0 {
+            // Exact Planck visible-band (550 nm) luminosity relative to Sol (`1.0` for Sol;
+            // `~2,982 L_V,sol` for 7 R_sol, 28,500 K B0V Star S2 -> V = -19.0 from 1,056 AU,
+            // ~300x brighter than Earth's Full Moon and far brighter than surrounding Nuclear Cluster stars!).
+            let r_ratio = r_sol_f64 / crate::lighting::SOLAR_RADIUS_M;
+            let t_star_k = (body_optics.rest_temperature_k.max(1_000.0)) as f64;
+            let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
+            let planck_ratio = sol_planck_denom / ((26_160.0 / t_star_k).exp() - 1.0).max(1e-6);
+            let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8);
+            let lum_dist_scale = l_vis_sol.sqrt();
+
+            // Per-star distance luminosity scaling using exact equivalent solar distance (`d / sqrt(L_V/L_V,sol)`)
+            // so Sol stays bit-for-bit identical while B0V Star S2 shines as the blazing beacon of Sgr A*!
+            let eq_dist_ly = (cam_dist_f64 / LIGHT_YEAR_M) / lum_dist_scale;
+            let this_interstellar_vis = if eq_dist_ly <= 5.0 {
                 1.0_f32
-            } else if this_dist_ly >= 75.0 {
+            } else if eq_dist_ly >= 75.0 {
                 0.0_f32
             } else {
-                let t = ((75.0 - this_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
+                let t = ((75.0 - eq_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
                 t * t * (3.0 - 2.0 * t)
             };
-            let this_dist_au = (cam_dist_f64 / ASTRONOMICAL_UNIT).max(0.1);
-            let this_lum_scale = if this_dist_au > 1.0 {
-                (1.0 / this_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * this_interstellar_vis
+            let eq_dist_au = ((cam_dist_f64 / ASTRONOMICAL_UNIT) / lum_dist_scale).max(0.1);
+            let this_lum_scale = if eq_dist_au > 1.0 {
+                (1.0 / eq_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * this_interstellar_vis
             } else {
                 1.0
+            };
+            // Keep the pinpoint core tight (0.00145 rad — never a fat round ball!) and radiate a
+            // real physical CIE 1/(theta^2 + theta_0^2) corneal/lens optical glare halo whenever
+            // the star is blazing bright (eq_dist_au < 250 AU, e.g. Star S2 at V = -19 from Sgr A*
+            // or Sol from Uranus/Pluto!), suppressed cleanly under [K] Solar Filter.
+            let is_hot_luminous = body_optics.rest_temperature_k > 8_000.0 && l_vis_sol > 10.0;
+            let s2_beacon_boost = if is_hot_luminous && visor.mode != CanopyVisorMode::SolarFilter {
+                (1.0 + 1.55 * ((50.0 / eq_dist_au.max(1.0)).clamp(0.0, 1.5) as f32)).min(2.55)
+            } else {
+                1.0_f32
+            };
+            let star_psf_rad = 0.00145_f32;
+            let far_glare_strength = if visor.mode == CanopyVisorMode::SolarFilter {
+                0.0_f32
+            } else {
+                let visor_mul = if visor.mode == CanopyVisorMode::Polarized {
+                    0.35_f32
+                } else {
+                    1.0_f32
+                };
+                let raw = (24.0 / eq_dist_au.max(2.0)).powf(0.62) as f32;
+                let df = ((250.0 - eq_dist_au) / 180.0).clamp(0.0, 1.0) as f32;
+                (raw * df * df * (3.0 - 2.0 * df) * visor_mul).clamp(0.0, 1.45)
             };
 
             // Preserve exact calibrated Sol tint at 5,778 K; tint hot B/O stars (e.g. Star S2 at 28,500 K)
@@ -530,9 +563,9 @@ pub fn celestial_optics_system(
                 );
                 let peak = base_sol.red.max(base_sol.green).max(base_sol.blue);
                 LinearRgba::new(
-                    bb.red * peak * this_lum_scale,
-                    bb.green * peak * this_lum_scale,
-                    bb.blue * peak * this_lum_scale,
+                    bb.red * peak * this_lum_scale * s2_beacon_boost,
+                    bb.green * peak * this_lum_scale * s2_beacon_boost,
+                    bb.blue * peak * this_lum_scale * s2_beacon_boost,
                     1.0,
                 )
             } else {
@@ -574,7 +607,7 @@ pub fn celestial_optics_system(
                     r_sol_f64 as f32,
                     alpha_prime_sol as f32,
                     body_optics.rest_temperature_k,
-                    0.00145_f32,
+                    star_psf_rad,
                 ),
                 cam_rel_center_and_h: Vec4::new(
                     ro_f64.x as f32,
@@ -609,7 +642,12 @@ pub fn celestial_optics_system(
                 ),
                 atmo_cam_rel_and_h: sol_atmo_cam_rel_h,
                 atmo_unit_and_dist: sol_atmo_unit_dist,
-                atmo_radii_and_active: sol_atmo_radii_active,
+                atmo_radii_and_active: Vec4::new(
+                    sol_atmo_radii_active.x,
+                    sol_atmo_radii_active.y,
+                    sol_atmo_radii_active.z,
+                    far_glare_strength,
+                ),
             };
             if let Some(ref lut_h) = sol_atmo_lut_handle {
                 if sun_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {

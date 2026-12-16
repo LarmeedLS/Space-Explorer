@@ -354,8 +354,12 @@ pub fn floating_origin_system(
                 let alpha_bound = (alpha_prime_env + env_offset).min(std::f64::consts::FRAC_PI_2);
 
                 const MAX_RENDER_DIST_M: f64 = 1.0e15;
+                // Switch to the full-viewport back-face interior shell above 58° apparent angular
+                // radius (sin(58° * 1.06) = 0.88 < 0.92 clamp!) so rapidly receding stars/planets
+                // stretched by SR aberration (e.g. Star S2 at 0.16 AU, 0.96c -> 70°!) NEVER clip
+                // against the proxy sphere's low-poly silhouette!
                 let outside_proxy =
-                    dist > r_envelope * 1.08 && alpha_bound < 72.0_f64.to_radians();
+                    dist > r_envelope * 1.08 && alpha_bound < 58.0_f64.to_radians();
                 // Keep interior back-face proxy shells strictly inside `far = 1.0e16` even if custom `c`
                 // makes `r_envelope` astronomically huge!
                 let render_dist = if outside_proxy {
@@ -368,9 +372,19 @@ pub fn floating_origin_system(
                     .map_or(false, |g| g.effective_kind == crate::gr::CompactObjectKind::NeutronStar);
                 const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
                 let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
-                    // Sol far-field pinpoint diffraction PSF footprint (~1.5px core) ONLY while within
-                    // real naked-eye visibility (< 75 ly, M_V = +4.83 -> m_V = +6.5); invisible at 401-1,558 ly!
-                    if dist < 75.0 * LIGHT_YEAR_M {
+                    // Far-field optical diffraction PSF & CIE glare footprint ONLY while within
+                    // real naked-eye visibility (Sol: < 75 ly; 7 R_sol B0V Star S2 M_V=-2.5: < 2,500 ly)!
+                    let is_super_luminous_star = body.physical_radius > 1.5e9;
+                    let max_vis_ly = if is_super_luminous_star { 2_500.0 } else { 75.0 };
+                    let glare_reach_m = if is_super_luminous_star {
+                        250.0 * 54.6 * 149_597_870_700.0
+                    } else {
+                        250.0 * 149_597_870_700.0
+                    };
+                    if dist < glare_reach_m {
+                        // Room for smooth 0.024 rad CIE optical diffraction glare veil (V < -15!)
+                        0.026
+                    } else if dist < max_vis_ly * LIGHT_YEAR_M {
                         0.0028
                     } else {
                         0.0004

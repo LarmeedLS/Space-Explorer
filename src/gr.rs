@@ -188,11 +188,11 @@ pub fn effective_compact_geometry(
             let r_s = compact.schwarzschild_radius_m(c).max(1.0);
             let disk_bound = compact.accretion_outer_m * 1.65;
             let r_bound = disk_bound.max(r_s * 24.0);
-            // Supermassive BHs (Sagittarius A* 4.3e6 M_sun) host blazing EHT golden-white / molten-amber
-            // ADAF plasma (~4,800 K peak so approaching side glows brilliant solar-gold white and receding
-            // side glows fiery molten orange-red), whereas stellar-mass X-ray binary disks burn hotter (~7,500 K).
+            // Supermassive BHs (Sagittarius A* 4.3e6 M_sun) host realistic quiescent EHT ADAF plasma
+            // (~4,000 K peak so approaching side glows warm golden-white and receding side glows molten amber-red),
+            // whereas stellar-mass X-ray binary disks burn hotter (~7,500 K).
             let disk_temp_k = if compact.mass_kg > 1.0e5 * SOLAR_MASS_KG {
-                4_800.0
+                4_000.0
             } else {
                 7_500.0
             };
@@ -695,7 +695,15 @@ pub fn gr_compact_optics_system(
         let invisible_far = tf.scale.x > 2.0
             && match effective_kind {
                 CompactObjectKind::NeutronStar => raw_dist > 5.2e12 && (bound_r / raw_dist.max(1.0)) < 0.0002,
-                CompactObjectKind::BlackHole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0002,
+                CompactObjectKind::BlackHole => {
+                    let has_luminous_disk = compact.accretion_outer_m > compact.accretion_inner_m
+                        && compact.accretion_outer_m > 1.0;
+                    if has_luminous_disk {
+                        raw_dist > 5.0 * LIGHT_YEAR_METERS && (bound_r / raw_dist.max(1.0)) < 0.0002
+                    } else {
+                        raw_dist > 1.0 && (bound_r / raw_dist) < 0.0002
+                    }
+                }
                 CompactObjectKind::Wormhole => raw_dist > 1.0 && (bound_r / raw_dist) < 0.0001,
             };
         if invisible_far {

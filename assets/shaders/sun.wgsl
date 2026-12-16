@@ -35,7 +35,8 @@ struct SolarUniform {
     atmo_cam_rel_and_h: vec4<f32>,
     // Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
     atmo_unit_and_dist: vec4<f32>,
-    // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+    // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0,
+    // w = far-field CIE optical diffraction glare strength (0 in SolarFilter / deep interstellar space)
     atmo_radii_and_active: vec4<f32>,
 };
 
@@ -118,9 +119,23 @@ fn fragment(
     let obs_cos = dot(obs_dir, obs_center);
     let obs_perp = length(obs_dir - obs_center * obs_cos);
     let psf_u = obs_perp / max(psf_rad, 1e-4);
-    let psf = select(0.0, exp(-2.6 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
+    let core_psf = select(0.0, exp(-2.85 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
+    // Physical CIE inverse-square corneal/lens diffraction glow around blazing unresolved stars
+    // (tight incandescent pinpoint core + smooth translucent sapphire/solar radiance veil, ZERO fat ball!)
+    let glare_amp = uniforms.atmo_radii_and_active.w;
+    var optical_glare = 0.0;
+    if glare_amp > 0.001 && obs_cos > 0.0 {
+        let glare_bound = 0.024;
+        if obs_perp < glare_bound {
+            let edge_fade = smoothstep(glare_bound, glare_bound * 0.12, obs_perp);
+            let u_g = obs_perp / 0.0020;
+            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.38);
+            optical_glare = cie_veil * (0.14 * glare_amp) * edge_fade;
+        }
+    }
+    let psf = core_psf + optical_glare;
 
-    let hit_valid = hit_disk || (far_t > 0.01 && psf > 0.01);
+    let hit_valid = hit_disk || (far_t > 0.01 && psf > 0.0004);
 
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;

@@ -2983,10 +2983,12 @@ pub fn spawn_realistic_solar_system(
                 mass_kg: sgra_mass,
                 kerr_spin: 0.90,
                 accretion_inner_m: sgra_rs * 1.55,
-                accretion_outer_m: sgra_rs * 18.0, // Sweeping ~228M km (~1.52 AU) relativistic accretion disk!
+                // Authentic EHT (2022) & VLT GRAVITY luminous RIAF/ADAF plasma zone (~3..24 r_g = 1.5..12 r_s):
+                // inner glowing torus peaks at 3..10 r_g and fades smoothly by ~12 r_s (1.02 AU)!
+                accretion_outer_m: sgra_rs * 12.0,
             },
             RayTracedCelestialBody {
-                envelope_multiplier: 30.5,
+                envelope_multiplier: 25.0,
             },
             NavTarget {
                 name: "Sagittarius A*",

@@ -1180,10 +1180,12 @@ pub fn sun_light_tracking_system(
         (
             Entity,
             &UniversalPosition,
+            Option<&crate::coords::UniversalPositionResidual>,
             &crate::celestial::CelestialBody,
             Option<&crate::celestial::NavTarget>,
             Option<&crate::celestial::EarthSurfaceBody>,
             Option<&Transform>,
+            Option<&crate::celestial::RelativisticOpticsBody>,
         ),
         (
             With<crate::celestial::KeplerOrbit>,
@@ -1274,11 +1276,29 @@ pub fn sun_light_tracking_system(
 
         // 3. Unified Physical Solar Ray Trace (finite-disk eclipses + real Bruneton/Hillaire
         //    atmospheric RGB transmittance + Snell refraction + Saturn/Uranus ring shadows)
+        //    while also collecting orbiting luminous stars (e.g. Star S2 around Sagittarius A*)!
         let mut refl_candidates: Vec<(DVec3, f64, Vec4)> = Vec::new();
         let mut terra_pos_opt: Option<DVec3> = None;
+        let mut orbiting_stars: Vec<(DVec3, f64, f32)> = Vec::new(); // (rel_vec_to_star, radius_m, rest_temp_k)
         let occluders: Vec<crate::lighting::SolarOccluderBody<'_>> = occluders_query
             .iter()
-            .map(|(body_ent, body_upos, body, nav_opt, earth_opt, tf_opt)| {
+            .filter_map(|(body_ent, body_upos, body_res_opt, body, nav_opt, earth_opt, tf_opt, optics_opt)| {
+                if let Some(opt_body) = optics_opt {
+                    if opt_body.is_emissive_star {
+                        let body_res = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                        let to_star = crate::coords::relative_pos_compensated(
+                            body_upos.0,
+                            shuttle_upos.0,
+                            shuttle_residual,
+                        ) + body_res;
+                        orbiting_stars.push((
+                            to_star,
+                            body.physical_radius,
+                            opt_body.rest_temperature_k.max(1_000.0),
+                        ));
+                        return None;
+                    }
+                }
                 let body_name = if earth_opt.is_some() {
                     terra_pos_opt = Some(body_upos.0);
                     Some("Terra")
@@ -1311,13 +1331,13 @@ pub fn sun_light_tracking_system(
                             inv_rot,
                         )
                     });
-                crate::lighting::SolarOccluderBody {
+                Some(crate::lighting::SolarOccluderBody {
                     entity: body_ent,
                     position: body_upos.0,
                     radius_m: body.physical_radius,
                     atmosphere: atmo,
                     ring,
-                }
+                })
             })
             .collect();
 
@@ -1327,84 +1347,195 @@ pub fn sun_light_tracking_system(
         let base_sol_lux = 4_500.0 * visor_dim * proximity_factor;
         let sol_lux = base_sol_lux * beaming * peak_t;
 
-        // Check luminous compact stars (Neutron Stars) for stronger local stellar illumination
+        // Check ALL non-Sol luminous sources (orbiting stars like Star S2, Neutron Stars, and
+        // close-range accreting Black Hole disks like Sagittarius A*'s quiescent ADAF!) so the
+        // shuttle hull receives physically accurate directional starlight & shadows anywhere in the galaxy.
         let c_now = config
             .as_ref()
             .map(|cfg| cfg.c)
             .unwrap_or(crate::relativity::REAL_C);
-        let mut best_ns: Option<(DVec3, f64, f32)> = None;
-        for (ns_upos, compact, body_opt) in compact_stars_query.iter() {
-            if compact.kind != crate::gr::CompactObjectKind::NeutronStar {
-                continue;
-            }
-            let r_crust = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
-            let r_s = compact.schwarzschild_radius_m(c_now);
-            if r_s >= r_crust {
-                // Collapsed inside its own Event Horizon at low custom `c` -> emits no starlight!
-                continue;
-            }
-            let g_surf = (1.0 - r_s / r_crust).max(0.0).sqrt();
-            let grav_dim = ((g_surf / 0.35).clamp(0.0, 1.0) as f32).powi(2);
-            let to_ns = crate::coords::relative_pos_compensated(
-                ns_upos.0,
-                shuttle_upos.0,
-                shuttle_residual,
-            );
-            let d_ns = to_ns.length().max(11_500.0);
-            let ns_eq_au = d_ns / 132_000_000.0;
-            let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
-            let ns_lux = (4_500.0 * visor_dim * ns_prox * grav_dim).clamp(0.0, 5_800.0);
-            if ns_lux > sol_lux && ns_lux > 1.0 {
-                if best_ns.map_or(true, |(_, _, prev)| ns_lux > prev) {
-                    best_ns = Some((to_ns / d_ns, d_ns, ns_lux));
+        // (unit_dir_rest, base_lux, prox_factor, rest_color, rest_temp_k, max_lux_cap)
+        let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32)> = None;
+
+        // 3a. Orbiting luminous main-sequence/giant stars (e.g. Star S2: 7 R_sol, 28,500 K B0V):
+        //     Exact Planck visible-band (550 nm) luminosity ratio L_V / L_V,sol!
+        let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
+        for &(to_star, star_r, star_temp_k) in &orbiting_stars {
+            let d_star = to_star.length().max(star_r.max(1.0));
+            let r_ratio = star_r / crate::lighting::SOLAR_RADIUS_M;
+            let planck_ratio = sol_planck_denom / ((26_160.0 / (star_temp_k as f64)).exp() - 1.0).max(1e-6);
+            let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-6, 1.0e8);
+            let star_eq_au = (d_star / au) / l_vis_sol.sqrt();
+            let star_prox = solar_proximity_illuminance_factor(star_eq_au);
+            let star_lux = (4_500.0 * visor_dim * star_prox).clamp(0.0, 11_500.0);
+            if star_lux > sol_lux && star_lux > 0.5 {
+                let dir_rest = to_star / d_star;
+                // Check eclipse by nearby compact-object shadows (e.g. Sgr A* eclipsing Star S2!)
+                let mut shadow_vis = 1.0_f32;
+                for (c_upos, compact, body_opt) in compact_stars_query.iter() {
+                    let r_s = compact.schwarzschild_radius_m(c_now);
+                    let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+                    let is_bh = compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+                    let occ_r = if is_bh {
+                        (2.598_076_211_353_316 * r_s).max(r_phys)
+                    } else {
+                        r_phys
+                    };
+                    let to_occ = crate::coords::relative_pos_compensated(
+                        c_upos.0,
+                        shuttle_upos.0,
+                        shuttle_residual,
+                    );
+                    let d_occ = to_occ.length();
+                    if d_occ > occ_r && d_occ < d_star {
+                        let cos_a = (to_occ / d_occ).dot(dir_rest).clamp(-1.0, 1.0);
+                        if cos_a > 0.0 {
+                            let alpha = cos_a.acos();
+                            let r_occ_ang = (occ_r / d_occ).clamp(0.0, 1.0).asin();
+                            let r_star_ang = (star_r / d_star).clamp(1e-7, 0.999).asin();
+                            shadow_vis *= crate::lighting::eval_solar_disk_visibility(
+                                alpha,
+                                r_occ_ang,
+                                r_star_ang,
+                            ) as f32;
+                        }
+                    }
+                }
+                let eff_lux = star_lux * shadow_vis;
+                if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| eff_lux > prev) {
+                    let rest_col = crate::relativity::blackbody_temperature_to_linear_rgb(star_temp_k);
+                    best_alt_star = Some((
+                        dir_rest,
+                        eff_lux,
+                        star_prox * shadow_vis,
+                        rest_col,
+                        star_temp_k,
+                        12_000.0,
+                    ));
                 }
             }
         }
 
-        if let Some((ns_dir_rest, _d_ns, ns_base_lux)) = best_ns {
-            let apparent_to_ns = if aberration_on {
+        // 3b. Luminous compact objects: Neutron Stars & close-range accreting Black Hole disks!
+        for (c_upos, compact, body_opt) in compact_stars_query.iter() {
+            let to_c = crate::coords::relative_pos_compensated(
+                c_upos.0,
+                shuttle_upos.0,
+                shuttle_residual,
+            );
+            let r_s = compact.schwarzschild_radius_m(c_now);
+            match compact.kind {
+                crate::gr::CompactObjectKind::NeutronStar => {
+                    let r_crust = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+                    if r_s >= r_crust {
+                        continue;
+                    }
+                    let g_surf = (1.0 - r_s / r_crust).max(0.0).sqrt();
+                    let grav_dim = ((g_surf / 0.35).clamp(0.0, 1.0) as f32).powi(2);
+                    let d_ns = to_c.length().max(11_500.0);
+                    let ns_eq_au = d_ns / 132_000_000.0;
+                    let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
+                    let ns_lux = (4_500.0 * visor_dim * ns_prox * grav_dim).clamp(0.0, 5_800.0);
+                    if ns_lux > sol_lux && ns_lux > 1.0 {
+                        if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| ns_lux > prev) {
+                            best_alt_star = Some((
+                                to_c / d_ns,
+                                ns_lux,
+                                ns_prox * grav_dim,
+                                LinearRgba::new(0.40, 0.70, 1.0, 1.0),
+                                28_000.0,
+                                6_500.0,
+                            ));
+                        }
+                    }
+                }
+                crate::gr::CompactObjectKind::BlackHole => {
+                    // Quiescent ADAF accretion disk (~3 L_sun visible, 4,000 K warm golden-amber):
+                    // illuminates hull smoothly when orbiting close outside the event horizon!
+                    if compact.accretion_outer_m > compact.accretion_inner_m
+                        && compact.accretion_outer_m > 1.0
+                    {
+                        let d_bh = to_c.length();
+                        if d_bh > r_s * 1.05 {
+                            let horizon_fade = ((d_bh / r_s - 1.05) / 0.45).clamp(0.0, 1.0) as f32;
+                            // ~3 L_sun visible -> equivalent 1 AU distance = sqrt(3) AU ≈ 1.732 AU
+                            let disk_eq_au = (d_bh / au) / 3.0_f64.sqrt();
+                            let disk_prox = solar_proximity_illuminance_factor(disk_eq_au);
+                            let disk_lux = (4_500.0 * visor_dim * disk_prox * horizon_fade).clamp(0.0, 6_500.0);
+                            if disk_lux > sol_lux && disk_lux > 1.0 {
+                                if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| disk_lux > prev) {
+                                    let disk_temp = 3_800.0_f32;
+                                    let disk_col =
+                                        crate::relativity::blackbody_temperature_to_linear_rgb(disk_temp);
+                                    best_alt_star = Some((
+                                        to_c / d_bh,
+                                        disk_lux,
+                                        disk_prox * horizon_fade,
+                                        disk_col,
+                                        disk_temp,
+                                        7_500.0,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::gr::CompactObjectKind::Wormhole => {}
+            }
+        }
+
+        let (active_star_dir_rest, active_star_prox) = if let Some((
+            star_dir_rest,
+            star_base_lux,
+            star_prox,
+            star_rest_col,
+            star_temp_k,
+            lux_cap,
+        )) = best_alt_star
+        {
+            let apparent_to_star = if aberration_on {
                 if let Some(rel) = rel_state_opt {
                     if rel.rapidity.length_squared() > 1e-10 {
-                        crate::relativity::aberrate_direction_from_rapidity(ns_dir_rest, rel.rapidity)
+                        crate::relativity::aberrate_direction_from_rapidity(star_dir_rest, rel.rapidity)
                     } else {
-                        ns_dir_rest
+                        star_dir_rest
                     }
                 } else {
-                    ns_dir_rest
+                    star_dir_rest
                 }
             } else {
-                ns_dir_rest
+                star_dir_rest
             };
-            let ns_rest_col = LinearRgba::new(0.40, 0.70, 1.0, 1.0);
-            let (ns_col, ns_beaming) = if doppler_on {
+            let (star_col, star_beaming) = if doppler_on {
                 if let Some(rel) = rel_state_opt {
                     let d = if rel.rapidity.length_squared() > 1e-12 {
                         crate::relativity::relativistic_doppler_factor_from_rapidity(
-                            ns_dir_rest,
+                            star_dir_rest,
                             rel.rapidity,
                         ) as f32
                     } else {
                         1.0_f32
                     };
-                    let (shift_c, b) = crate::relativity::blackbody_star_doppler(28_000.0, d);
+                    let (shift_c, b) = crate::relativity::blackbody_star_doppler(star_temp_k, d);
                     let tinted = LinearRgba::new(
-                        ns_rest_col.red * shift_c.red,
-                        ns_rest_col.green * shift_c.green,
-                        ns_rest_col.blue * shift_c.blue,
+                        star_rest_col.red * shift_c.red,
+                        star_rest_col.green * shift_c.green,
+                        star_rest_col.blue * shift_c.blue,
                         1.0,
                     );
                     (tinted, b.clamp(0.0, 4.0))
                 } else {
-                    (ns_rest_col, 1.0)
+                    (star_rest_col, 1.0)
                 }
             } else {
-                (ns_rest_col, 1.0)
+                (star_rest_col, 1.0)
             };
-            let ns_ray_dir = -apparent_to_ns.normalize().as_vec3();
-            light_tf.translation = -ns_ray_dir * 150.0;
-            *light_tf = light_tf.looking_to(ns_ray_dir, Vec3::Y);
-            light.color = Color::LinearRgba(ns_col);
-            light.illuminance = (ns_base_lux * ns_beaming).clamp(0.0, 6_500.0);
+            let star_ray_dir = -apparent_to_star.normalize().as_vec3();
+            light_tf.translation = -star_ray_dir * 150.0;
+            *light_tf = light_tf.looking_to(star_ray_dir, Vec3::Y);
+            light.color = Color::LinearRgba(star_col);
+            light.illuminance = (star_base_lux * star_beaming).clamp(0.0, lux_cap);
+            (star_dir_rest, star_prox)
         } else {
             light_tf.translation = -solar_ray_dir * 150.0;
             *light_tf = light_tf.looking_to(solar_ray_dir, Vec3::Y);
@@ -1421,7 +1552,8 @@ pub fn sun_light_tracking_system(
                 ));
                 light.illuminance = sol_lux;
             }
-        }
+            (sun_dir_rest, proximity_factor)
+        };
 
         // 4. Physically Integrated & Planet-Occluded Relativistic Sky Illumination on the Ship:
         //    Traces a 32-ray importance-sampled bundle over the relativistic aberration cone against
@@ -1513,7 +1645,7 @@ pub fn sun_light_tracking_system(
             };
             let [(occ0_dir_sin, occ0_alb), (occ1_dir_sin, occ1_alb)] =
                 crate::lighting::pack_ship_reflection_occluders(shuttle_upos.0, &refl_candidates);
-            let sun_dir_f32 = sun_dir_rest.as_vec3();
+            let sun_dir_f32 = active_star_dir_rest.as_vec3();
             let new_u = crate::lighting::ShipSkyReflectionUniform {
                 aber_rapidity_and_beta: Vec4::new(
                     aber_rap_f32.x,
@@ -1531,7 +1663,7 @@ pub fn sun_light_tracking_system(
                     sun_dir_f32.x,
                     sun_dir_f32.y,
                     sun_dir_f32.z,
-                    proximity_factor,
+                    active_star_prox,
                 ),
                 flags_and_visor: Vec4::new(
                     visor_dim,
@@ -2282,5 +2414,88 @@ mod tests {
         assert!(f_p9 > 0.01 && f_p9 < f_pluto, "Planet Nine at 500 AU should be dimly lit, got {}", f_p9);
         assert!(f_1ly * 4_500.0 < 0.01, "At 1 ly, Sol should contribute < 0.01 lux, got {} lux", f_1ly * 4_500.0);
         assert!(f_28ly * 4_500.0 < 1e-5, "At 28.48 ly, Sol must not light up the ship, got {} lux", f_28ly * 4_500.0);
+    }
+
+    #[test]
+    fn test_star_s2_illuminates_shuttle_at_galactic_center() {
+        let mut app = App::new();
+        app.insert_resource(crate::celestial::CanopyVisorState::default());
+
+        // Sol at origin (26,670 ly away -> 0 lux!)
+        app.world_mut().spawn((
+            UniversalPosition(DVec3::ZERO),
+            crate::celestial::CelestialBody {
+                physical_radius: crate::lighting::SOLAR_RADIUS_M,
+                mass_kg: 1.98847e30,
+            },
+        ));
+
+        // Star S2 at Galactic Center (26,670 ly away, 7 R_sol, 28,500 K B0V)
+        let gc = DVec3::new(0.0, 0.0, -26_670.0 * crate::gr::LIGHT_YEAR_METERS);
+        let s2_offset = DVec3::new(0.29 * 149_597_870_700.0, 0.0, 0.0);
+        let (s2_hi, s2_lo) = crate::coords::two_sum_dvec3(gc, s2_offset);
+        app.world_mut().spawn((
+            UniversalPosition(s2_hi),
+            crate::coords::UniversalPositionResidual(s2_lo),
+            crate::celestial::KeplerOrbit {
+                parent: None,
+                semi_major_axis: 970.0 * 149_597_870_700.0,
+                eccentricity: 0.8846,
+                inclination_rad: 0.0,
+                longitude_of_ascending_node_rad: 0.0,
+                argument_of_periapsis_rad: 0.0,
+                orbital_period_seconds: 16.05 * 365.25 * 86_400.0,
+                initial_mean_anomaly: 0.0,
+            },
+            crate::celestial::CelestialBody {
+                physical_radius: 7.0 * crate::lighting::SOLAR_RADIUS_M,
+                mass_kg: 14.0 * 1.98847e30,
+            },
+            crate::celestial::RelativisticOpticsBody {
+                base_color: LinearRgba::rgb(14.0, 20.0, 42.0),
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: true,
+                rest_temperature_k: 28_500.0,
+            },
+        ));
+
+        // Shuttle hovering 0.29 AU from Star S2
+        app.world_mut().spawn((
+            Shuttle::default(),
+            UniversalPosition(gc),
+            RelativisticState::default(),
+        ));
+
+        let light_ent = app
+            .world_mut()
+            .spawn((
+                SunDirectionalLight,
+                DirectionalLight::default(),
+                Transform::default(),
+            ))
+            .id();
+
+        app.add_systems(Update, sun_light_tracking_system);
+        app.update();
+
+        let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
+        let tf = app.world().get::<Transform>(light_ent).unwrap();
+        assert!(
+            light.illuminance > 8_000.0,
+            "Hovering 0.29 AU from blazing 28,500 K Star S2 must strongly illuminate shuttle, got {} lux",
+            light.illuminance
+        );
+        // Light ray must travel from Star S2 (+X) toward shuttle (-X)
+        assert!(
+            tf.forward().x < -0.95,
+            "Light ray should point from Star S2 (+X) toward shuttle (-X), got {:?}",
+            tf.forward()
+        );
+        let c_lin = light.color.to_linear();
+        assert!(
+            c_lin.blue > c_lin.red,
+            "28,500 K B0V Star S2 must illuminate the ship with icy blue-white light, got {:?}",
+            c_lin
+        );
     }
 }

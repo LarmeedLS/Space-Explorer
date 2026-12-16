@@ -834,13 +834,15 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
         let cos_th = 2.0 * rand_f32() - 1.0;
         let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
 
-        let (r_ly, flatten_z, is_inner_cusp) = if u_zone < 0.15 {
-            // 15% (~600 stars): Inner S-Star Cusp (0.004..0.8 ly ~ 250 AU .. 50,000 AU)
-            let t = rand_f32().powf(1.30);
-            let r = 0.004 * (0.8_f32 / 0.004).powf(t);
+        let (r_ly, flatten_z, is_inner_cusp) = if u_zone < 0.12 {
+            // 12% (~480 stars): Outer S-Star & IRS 16 Cusp (0.04..0.8 ly ~ 2,530..50,000 AU, right
+            // outside real physical Star S2's 112..1,820 AU orbit — matches real Galactic Center S-star
+            // density AND keeps close-orbit parallax < 0.7 px vs Sgr A* so stars never double!)
+            let t = rand_f32().powf(1.25);
+            let r = 0.04 * (0.8_f32 / 0.04).powf(t);
             (r, 0.92, true)
         } else if u_zone < 0.65 {
-            // 50% (~2,000 stars): Bahcall-Wolf Nuclear Core (0.8..30 ly, steep r^-1.8 cusp)
+            // 53% (~2,120 stars): Bahcall-Wolf Nuclear Core (0.8..30 ly, steep r^-1.8 cusp)
             let t = rand_f32().powf(1.25);
             let r = 0.8 * (30.0_f32 / 0.8).powf(t);
             (r, 0.82, false)
@@ -855,12 +857,12 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
         let ly = r_ly * sin_th * phi.sin();
         let lz = r_ly * cos_th * flatten_z;
         let local_pos_ly = g_x * lx + g_y * ly + g_z * lz;
-        let dist_ly = local_pos_ly.length().max(0.004);
+        let dist_ly = local_pos_ly.length().max(0.04);
         let dir = local_pos_ly / dist_ly;
 
         // Authentic Galactic Center stellar populations:
-        // Inner cusp has a striking fraction of young hot blue B/O S-stars alongside luminous giants;
-        // outer core & nuclear disk are richly golden-amber K/M/G evolved giants!
+        // Inner cusp has young hot blue B/O S-stars alongside giants; outer core & nuclear disk are
+        // richly golden-amber K/M/G evolved giants!
         let sr = rand_f32();
         let spec_class = if is_inner_cusp {
             if sr < 0.12 {
@@ -893,13 +895,14 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
         let temp_k = spec_class.temperature_kelvin() * (0.93 + rand_f32() * 0.14);
         let color = star_temperature_to_linear_rgb(temp_k);
 
-        // Crisp physical absolute magnitudes so Sgr A*'s core shines like a blazing 360-deg sea of
-        // diamond/sapphire/gold pinpoints rather than oversized blurry orbs!
+        // Authentic Galactic Center luminosity distribution: background S-stars & giants shine vividly
+        // across the sky while real physical Star S2 (M_V = -2.5 at 112..1,820 AU -> V = -19!) remains
+        // unmistakably the brightest beacon in the entire Sgr A* sky!
         let m_rnd = rand_f32();
         let abs_mag = if is_inner_cusp {
-            2.4 + m_rnd.powf(0.85) * 5.4
+            3.0 + m_rnd.powf(0.85) * 5.2
         } else {
-            -1.8 + m_rnd.powf(0.75) * 5.0
+            -0.6 + m_rnd.powf(0.75) * 5.0
         };
 
         let (_, _, brightness, ang_rad) = evaluate_3d_star_apparent(local_pos_ly, abs_mag, Vec3::ZERO);
@@ -932,11 +935,13 @@ pub fn pack_star_catalog_buckets_for_origin(
     let mut buckets: Vec<Vec<GpuCatalogStar>> = vec![Vec::new(); total_cells];
 
     let mut push_star = |star: &CatalogStar, obs_ly: Vec3| {
-        let (dir, _v_mag, brightness, ang_rad) =
+        let (dir, _v_mag, raw_brightness, ang_rad) =
             evaluate_3d_star_apparent(star.pos_ly, star.abs_mag, obs_ly);
-        if brightness < 0.004 {
+        if raw_brightness < 0.002 {
             return;
         }
+        let fade_t = ((raw_brightness - 0.002) / (0.015 - 0.002)).clamp(0.0, 1.0);
+        let brightness = raw_brightness * fade_t * fade_t * (3.0 - 2.0 * fade_t);
         let gpu_entry = GpuCatalogStar {
             dir_bright_and_rad: (dir * brightness).extend(ang_rad),
             color_and_temp: star.color.extend(star.temp_k),
@@ -948,8 +953,10 @@ pub fn pack_star_catalog_buckets_for_origin(
         };
         let t1 = dir.cross(up_hint).normalize();
         let t2 = dir.cross(t1).normalize();
-        // Border-safe padding (covers Nyquist anti-aliased & lensed stars cleanly across cell/face seams!)
-        let pad = (ang_rad * 4.2).max(0.0046);
+        // Border-safe padding (0.0155 rad < min cube-cell width 0.0208 rad): covers full Nyquist
+        // 1.40 px anti-aliased stars seamlessly across cell/face seams even under strong forward
+        // relativistic aberration up to γ ≈ 5.5x (D ≈ 10x) with zero sub-pixel flicker!
+        let pad = (ang_rad * 4.2).max(0.0155);
 
         let mut touched: [usize; 9] = [0; 9];
         let mut touched_len = 0usize;
