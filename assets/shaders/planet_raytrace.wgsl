@@ -160,8 +160,9 @@ fn fragment(
                 let r_hit = length(p_local.xz + sun_local.xz * t_ring);
                 if r_hit >= r_ring_in && r_hit <= r_ring_out {
                     let ru = (r_hit - r_ring_in) / max(r_ring_out - r_ring_in, 1.0);
-                    // Cassini division gap around ru ~ 0.55 lets a bright sunlit band shine through!
-                    let cassini_gap = exp(-pow((ru - 0.55) / 0.045, 2.0));
+                    // Cassini division gap applies to broad gas-giant disks (Saturn); narrow rings (Haumea) cast a single crisp band
+                    let is_broad = (r_ring_out - r_ring_in) > 0.25 * r_ring_in;
+                    let cassini_gap = select(0.0, exp(-pow((ru - 0.55) / 0.045, 2.0)), is_broad);
                     let edge_soft = smoothstep(0.0, 0.06, ru) * smoothstep(1.0, 0.94, ru);
                     let ring_opacity = (0.72 * edge_soft) * (1.0 - 0.80 * cassini_gap);
                     diffuse_lit *= (1.0 - ring_opacity * planet.ring_shadow_params.z);

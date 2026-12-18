@@ -72,6 +72,10 @@ struct UnifiedSkyUniformData {
     headlight_dir_and_intensity: vec4<f32>,
     // X = coordinate time (s), Y = axial spin rad/s, Z = aberration_enabled (1/0), W = reserved
     time_spin_flags: vec4<f32>,
+    // XYZ = local planetary atmosphere zenith unit vector (`up`), W = local air scattering scale (0.0 in vacuum)
+    atmo_up_and_air: vec4<f32>,
+    // XYZ = unit direction from host planet toward Sol (`sun_dir`), W = reserved
+    atmo_sun_and_pad: vec4<f32>,
 }
 
 struct GpuStarCell {
@@ -176,6 +180,30 @@ fn sample_star_mip_trilinear(d: vec3<f32>, ang_rad: f32) -> vec4<f32> {
     return mix(s0, s1, frac);
 }
 
+/// Physical directional sunlit/twilight sky luminance along rest-frame ray `dir_world` (0.0 in vacuum!).
+fn eval_unified_atmo_sky_luminance(dir_world: vec3<f32>) -> f32 {
+    let air_scale = sky.atmo_up_and_air.w;
+    if air_scale <= 1e-5 {
+        return 0.0;
+    }
+    let up = sky.atmo_up_and_air.xyz;
+    let sun_dir = sky.atmo_sun_and_pad.xyz;
+    let mu_sun = dot(up, sun_dir);
+    let mu_view = dot(up, dir_world);
+    let cos_sun = dot(dir_world, sun_dir);
+    let day_base = smoothstep(-0.04, 0.14, mu_sun);
+    let twilight = smoothstep(-0.26, 0.04, mu_sun);
+    let sun_prox = pow(clamp(0.5 + 0.5 * cos_sun, 0.0, 1.0), 2.5);
+    let horizon_glow = exp(-max(mu_view, 0.0) * 3.8);
+    let day_lum = day_base * (0.75 + 0.45 * horizon_glow + 0.85 * sun_prox);
+    let twi_lum = twilight * (1.0 - day_base) * (
+        0.03
+        + 0.88 * sun_prox * (0.35 + 0.65 * horizon_glow)
+        + 0.20 * horizon_glow * (0.25 + 0.75 * sun_prox)
+    );
+    return air_scale * (day_lum + twi_lum);
+}
+
 /// Evaluates the ONE unified relativistic universe sky along unit rest-frame ray `dir_world`:
 /// 1. Diffuse Milky Way ribbon & Great Rift dark dust lane (`eval_diffuse_milky_way`)
 /// 2. 3-Band Cosmic Continuum (`20 K` CIB Dust + `2.7255 K` CMB + Synchrotron Radio + forward optical glare)
@@ -205,12 +233,15 @@ fn sample_unified_sky(
     let star_visor_tint = sky.visor_grav_and_comp_t.x;
     let cmb_visor_scale = sky.visor_grav_and_comp_t.y;
 
+    let atmo_sky_lum = eval_unified_atmo_sky_luminance(d);
+    let mw_atmo_fade = select(1.0, exp(-atmo_sky_lum * 22.0), atmo_sky_lum > 1e-5);
+
     // 1. Diffuse Milky Way band + Great Rift dust lane
     var acc = eval_diffuse_milky_way(
         d,
         raw_doppler,
         doppler_on,
-        sky.mw_vis_tilt_doppler_visor.x,
+        sky.mw_vis_tilt_doppler_visor.x * mw_atmo_fade,
         sky.mw_center_and_bulge.xyz,
         sky.mw_center_and_bulge.w,
         sky.mw_vis_tilt_doppler_visor.y,
@@ -578,11 +609,13 @@ fn eval_flat_unified_continuum(obs_dir: vec3<f32>) -> vec3<f32> {
     let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.001), has_shift);
     let cmb_visor_scale = sky.visor_grav_and_comp_t.y;
 
+    let atmo_sky_lum = eval_unified_atmo_sky_luminance(rd_world);
+    let mw_atmo_fade = select(1.0, exp(-atmo_sky_lum * 22.0), atmo_sky_lum > 1e-5);
     var acc = eval_diffuse_milky_way(
         rd_world,
         raw_doppler,
         doppler_on,
-        sky.mw_vis_tilt_doppler_visor.x,
+        sky.mw_vis_tilt_doppler_visor.x * mw_atmo_fade,
         sky.mw_center_and_bulge.xyz,
         sky.mw_center_and_bulge.w,
         sky.mw_vis_tilt_doppler_visor.y,

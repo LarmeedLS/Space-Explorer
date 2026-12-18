@@ -547,7 +547,7 @@ pub struct EngineBayLight {
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct OptionalFlightResources<'w> {
     pub loading_tracker: Option<Res<'w, crate::ui::StartupLoadingTracker>>,
-    pub epoch: Option<Res<'w, crate::ephemeris::RealTimeEpoch>>,
+    pub epoch: Option<ResMut<'w, crate::ephemeris::RealTimeEpoch>>,
     pub step_state: Option<Res<'w, SimulationStepState>>,
 }
 
@@ -568,7 +568,7 @@ pub fn shuttle_input_system(
     time: Res<Time>,
     windows: Query<&Window>,
     mut camera_query: Query<&mut SpaceCamera>,
-    opt_res: OptionalFlightResources,
+    mut opt_res: OptionalFlightResources,
 ) {
     let Ok(window) = windows.get_single() else {
         return;
@@ -991,7 +991,12 @@ pub fn shuttle_input_system(
                         shuttle.autopilot_phase = AutopilotPhase::PreBraking;
                         shuttle.braking_active = true;
                     } else {
-                        let t_now = rel_state.coordinate_time;
+                        let epoch_offset = opt_res
+                            .epoch
+                            .as_ref()
+                            .map(|e| e.orbit_epoch_offset_secs)
+                            .unwrap_or(0.0);
+                        let t_now = rel_state.coordinate_time + epoch_offset;
                         let lookup = |ent: Entity| {
                             celestial_query
                                 .get(ent)
@@ -1092,7 +1097,12 @@ pub fn shuttle_input_system(
                         shuttle.autopilot_phase = AutopilotPhase::PreBraking;
                         shuttle.braking_active = true;
                     } else {
-                        let t_now = rel_state.coordinate_time;
+                        let epoch_offset = opt_res
+                            .epoch
+                            .as_ref()
+                            .map(|e| e.orbit_epoch_offset_secs)
+                            .unwrap_or(0.0);
+                        let t_now = rel_state.coordinate_time + epoch_offset;
                         let lookup = |ent: Entity| {
                             celestial_query
                                 .get(ent)
@@ -1275,13 +1285,21 @@ pub fn shuttle_input_system(
             shuttle.tracking_brake_to_zero = false;
             shuttle.active_track_speed_deg = TARGET_ALIGN_SPEED_DEG;
             shuttle.landed_body = None;
-            let j2000_days = opt_res
-                .epoch
-                .as_ref()
-                .map(|e| e.j2000_days_at_t0)
-                .unwrap_or_else(|| crate::ephemeris::RealTimeEpoch::now().j2000_days_at_t0);
-            let (spawn_pos, spawn_rot, spawn_vel) =
-                crate::celestial::realistic_earth_orbital_spawn_at_epoch(j2000_days);
+            let (spawn_pos, spawn_rot, spawn_vel) = if let Some(ref mut epoch) = opt_res.epoch {
+                epoch.reset_to_now();
+                info!(
+                    "[FLIGHT] Respawn clock resynced to live UTC: {} (orbit offset {:+.1} s)",
+                    crate::ephemeris::format_utc_timestamp(epoch.unix_secs_at_t0),
+                    epoch.orbit_epoch_offset_secs
+                );
+                crate::celestial::realistic_earth_orbital_spawn_at_epoch_with_offset(
+                    epoch.startup_j2000_days,
+                    epoch.orbit_epoch_offset_secs,
+                )
+            } else {
+                let now_epoch = crate::ephemeris::RealTimeEpoch::now();
+                crate::celestial::realistic_earth_orbital_spawn_at_epoch(now_epoch.j2000_days_at_t0)
+            };
             upos.0 = spawn_pos;
             shuttle.position_residual = DVec3::ZERO;
             transform.rotation = spawn_rot;
@@ -1354,7 +1372,12 @@ pub fn shuttle_input_system(
                     let is_small_station = body_radius < 1_000.0;
                     let close_station_hop = is_small_station && dist < 0.25 * config.c;
 
-                    let t_now = rel_state.coordinate_time;
+                    let epoch_offset = opt_res
+                        .epoch
+                        .as_ref()
+                        .map(|e| e.orbit_epoch_offset_secs)
+                        .unwrap_or(0.0);
+                    let t_now = rel_state.coordinate_time + epoch_offset;
                     let lookup = |ent: Entity| {
                         celestial_query
                             .get(ent)

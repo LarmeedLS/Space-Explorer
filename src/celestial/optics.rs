@@ -1162,9 +1162,10 @@ pub fn celestial_optics_system(
     // 4. Update Per-Pixel Relativistic Ray-Traced Planetary Rings (`assets/shaders/planet_ring.wgsl`)
     if let Some(ref mut ring_mats) = mats.ring {
         for (mat_handle, ring_cfg, body_optics, parent_opt) in queries.ring.iter() {
-            if ring_mats.get(&mat_handle.0).is_none() {
+            let Some(existing) = ring_mats.get(&mat_handle.0) else {
                 continue;
-            }
+            };
+            let ring_style = existing.uniform_data.doppler_params.z;
             let (parent_ent, p_upos, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
             if crate::raytrace::is_proxy_strictly_offscreen(
@@ -1223,6 +1224,10 @@ pub fn celestial_optics_system(
                 0.0_f32
             };
 
+            let ell_inv = p_ell_opt
+                .map(|e| (DVec3::splat(r_planet_f64) / e.radii.max(DVec3::splat(1.0))).as_vec3())
+                .unwrap_or(Vec3::ONE);
+
             let new_u = PlanetRingUniformData {
                 sun_dir_and_intensity: Vec4::new(
                     sun_dir_f64.x as f32,
@@ -1264,7 +1269,7 @@ pub fn celestial_optics_system(
                 doppler_params: Vec4::new(
                     body_optics.rest_temperature_k,
                     planet_visor_tint,
-                    0.0,
+                    ring_style,
                     0.0,
                 ),
                 sun_dir_local_and_pad: Vec4::new(
@@ -1273,6 +1278,7 @@ pub fn celestial_optics_system(
                     sun_dir_local_f64.z as f32,
                     0.0,
                 ),
+                ellipsoid_inv_scale_and_pad: ell_inv.extend(0.0),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 ring_mats,

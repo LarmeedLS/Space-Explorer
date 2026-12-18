@@ -269,9 +269,10 @@ fn load_linear_planet_texture(asset_server: &Res<AssetServer>, path: &str) -> Ha
 /// - Placed near Terra's dawn/dusk terminator so Terra is framed in the forward-right canopy (showing
 ///   both the sunlit side and live night-side city lights) and Sol's radiant glow is in the forward-left.
 /// - Possesses Terra's exact heliocentric orbital velocity at `j2000_days` plus circular orbital velocity around Terra.
-pub fn realistic_earth_orbital_spawn_at_epoch(j2000_days: f64) -> (DVec3, Quat, DVec3) {
-    let terra_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(None, j2000_days);
-    let (earth_pos, v_earth_sol) = terra_orbit.evaluate_state_at_time(0.0);
+pub fn realistic_earth_orbital_spawn_from_earth_state(
+    earth_pos: DVec3,
+    v_earth_sol: DVec3,
+) -> (DVec3, Quat, DVec3) {
     let earth_radius = 6_371_000.0;
     let orbit_radius = earth_radius + 3_500_000.0; // 9,871 km orbital radius
 
@@ -305,6 +306,23 @@ pub fn realistic_earth_orbital_spawn_at_epoch(j2000_days: f64) -> (DVec3, Quat, 
     let total_velocity = v_earth_sol + v_orbit_earth;
 
     (spawn_pos, spawn_rot, total_velocity)
+}
+
+pub fn realistic_earth_orbital_spawn_at_epoch(j2000_days: f64) -> (DVec3, Quat, DVec3) {
+    let terra_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(None, j2000_days);
+    let (earth_pos, v_earth_sol) = terra_orbit.evaluate_state_at_time(0.0);
+    realistic_earth_orbital_spawn_from_earth_state(earth_pos, v_earth_sol)
+}
+
+/// Evaluates Terra's orbital spawn at `startup_j2000_days` advanced by `offset_secs`, matching Terra's
+/// live `KeplerOrbit` component to 0.000 mm after a real-time `[Shift+R]` respawn!
+pub fn realistic_earth_orbital_spawn_at_epoch_with_offset(
+    startup_j2000_days: f64,
+    offset_secs: f64,
+) -> (DVec3, Quat, DVec3) {
+    let terra_orbit = crate::ephemeris::TERRA_JPL.to_kepler_orbit(None, startup_j2000_days);
+    let (earth_pos, v_earth_sol) = terra_orbit.evaluate_state_at_time(offset_secs);
+    realistic_earth_orbital_spawn_from_earth_state(earth_pos, v_earth_sol)
 }
 
 /// Convenience wrapper evaluating Terra's orbital spawn at the current real-world UTC epoch.
@@ -1391,9 +1409,10 @@ pub fn spawn_realistic_solar_system(
             flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
             doppler_params: Vec4::new(110.0, 1.0, 0.0, 0.0),
             sun_dir_local_and_pad: Vec4::new(-1.0, 0.0, 0.0, 0.0),
+            ellipsoid_inv_scale_and_pad: Vec4::new(1.0, 1.0, 1.0, 0.0),
             ..default()
         },
-        ring_texture,
+        ring_texture: ring_texture.clone(),
     });
     let saturn_mat = make_raytraced_planet_mat(
         &mut celestial_mats.planet,
@@ -2497,12 +2516,42 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(charon_radius as f32)),
     ));
 
-    // 11. HAUMEA (Fast-Spinning Triaxial Ellipsoid Dwarf Planet)
+    // 11. HAUMEA (Fast-Spinning Ringed Triaxial Ellipsoid Dwarf Planet — Ortiz et al. 2017 ring at 2,287 km!)
     let haumea_mean_r = 816_000.0;
     let haumea_ellipsoid = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
     let haumea_scale = haumea_ellipsoid.shape_scale(haumea_mean_r) * (haumea_mean_r as f32);
     let haumea_semi_major = 6_465_300_000_000.0; // 43.218 AU
-    let haumea_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, haumea_texture, 0.70, None);
+    // Real Haumea ring (Ortiz et al. 2017, Nature): 70 km dense crystalline water-ice ring centered at 2,287 km
+    // in the equatorial plane (3:1 spin-orbit resonance, tau ~ 0.50), with soft icy dust skirts spanning 2,210..2,364 km.
+    let haumea_ring_in_m = 2_210_000.0_f64;
+    let haumea_ring_out_m = 2_364_000.0_f64;
+    let haumea_ring_in_mult = (haumea_ring_in_m / haumea_mean_r) as f32;
+    let haumea_ring_out_mult = (haumea_ring_out_m / haumea_mean_r) as f32;
+    let haumea_ell_inv = (DVec3::splat(haumea_mean_r) / haumea_ellipsoid.radii).as_vec3();
+    let haumea_ring_mat = celestial_mats.ring.add(RelativisticRingMaterial {
+        uniform_data: PlanetRingUniformData {
+            sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
+            radii_and_planet_r: Vec4::new(
+                haumea_ring_in_m as f32,
+                haumea_ring_out_m as f32,
+                haumea_mean_r as f32,
+                0.88,
+            ),
+            inv_rot_quat: Vec4::W,
+            flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+            doppler_params: Vec4::new(32.0, 1.0, 1.0, 0.0), // style = 1.0 -> crystalline water-ice ring
+            sun_dir_local_and_pad: Vec4::new(-1.0, 0.0, 0.0, 0.0),
+            ellipsoid_inv_scale_and_pad: haumea_ell_inv.extend(0.0),
+            ..default()
+        },
+        ring_texture,
+    });
+    let haumea_mat = make_raytraced_planet_mat(
+        &mut celestial_mats.planet,
+        haumea_texture,
+        0.70,
+        Some((haumea_ring_in_m as f32, haumea_ring_out_m as f32, 0.55)),
+    );
     let haumea_inc: f64 = 0.4920; // 28.19 deg inclination
     let haumea_mean_anomaly: f64 =
         crate::ephemeris::propagate_j2000_mean_anomaly_rad(205.5, 8_966_000_000.0, j2000_days);
@@ -2517,6 +2566,9 @@ pub fn spawn_realistic_solar_system(
         haumea_mean_anomaly,
     );
     let (haumea_pos, haumea_vel) = haumea_orbit.evaluate_state_at_time(0.0);
+    // Authentic tilted spin pole (coplanar with Hi'iaka & Haumea's ring plane)
+    let haumea_base_rot = bevy::math::DQuat::from_euler(bevy::math::EulerRot::XYZ, 0.48, 0.0, 0.22);
+    let (haumea_rot_state, haumea_init_rot) = AxialRotationState::from_epoch(haumea_base_rot, 0.0);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(haumea_pos),
@@ -2530,9 +2582,10 @@ pub fn spawn_realistic_solar_system(
         AxialRotation {
             speed_rad_per_sec: 4.456e-4, // Rapid 3.9155 hours spin
         },
+        haumea_rot_state,
         NavTarget {
             name: "Haumea",
-            classification: "Triaxial Ellipsoid Dwarf Planet",
+            classification: "Ringed Triaxial Dwarf Planet",
             radius_m: haumea_mean_r,
         },
         BodyTextureStreamable {
@@ -2548,9 +2601,25 @@ pub fn spawn_realistic_solar_system(
             rest_temperature_k: 32.0,
         },
         Transform::from_xyz(haumea_pos.x as f32, haumea_pos.y as f32, haumea_pos.z as f32)
-            .with_rotation(Quat::IDENTITY)
+            .with_rotation(haumea_init_rot)
             .with_scale(haumea_scale),
-    ));
+    )).insert(RayTracedCelestialBody { envelope_multiplier: 2.15 }).with_children(|parent| {
+        parent.spawn((
+            PlanetaryRing {
+                inner_mult: haumea_ring_in_mult,
+                outer_mult: haumea_ring_out_mult,
+            },
+            Mesh3d(sphere_mesh.clone()),
+            MeshMaterial3d(haumea_ring_mat),
+            RelativisticOpticsBody {
+                base_color: LinearRgba::new(0.92, 0.96, 1.0, 0.88),
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: false,
+                rest_temperature_k: 32.0,
+            },
+            Transform::IDENTITY,
+        ));
+    });
 
     // 12. MAKEMAKE (Classical Kuiper Belt Dwarf Planet)
     let makemake_radius = 715_000.0;

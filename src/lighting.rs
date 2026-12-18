@@ -182,7 +182,12 @@ pub fn eval_ring_shadow_transmission(
         return 1.0;
     }
     let ru = ((r_hit - r_inner) / (r_outer - r_inner)) as f32;
-    let cassini_gap = (-((ru - 0.55) / 0.045).powi(2)).exp();
+    let is_broad = (r_outer - r_inner) > 0.25 * r_inner;
+    let cassini_gap = if is_broad {
+        (-((ru - 0.55) / 0.045).powi(2)).exp()
+    } else {
+        0.0
+    };
     let edge_in = (ru / 0.06).clamp(0.0, 1.0);
     let edge_out = ((1.0 - ru) / 0.06).clamp(0.0, 1.0);
     let smooth_in = edge_in * edge_in * (3.0 - 2.0 * edge_in);
@@ -1016,6 +1021,18 @@ mod tests {
             "Cassini division gap ({}) must transmit much more light than dense ring ({})",
             t_c,
             t_b
+        );
+
+        // Narrow single ring (Haumea: 2,210..2,364 km) must cast a continuous shadow at ru = 0.55 (no Cassini gap!)
+        let h_in = 2_210_000.0;
+        let h_out = 2_364_000.0;
+        let h_mid = h_in + 0.55 * (h_out - h_in);
+        let p_h = DVec3::new(h_mid - 0.866 * 500_000.0, -0.5 * 500_000.0, 0.0);
+        let t_h = eval_ring_shadow_transmission(p_h, sun_dir, h_in, h_out, 0.55, DQuat::IDENTITY);
+        assert!(
+            t_h < 0.72,
+            "Haumea's narrow crystalline ring must cast a continuous mid-band shadow without a Cassini gap, got {}",
+            t_h
         );
     }
 

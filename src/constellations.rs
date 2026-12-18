@@ -18,7 +18,10 @@ use crate::coords::UniversalPosition;
 use crate::ephemeris::icrs_j2000_to_bevy_position;
 use crate::flight::Shuttle;
 use crate::relativity::{aberrate_direction_from_rapidity, RelativisticOpticsConfig, RelativisticState};
-use crate::stars::compute_daytime_sky_star_visibility;
+use crate::stars::{
+    compute_local_atmosphere_sky_params, eval_directional_atmo_star_visibility,
+    LocalAtmosphereSkyParams,
+};
 
 /// Dedicated Bevy `GizmoConfigGroup` for crisp 1.5 px celestial constellation stick-figure lines
 /// rendered strictly on Layer 0 (occluded behind planets, moons, black holes, and the Layer-1 ship hull).
@@ -564,25 +567,33 @@ pub fn update_constellation_overlay_system(
         return;
     };
 
-    // Match daytime atmospheric sky visibility so lines & labels vanish gracefully in bright daytime blue sky
-    let mut sky_vis = 1.0_f32;
+    // Directional atmospheric twilight/daytime visibility so constellation lines & star labels vanish
+    // inside bright sunset/daylight glare while remaining visible in the dark overhead & anti-solar sky!
+    let mut local_atmo = LocalAtmosphereSkyParams::default();
     let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
     for terra_upos in terra_query.iter() {
-        sky_vis = sky_vis.min(compute_daytime_sky_star_visibility(
-            shuttle_upos.0,
-            terra_upos.0,
-            &terra_profile,
-        ));
+        let p = compute_local_atmosphere_sky_params(shuttle_upos.0, terra_upos.0, &terra_profile);
+        if p.air_scale > local_atmo.air_scale {
+            local_atmo = p;
+        }
     }
     for (parent, atmo) in atmo_shells_query.iter() {
         if let Ok((planet_upos, _)) = bodies_query.get(parent.get()) {
-            sky_vis = sky_vis.min(compute_daytime_sky_star_visibility(
-                shuttle_upos.0,
-                planet_upos.0,
-                &atmo.profile,
-            ));
+            let p = compute_local_atmosphere_sky_params(shuttle_upos.0, planet_upos.0, &atmo.profile);
+            if p.air_scale > local_atmo.air_scale {
+                local_atmo = p;
+            }
         }
     }
+    let dir_sky_vis = |rest_dir: Vec3, star_brightness: f32| -> f32 {
+        eval_directional_atmo_star_visibility(
+            rest_dir,
+            local_atmo.up,
+            local_atmo.sun_dir,
+            local_atmo.air_scale,
+            star_brightness,
+        )
+    };
 
     // Collect large foreground occluders (planets/moons with angular radius > 0.008 rad) so UI text
     // labels cleanly disappear behind Terra, Luna, Jupiter, etc. instead of floating on top of planets!
@@ -632,43 +643,44 @@ pub fn update_constellation_overlay_system(
         dists_ly[i] = d;
     }
 
-    // 1. Draw 3D Constellation Stick-Figure Lines (subdivided into 4 great-circle arcs so long lines
+    // 1. Draw 3D Constellation Stick-Figure Lines (subdivided into great-circle arcs so long lines
     //    bend smoothly under relativistic aberration instead of cutting flat chords!)
-    if sky_vis > 0.02 {
-        let line_alpha = 0.38 * sky_vis;
-        let line_color = Color::srgba(0.36, 0.72, 1.0, line_alpha);
-        let subdivs: usize = if aber_on && rel_state.beta > 0.05 { 6 } else { 3 };
-
-        for cdef in CONSTELLATIONS {
-            for &(ia, ib) in cdef.segments {
-                let da = rest_dirs[ia];
-                let db = rest_dirs[ib];
-                // Skip degenerate 180-degree opposite endpoints when flying directly between two stars
-                if da.dot(db) < -0.98 {
-                    continue;
-                }
-                let mut prev_pt = cam_pos + obs_dirs[ia] * LINE_SPHERE_R;
-                for s in 1..=subdivs {
-                    let t = (s as f64) / (subdivs as f64);
-                    let dir_t = if s == subdivs {
-                        obs_dirs[ib]
+    let subdivs: usize = if aber_on && rel_state.beta > 0.05 { 6 } else { 3 };
+    for cdef in CONSTELLATIONS {
+        for &(ia, ib) in cdef.segments {
+            let da = rest_dirs[ia];
+            let db = rest_dirs[ib];
+            // Skip degenerate 180-degree opposite endpoints when flying directly between two stars
+            if da.dot(db) < -0.98 {
+                continue;
+            }
+            let mid_rest = (da + db).normalize_or_zero().as_vec3();
+            let seg_vis = dir_sky_vis(mid_rest, 4.5);
+            if seg_vis <= 0.02 {
+                continue;
+            }
+            let line_color = Color::srgba(0.36, 0.72, 1.0, 0.38 * seg_vis);
+            let mut prev_pt = cam_pos + obs_dirs[ia] * LINE_SPHERE_R;
+            for s in 1..=subdivs {
+                let t = (s as f64) / (subdivs as f64);
+                let dir_t = if s == subdivs {
+                    obs_dirs[ib]
+                } else {
+                    let interp_rest = (da * (1.0 - t) + db * t).normalize_or_zero();
+                    if aber_on && rapidity.length_squared() > 2.5e-9 {
+                        aberrate_direction_from_rapidity(interp_rest, rapidity)
+                            .as_vec3()
+                            .normalize_or_zero()
                     } else {
-                        let interp_rest = (da * (1.0 - t) + db * t).normalize_or_zero();
-                        if aber_on && rapidity.length_squared() > 2.5e-9 {
-                            aberrate_direction_from_rapidity(interp_rest, rapidity)
-                                .as_vec3()
-                                .normalize_or_zero()
-                        } else {
-                            interp_rest.as_vec3().normalize_or_zero()
-                        }
-                    };
-                    let next_pt = cam_pos + dir_t * LINE_SPHERE_R;
-                    // Draw only segments where at least one endpoint is in front of the camera
-                    if dir_t.dot(cam_fwd) > -0.25 || (prev_pt - cam_pos).normalize_or_zero().dot(cam_fwd) > -0.25 {
-                        gizmos.line(prev_pt, next_pt, line_color);
+                        interp_rest.as_vec3().normalize_or_zero()
                     }
-                    prev_pt = next_pt;
+                };
+                let next_pt = cam_pos + dir_t * LINE_SPHERE_R;
+                // Draw only segments where at least one endpoint is in front of the camera
+                if dir_t.dot(cam_fwd) > -0.25 || (prev_pt - cam_pos).normalize_or_zero().dot(cam_fwd) > -0.25 {
+                    gizmos.line(prev_pt, next_pt, line_color);
                 }
+                prev_pt = next_pt;
             }
         }
     }
@@ -676,17 +688,13 @@ pub fn update_constellation_overlay_system(
     // 2. Update Projected Constellation Name Labels (centered on each constellation's 3D observed centroid)
     let vp_size = camera.logical_viewport_size().unwrap_or(Vec2::new(1920.0, 1080.0));
     for (marker, mut node, mut color) in const_labels.iter_mut() {
-        if sky_vis <= 0.04 {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
-            continue;
-        }
         let cdef = &CONSTELLATIONS[marker.constellation_idx];
         let mut sum_dir = Vec3::ZERO;
+        let mut sum_rest = Vec3::ZERO;
         let mut count = 0.0_f32;
         for &(ia, ib) in cdef.segments {
             sum_dir += obs_dirs[ia] + obs_dirs[ib];
+            sum_rest += rest_dirs[ia].as_vec3() + rest_dirs[ib].as_vec3();
             count += 2.0;
         }
         let centroid_dir = if count > 0.0 && sum_dir.length_squared() > 1e-4 {
@@ -694,7 +702,12 @@ pub fn update_constellation_overlay_system(
         } else {
             Vec3::ZERO
         };
-        if centroid_dir.dot(cam_fwd) <= 0.05 || is_occluded_by_planet(centroid_dir) {
+        let c_vis = if count > 0.0 && sum_rest.length_squared() > 1e-4 {
+            dir_sky_vis(sum_rest.normalize(), 5.0)
+        } else {
+            0.0
+        };
+        if c_vis <= 0.04 || centroid_dir.dot(cam_fwd) <= 0.05 || is_occluded_by_planet(centroid_dir) {
             if node.display != Display::None {
                 node.display = Display::None;
             }
@@ -706,7 +719,7 @@ pub fn update_constellation_overlay_system(
                 node.display = Display::Flex;
                 node.left = Val::Px((vp.x - 28.0).max(0.0));
                 node.top = Val::Px((vp.y - 8.0).max(0.0));
-                color.0 = Color::srgba(0.42, 0.78, 1.0, 0.68 * sky_vis);
+                color.0 = Color::srgba(0.42, 0.78, 1.0, 0.68 * c_vis);
             } else if node.display != Display::None {
                 node.display = Display::None;
             }
@@ -716,7 +729,7 @@ pub fn update_constellation_overlay_system(
     }
 
     // 3. Update Projected Famous Star Labels (with live 3D parallax distance!)
-    let show_stars = state.mode.show_star_labels() && sky_vis > 0.04;
+    let show_stars = state.mode.show_star_labels();
     for (marker, mut node, mut text, mut color) in star_labels.iter_mut() {
         if !show_stars {
             if node.display != Display::None {
@@ -725,8 +738,9 @@ pub fn update_constellation_overlay_system(
             continue;
         }
         let idx = marker.star_idx;
+        let s_vis = dir_sky_vis(rest_dirs[idx].as_vec3(), 12.0);
         let dir = obs_dirs[idx];
-        if dir.dot(cam_fwd) <= 0.05 || is_occluded_by_planet(dir) {
+        if s_vis <= 0.04 || dir.dot(cam_fwd) <= 0.05 || is_occluded_by_planet(dir) {
             if node.display != Display::None {
                 node.display = Display::None;
             }
@@ -738,7 +752,7 @@ pub fn update_constellation_overlay_system(
                 node.display = Display::Flex;
                 node.left = Val::Px(vp.x + 8.0);
                 node.top = Val::Px((vp.y - 7.0).max(0.0));
-                color.0 = Color::srgba(0.82, 0.92, 1.0, 0.85 * sky_vis);
+                color.0 = Color::srgba(0.82, 0.92, 1.0, 0.85 * s_vis);
                 let label_str = format!(
                     "{} ({})",
                     NAMED_STARS[idx].name,

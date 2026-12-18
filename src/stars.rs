@@ -61,6 +61,10 @@ pub struct UnifiedSkyUniformData {
     pub headlight_dir_and_intensity: Vec4,
     /// X = coordinate time (s), Y = axial spin rad/s, Z = aberration_enabled (1/0), W = reserved
     pub time_spin_flags: Vec4,
+    /// XYZ = local planetary atmosphere zenith unit vector (`up`), W = local air scattering scale (0.0 in vacuum)
+    pub atmo_up_and_air: Vec4,
+    /// XYZ = unit direction from host planet toward Sol (`sun_dir`), W = reserved
+    pub atmo_sun_and_pad: Vec4,
 }
 
 /// Flat-space Unified Sky Material (`assets/shaders/unified_sky_flat.wgsl`, no `frag_depth`, `Z = 0.0` far plane).
@@ -430,6 +434,12 @@ pub struct StarfieldUniformData {
     /// W = reserved (0.0 for Sol-origin catalog; supports local cluster offsets in Step 3.3).
     #[allow(dead_code)]
     pub ship_pos_ly: Vec4,
+    /// XYZ = local planetary atmosphere zenith unit vector (`up`), W = local air scattering scale (0.0 in vacuum)
+    #[allow(dead_code)]
+    pub atmo_up_and_air: Vec4,
+    /// XYZ = unit direction from host planet toward Sol (`sun_dir`), W = reserved
+    #[allow(dead_code)]
+    pub atmo_sun_and_pad: Vec4,
 }
 
 impl Material for RelativisticStarMaterial {
@@ -1587,6 +1597,8 @@ pub fn spawn_unified_sky(
             visor_mode: 0,
             sky_exposure: Vec4::new(1.0, 1.0, 0.0, 0.0),
             ship_pos_ly: Vec4::ZERO,
+            atmo_up_and_air: Vec4::ZERO,
+            atmo_sun_and_pad: Vec4::ZERO,
         },
     });
     commands.spawn((
@@ -1643,6 +1655,8 @@ pub fn spawn_unified_sky(
             visor_mode: 0,
             sky_exposure: Vec4::new(0.0, 1.0, 0.0, 0.0),
             ship_pos_ly: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            atmo_up_and_air: Vec4::ZERO,
+            atmo_sun_and_pad: Vec4::ZERO,
         },
     });
     commands.spawn((
@@ -1812,57 +1826,125 @@ pub fn starfield_tracking_system(
 /// 3. Relativistic Beaming (radiance boost D^3 forward, dimming aft)
 ///
 /// Sends only a 48-byte uniform buffer to the GPU via queue.write_buffer.
-/// Computes physical eye/camera star exposure visibility `[0, 1]` given the ship's position
-/// inside a planetary atmosphere:
-/// - In vacuum (`alt >= atmosphere_height`) or night side (`mu_sun <= -0.14`): returns `1.0` (100% stars).
-/// - Descending into a sunlit atmosphere (`50 km -> 20 km -> 0 m` on Terra): local Rayleigh+Mie sky
-///   luminance increases exponentially (`exp(-alt / H_R)`), smoothly drowning out faint stars first
-///   (real twilight) and extinguishing all stars in broad daytime sea-level sky while keeping Sol & Luna visible!
-pub fn compute_daytime_sky_star_visibility(
+/// Local planetary atmosphere scattering state at the observer's exact altitude & latitude,
+/// used for **per-direction** physical twilight/daytime star & Milky Way visibility!
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalAtmosphereSkyParams {
+    pub up: Vec3,
+    pub sun_dir: Vec3,
+    pub air_scale: f32,
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates the observer's local planetary atmosphere scattering parameters (`air_scale == 0.0` in space).
+pub fn compute_local_atmosphere_sky_params(
     ship_pos: DVec3,
     planet_pos: DVec3,
     profile: &crate::atmosphere::AtmosphereProfile,
-) -> f32 {
+) -> LocalAtmosphereSkyParams {
     let rel = ship_pos - planet_pos;
     let dist = rel.length();
     let r_outer = profile.outer_radius_m();
     if dist >= r_outer || dist <= 1.0 {
-        return 1.0;
+        return LocalAtmosphereSkyParams::default();
     }
-
     let alt_m = (dist - profile.planet_radius_m).max(0.0);
-    let up = rel / dist;
+    let up = (rel / dist).as_vec3();
     let to_sol = (-planet_pos).normalize_or_zero();
     if to_sol.length_squared() < 1e-12 {
-        return 1.0;
+        return LocalAtmosphereSkyParams::default();
     }
-    let mu_sun = up.dot(to_sol);
-
-    // Smooth civil/nautical twilight ramp: full night below -8° (-0.14), full daytime above +7° (+0.12)
-    let t_sun = ((mu_sun - (-0.14)) / (0.12 - (-0.14))).clamp(0.0, 1.0);
-    let sun_day = t_sun * t_sun * (3.0 - 2.0 * t_sun);
-    if sun_day <= 1e-6 {
-        return 1.0;
-    }
-
     let d_r = (-alt_m / profile.rayleigh_scale_height_m.max(1.0)).exp();
     let d_m = (-alt_m / profile.mie_scale_height_m.max(1.0)).exp();
-    // Weighted air + aerosol density (Mars/Venus/Titan haze dims stars via Mie too!)
     let air_density = (d_r + 0.55 * d_m).min(1.5);
-
     let solar_prox = crate::world::solar_proximity_illuminance_factor(
         planet_pos.length() / crate::celestial::ASTRONOMICAL_UNIT,
     ) as f64;
-    let sky_luminance = air_density * sun_day * (profile.solar_irradiance_scale as f64 / 13.5) * solar_prox;
+    let air_scale =
+        (air_density * (profile.solar_irradiance_scale as f64 / 13.5) * solar_prox).clamp(0.0, 2.5)
+            as f32;
+    LocalAtmosphereSkyParams {
+        up,
+        sun_dir: to_sol.as_vec3(),
+        air_scale,
+    }
+}
 
-    // Exponential eye/camera contrast masking:
-    // Terra daytime: 80km -> 1.0, 40km -> 0.89, 25km -> 0.45, 15km -> 0.06, 8km -> 0.001, 0m -> 0.0
-    let vis = (-sky_luminance * 18.0).exp() as f32;
+/// Evaluates the physical directional sunlit/twilight atmospheric sky luminance along unit view
+/// direction `view_dir` (matches `starfield.wgsl` & `unified_sky_common.wgsl` bit-for-bit):
+/// - High noon: bright everywhere (`>= 0.75 * air_scale`) -> masks all stars cleanly.
+/// - Sunset / twilight (`-15° < elev_sun <= +3°`): bright in the orange/red horizon glow near the Sun,
+///   dark overhead & on the anti-solar side -> stars shine naturally in the dark part of the sky while
+///   remaining masked inside the bright twilight horizon glow!
+/// - Deep night (`elev_sun <= -15°`) or vacuum (`air_scale == 0`): `0.0` -> 100% stars visible.
+#[inline]
+pub fn eval_directional_atmo_sky_luminance(
+    view_dir: Vec3,
+    up: Vec3,
+    sun_dir: Vec3,
+    air_scale: f32,
+) -> f32 {
+    if air_scale <= 1e-5 {
+        return 0.0;
+    }
+    let mu_sun = up.dot(sun_dir);
+    let mu_view = up.dot(view_dir);
+    let cos_sun = view_dir.dot(sun_dir);
+    let day_base = smoothstep_f32(-0.04, 0.14, mu_sun);
+    let twilight = smoothstep_f32(-0.26, 0.04, mu_sun);
+    let sun_prox = (0.5 + 0.5 * cos_sun).clamp(0.0, 1.0).powf(2.5);
+    let horizon_glow = (-mu_view.max(0.0) * 3.8).exp();
+    let day_lum = day_base * (0.75 + 0.45 * horizon_glow + 0.85 * sun_prox);
+    let twi_lum = twilight
+        * (1.0 - day_base)
+        * (0.03
+            + 0.88 * sun_prox * (0.35 + 0.65 * horizon_glow)
+            + 0.20 * horizon_glow * (0.25 + 0.75 * sun_prox));
+    air_scale * (day_lum + twi_lum)
+}
+
+/// Per-direction Weber-Fechner atmospheric star visibility `[0, 1]` for a star of apparent
+/// brightness `star_brightness` (`1.0` faint 6th-mag .. `20.5` Sirius) along `view_dir`.
+/// Bright 1st-mag stars emerge first in dark twilight while faint stars wait for deeper night!
+#[inline]
+pub fn eval_directional_atmo_star_visibility(
+    view_dir: Vec3,
+    up: Vec3,
+    sun_dir: Vec3,
+    air_scale: f32,
+    star_brightness: f32,
+) -> f32 {
+    let sky_lum = eval_directional_atmo_sky_luminance(view_dir, up, sun_dir, air_scale);
+    if sky_lum <= 1e-5 {
+        return 1.0;
+    }
+    let k = 16.0 / (1.0 + 0.06 * star_brightness.clamp(0.0, 24.0));
+    let vis = (-sky_lum * k).exp();
     if vis < 0.002 {
         0.0
     } else {
         vis.clamp(0.0, 1.0)
     }
+}
+
+/// Computes zenith-averaged physical eye/camera star exposure visibility `[0, 1]` inside a planetary
+/// atmosphere (used for ship IBL sky exposure & tests; per-star directional masking uses
+/// `eval_directional_atmo_star_visibility`).
+pub fn compute_daytime_sky_star_visibility(
+    ship_pos: DVec3,
+    planet_pos: DVec3,
+    profile: &crate::atmosphere::AtmosphereProfile,
+) -> f32 {
+    let p = compute_local_atmosphere_sky_params(ship_pos, planet_pos, profile);
+    if p.air_scale <= 1e-5 {
+        return 1.0;
+    }
+    eval_directional_atmo_star_visibility(p.up, p.up, p.sun_dir, p.air_scale, 3.0)
 }
 
 /// Completely eliminates CPU per-vertex mutation and GPU buffer churn (zero memory leaks, flat 1.1GB VRAM).
@@ -1951,6 +2033,8 @@ pub fn starfield_optics_system(
         visor_mode,
         sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
         ship_pos_ly: ship_pos_ly.extend(0.0),
+        atmo_up_and_air: Vec4::ZERO,
+        atmo_sun_and_pad: Vec4::ZERO,
     };
     crate::raytrace::update_material_uniform_if_changed(
         &mut star_materials,
@@ -2272,26 +2356,28 @@ pub fn unified_sky_update_system(
         .map(|tf| tf.forward().as_vec3())
         .unwrap_or(Vec3::NEG_Z);
 
-    // 1. Physical daytime sky exposure adaptation inside sunlit planetary atmospheres
-    let mut star_vis = 1.0_f32;
+    // 1. Physical directional daytime/twilight sky parameters inside planetary atmospheres
+    let mut local_atmo = LocalAtmosphereSkyParams::default();
     let ship_pos_m = shuttle_upos.0;
     let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
     for terra_upos in terra_query.iter() {
-        star_vis = star_vis.min(compute_daytime_sky_star_visibility(
-            ship_pos_m,
-            terra_upos.0,
-            &terra_profile,
-        ));
+        let p = compute_local_atmosphere_sky_params(ship_pos_m, terra_upos.0, &terra_profile);
+        if p.air_scale > local_atmo.air_scale {
+            local_atmo = p;
+        }
     }
     for (parent, atmo) in atmo_shells_query.iter() {
         if let Ok(planet_upos) = body_pos_query.get(parent.get()) {
-            star_vis = star_vis.min(compute_daytime_sky_star_visibility(
-                ship_pos_m,
-                planet_upos.0,
-                &atmo.profile,
-            ));
+            let p = compute_local_atmosphere_sky_params(ship_pos_m, planet_upos.0, &atmo.profile);
+            if p.air_scale > local_atmo.air_scale {
+                local_atmo = p;
+            }
         }
     }
+    // Global exposure stays 1.0 so shaders apply exact per-direction twilight/daytime contrast masking!
+    let star_vis = 1.0_f32;
+    let atmo_up_and_air = local_atmo.up.extend(local_atmo.air_scale);
+    let atmo_sun_and_pad = local_atmo.sun_dir.extend(0.0);
 
     // 2. 3D Galactocentric Milky Way parameters & live 3D parallax offset from active bucket origin
     let ship_pos_ly = ship_pos_m / crate::gr::LIGHT_YEAR_METERS;
@@ -2558,6 +2644,8 @@ pub fn unified_sky_update_system(
             if params.optics.aberration_enabled { 1.0 } else { 0.0 },
             0.0,
         ),
+        atmo_up_and_air,
+        atmo_sun_and_pad,
     };
 
     let use_curved = best_compact.is_some();
@@ -2614,6 +2702,8 @@ pub fn unified_sky_update_system(
         visor_mode: visor_mode_u32,
         sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
         ship_pos_ly: ship_pos_ly.as_vec3().extend(0.0),
+        atmo_up_and_air,
+        atmo_sun_and_pad,
     };
 
     if let Ok((mut star_vis_comp, star_handle)) = starfield_query.get_single_mut() {
@@ -2731,6 +2821,8 @@ mod tests {
             visor_mode: 0,
             sky_exposure: Vec4::new(1.0, 0.0, 0.0, 0.0),
             ship_pos_ly: Vec4::ZERO,
+            atmo_up_and_air: Vec4::ZERO,
+            atmo_sun_and_pad: Vec4::ZERO,
         };
         assert_eq!(uniform.aberration_enabled, 1);
         assert_eq!(uniform.doppler_enabled, 1);
@@ -3360,5 +3452,48 @@ mod tests {
         assert!(common_wgsl.contains("if star_gain < 1e-4"));
         assert!(!flat_wgsl.contains("@builtin(frag_depth)"), "Flat sky shader must omit @builtin(frag_depth) to keep hardware Early-Z");
         assert!(curved_wgsl.contains("@builtin(frag_depth)"), "Curved sky shader must write exact foreground horizon/NS/torus depth");
+    }
+
+    #[test]
+    fn test_directional_twilight_and_daytime_star_visibility() {
+        let up = Vec3::Y;
+        // 1. Post-sunset civil twilight (Sun 4 deg below western -X horizon, like sunset touchdown!)
+        let sun_twilight = Vec3::new(-0.9975, -0.070, 0.0).normalize();
+        let dir_sunset_glow = Vec3::new(-0.995, 0.08, 0.0).normalize();
+        let dir_upper_sky = Vec3::new(-0.45, 0.89, 0.0).normalize();
+        let dir_antisolar = Vec3::new(0.85, 0.52, 0.0).normalize();
+
+        let vis_glow_med = eval_directional_atmo_star_visibility(dir_sunset_glow, up, sun_twilight, 1.0, 3.0);
+        let vis_upper_bright = eval_directional_atmo_star_visibility(dir_upper_sky, up, sun_twilight, 1.0, 14.0);
+        let vis_anti_med = eval_directional_atmo_star_visibility(dir_antisolar, up, sun_twilight, 1.0, 3.0);
+        assert!(
+            vis_glow_med < 0.02,
+            "Stars inside bright orange sunset horizon glow must remain masked, got {}",
+            vis_glow_med
+        );
+        assert!(
+            vis_upper_bright > 0.25,
+            "Bright stars in dark upper twilight sky above sunset must shine through, got {}",
+            vis_upper_bright
+        );
+        assert!(
+            vis_anti_med > 0.55,
+            "Stars in the dark anti-solar sky opposite sunset must be clearly visible, got {}",
+            vis_anti_med
+        );
+
+        // 2. Broad daytime noon (Sun high overhead): even Sirius (brightness=20) is masked out
+        let sun_noon = Vec3::new(0.2, 0.98, 0.0).normalize();
+        let vis_noon_sirius = eval_directional_atmo_star_visibility(up, up, sun_noon, 1.0, 20.5);
+        assert!(
+            vis_noon_sirius < 0.02,
+            "Broad daytime noon sky must mask stars everywhere, got {}",
+            vis_noon_sirius
+        );
+
+        // 3. Full night (Sun 18 deg below horizon) & Vacuum: 100% full star visibility
+        let sun_night = Vec3::new(-0.95, -0.31, 0.0).normalize();
+        assert_eq!(eval_directional_atmo_star_visibility(dir_sunset_glow, up, sun_night, 1.0, 1.0), 1.0);
+        assert_eq!(eval_directional_atmo_star_visibility(dir_sunset_glow, up, sun_noon, 0.0, 1.0), 1.0);
     }
 }

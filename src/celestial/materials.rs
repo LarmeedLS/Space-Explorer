@@ -422,6 +422,8 @@ mod solar_materials {
         pub flight_dir_and_gamma: Vec4,
         pub doppler_params: Vec4,
         pub sun_dir_local_and_pad: Vec4,
+        /// XYZ = `r_planet / ellipsoid_radii` (`(1, 1, 1)` for spheres, exact triaxial shadow for Haumea), W = pad
+        pub ellipsoid_inv_scale_and_pad: Vec4,
     }
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced planetary ring systems (e.g. Saturn)

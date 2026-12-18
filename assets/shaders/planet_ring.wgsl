@@ -27,10 +27,12 @@ struct PlanetRingUniformData {
     aber_rapidity_and_beta: vec4<f32>,
     // XYZ = unit relative flight direction, W = relative gamma (>= 1.0)
     flight_dir_and_gamma: vec4<f32>,
-    // X = rest temperature (K), Y = canopy visor tint, Z = reserved, W = reserved
+    // X = rest temperature (K), Y = canopy visor tint, Z = ring_style (0=Saturn tex, 1=Haumea crystalline ice), W = reserved
     doppler_params: vec4<f32>,
     // XYZ = body-local unit direction toward Sol (`inv_rot * sun_dir`), W = reserved
     sun_dir_local_and_pad: vec4<f32>,
+    // XYZ = `r_planet / ellipsoid_radii` (`(1, 1, 1)` for spheres, exact triaxial shadow for Haumea), W = pad
+    ellipsoid_inv_scale_and_pad: vec4<f32>,
 }
 
 struct RingFragOut {
@@ -73,7 +75,19 @@ fn fragment(
         discard;
     }
 
-    let tex_sample = textureSampleGrad(ring_tex, ring_sampler, uv, grad_x, grad_y);
+    var tex_sample = textureSampleGrad(ring_tex, ring_sampler, uv, grad_x, grad_y);
+    // Procedural infinite-resolution crystalline water-ice narrow ring (e.g. Haumea's 70 km ring at 2,287 km,
+    // Ortiz et al. 2017 Nature: tau ~ 0.50 in the 3:1 spin-orbit resonance, icy blue-white albedo)
+    if ring.doppler_params.z > 0.5 {
+        let u = clamp(hit.y, 0.0, 1.0);
+        // Core 70 km dense band (`u in [0.27, 0.73]`) + soft faint icy dust skirts out to [0.0, 1.0]
+        let core = smoothstep(0.14, 0.30, u) * smoothstep(0.86, 0.70, u);
+        let skirt = smoothstep(0.0, 0.22, u) * smoothstep(1.0, 0.78, u) * 0.18;
+        let micro_ringlets = 0.84 + 0.11 * sin(u * 56.0 + 0.7) + 0.05 * sin(u * 138.0);
+        let icy_alpha = clamp((core * 0.62 + skirt) * micro_ringlets, 0.0, 0.90);
+        let icy_rgb = mix(vec3<f32>(0.76, 0.82, 0.90), vec3<f32>(0.90, 0.94, 0.99), core * micro_ringlets);
+        tex_sample = vec4<f32>(icy_rgb, icy_alpha);
+    }
     let alpha = clamp(tex_sample.a * ring.radii_and_planet_r.w, 0.0, 0.96);
     if alpha < 0.01 {
         discard;
@@ -83,7 +97,8 @@ fn fragment(
     let sun_scale = ring.sun_dir_and_intensity.w;
     let visor_tint = ring.doppler_params.y;
 
-    // 2. Exact analytical host-planet umbra/penumbra shadow across the rings (cancellation-free!)
+    // 2. Exact analytical host-planet umbra/penumbra shadow across the rings (supports BOTH spheres
+    //    like Saturn and rapidly rotating triaxial ellipsoids like Haumea!)
     let is_far = dist_m >= 50.0 * r_outer;
     let safe_rdy = select(rd_local.y, 1e-6, abs(rd_local.y) < 1e-6);
     let p_local = select(
@@ -92,10 +107,13 @@ fn fragment(
         is_far,
     );
     let sun_local = normalize(ring.sun_dir_local_and_pad.xyz);
-    let t_ca = dot(-p_local, sun_local);
+    let ell_inv = max(ring.ellipsoid_inv_scale_and_pad.xyz, vec3<f32>(1e-4));
+    let p_ell = p_local * ell_inv;
+    let s_ell = normalize(sun_local * ell_inv);
+    let t_ca = dot(-p_ell, s_ell);
     var shadow = 1.0;
     if t_ca > 0.0 {
-        let perp = p_local + sun_local * t_ca;
+        let perp = p_ell + s_ell * t_ca;
         let d_axis = length(perp);
         shadow = mix(0.06, 1.0, smoothstep(r_planet * 0.985, r_planet * 1.015, d_axis));
     }

@@ -65,6 +65,14 @@ pub struct RealTimeEpoch {
     pub unix_secs_at_t0: f64,
     /// Days since J2000.0 (2000-01-01 12:00:00 UTC) at `coordinate_time = 0`.
     pub j2000_days_at_t0: f64,
+    /// Original startup UTC Unix timestamp used when `KeplerOrbit` & `AxialRotationState` components were spawned.
+    pub startup_unix_secs: f64,
+    /// Original startup J2000 days used when `KeplerOrbit` & `AxialRotationState` components were spawned.
+    pub startup_j2000_days: f64,
+    /// Seconds elapsed between startup epoch and the latest respawn reset (`unix_secs_at_t0 - startup_unix_secs`).
+    /// Added to `coordinate_time` when evaluating live orbits & axial rotations so respawning jumps all bodies
+    /// cleanly to the current real-world wall-clock time while resetting mission clocks (`τ`, `t`) to `00:00.00`.
+    pub orbit_epoch_offset_secs: f64,
 }
 
 impl RealTimeEpoch {
@@ -79,19 +87,50 @@ impl RealTimeEpoch {
 
     /// Constructs an epoch from a specific UTC Unix timestamp (useful for deterministic unit tests).
     pub fn from_unix_secs(unix_secs: f64) -> Self {
+        let j2000_days = (unix_secs - UNIX_AT_J2000) / SECONDS_PER_DAY;
         Self {
             unix_secs_at_t0: unix_secs,
-            j2000_days_at_t0: (unix_secs - UNIX_AT_J2000) / SECONDS_PER_DAY,
+            j2000_days_at_t0: j2000_days,
+            startup_unix_secs: unix_secs,
+            startup_j2000_days: j2000_days,
+            orbit_epoch_offset_secs: 0.0,
         }
     }
 
     /// Constructs an epoch from days since J2000.0.
     #[allow(dead_code)]
     pub fn from_j2000_days(j2000_days: f64) -> Self {
+        let unix_secs = UNIX_AT_J2000 + j2000_days * SECONDS_PER_DAY;
         Self {
-            unix_secs_at_t0: UNIX_AT_J2000 + j2000_days * SECONDS_PER_DAY,
+            unix_secs_at_t0: unix_secs,
             j2000_days_at_t0: j2000_days,
+            startup_unix_secs: unix_secs,
+            startup_j2000_days: j2000_days,
+            orbit_epoch_offset_secs: 0.0,
         }
+    }
+
+    /// Updates `t = 0` to a new real-world UTC timestamp (e.g. on `[Shift+R]` respawn), preserving
+    /// `startup_unix_secs` so live Kepler orbits & axial rotations stay seamlessly aligned without drift.
+    pub fn reset_to_unix_secs(&mut self, new_unix_secs: f64) {
+        self.unix_secs_at_t0 = new_unix_secs;
+        self.j2000_days_at_t0 = (new_unix_secs - UNIX_AT_J2000) / SECONDS_PER_DAY;
+        self.orbit_epoch_offset_secs = new_unix_secs - self.startup_unix_secs;
+    }
+
+    /// Updates `t = 0` to the current OS wall-clock UTC time (called on `[Shift+R]` respawn).
+    pub fn reset_to_now(&mut self) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(self.unix_secs_at_t0);
+        self.reset_to_unix_secs(now_unix);
+    }
+
+    /// Effective ephemeris time (seconds since startup `KeplerOrbit` epoch) for a mission `coordinate_time`.
+    #[inline]
+    pub fn ephemeris_time(&self, coordinate_time_secs: f64) -> f64 {
+        coordinate_time_secs + self.orbit_epoch_offset_secs
     }
 
     /// Returns the simulated UTC Unix timestamp at a given elapsed `coordinate_time` (seconds).
@@ -634,6 +673,33 @@ mod tests {
             (22.0..=23.4).contains(&gaia_lat_deg),
             "Gaia BH1 ecliptic latitude must be ~+22.7°, got {:.2}°",
             gaia_lat_deg
+        );
+    }
+
+    #[test]
+    fn test_real_time_epoch_respawn_clock_resync() {
+        let t_start = utc_to_unix_secs(2026, 12, 18, 13, 47, 0.0);
+        let t_respawn = utc_to_unix_secs(2026, 12, 18, 13, 51, 30.0); // 4m 30s later
+        let mut epoch = RealTimeEpoch::from_unix_secs(t_start);
+        assert_eq!(epoch.orbit_epoch_offset_secs, 0.0);
+
+        epoch.reset_to_unix_secs(t_respawn);
+        assert!((epoch.unix_secs_at_t0 - t_respawn).abs() < 1e-6);
+        assert!((epoch.startup_unix_secs - t_start).abs() < 1e-6);
+        assert!((epoch.orbit_epoch_offset_secs - 270.0).abs() < 1e-6);
+        assert_eq!(
+            format_utc_timestamp(epoch.simulated_unix_secs(0.0)),
+            "2026-12-18 13:51:30 UTC"
+        );
+        assert!((epoch.ephemeris_time(10.0) - 280.0).abs() < 1e-6);
+
+        // Second respawn 30 minutes after startup must NOT double-accumulate offset
+        let t_respawn2 = utc_to_unix_secs(2026, 12, 18, 14, 17, 0.0);
+        epoch.reset_to_unix_secs(t_respawn2);
+        assert!((epoch.orbit_epoch_offset_secs - 1800.0).abs() < 1e-6);
+        assert_eq!(
+            format_utc_timestamp(epoch.simulated_unix_secs(0.0)),
+            "2026-12-18 14:17:00 UTC"
         );
     }
 }

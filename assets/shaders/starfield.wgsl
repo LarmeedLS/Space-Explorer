@@ -25,6 +25,10 @@ struct StarfieldUniform {
     sky_exposure: vec4<f32>,
     /// XYZ = ship's 3D heliocentric J2000 Ecliptic position in light-years (real-time 3D parallax & 1/d^2 flux!)
     ship_pos_ly: vec4<f32>,
+    /// XYZ = local planetary atmosphere zenith unit vector (`up`), W = local air scattering scale (0.0 in vacuum)
+    atmo_up_and_air: vec4<f32>,
+    /// XYZ = unit direction from host planet toward Sol (`sun_dir`), W = reserved
+    atmo_sun_and_pad: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> uniforms: StarfieldUniform;
@@ -172,7 +176,33 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
         visor_tint = 0.50;
     }
 
-    let star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
+    var star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
+    // Physical per-direction twilight/daytime atmospheric contrast masking (0.00 ms in vacuum!):
+    // masks stars inside bright sunlit/orange twilight glow while revealing bright stars first in the
+    // dark overhead & anti-solar sky during sunset/twilight!
+    let air_scale = uniforms.atmo_up_and_air.w;
+    if (air_scale > 1e-5) {
+        let up = uniforms.atmo_up_and_air.xyz;
+        let sun_dir = uniforms.atmo_sun_and_pad.xyz;
+        let mu_sun = dot(up, sun_dir);
+        let mu_view = dot(up, n0);
+        let cos_sun = dot(n0, sun_dir);
+        let day_base = smoothstep(-0.04, 0.14, mu_sun);
+        let twilight = smoothstep(-0.26, 0.04, mu_sun);
+        let sun_prox = pow(clamp(0.5 + 0.5 * cos_sun, 0.0, 1.0), 2.5);
+        let horizon_glow = exp(-max(mu_view, 0.0) * 3.8);
+        let day_lum = day_base * (0.75 + 0.45 * horizon_glow + 0.85 * sun_prox);
+        let twi_lum = twilight * (1.0 - day_base) * (
+            0.03
+            + 0.88 * sun_prox * (0.35 + 0.65 * horizon_glow)
+            + 0.20 * horizon_glow * (0.25 + 0.75 * sun_prox)
+        );
+        let sky_lum = air_scale * (day_lum + twi_lum);
+        if (sky_lum > 1e-5) {
+            let k = 16.0 / (1.0 + 0.06 * clamp(brightness, 0.0, 24.0));
+            star_exposure *= exp(-sky_lum * k);
+        }
+    }
     // Early-out cull invisible heavily-redshifted backward stars in @vertex (0 fragment cost during gamma > 50 warp!)
     if (beaming * brightness * aa_flux * star_exposure < 1e-4) {
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);

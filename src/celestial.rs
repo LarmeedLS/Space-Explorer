@@ -719,6 +719,7 @@ pub fn axial_rotation_system(
     time: Res<Time>,
     pause: Res<crate::flight::SimulationPause>,
     config: Res<crate::relativity::RelativisticConfig>,
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
     mut query: Query<(Entity, &AxialRotation, &mut Transform, Option<&mut AxialRotationState>)>,
 ) {
@@ -726,7 +727,11 @@ pub fn axial_rotation_system(
         return;
     }
     let dt = time.delta_secs_f64().min(0.05) * config.time_scale;
-    let coord_time = shuttle_query.get_single().ok().map(|rel| rel.coordinate_time);
+    let epoch_offset = epoch.as_ref().map(|e| e.orbit_epoch_offset_secs).unwrap_or(0.0);
+    let coord_time = shuttle_query
+        .get_single()
+        .ok()
+        .map(|rel| rel.coordinate_time + epoch_offset);
 
     for (entity, rot, mut transform, state_opt) in query.iter_mut() {
         if let Some(mut state) = state_opt {
@@ -761,6 +766,7 @@ pub fn axial_rotation_system(
 
 /// Updates primary planetary orbits around Sol (bodies with KeplerOrbit but Without<SatelliteOrbit>)
 pub fn planet_orbit_system(
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
     parent_query: Query<(&UniversalPosition, Option<&BodyVelocity>), (With<CelestialBody>, Without<KeplerOrbit>)>,
     mut orbiting_query: Query<
@@ -774,10 +780,11 @@ pub fn planet_orbit_system(
         Without<SatelliteOrbit>,
     >,
 ) {
+    let epoch_offset = epoch.as_ref().map(|e| e.orbit_epoch_offset_secs).unwrap_or(0.0);
     let t = if let Ok(rel) = shuttle_query.get_single() {
-        rel.coordinate_time
+        rel.coordinate_time + epoch_offset
     } else {
-        0.0
+        epoch_offset
     };
 
     for (_entity, orbit, mut upos, mut upos_res, mut body_vel) in orbiting_query.iter_mut() {
@@ -806,14 +813,16 @@ pub fn planet_orbit_system(
 
 /// Updates secondary moon orbits around their host planet (bodies with KeplerOrbit and With<SatelliteOrbit>)
 pub fn satellite_orbit_system(
+    epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
     host_planet_query: Query<(&UniversalPosition, Option<&BodyVelocity>), (With<KeplerOrbit>, Without<SatelliteOrbit>)>,
     mut moon_query: Query<(Entity, &KeplerOrbit, &mut UniversalPosition, Option<&mut BodyVelocity>), With<SatelliteOrbit>>,
 ) {
+    let epoch_offset = epoch.as_ref().map(|e| e.orbit_epoch_offset_secs).unwrap_or(0.0);
     let t = if let Ok(rel) = shuttle_query.get_single() {
-        rel.coordinate_time
+        rel.coordinate_time + epoch_offset
     } else {
-        0.0
+        epoch_offset
     };
 
     for (_entity, orbit, mut upos, mut body_vel) in moon_query.iter_mut() {
