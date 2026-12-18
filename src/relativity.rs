@@ -274,18 +274,6 @@ pub fn relativistic_config_system(
         optics.beaming_enabled = optics.doppler_enabled;
     }
 
-    // Key '1' (or '&' on AZERTY): Switch to Real Speed of Light
-    if keyboard.just_pressed(KeyCode::Digit1) {
-        config.c = REAL_C;
-        config_changed = true;
-    }
-
-    // Key '2' (or 'é' on AZERTY): Switch to Scaled Demonstration Speed of Light (5,000 m/s)
-    if keyboard.just_pressed(KeyCode::Digit2) {
-        config.c = DEMO_C;
-        config_changed = true;
-    }
-
     // CONTINUOUS TUNING: Hold 'O' or Numpad - / Minus to smoothly decrease c
     if keyboard.pressed(KeyCode::KeyO)
         || keyboard.pressed(KeyCode::NumpadSubtract)

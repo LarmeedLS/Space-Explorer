@@ -97,7 +97,7 @@ pub fn update_settings_overlay_system(
     let c_str = if (config.c - crate::relativity::REAL_C).abs() < 1.0 {
         format!("{} m/s [REAL VACUUM c]", format_number_with_commas_2(config.c))
     } else {
-        format!("{} m/s [CUSTOM c (Keys 1/2/O/P)]", format_number_with_commas_2(config.c))
+        format!("{} m/s [CUSTOM c (Keys O/P)]", format_number_with_commas_2(config.c))
     };
 
     let vsync_str = match window.present_mode {

@@ -4,12 +4,12 @@ This roadmap tracks completed milestones and planned future features for **Space
 
 ---
 
-## Completed Foundation (`v0.1` – `v0.7.3`)
+## Completed Foundation (`v0.1` – `v0.7.4`)
 
-- [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), dual Ship ($\tau$) / Universe ($t$) clocks, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus, and `[Shift+F]` momentum-preserving release.
-- [x] **True 1:1 Floating-Origin Solar System & Galactic Landmarks**: Real-time J2000 ephemeris, all planets, major moons, triaxial ellipsoids (Haumea), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), smooth planetary touchdown/liftoff, and 106-bit TwoSum residual coordinates out to `26.7 kly`.
-- [x] **Per-Pixel Relativistic Ray-Tracing, Unified Shadows & Surface Thermal Maps (`v0.7.0` – `v0.7.3`)**: 16-band CIE 1931 wavelength-spectral Doppler optics, per-pixel planetary temperature maps (polar ice, deserts, thermal gradients, lava hotspots), Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs, unified physical eclipses & ring shadows (`lighting.rs`), per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`), Canopy Visor (`[K]`), and 3-band cosmic continuum up to $\gamma = 10^{12}$.
-- [x] **General Relativity, Real 3D Milky Way & Sagittarius A\* (`v0.7.0` – `v0.7.3`)**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`), closest Black Hole (**Gaia BH1**, `1,558 ly`), **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, EHT-scaled ADAF accretion torus), orbiting **Star S2** (`16.05 yr`, `2.55% c`), a **24,000-star** real Hipparcos + 3D Milky Way catalog with 3D light-year vertex parallax & diffuse Milky Way/Great Rift dust lane, a **4,000-star** Nuclear Star Cluster with dynamic GR lensing re-bucketing, and galactic Orbital Radar zoom (`40 kly`).
+- [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), continuously tunable boost acceleration (`1`/`2` or `&`/`é`), dual Ship ($\tau$) / Universe ($t$) clocks with live UTC respawn resync, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus, and `[Shift+F]` momentum-preserving release.
+- [x] **True 1:1 Floating-Origin Solar System & Galactic Landmarks**: Real-time J2000 ephemeris, all planets, major moons, ringed triaxial ellipsoid **Haumea** (`2,287 km` crystalline water-ice ring), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), smooth planetary touchdown/liftoff, and 106-bit TwoSum residual coordinates out to `26.7 kly`.
+- [x] **Per-Pixel Relativistic Ray-Tracing, Unified Shadows & Surface Thermal Maps (`v0.7.0` – `v0.7.4`)**: 16-band CIE 1931 wavelength-spectral Doppler optics, per-pixel planetary temperature maps (polar ice, deserts, thermal gradients, lava hotspots), Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs with directional twilight star visibility, unified physical eclipses & ring shadows (`lighting.rs`), per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`), Canopy Visor (`[K]`), and 3-band cosmic continuum up to $\gamma = 10^{12}$.
+- [x] **Single Unified Relativistic Sky, 3D Milky Way & Sagittarius A\* (`v0.7.0` – `v0.7.4`)**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`), closest Black Hole (**Gaia BH1**, `1,558 ly`), **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, 3D volumetric flared ADAF accretion torus), orbiting **Star S2** (`16.05 yr`, `2.55% c`), a **24,000-star** real Hipparcos + 3D Milky Way catalog with 3D light-year parallax, diffuse Milky Way/Great Rift dust lane, toggleable `[U]`/`[Shift+U]` 3D constellation lines & famous star labels, a **4,000-star** Nuclear Star Cluster with non-blocking async GR lensing re-bucketing, a Single Unified Relativistic Sky & Geodesic Pass (`unified_sky_*.wgsl`), and galactic Orbital Radar zoom (`40 kly`).
 - [x] **GPU/CPU Performance, Modular Architecture & Auto-Updater (`v0.7.1` – `v0.7.2`)**: Back-face proxy culling, change-gated GPU uniform updates, zero-trig algebraic Lorentz aberration & LUT Doppler, analytical weak-field GR lensing fast path, parallel `Update`/`PostUpdate` ECS DAGs, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, modular `flight/`/`celestial/`/`ui/` splits, and cross-platform GitHub Release auto-updater (`update.sh` / `update.bat` + in-game update panel).
 
 ---
@@ -19,12 +19,12 @@ This roadmap tracks completed milestones and planned future features for **Space
 ### 1. Interstellar & Galactic Scale
 - [x] **Physical 3D Parallax Starfield & Galactic Center (`Sagittarius A*`) (`v0.7.3`)**:
   - Real Hipparcos/HYG/Gliese star catalog + 3D Milky Way spiral arms/bulge (`24,000` stars), diffuse Milky Way band & Great Rift dust lane, real-time 3D light-year parallax, dynamic GR lensing re-bucketing, **Sagittarius A\*** (`26,670 ly`), **Star S2**, and a 4,000-star Nuclear Star Cluster.
-- [ ] **3D Volumetric Flared Relativistic Accretion Disk**:
-  - Upgrade Sagittarius A\*'s flat equatorial disk into a geometrically thick 3D volumetric flared plasma torus ($H/R \approx 0.3$) integrating turbulent glowing plasma clumps directly along curved RK4 geodesics.
-- [ ] **Optional 3D Constellation Lines & Famous Star Labels Toggle**:
-  - Toggleable HUD overlay projecting real constellation stick figures from 3D star coordinates (distorting live as you travel light-years from Earth) plus labels for famous stars.
-- [ ] **Single Unified Relativistic Sky & Geodesic Pass**:
-  - Unify background stars, diffuse Milky Way, CMB, and compact-object gravitational lensing into a single sky rendering pass to eliminate all two-layer handoff boundaries permanently.
+- [x] **3D Volumetric Flared Relativistic Accretion Disk (`v0.7.4`)**:
+  - Upgraded Sagittarius A\*'s flat equatorial disk into a geometrically thick 3D volumetric flared plasma torus ($H/R \approx 0.22$) integrating turbulent glowing plasma clumps and cooler self-absorbing midplane knots directly along curved RK4 geodesics.
+- [x] **Optional 3D Constellation Lines & Famous Star Labels Toggle (`v0.7.4`)**:
+  - Toggleable `[U]` / `[Shift+U]` HUD overlay projecting 10 real IAU constellation stick figures from 3D star coordinates (distorting live as you travel light-years from Earth) plus labels & live distances for 28 famous stars.
+- [x] **Single Unified Relativistic Sky & Geodesic Pass (`v0.7.4`)**:
+  - Unified background stars, diffuse Milky Way, CMB, and compact-object gravitational lensing into a single sky rendering architecture (`unified_sky_flat.wgsl` / `unified_sky_curved.wgsl`), eliminating all two-layer handoff boundaries permanently.
 - [ ] **Visitable Neighboring Star Systems**:
   - Add nearby real star systems (e.g., **Proxima / Alpha Centauri**, **Sirius**) with navigable exoplanets at true astronomical coordinates.
 - [ ] **Traversable Wormholes**:
@@ -67,6 +67,7 @@ This roadmap tracks completed milestones and planned future features for **Space
 ---
 
 ## Known Polish & Bug Backlog
+- [ ] Replace Paczyński–Wiita near-horizon singularity with smooth Gullstrand–Painlevé Event Horizon crossing physics (eliminating horizon-bounce slingshot when hovering slowly at `r = r_s`).
 - [ ] Sync `Ctrl+F` manual roll (`A`/`E`) integration with simulation speed at `10×–1000×` fast-forward.
 - [ ] Re-balance `20 K` Warm Galactic Dust visibility alongside heavily blueshifted aberrated stars.
 - [ ] Investigate occasional Linux `alsa::poll()` audio stream hiccups under PipeWire/EasyEffects when heavy background compiles run.

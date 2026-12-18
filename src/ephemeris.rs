@@ -127,12 +127,6 @@ impl RealTimeEpoch {
         self.reset_to_unix_secs(now_unix);
     }
 
-    /// Effective ephemeris time (seconds since startup `KeplerOrbit` epoch) for a mission `coordinate_time`.
-    #[inline]
-    pub fn ephemeris_time(&self, coordinate_time_secs: f64) -> f64 {
-        coordinate_time_secs + self.orbit_epoch_offset_secs
-    }
-
     /// Returns the simulated UTC Unix timestamp at a given elapsed `coordinate_time` (seconds).
     pub fn simulated_unix_secs(&self, coordinate_time_secs: f64) -> f64 {
         self.unix_secs_at_t0 + coordinate_time_secs
@@ -691,7 +685,7 @@ mod tests {
             format_utc_timestamp(epoch.simulated_unix_secs(0.0)),
             "2026-12-18 13:51:30 UTC"
         );
-        assert!((epoch.ephemeris_time(10.0) - 280.0).abs() < 1e-6);
+        assert!(((10.0 + epoch.orbit_epoch_offset_secs) - 280.0).abs() < 1e-6);
 
         // Second respawn 30 minutes after startup must NOT double-accumulate offset
         let t_respawn2 = utc_to_unix_secs(2026, 12, 18, 14, 17, 0.0);

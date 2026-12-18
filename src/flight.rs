@@ -370,9 +370,15 @@ pub fn vsync_toggle_system(
     }
 }
 
+pub const DEFAULT_BOOST_ACCEL_M_S2: f64 = 25_000_000.0; // Default manual boost proper acceleration (25 Mm/s²)
+pub const MIN_BOOST_ACCEL_M_S2: f64 = 2.0e3;            // Minimum tunable boost acceleration (2.0 km/s²)
+pub const MAX_BOOST_ACCEL_M_S2: f64 = 1.0e10;           // Maximum tunable boost acceleration (10 Gm/s²)
+
 /// Main player-controlled space shuttle physics & flight-control state.
 #[derive(Component)]
 pub struct Shuttle {
+    /// Pilot-tunable manual afterburner/boost proper acceleration in m/s² (Keys `1`/`&` decrease, `2`/`é` increase)
+    pub boost_accel_m_s2: f64,
     pub angular_velocity: Vec3,
     pub prev_rotation: Quat,
     /// Mouse rotation buffer for physical rate-limiting in slow motion
@@ -461,6 +467,7 @@ pub struct Shuttle {
 impl Default for Shuttle {
     fn default() -> Self {
         Self {
+            boost_accel_m_s2: DEFAULT_BOOST_ACCEL_M_S2,
             angular_velocity: Vec3::ZERO,
             prev_rotation: Quat::IDENTITY,
             mouse_accum: Vec2::ZERO,
@@ -676,6 +683,24 @@ pub fn shuttle_input_system(
             let new_sens = (shuttle.mouse_sensitivity.x * (1.0 + sens_change)).clamp(0.00005, 0.0030);
             shuttle.mouse_sensitivity.x = new_sens;
             shuttle.mouse_sensitivity.y = new_sens;
+        }
+    }
+
+    // Continuous manual boost acceleration tuning (operates in both active flight and pause modes):
+    // Hold '1' ('&' on AZERTY) to smoothly decrease boost acceleration; hold '2' ('é' on AZERTY) to increase!
+    let boost_rate = 2.5_f64;
+    let boost_dt = dt_real_wall as f64;
+    if keyboard.pressed(KeyCode::Digit1) {
+        for (mut shuttle, _, _, _) in query.iter_mut() {
+            shuttle.boost_accel_m_s2 =
+                (shuttle.boost_accel_m_s2 * (1.0 / boost_rate).powf(boost_dt))
+                    .clamp(MIN_BOOST_ACCEL_M_S2, MAX_BOOST_ACCEL_M_S2);
+        }
+    }
+    if keyboard.pressed(KeyCode::Digit2) {
+        for (mut shuttle, _, _, _) in query.iter_mut() {
+            shuttle.boost_accel_m_s2 = (shuttle.boost_accel_m_s2 * boost_rate.powf(boost_dt))
+                .clamp(MIN_BOOST_ACCEL_M_S2, MAX_BOOST_ACCEL_M_S2);
         }
     }
 
@@ -2467,7 +2492,7 @@ pub fn shuttle_input_system(
                 (nav.distance_m * 0.08).clamp(2_000.0, 1_500_000.0)
             }
         } else if shuttle.boost_active {
-            25_000_000.0
+            shuttle.boost_accel_m_s2
         } else {
             // Check closest celestial body altitude for fine landing RCS throttle
             let mut min_surface_alt = f64::MAX;

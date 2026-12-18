@@ -180,7 +180,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U]                     3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [1 / 2] (& / é)         Decrease / Increase Boost Acceleration\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / Shift+U]           3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -1224,22 +1224,6 @@ pub fn update_ui_system(
             format!("{:>5.1}°/s ({:.2} rot/s)", ang_deg_s, ang_rot_s)
         };
 
-        let accel_str = if pause.0 {
-            "0.0 m/s² (0.0 g) [FROZEN]".to_string()
-        } else if shuttle.current_proper_accel <= 0.0 {
-            "0.0 m/s² (0.0 g) [INERTIAL]".to_string()
-        } else {
-            let a = shuttle.current_proper_accel;
-            let g = a / 9.80665;
-            if a >= 1_000_000.0 {
-                format!("{:.1}M m/s² ({:.2}M g)", a / 1_000_000.0, g / 1_000_000.0)
-            } else if a >= 1_000.0 {
-                format!("{:.1} km/s² ({:.1} g)", a / 1_000.0, g)
-            } else {
-                format!("{:.1} m/s² ({:.1} g)", a, g)
-            }
-        };
-
         let format_compact_accel = |a: f64| -> String {
             let g = a / 9.80665;
             let a_str = if a >= 1.0e9 {
@@ -1261,6 +1245,38 @@ pub fn update_ui_system(
                 format!("{:.2} g", g)
             };
             format!("{} ({})", a_str, g_str)
+        };
+
+        let boost_tag = {
+            let b = shuttle.boost_accel_m_s2;
+            if b >= 1.0e9 {
+                format!("{:.2} Gm/s²", b / 1.0e9)
+            } else if b >= 1.0e6 {
+                format!("{:.1} Mm/s²", b / 1.0e6)
+            } else if b >= 1.0e3 {
+                format!("{:.1} km/s²", b / 1.0e3)
+            } else {
+                format!("{:.0} m/s²", b)
+            }
+        };
+
+        let accel_str = if pause.0 {
+            format!("0.0 m/s² (0.0 g) [FROZEN • BOOST {}]", boost_tag)
+        } else if shuttle.current_proper_accel <= 0.0 {
+            format!("0.0 m/s² (0.0 g) [INERTIAL • BOOST {}]", boost_tag)
+        } else {
+            let a = shuttle.current_proper_accel;
+            let g = a / 9.80665;
+            let live = if a >= 1_000_000_000.0 {
+                format!("{:.2}G m/s² ({:.2}G g)", a / 1_000_000_000.0, g / 1_000_000_000.0)
+            } else if a >= 1_000_000.0 {
+                format!("{:.1}M m/s² ({:.2}M g)", a / 1_000_000.0, g / 1_000_000.0)
+            } else if a >= 1_000.0 {
+                format!("{:.1} km/s² ({:.1} g)", a / 1_000.0, g)
+            } else {
+                format!("{:.1} m/s² ({:.1} g)", a, g)
+            };
+            format!("{} [BOOST {}]", live, boost_tag)
         };
 
         let grav_mag = shuttle.current_grav_accel;

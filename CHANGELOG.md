@@ -3,6 +3,31 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.4] - 2026-12-18
+
+### Features
+- **Single Unified Relativistic Sky & Geodesic Pass (`unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`, `unified_sky_common.wgsl`)**:
+  - Unified background stars, diffuse Milky Way, 3-band cosmic continuum (20 K CIB dust, 2.7255 K CMB, synchrotron radio), and curved-spacetime gravitational lensing into a single sky architecture: hardware Early-Z diffuse continuum + crisp `starfield.wgsl` pinpoint stars in flat space, switching atomically to ONE seamless curved-spacetime pass near compact objects with zero two-layer `r_bound` seams, live 165 Hz 3D parallax, non-blocking background spatial re-bucketing (`AsyncComputeTaskPool`), and startup shader pre-warming behind the loading screen.
+- **3D Volumetric Flared Relativistic Accretion Torus**:
+  - Upgraded Sagittarius A\*'s flat accretion ring into a geometrically thick 3D flared RIAF/ADAF plasma torus (`H(r)` scale height, 3D sheared Keplerian turbulent clumps, cooler self-absorbing midplane knots, interleaved gradient noise jittering, and Beer–Lambert radiative transfer integrated directly along curved RK4 geodesics — zero extra VRAM, iGPU-friendly).
+- **3D Constellation Lines & Famous Star Labels (`[U]` / `[Shift+U]`, `src/constellations.rs`)**:
+  - Added a toggleable 3D astronomical overlay (`OFF → 3D LINES + STAR LABELS → 3D LINES ONLY → OFF`, reverse with `[Shift+U]`) projecting 10 real IAU constellations and 28 famous stars directly from their 3D J2000 coordinates with live light-year distances, real-time 3D parallax distortion, curved SR aberration arcs, planet/ship depth occlusion, and directional twilight fading.
+- **Haumea's Ring System**:
+  - Added Haumea's real narrow crystalline water-ice ring (`2,287 km` equatorial radius, `70 km` core at the 3:1 spin-orbit resonance, `planet_ring.wgsl`) with Haumea's tilted spin pole, rotating egg-shaped triaxial ellipsoid shadow across the ring, and continuous narrow ring shadows on Haumea and the spacecraft.
+- **Directional Twilight & Daytime Atmospheric Star Visibility**:
+  - Upgraded planetary atmospheric star and Milky Way masking (`starfield.wgsl`, `unified_sky_common.wgsl`, `constellations.rs`) from a global sky-wide cutoff to physical per-direction Weber–Fechner contrast masking — hiding stars in broad noon daylight and inside bright sunset/twilight horizon glows while revealing the brightest stars first overhead and in the dark anti-solar sky.
+- **Continuous Manual Boost Acceleration Tuning (`1` / `2` or `&` / `é`)**:
+  - Removed the instant speed-of-light preset hotkeys (`1` / `2`) while keeping continuous `c` tuning (`O` / `P`, `-` / `+`), and repurposed holding `1` (`&`) / `2` (`é`) to smoothly decrease or increase manual boost proper acceleration (`2.0 km/s²` – `10 Gm/s²`, shown live on the HUD `ACCEL:` line).
+
+### Bug Fixes
+- **Real-Time UTC Clock Resync on Respawn (`[Shift+R]` / `Numpad .`)**:
+  - Respawning now resynchronizes `RealTimeEpoch` (`ephemeris.rs`) to the current wall-clock UTC time and advances all planetary/lunar orbits, axial rotations, autopilot predictions, and Terra orbital spawn cleanly to the live timestamp while resetting mission clocks (`τ`, `t`) to `00:00.00`.
+- **Curved-Spacetime Lensing, High-`γ` Performance & Arrival Stability**:
+  - Eliminated Einstein ring radial cracks, inner/outer boundary spheres on RX J1856, Gaia BH1, and Sagittarius A\*, close-range event horizon pulsing, and stretched/blueshifted aft stars when fleeing a Black Hole via exact finite-distance Schwarzschild deflection + RK4 entry/exit tail integrals, a smooth $C^1$ collar, and local arrival-ray SR aberration/Doppler evaluation.
+  - Eliminated ultra-relativistic Hyperdrive FPS drops through the Galactic Bulge (`γ ~ 70 billion`) with invisible-star/disk early-outs, removed blurry high-$\gamma$ star aberration blobs, fixed aberrated Sgr A\* far-field fog, and eliminated the brief empty-space flash on first Hyperdrive arrival at Star S2 by pre-warming `unified_sky_curved.wgsl` during startup loading.
+- **Star S2 Corona & Relativistic Blueshift**:
+  - Spawned a dedicated volumetric `SolarCorona` on Star S2, fixed sudden corona dimming when accelerating past `30 km/s` (`solar_corona.wgsl`), tightened close-up `optical_glare` (`sun.wgsl`) to remove the diffuse cloud look at `0.78 AU`, and scaled blueshift HDR caps above each star's rest luminosity so blueshifting Star S2 genuinely brightens it into vivid electric sapphire-blue.
+
 ## [v0.7.3] - 2026-12-16
 
 ### Features
