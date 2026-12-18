@@ -56,8 +56,7 @@ use navigation::{
 use radar::update_orbital_radar_system;
 use relativity::{relativistic_config_system, RelativisticConfig, RelativisticOpticsConfig};
 use stars::{
-    real_cmb_system, star_catalog_lensing_rebucket_system, starfield_optics_system,
-    starfield_tracking_system,
+    star_catalog_lensing_rebucket_system, starfield_tracking_system, unified_sky_update_system,
 };
 use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
@@ -209,15 +208,20 @@ fn main() {
         )
         // Shared Special/General Relativity WGSL Libraries (`space_explorer::spectral`, `space_explorer::relativity_ray`)
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
-        // Custom GPU Relativistic Starfield, CMB & Ray-Traced Celestial Material Plugins
+        // Custom GPU Unified Relativistic Sky, Geodesic & Ray-Traced Celestial Material Plugins
         // (`prepass_enabled: false` + `shadows_enabled: false`: zero lights cast shadows & no prepass is used,
         // avoiding unused per-frame render-phase extraction & pipeline hooks!)
-        .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial> {
+        .add_plugins(MaterialPlugin::<crate::stars::UnifiedSkyFlatMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,
             ..default()
         })
-        .add_plugins(MaterialPlugin::<crate::stars::RealCmbMaterial> {
+        .add_plugins(MaterialPlugin::<crate::stars::UnifiedSkyCurvedMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .add_plugins(MaterialPlugin::<crate::stars::RelativisticStarMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,
             ..default()
@@ -258,11 +262,6 @@ fn main() {
             ..default()
         })
         .add_plugins(MaterialPlugin::<crate::bvh::BvhMeshRaytraceMaterial> {
-            prepass_enabled: false,
-            shadows_enabled: false,
-            ..default()
-        })
-        .add_plugins(MaterialPlugin::<crate::gr::GrCompactObjectMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,
             ..default()
@@ -478,13 +477,10 @@ fn main() {
         .add_systems(
             PostUpdate,
             (
-                starfield_optics_system,
-                real_cmb_system.after(starfield_optics_system),
-                star_catalog_lensing_rebucket_system
-                    .before(crate::gr::gr_compact_optics_system),
+                star_catalog_lensing_rebucket_system.before(unified_sky_update_system),
+                unified_sky_update_system,
                 celestial_optics_system,
                 earth_optics_system,
-                crate::gr::gr_compact_optics_system,
                 update_target_screen_position_system,
             )
                 .in_set(PostSimSet::Optics),

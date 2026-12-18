@@ -601,6 +601,7 @@ pub fn wormhole_traversal_system(
 
 /// Synchronizes GPU uniforms for all `GrCompactObjectMaterial` entities (Black Holes, Neutron Stars,
 /// and Ellis Wormholes) every frame after `floating_origin_system`.
+#[allow(dead_code)]
 pub fn gr_compact_optics_system(
     shuttle_query: Query<(&RelativisticState, &UniversalPosition, &Shuttle, Option<&Transform>), With<Shuttle>>,
     camera_query: Query<&Transform, (With<SpaceCamera>, Without<Shuttle>)>,

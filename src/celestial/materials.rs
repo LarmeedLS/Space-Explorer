@@ -633,7 +633,6 @@ pub struct CelestialMaterialAssets<'w> {
     pub atmosphere: ResMut<'w, Assets<AtmosphereShellMaterial>>,
     pub planet: ResMut<'w, Assets<RelativisticPlanetMaterial>>,
     pub ring: ResMut<'w, Assets<RelativisticRingMaterial>>,
-    pub gr_compact: ResMut<'w, Assets<crate::gr::GrCompactObjectMaterial>>,
 }
 
 /// Returns the physical per-pixel surface thermal profile `(t_night_k, t_subsolar_k, lag_rad, style_flags)`

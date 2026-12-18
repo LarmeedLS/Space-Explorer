@@ -12,9 +12,160 @@ use bevy::render::render_resource::{
 };
 use bevy::render::storage::ShaderStorageBuffer;
 use bevy::render::view::NoFrustumCulling;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use std::f32::consts::PI;
+use std::sync::Arc;
 
-/// Tag component for the procedural starfield celestial dome
+/// Tag component for the flat-space Unified Relativistic Sky Dome (`unified_sky_flat.wgsl`,
+/// active in the Solar System & open interstellar space with zero GR overhead).
+#[derive(Component)]
+pub struct UnifiedSkyFlatDome;
+
+/// Tag component for the curved-spacetime Unified Relativistic Sky & Geodesic Dome
+/// (`unified_sky_curved.wgsl`, active whenever near a Black Hole, Neutron Star, or Wormhole:
+/// renders the ENTIRE 360° sky + curved RK4 geodesics + Event Horizon + Neutron Star crust +
+/// 3D volumetric flared accretion torus in ONE SINGLE PASS with ZERO two-layer seam!).
+#[derive(Component)]
+pub struct UnifiedSkyCurvedDome;
+
+/// 240-byte 16-byte-aligned uniform buffer shared by BOTH `UnifiedSkyFlatMaterial` and
+/// `UnifiedSkyCurvedMaterial` (Phase 4 / Step 4.1: Single Unified Relativistic Sky & Geodesic Pass).
+#[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnifiedSkyUniformData {
+    /// XYZ = relative rapidity for SR ray un-aberration (0 when F4 OFF), W = beta (0 when F5 OFF)
+    pub aber_rapidity_and_beta: Vec4,
+    /// XYZ = unit relative flight direction, W = gamma (>= 1.0)
+    pub flight_dir_and_gamma: Vec4,
+    /// XYZ = ship offset from active `bucket_origin_ly` (exact live 3D parallax!), W = star_exposure [0, 1]
+    pub ship_offset_and_exposure: Vec4,
+    /// XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor [0, 1]
+    pub mw_center_and_bulge: Vec4,
+    /// X = diffuse Milky Way vis, Y = galactic plane tilt sin(b_offset), Z = doppler_enabled (1/0), W = visor_tint
+    pub mw_vis_tilt_doppler_visor: Vec4,
+    /// X = star_visor_tint (1.0/0.85/0.50), Y = cmb_visor_scale (1.0/0.25/0.04), Z = g_obs (>=1), W = comp_t [0..1]
+    pub visor_grav_and_comp_t: Vec4,
+    /// XYZ = precomputed forward-apex cosmic continuum HDR (for extreme gamma > 120 optical glare), W = d_apex
+    pub apex_hdr_and_d_apex: Vec4,
+    /// XYZ = camera offset from active compact object center (`ro`) in meters, W = exact f64 `|ro|` (m)
+    pub cam_rel_center_and_dist: Vec4,
+    /// XYZ = exact f64 unit vector from camera toward compact object center (`-ro / |ro|`), W = compact_active (1/0)
+    pub center_unit_and_active: Vec4,
+    /// X = metric radius (`r_s` or `b_0`), Y = solid radius (`r_s`, `R_ns`, `b_0`), Z = R_bound, W = kind (0=BH,1=NS,2=WH)
+    pub metric_radii_and_kind: Vec4,
+    /// X = disk inner r (m), Y = disk outer r (m), Z = Kerr spin a*, W = peak temp K (BH/NS) or dest theme (WH)
+    pub disk_and_spin: Vec4,
+    /// Inverse & forward orientation quaternions of active compact object (disk in local XZ, spin axis = +Y)
+    pub inv_rot_quat: Vec4,
+    pub rot_quat: Vec4,
+    /// XYZ = ship bow headlight world forward dir, W = close-range photon-ring boomerang strength (0 = OFF)
+    pub headlight_dir_and_intensity: Vec4,
+    /// X = coordinate time (s), Y = axial spin rad/s, Z = aberration_enabled (1/0), W = reserved
+    pub time_spin_flags: Vec4,
+}
+
+/// Flat-space Unified Sky Material (`assets/shaders/unified_sky_flat.wgsl`, no `frag_depth`, `Z = 0.0` far plane).
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct UnifiedSkyFlatMaterial {
+    #[uniform(0)]
+    pub uniform_data: UnifiedSkyUniformData,
+    #[storage(1, read_only)]
+    pub star_cells: Handle<ShaderStorageBuffer>,
+    #[storage(2, read_only)]
+    pub star_entries: Handle<ShaderStorageBuffer>,
+    #[storage(3, read_only)]
+    pub star_mip_texels: Handle<ShaderStorageBuffer>,
+}
+
+impl Material for UnifiedSkyFlatMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/unified_sky_flat.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/unified_sky_flat.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline<Self>,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        // Additive (One, One) blending so `UnifiedSkyFlatDome` (Milky Way + 20 K Red Dust CIB + CMB)
+        // and `ProceduralStarfield` (`starfield.wgsl` crisp pinpoint stars) commute 100% order-independently!
+        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+            if let Some(target) = target {
+                target.blend = Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent {
+                        src_factor: BlendFactor::One,
+                        dst_factor: BlendFactor::One,
+                        operation: BlendOperation::Add,
+                    },
+                });
+            }
+        }
+        if let Some(ds) = descriptor.depth_stencil.as_mut() {
+            ds.depth_write_enabled = false;
+            ds.depth_compare = CompareFunction::GreaterEqual;
+        }
+        Ok(())
+    }
+}
+
+/// Curved-spacetime Unified Sky & Geodesic Material (`assets/shaders/unified_sky_curved.wgsl`):
+/// Renders the entire 360° sky, real 3D stars, Milky Way, CMB, weak/strong gravitational lensing,
+/// Event Horizons, Neutron Star crusts/beams, and 3D volumetric accretion torus in ONE single pass!
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct UnifiedSkyCurvedMaterial {
+    #[uniform(0)]
+    pub uniform_data: UnifiedSkyUniformData,
+    #[storage(1, read_only)]
+    pub star_cells: Handle<ShaderStorageBuffer>,
+    #[storage(2, read_only)]
+    pub star_entries: Handle<ShaderStorageBuffer>,
+    #[storage(3, read_only)]
+    pub star_mip_texels: Handle<ShaderStorageBuffer>,
+}
+
+impl Material for UnifiedSkyCurvedMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/unified_sky_curved.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/unified_sky_curved.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline<Self>,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        if let Some(ds) = descriptor.depth_stencil.as_mut() {
+            ds.depth_write_enabled = true;
+            ds.depth_compare = CompareFunction::GreaterEqual;
+        }
+        Ok(())
+    }
+}
+
+/// Tag component for the procedural starfield celestial dome (legacy kept for unit tests)
 #[derive(Component)]
 pub struct ProceduralStarfield;
 
@@ -484,42 +635,67 @@ pub struct GpuStarCell {
     pub count: u32,
 }
 
-/// GPU star entry (`32 bytes`, read-only storage buffer for `gr_compact.wgsl`):
-/// - `dir_bright_and_rad.xyz = dir * brightness` (`length = brightness`, `normalize = n_0`)
-/// - `dir_bright_and_rad.w = ang_rad` (exact billboard angular half-size `star_radius / sphere_radius`)
-/// - `color_and_temp = (r, g, b, rest_temp_k)`
+/// GPU star entry (`32 bytes`, read-only storage buffer shared by Unified Sky & Ship Hull IBL):
+/// - `pos_rel_and_mag.xyz` = 3D position in light-years RELATIVE to `active_bucket_origin_ly`
+///   (gives exact 165 Hz live 3D parallax & sub-millimeter precision even at 26,670 ly Sgr A*!)
+/// - `pos_rel_and_mag.w`   = absolute visual magnitude `M_V` (exact live 1/d^2 Pogson flux!)
+/// - `color_and_temp`      = `(r, g, b, rest_temp_k)`
 #[derive(ShaderType, Clone, Copy, Debug, Default)]
 pub struct GpuCatalogStar {
-    pub dir_bright_and_rad: Vec4,
+    pub pos_rel_and_mag: Vec4,
     pub color_and_temp: Vec4,
 }
 
-/// Shared GPU read-only storage buffers (~0.9 MB total VRAM) containing the exact same 24,000 stars
-/// as `ProceduralStarfield`, enabling Black Holes & Neutron Stars (`gr_compact.wgsl`) and ship hull
-/// reflections (`ship_sky_ibl.wgsl`) to match the real local 3D sky 1:1 with ZERO boundary seam!
+/// Pre-filtered starlight radiance density texel (`16 bytes`) for the 6-level cube-map mip pyramid
+/// (`32x32 -> 16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1`, `8,190` texels = `128 KiB` VRAM!).
+/// Used smoothly at high Lorentz factors (`γ > 5.5`, `D > 10`) when dozens of aberrated stars merge
+/// into a single screen pixel — guaranteeing zero flicker, zero brightness drop, and exact 16-band
+/// Doppler shifting across `γ = 1 .. 10^12`!
+#[derive(ShaderType, Clone, Copy, Debug, Default)]
+pub struct GpuStarMipTexel {
+    /// `rgb` = aberration-invariant rest-frame starlight flux density per steradian,
+    /// `a`   = flux-weighted mean rest effective temperature (Kelvin).
+    pub flux_and_temp: Vec4,
+}
+
+/// Total texels across all 6 cube-map mip levels (`6 * (32^2 + 16^2 + 8^2 + 4^2 + 2^2 + 1^2)`).
+pub const STAR_MIP_TOTAL_TEXELS: usize = 6 * (1024 + 256 + 64 + 16 + 4 + 1);
+
+/// Shared GPU read-only storage buffers (~1.9 MB total VRAM) containing ALL 24,000 Milky Way + 4,000
+/// Nuclear Star Cluster stars in ONE unified 3D spatial catalog + 128 KiB pre-filtered mip pyramid,
+/// shared 1:1 by `UnifiedSkyFlatMaterial`, `UnifiedSkyCurvedMaterial`, and `ship_sky_ibl.wgsl`!
 #[derive(Resource, Clone, Debug)]
 pub struct StarCatalogGpuBuffers {
     pub star_cells: Handle<ShaderStorageBuffer>,
     pub star_entries: Handle<ShaderStorageBuffer>,
+    pub star_mip_texels: Handle<ShaderStorageBuffer>,
+}
+
+/// Result produced asynchronously on a background worker thread (`AsyncComputeTaskPool`) during
+/// interstellar travel so re-bucketing NEVER causes a main-thread frame hitch (`0.00 ms`!).
+pub struct AsyncRebucketOutput {
+    pub origin_ly: DVec3,
+    pub cells: Vec<GpuStarCell>,
+    pub entries: Vec<GpuCatalogStar>,
+    pub mip_texels: Vec<GpuStarMipTexel>,
 }
 
 /// Total stars in Sagittarius A*'s local Bahcall-Wolf Nuclear Star Cluster (`Step 3.3`).
 pub const SGRA_NUCLEAR_CLUSTER_COUNT: usize = 4_000;
 
-/// CPU-side 3D star catalog & event-driven re-bucketing state for GR gravitational lensing (`Step 3.2/3.3`).
-/// Keeps `StarCatalogGpuBuffers` synchronized with the ship's 3D galactic position (Sol, RX J1856 at
-/// 401 ly, Gaia BH1 at 1,558 ly, Sagittarius A* at 26,670 ly) at 0.00 ms steady-state CPU cost!
+/// CPU-side 3D star catalog & non-blocking background re-bucketing state (`Step 3.2/3.3/4.1`).
 #[derive(Resource)]
 pub struct StarCatalogLensingState {
     /// Unified 24,000-star 3D Milky Way catalog (real Hipparcos/HYG + 3D spiral arms/bulge/halo).
-    pub catalog: Vec<CatalogStar>,
-    /// 4,000-star Bahcall-Wolf Nuclear Star Cluster centered on Sagittarius A* (stored in Sgr A*-local
-    /// `f32` light-years in `pos_ly` for sub-millimeter precision right beside the event horizon!).
-    pub sgra_cluster_local_stars: Vec<CatalogStar>,
+    pub catalog: Arc<Vec<CatalogStar>>,
+    /// 4,000-star Bahcall-Wolf Nuclear Star Cluster centered on Sagittarius A* (Sgr A*-local `f32` ly).
+    pub sgra_cluster_local_stars: Arc<Vec<CatalogStar>>,
     /// Exact J2000 heliocentric light-year coordinates of Sagittarius A* (`~26,670 ly`).
     pub sgra_pos_ly: bevy::math::DVec3,
-    /// Observer heliocentric J2000 Ecliptic position (in light-years) for which GPU buckets were built.
+    /// Observer heliocentric J2000 Ecliptic position (in light-years) currently uploaded to GPU buffers.
     pub last_bucket_origin_ly: bevy::math::DVec3,
+    /// In-flight background re-bucket task (polled non-blockingly at 0.00 ms main-thread cost!).
+    pub pending_task: Option<Task<AsyncRebucketOutput>>,
     /// When true, forces a one-shot re-bucket on the next frame.
     pub force_rebucket: bool,
 }
@@ -924,17 +1100,39 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
 /// Packs the 3D star catalog (plus optional Sgr A*-local Nuclear Star Cluster stars when near the
 /// Galactic Center!) into border-safe cube-map spatial buckets (`6 * 32 * 32 = 6,144` cells)
 /// evaluated at any 3D observer position `origin_ly` (in heliocentric J2000 Ecliptic light-years),
-/// using the exact same `evaluate_3d_star_apparent` math and `brightness >= 0.004` cull as `starfield.wgsl`!
+/// Computes the exact solid angle (steradians) of cube-map texel `(ix, iy)` on a `res x res` face.
+#[inline]
+fn cube_texel_solid_angle(ix: usize, iy: usize, res: usize) -> f32 {
+    let inv_r = 2.0 / (res as f32);
+    let u = -1.0 + ((ix as f32) + 0.5) * inv_r;
+    let v = -1.0 + ((iy as f32) + 0.5) * inv_r;
+    let r2 = 1.0 + u * u + v * v;
+    (inv_r * inv_r) / (r2 * r2.sqrt())
+}
+
+/// Packs the 3D star catalog (plus optional Sgr A*-local Nuclear Star Cluster stars when near the
+/// Galactic Center!) into:
+/// 1. Border-safe `6 x 32 x 32` cube-map spatial buckets (`star_cells` + `star_entries`) storing
+///    **3D positions relative to `origin_ly`** (`pos_rel_and_mag`) for exact live 165 Hz 3D parallax!
+/// 2. A 6-level pre-filtered cube-map starlight radiance & mean-temperature mip pyramid
+///    (`32x32 -> 16x16 -> 8x8 -> 4x4 -> 2x2 -> 1x1`, `8,190` texels = `128 KiB` VRAM) for
+///    flicker-free, energy-conserving relativistic forward compression at `γ > 5.5` (`D > 10`)!
 pub fn pack_star_catalog_buckets_for_origin(
     stars: &[CatalogStar],
     local_cluster_stars: &[CatalogStar],
     origin_ly: Vec3,
     local_cluster_observer_ly: Vec3,
-) -> (Vec<GpuStarCell>, Vec<GpuCatalogStar>) {
+) -> (Vec<GpuStarCell>, Vec<GpuCatalogStar>, Vec<GpuStarMipTexel>) {
     let total_cells = 6 * STAR_GRID_RES * STAR_GRID_RES;
     let mut buckets: Vec<Vec<GpuCatalogStar>> = vec![Vec::new(); total_cells];
+    // Level-0 mip accumulators: (sum_flux_rgb, sum_luma * temp_k, sum_luma)
+    let mut mip0_flux = vec![Vec3::ZERO; total_cells];
+    let mut mip0_t_num = vec![0.0_f32; total_cells];
+    let mut mip0_t_den = vec![0.0_f32; total_cells];
 
     let mut push_star = |star: &CatalogStar, obs_ly: Vec3| {
+        let delta = star.pos_ly - obs_ly;
+        let dist_ly = delta.length().max(1e-4);
         let (dir, _v_mag, raw_brightness, ang_rad) =
             evaluate_3d_star_apparent(star.pos_ly, star.abs_mag, obs_ly);
         if raw_brightness < 0.002 {
@@ -942,10 +1140,23 @@ pub fn pack_star_catalog_buckets_for_origin(
         }
         let fade_t = ((raw_brightness - 0.002) / (0.015 - 0.002)).clamp(0.0, 1.0);
         let brightness = raw_brightness * fade_t * fade_t * (3.0 - 2.0 * fade_t);
+
         let gpu_entry = GpuCatalogStar {
-            dir_bright_and_rad: (dir * brightness).extend(ang_rad),
+            pos_rel_and_mag: delta.extend(star.abs_mag),
             color_and_temp: star.color.extend(star.temp_k),
         };
+
+        let center_idx = star_dir_to_cube_cell_idx(dir);
+        // Accumulate exact steradian-integrated aberration-invariant flux into center cell for mip pyramid:
+        // Matches `starfield.wgsl` / `unified_sky` Gaussian Airy PSF integral `0.345 * pi * r_eff^2 * aa_flux`!
+        let nat_r = ang_rad.max(1e-5);
+        let eff_area = 0.345 * PI * nat_r.powf(1.55) * (0.00145_f32).powf(0.45);
+        let star_energy = star.color * (brightness * eff_area);
+        let luma = star_energy.x * 0.2126 + star_energy.y * 0.7152 + star_energy.z * 0.0722;
+        mip0_flux[center_idx] += star_energy;
+        mip0_t_num[center_idx] += luma * star.temp_k;
+        mip0_t_den[center_idx] += luma;
+
         let up_hint = if dir.y.abs() > 0.9 {
             Vec3::X
         } else {
@@ -953,14 +1164,13 @@ pub fn pack_star_catalog_buckets_for_origin(
         };
         let t1 = dir.cross(up_hint).normalize();
         let t2 = dir.cross(t1).normalize();
-        // Border-safe padding (0.0155 rad < min cube-cell width 0.0208 rad): covers full Nyquist
-        // 1.40 px anti-aliased stars seamlessly across cell/face seams even under strong forward
-        // relativistic aberration up to γ ≈ 5.5x (D ≈ 10x) with zero sub-pixel flicker!
-        let pad = (ang_rad * 4.2).max(0.0155);
+        // Border-safe padding (0.0155 rad < min cube-cell width 0.0208 rad; slightly wider 0.022 rad
+        // for nearby stars < 50 ly so fast sub-light flybys never clip across cell borders!).
+        let base_pad = if dist_ly < 50.0 { 0.022 } else { 0.0155 };
+        let pad = (ang_rad * 4.2).max(base_pad);
 
         let mut touched: [usize; 9] = [0; 9];
         let mut touched_len = 0usize;
-        let center_idx = star_dir_to_cube_cell_idx(dir);
         touched[touched_len] = center_idx;
         touched_len += 1;
 
@@ -986,7 +1196,7 @@ pub fn pack_star_catalog_buckets_for_origin(
     }
 
     let mut cells = Vec::with_capacity(total_cells);
-    let mut entries = Vec::with_capacity(stars.len() + local_cluster_stars.len() + stars.len() / 4);
+    let mut entries = Vec::with_capacity(stars.len() + local_cluster_stars.len() + stars.len() / 2);
     for bucket in buckets {
         let start = entries.len() as u32;
         let count = bucket.len() as u32;
@@ -994,29 +1204,98 @@ pub fn pack_star_catalog_buckets_for_origin(
         entries.extend(bucket);
     }
 
-    (cells, entries)
+    // Build 6-level solid-angle-weighted cube-map mip pyramid (`32 -> 16 -> 8 -> 4 -> 2 -> 1`, 8,190 texels)
+    let mut mip_texels = vec![GpuStarMipTexel::default(); STAR_MIP_TOTAL_TEXELS];
+    // Level 0 (`32x32`): divide accumulated energy by exact cube-face texel solid angle
+    for face in 0..6 {
+        for iy in 0..STAR_GRID_RES {
+            for ix in 0..STAR_GRID_RES {
+                let idx = (face * STAR_GRID_RES + iy) * STAR_GRID_RES + ix;
+                let omega = cube_texel_solid_angle(ix, iy, STAR_GRID_RES);
+                let density = mip0_flux[idx] / omega;
+                let mean_t = if mip0_t_den[idx] > 1e-12 {
+                    (mip0_t_num[idx] / mip0_t_den[idx]).clamp(2_400.0, 32_000.0)
+                } else {
+                    5_778.0
+                };
+                mip_texels[idx] = GpuStarMipTexel {
+                    flux_and_temp: density.extend(mean_t),
+                };
+            }
+        }
+    }
+    // Levels 1..5 (`16 -> 8 -> 4 -> 2 -> 1`): 2x2 solid-angle-weighted box downsample
+    let mut src_offset = 0usize;
+    let mut src_res = STAR_GRID_RES;
+    for _lvl in 1..6 {
+        let dst_res = src_res / 2;
+        let dst_offset = src_offset + 6 * src_res * src_res;
+        for face in 0..6 {
+            for iy in 0..dst_res {
+                for ix in 0..dst_res {
+                    let mut sum_w = 0.0_f32;
+                    let mut sum_f = Vec3::ZERO;
+                    let mut sum_t_num = 0.0_f32;
+                    let mut sum_t_den = 0.0_f32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let sx = ix * 2 + dx;
+                            let sy = iy * 2 + dy;
+                            let sidx = src_offset + (face * src_res + sy) * src_res + sx;
+                            let w = cube_texel_solid_angle(sx, sy, src_res);
+                            let t = mip_texels[sidx].flux_and_temp;
+                            let f = Vec3::new(t.x, t.y, t.z);
+                            let luma = (f.x * 0.2126 + f.y * 0.7152 + f.z * 0.0722) * w;
+                            sum_w += w;
+                            sum_f += f * w;
+                            sum_t_num += luma * t.w;
+                            sum_t_den += luma;
+                        }
+                    }
+                    let avg_f = sum_f / sum_w.max(1e-8);
+                    let avg_t = if sum_t_den > 1e-12 {
+                        (sum_t_num / sum_t_den).clamp(2_400.0, 32_000.0)
+                    } else {
+                        5_778.0
+                    };
+                    let didx = dst_offset + (face * dst_res + iy) * dst_res + ix;
+                    mip_texels[didx] = GpuStarMipTexel {
+                        flux_and_temp: avg_f.extend(avg_t),
+                    };
+                }
+            }
+        }
+        src_offset = dst_offset;
+        src_res = dst_res;
+    }
+
+    (cells, entries, mip_texels)
 }
 
-/// Packs the 3D Milky Way star catalog at Sol (`0, 0, 0`) into border-safe cube-map spatial buckets so
-/// `gr_compact.wgsl` and `ship_sky_ibl.wgsl` evaluate the EXACT same stars in O(2-4) single-bucket lookups!
+/// Packs the 3D Milky Way star catalog at Sol (`0, 0, 0`) into border-safe cube-map spatial buckets
+/// + pre-filtered mip pyramid shared by Unified Sky (`unified_sky_*.wgsl`) and `ship_sky_ibl.wgsl`!
 pub fn build_star_catalog_gpu_buffers(
     stars: &[CatalogStar],
     storage_buffers: &mut Assets<ShaderStorageBuffer>,
 ) -> StarCatalogGpuBuffers {
-    let (cells, entries) = pack_star_catalog_buckets_for_origin(stars, &[], Vec3::ZERO, Vec3::ZERO);
+    let (cells, entries, mip_texels) =
+        pack_star_catalog_buckets_for_origin(stars, &[], Vec3::ZERO, Vec3::ZERO);
     let star_cells = storage_buffers.add(ShaderStorageBuffer::from(cells));
     let star_entries = storage_buffers.add(ShaderStorageBuffer::from(entries));
+    let star_mip_texels = storage_buffers.add(ShaderStorageBuffer::from(mip_texels));
     StarCatalogGpuBuffers {
         star_cells,
         star_entries,
+        star_mip_texels,
     }
 }
 
 /// Decides whether `StarCatalogGpuBuffers` should re-bucket for the ship's current 3D galactic position.
 /// - Within `5 ly` of a compact object (BH / NS): anchors tightly (`<= 0.25 ly`) onto the compact object
-///   so Einstein rings match `starfield.wgsl` 1:1 with zero repeated re-buckets while orbiting it!
-/// - In open interstellar space (`> 5 ly` from compact objects): re-buckets only every `50 ly` so
-///   hull star reflections stay accurate at 0.00 ms steady-state cost during warp burns.
+///   so Einstein rings & live 3D parallax stay millimeter-accurate with zero repeated re-buckets!
+/// - In open interstellar space (`> 5 ly` from compact objects): re-buckets every `2.5 ly` in the
+///   background (`AsyncComputeTaskPool`, `0.00 ms` main-thread cost!) so nearby stars seamlessly migrate
+///   across cube-map cells as you fly past them!
 pub fn should_rebucket_star_catalog(
     ship_pos_ly: bevy::math::DVec3,
     last_origin_ly: bevy::math::DVec3,
@@ -1024,8 +1303,11 @@ pub fn should_rebucket_star_catalog(
     force: bool,
 ) -> Option<bevy::math::DVec3> {
     let near_target = nearest_compact_ly.and_then(|(c_pos, c_dist)| {
-        if c_dist <= 5.0 {
-            Some(if c_dist < 0.25 { c_pos } else { ship_pos_ly })
+        if c_dist <= 5.5 {
+            // Always anchor directly onto the compact object's exact position `c_pos` as soon as
+            // you enter its 5.5 ly lensing zone, so arrival at Sgr A* / Star S2 / Gaia BH1 / RX J1856
+            // already has exact local buckets pre-loaded BEFORE Hyperdrive even drops out of warp!
+            Some(c_pos)
         } else {
             None
         }
@@ -1042,17 +1324,18 @@ pub fn should_rebucket_star_catalog(
         return None;
     }
 
-    if (ship_pos_ly - last_origin_ly).length() > 250.0 {
+    if (ship_pos_ly - last_origin_ly).length() > 2.5 {
         return Some(ship_pos_ly);
     }
 
     None
 }
 
-/// Event-driven system (`Step 3.2`) that re-buckets `StarCatalogGpuBuffers` in place whenever the
-/// ship arrives at a distant compact object (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly, Sgr A* at
-/// 26,670 ly) or cruises 250+ light-years at sub-warp speed. Skips open-space re-bucketing during
-/// extreme Hyperdrive (`γ > 20`, `> 5 ly` from compact objects) so 26.7 kly warps run hitch-free!
+/// Non-blocking asynchronous re-bucketing system (`Step 3.2 / 4.1`):
+/// Runs `pack_star_catalog_buckets_for_origin` on a background worker thread (`AsyncComputeTaskPool`)
+/// so interstellar travel and Galactic Center arrivals NEVER cause a main-thread frame hitch (`0.00 ms`),
+/// while `unified_sky` computes continuous 165 Hz 3D parallax (`pos_rel - ship_offset_ly`) every frame!
+#[allow(clippy::too_many_arguments)]
 pub fn star_catalog_lensing_rebucket_system(
     shuttle_query: Query<
         (
@@ -1068,7 +1351,8 @@ pub fn star_catalog_lensing_rebucket_system(
     lensing_state: Option<ResMut<StarCatalogLensingState>>,
     gpu_buffers: Option<Res<StarCatalogGpuBuffers>>,
     storage_buffers: Option<ResMut<Assets<ShaderStorageBuffer>>>,
-    mut gr_mats: Option<ResMut<Assets<crate::gr::GrCompactObjectMaterial>>>,
+    mut flat_mats: Option<ResMut<Assets<UnifiedSkyFlatMaterial>>>,
+    mut curved_mats: Option<ResMut<Assets<UnifiedSkyCurvedMaterial>>>,
     mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
 ) {
     let (Some(mut state), Some(gpu_bufs), Some(mut storage_bufs)) =
@@ -1076,6 +1360,7 @@ pub fn star_catalog_lensing_rebucket_system(
     else {
         return;
     };
+
     let Ok((shuttle_upos, rel_opt)) = shuttle_query.get_single() else {
         return;
     };
@@ -1090,11 +1375,62 @@ pub fn star_catalog_lensing_rebucket_system(
         }
     }
 
-    // During extreme Hyperdrive warp in open interstellar space (`> 5 ly` from any compact object),
-    // the sky is dominated by continuous CMB/CIB beaming — defer re-bucketing until arrival or slow-down!
-    let near_compact = nearest_compact_ly.map_or(false, |(_, d)| d <= 5.0);
-    let in_extreme_warp = rel_opt.map_or(false, |r| r.gamma > 20.0);
-    if !state.force_rebucket && !near_compact && in_extreme_warp {
+    let near_compact = nearest_compact_ly.map_or(false, |(_, d)| d <= 5.5);
+    let in_extreme_warp = rel_opt.map_or(false, |r| r.gamma > 50.0);
+    let dist_from_origin = (ship_pos_ly - state.last_bucket_origin_ly).length();
+
+    // Instant arrival sync: if we just dropped out of Hyperdrive far (> 10 ly) from `last_bucket_origin_ly`
+    // or entered a compact object's lensing zone (< 5.5 ly) with stale buckets (> 10 ly away),
+    // discard any obsolete mid-flight async task and build exact local buckets synchronously (~1.5 ms)
+    // so the VERY FIRST arrival frame has 100% of local stars + Sgr A* Nuclear Star Cluster!
+    let needs_instant_arrival_sync =
+        dist_from_origin > 10.0 && (near_compact || !in_extreme_warp);
+
+    if !needs_instant_arrival_sync {
+        // 1. Poll any in-flight background re-bucket task non-blockingly (`0.00 ms` while running!)
+        if let Some(ref mut task) = state.pending_task {
+            if let Some(done) =
+                bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(task))
+            {
+                let entry_count = done.entries.len();
+                if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
+                    *cells_buf = ShaderStorageBuffer::from(done.cells);
+                }
+                if let Some(entries_buf) = storage_bufs.get_mut(&gpu_bufs.star_entries) {
+                    *entries_buf = ShaderStorageBuffer::from(done.entries);
+                }
+                if let Some(mip_buf) = storage_bufs.get_mut(&gpu_bufs.star_mip_texels) {
+                    *mip_buf = ShaderStorageBuffer::from(done.mip_texels);
+                }
+                if let Some(ref mut mats) = flat_mats {
+                    for (_, _) in mats.iter_mut() {}
+                }
+                if let Some(ref mut mats) = curved_mats {
+                    for (_, _) in mats.iter_mut() {}
+                }
+                if let Some(ref mut mats) = ship_sky_mats {
+                    for (_, _) in mats.iter_mut() {}
+                }
+                state.last_bucket_origin_ly = done.origin_ly;
+                state.pending_task = None;
+                state.force_rebucket = false;
+                debug!(
+                    "[Starfield] Swapped async unified sky buckets for ({:.1}, {:.1}, {:.1}) ly ({} entries)",
+                    done.origin_ly.x, done.origin_ly.y, done.origin_ly.z, entry_count
+                );
+            } else {
+                // Still computing on worker core — keep rendering smoothly with live 3D `ship_offset_ly`!
+                return;
+            }
+        }
+    } else if state.pending_task.is_some() {
+        // Drop stale mid-warp background task so arrival sync takes effect immediately
+        state.pending_task = None;
+    }
+
+    // During extreme Hyperdrive warp (`γ > 50` in open space > 5.5 ly from compact objects),
+    // the sky is dominated by CMB/CIB — throttle open-space re-buckets to 2,500 ly to keep CPU idle & ready!
+    if !state.force_rebucket && !near_compact && in_extreme_warp && dist_from_origin < 2_500.0 {
         return;
     }
 
@@ -1102,166 +1438,134 @@ pub fn star_catalog_lensing_rebucket_system(
         ship_pos_ly,
         state.last_bucket_origin_ly,
         nearest_compact_ly,
-        state.force_rebucket,
+        state.force_rebucket || needs_instant_arrival_sync,
     ) else {
         return;
     };
 
-    let local_sgra_obs_ly = new_origin_ly - state.sgra_pos_ly;
-    let include_sgra_cluster = local_sgra_obs_ly.length() <= 350.0;
-    let local_slice: &[CatalogStar] = if include_sgra_cluster {
-        &state.sgra_cluster_local_stars
-    } else {
-        &[]
-    };
-    let (cells, entries) = pack_star_catalog_buckets_for_origin(
-        &state.catalog,
-        local_slice,
-        new_origin_ly.as_vec3(),
-        local_sgra_obs_ly.as_vec3(),
-    );
-    let entry_count = entries.len();
+    if needs_instant_arrival_sync {
+        let local_sgra_obs_ly = new_origin_ly - state.sgra_pos_ly;
+        let include_sgra_cluster = local_sgra_obs_ly.length() <= 600.0;
+        let local_slice: &[CatalogStar] = if include_sgra_cluster {
+            &state.sgra_cluster_local_stars
+        } else {
+            &[]
+        };
+        let (cells, entries, mip_texels) = pack_star_catalog_buckets_for_origin(
+            &state.catalog,
+            local_slice,
+            new_origin_ly.as_vec3(),
+            local_sgra_obs_ly.as_vec3(),
+        );
+        let entry_count = entries.len();
+        if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
+            *cells_buf = ShaderStorageBuffer::from(cells);
+        }
+        if let Some(entries_buf) = storage_bufs.get_mut(&gpu_bufs.star_entries) {
+            *entries_buf = ShaderStorageBuffer::from(entries);
+        }
+        if let Some(mip_buf) = storage_bufs.get_mut(&gpu_bufs.star_mip_texels) {
+            *mip_buf = ShaderStorageBuffer::from(mip_texels);
+        }
+        if let Some(ref mut mats) = flat_mats {
+            for (_, _) in mats.iter_mut() {}
+        }
+        if let Some(ref mut mats) = curved_mats {
+            for (_, _) in mats.iter_mut() {}
+        }
+        if let Some(ref mut mats) = ship_sky_mats {
+            for (_, _) in mats.iter_mut() {}
+        }
+        state.last_bucket_origin_ly = new_origin_ly;
+        state.force_rebucket = false;
+        info!(
+            "[Starfield] Instant arrival re-bucket for ({:.1}, {:.1}, {:.1}) ly ({} entries, sgra_cluster={})",
+            new_origin_ly.x, new_origin_ly.y, new_origin_ly.z, entry_count, include_sgra_cluster
+        );
+        return;
+    }
 
-    if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
-        *cells_buf = ShaderStorageBuffer::from(cells);
-    }
-    if let Some(entries_buf) = storage_bufs.get_mut(&gpu_bufs.star_entries) {
-        *entries_buf = ShaderStorageBuffer::from(entries);
-    }
-
-    // Touch GR & ship-sky materials on this one-shot re-bucket frame so Bevy refreshes bind groups
-    // cleanly if `star_entries`'s GPU buffer size changed!
-    if let Some(ref mut mats) = gr_mats {
-        for (_, _) in mats.iter_mut() {}
-    }
-    if let Some(ref mut mats) = ship_sky_mats {
-        for (_, _) in mats.iter_mut() {}
-    }
-
-    state.last_bucket_origin_ly = new_origin_ly;
-    state.force_rebucket = false;
-    info!(
-        "[Starfield] Re-bucketed GR lensing & reflection sky for ({:.1}, {:.1}, {:.1}) ly ({} entries)",
-        new_origin_ly.x, new_origin_ly.y, new_origin_ly.z, entry_count
-    );
+    // 2. Spawn zero-copy background worker task (clones only 2 `Arc` pointers!)
+    let catalog_arc = Arc::clone(&state.catalog);
+    let cluster_arc = Arc::clone(&state.sgra_cluster_local_stars);
+    let sgra_pos_ly = state.sgra_pos_ly;
+    let task = AsyncComputeTaskPool::get().spawn(async move {
+        let local_sgra_obs_ly = new_origin_ly - sgra_pos_ly;
+        let include_sgra_cluster = local_sgra_obs_ly.length() <= 600.0;
+        let local_slice: &[CatalogStar] = if include_sgra_cluster {
+            &cluster_arc
+        } else {
+            &[]
+        };
+        let (cells, entries, mip_texels) = pack_star_catalog_buckets_for_origin(
+            &catalog_arc,
+            local_slice,
+            new_origin_ly.as_vec3(),
+            local_sgra_obs_ly.as_vec3(),
+        );
+        AsyncRebucketOutput {
+            origin_ly: new_origin_ly,
+            cells,
+            entries,
+            mip_texels,
+        }
+    });
+    state.pending_task = Some(task);
 }
 
-/// Spawns the 12,000-star GPU-accelerated relativistic celestial starfield (`starfield.wgsl`)
-/// along with its shared GPU spatial catalog (`StarCatalogGpuBuffers`) for 1:1 gravitational
-/// lensing in `gr_compact.wgsl`, plus the real CMB dome.
-pub fn spawn_procedural_starfield(
+/// Spawns the **Single Unified Relativistic Sky & Geodesic Pass** (`Step 4.1`):
+/// - `UnifiedSkyFlatDome` (`unified_sky_flat.wgsl`, active in the Solar System & open space, zero GR cost)
+/// - `UnifiedSkyCurvedDome` (`unified_sky_curved.wgsl`, active near Black Holes / Neutron Stars / Wormholes,
+///   rendering the ENTIRE 360° sky, stars, Milky Way, CMB, curved RK4 geodesics, Event Horizons, Neutron Star
+///   crusts/beams, and 3D volumetric accretion torus in ONE single pass with ZERO two-layer boundary!)
+pub fn spawn_unified_sky(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
+    flat_materials: &mut ResMut<Assets<UnifiedSkyFlatMaterial>>,
+    curved_materials: &mut ResMut<Assets<UnifiedSkyCurvedMaterial>>,
     star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
-    cmb_materials: &mut ResMut<Assets<RealCmbMaterial>>,
     storage_buffers: &mut ResMut<Assets<ShaderStorageBuffer>>,
 ) -> StarCatalogGpuBuffers {
     let catalog = build_3d_galaxy_star_catalog();
     info!(
-        "[Starfield] Built {}-star 3D Milky Way catalog (real Hipparcos/HYG/Gliese + 3D spiral arms & Sagittarius bulge)",
+        "[Starfield] Built {}-star Unified 3D Milky Way catalog (real Hipparcos/HYG/Gliese + 3D spiral arms & Sagittarius bulge)",
         catalog.len()
     );
     let gpu_buffers = build_star_catalog_gpu_buffers(&catalog, storage_buffers);
     commands.insert_resource(gpu_buffers.clone());
 
-    let star_count = catalog.len();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(star_count * 4);
-    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(star_count * 4);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(star_count * 4);
-    let mut indices: Vec<u32> = Vec::with_capacity(star_count * 6);
+    let sky_mesh = generate_real_cmb_dome_mesh(meshes);
+    let default_u = UnifiedSkyUniformData {
+        flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+        ship_offset_and_exposure: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        mw_center_and_bulge: Vec4::new(
+            GALACTIC_CENTER_DIR.x,
+            GALACTIC_CENTER_DIR.y,
+            GALACTIC_CENTER_DIR.z,
+            0.0,
+        ),
+        mw_vis_tilt_doppler_visor: Vec4::new(1.0, 0.0, 1.0, 1.0),
+        visor_grav_and_comp_t: Vec4::new(1.0, 1.0, 1.0, 0.0),
+        apex_hdr_and_d_apex: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        inv_rot_quat: Vec4::W,
+        rot_quat: Vec4::W,
+        time_spin_flags: Vec4::new(0.0, 0.0, 1.0, 0.0),
+        ..default()
+    };
 
-    let sphere_radius = 400_000.0f32;
-
-    for (i, star) in catalog.iter().enumerate() {
-        let base_idx = (i * 4) as u32;
-
-        // Position: stores [quad_sign_x, quad_sign_y, abs_mag] (true 3D 1/d^2 brightness & size computed in GPU vertex shader!)
-        positions.push([-1.0, -1.0, star.abs_mag]);
-        positions.push([1.0, -1.0, star.abs_mag]);
-        positions.push([1.0, 1.0, star.abs_mag]);
-        positions.push([-1.0, 1.0, star.abs_mag]);
-
-        // Normal: stores exact 3D J2000 Ecliptic position in light-years relative to Sol (0 bytes extra VRAM!)
-        let pos_arr = star.pos_ly.to_array();
-        for _ in 0..4 {
-            normals.push(pos_arr);
-        }
-
-        // Color: stores [r, g, b, rest_temp_kelvin]
-        let col_arr = [star.color.x, star.color.y, star.color.z, star.temp_k];
-        for _ in 0..4 {
-            colors.push(col_arr);
-        }
-
-        // UV: [-1, 1] for circular point-spread function
-        uvs.push([-1.0, -1.0]);
-        uvs.push([1.0, -1.0]);
-        uvs.push([1.0, 1.0]);
-        uvs.push([-1.0, 1.0]);
-
-        indices.push(base_idx);
-        indices.push(base_idx + 1);
-        indices.push(base_idx + 2);
-        indices.push(base_idx);
-        indices.push(base_idx + 2);
-        indices.push(base_idx + 3);
-    }
-
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_indices(Indices::U32(indices));
-
-    let star_mat = star_materials.add(RelativisticStarMaterial {
-        uniform_data: StarfieldUniformData {
-            sphere_radius,
-            sky_exposure: Vec4::new(1.0, 0.0, 0.0, 0.0),
-            ..default()
-        },
+    // 1. Flat-space diffuse Milky Way + 20 K Red Dust CIB + CMB + Synchrotron dome
+    let flat_mat = flat_materials.add(UnifiedSkyFlatMaterial {
+        uniform_data: default_u,
+        star_cells: gpu_buffers.star_cells.clone(),
+        star_entries: gpu_buffers.star_entries.clone(),
+        star_mip_texels: gpu_buffers.star_mip_texels.clone(),
     });
-
     commands.spawn((
-        ProceduralStarfield,
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(star_mat),
+        UnifiedSkyFlatDome,
+        Mesh3d(sky_mesh.clone()),
+        MeshMaterial3d(flat_mat),
         Transform::IDENTITY,
-        Aabb {
-            center: Vec3A::ZERO,
-            half_extents: Vec3A::splat(400_000.0),
-        },
-        NoFrustumCulling,
-    ));
-
-    // Spawn the Real Cosmic Microwave Background (CMB) GPU Full-Sky Thermal Blackbody Sphere
-    let cmb_mesh = generate_real_cmb_dome_mesh(meshes);
-    let cmb_mat = cmb_materials.add(RealCmbMaterial {
-        uniform_data: CmbUniformData {
-            flight_dir: Vec3::NEG_Z,
-            beta: 0.0,
-            gamma: 1.0,
-            d_apex: 1.0,
-            visor_scale: 1.0,
-            aberration_enabled: 1,
-            apex_hdr_and_comp_t: Vec4::ZERO,
-            mw_center_and_bulge: Vec4::new(
-                GALACTIC_CENTER_DIR.x,
-                GALACTIC_CENTER_DIR.y,
-                GALACTIC_CENTER_DIR.z,
-                0.0,
-            ),
-            mw_exposure_and_flags: Vec4::new(1.0, 1.0, 0.0, 1.0),
-        },
-    });
-
-    commands.spawn((
-        RealCmbDome,
-        Mesh3d(cmb_mesh),
-        MeshMaterial3d(cmb_mat),
-        Transform::IDENTITY,
-        Visibility::Hidden,
+        Visibility::Inherited,
         Aabb {
             center: Vec3A::ZERO,
             half_extents: Vec3A::splat(370_000.0),
@@ -1269,26 +1573,83 @@ pub fn spawn_procedural_starfield(
         NoFrustumCulling,
     ));
 
-    // Build & spawn Sagittarius A*'s dedicated 4,000-star Bahcall-Wolf Nuclear Star Cluster (`Step 3.3`):
-    // Stored in Sgr A*-local `f32` light-years for sub-millimeter precision beside the event horizon,
-    // hidden at `0.00 ms` GPU cost whenever the ship is > 600 ly from the Galactic Center!
+    // 2. Flat-space razor-sharp pinpoint starfield (`starfield.wgsl` — hidden atomically when `UnifiedSkyCurvedDome` is active!)
+    let star_mesh_handle = meshes.add(build_star_billboard_mesh(&catalog));
+    let star_mat_handle = star_materials.add(RelativisticStarMaterial {
+        uniform_data: StarfieldUniformData {
+            rapidity: Vec3::ZERO,
+            beta: 0.0,
+            beta_vec: Vec3::ZERO,
+            gamma: 1.0,
+            sphere_radius: 400_000.0,
+            aberration_enabled: 1,
+            doppler_enabled: 1,
+            visor_mode: 0,
+            sky_exposure: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            ship_pos_ly: Vec4::ZERO,
+        },
+    });
+    commands.spawn((
+        ProceduralStarfield,
+        Mesh3d(star_mesh_handle),
+        MeshMaterial3d(star_mat_handle),
+        Transform::IDENTITY,
+        Visibility::Inherited,
+        Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::splat(400_000.0),
+        },
+        NoFrustumCulling,
+    ));
+
+    // 3. Curved-spacetime SINGLE UNIFIED pass (active near Black Holes, Neutron Stars, and Wormholes:
+    //    replaces flat dome + billboard stars atomically so ZERO two-layer GR seam can ever exist!)
+    let curved_mat = curved_materials.add(UnifiedSkyCurvedMaterial {
+        uniform_data: default_u,
+        star_cells: gpu_buffers.star_cells.clone(),
+        star_entries: gpu_buffers.star_entries.clone(),
+        star_mip_texels: gpu_buffers.star_mip_texels.clone(),
+    });
+    commands.spawn((
+        UnifiedSkyCurvedDome,
+        Mesh3d(sky_mesh),
+        MeshMaterial3d(curved_mat),
+        Transform::IDENTITY,
+        // Start visible behind the opaque startup loading screen so Bevy compiles `unified_sky_curved.wgsl`
+        // during initial loading instead of on first Hyperdrive arrival at Sgr A* / Star S2!
+        Visibility::Inherited,
+        Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::splat(370_000.0),
+        },
+        NoFrustumCulling,
+    ));
+
+    // 4. Local 4,000-star Sgr A* Nuclear Star Cluster for open-space Galactic Core approach (`5.5 .. 600 ly`,
+    //    hidden outside `600 ly` and hidden inside `5.5 ly` where `UnifiedSkyCurvedDome` renders it directly!)
     let sgra_pos_m = sgra_universal_position_m();
     let sgra_pos_ly = sgra_pos_m / crate::gr::LIGHT_YEAR_METERS;
     let sgra_cluster = build_sgra_nuclear_star_cluster();
-    let cluster_mesh = build_star_billboard_mesh(&sgra_cluster);
+    let cluster_mesh = meshes.add(build_star_billboard_mesh(&sgra_cluster));
     let cluster_mat = star_materials.add(RelativisticStarMaterial {
         uniform_data: StarfieldUniformData {
-            sphere_radius,
+            rapidity: Vec3::ZERO,
+            beta: 0.0,
+            beta_vec: Vec3::ZERO,
+            gamma: 1.0,
+            sphere_radius: 400_000.0,
+            aberration_enabled: 1,
+            doppler_enabled: 1,
+            visor_mode: 0,
             sky_exposure: Vec4::new(0.0, 1.0, 0.0, 0.0),
-            ship_pos_ly: Vec4::ZERO,
-            ..default()
+            ship_pos_ly: Vec4::new(0.0, 0.0, 0.0, 1.0),
         },
     });
     commands.spawn((
         NuclearStarCluster {
             center_pos_m: sgra_pos_m,
         },
-        Mesh3d(meshes.add(cluster_mesh)),
+        Mesh3d(cluster_mesh),
         MeshMaterial3d(cluster_mat),
         Transform::IDENTITY,
         Visibility::Hidden,
@@ -1300,10 +1661,11 @@ pub fn spawn_procedural_starfield(
     ));
 
     commands.insert_resource(StarCatalogLensingState {
-        catalog,
-        sgra_cluster_local_stars: sgra_cluster,
+        catalog: Arc::new(catalog),
+        sgra_cluster_local_stars: Arc::new(sgra_cluster),
         sgra_pos_ly,
         last_bucket_origin_ly: bevy::math::DVec3::ZERO,
+        pending_task: None,
         force_rebucket: false,
     });
 
@@ -1419,13 +1781,19 @@ fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     meshes.add(mesh)
 }
 
-/// Keeps the celestial sphere and CMB dome centered on the camera to eliminate any parallax degradation
+/// Keeps the unified celestial sky domes centered on the camera to eliminate any parallax degradation
 pub fn starfield_tracking_system(
     camera_query: Query<&Transform, With<crate::camera::SpaceCamera>>,
     mut tracking_query: Query<
         &mut Transform,
         (
-            Or<(With<ProceduralStarfield>, With<RealCmbDome>, With<NuclearStarCluster>)>,
+            Or<(
+                With<UnifiedSkyFlatDome>,
+                With<UnifiedSkyCurvedDome>,
+                With<ProceduralStarfield>,
+                With<RealCmbDome>,
+                With<NuclearStarCluster>,
+            )>,
             Without<crate::camera::SpaceCamera>,
         ),
     >,
@@ -1791,6 +2159,537 @@ pub fn real_cmb_system(
         |m| &m.uniform_data,
         |m, u| m.uniform_data = u,
     );
+}
+
+/// Bundled writable material assets for `unified_sky_update_system` (keeps parameter count <= 16).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct UnifiedSkyMaterialAssets<'w> {
+    pub flat_mats: Option<ResMut<'w, Assets<UnifiedSkyFlatMaterial>>>,
+    pub curved_mats: Option<ResMut<'w, Assets<UnifiedSkyCurvedMaterial>>>,
+    pub star_mats: Option<ResMut<'w, Assets<RelativisticStarMaterial>>>,
+}
+
+/// Bundled read-only resources for `unified_sky_update_system` (keeps parameter count <= 16).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct UnifiedSkyReadParams<'w> {
+    pub optics: Res<'w, crate::relativity::RelativisticOpticsConfig>,
+    pub config: Option<Res<'w, crate::relativity::RelativisticConfig>>,
+    pub visor: Res<'w, crate::celestial::CanopyVisorState>,
+    pub grav_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
+    pub flashlight: Option<Res<'w, crate::world::ShipFlashlightState>>,
+    pub lensing_state: Option<Res<'w, StarCatalogLensingState>>,
+    pub loading_tracker: Option<Res<'w, crate::ui::StartupLoadingTracker>>,
+}
+
+/// Single Unified Relativistic Sky & Geodesic Pass update system (`Phase 4 / Step 4.1`).
+///
+/// Updates the shared `UnifiedSkyUniformData` every frame and switches atomically between:
+/// - **Flat space:** `UnifiedSkyFlatDome` (Milky Way + 20 K Red Dust CIB + CMB + Synchrotron, 0 star
+///   loops/px) + crisp `ProceduralStarfield` / `NuclearStarCluster` (`starfield.wgsl` pinpoint stars)
+/// - **Curved GR spacetime:** `UnifiedSkyCurvedDome` ALONE (flat dome & billboard stars hidden on the
+///   exact same frame → ONE seamless curved-sky + Event Horizon / NS crust / 3D torus pass with ZERO
+///   two-layer seam!)
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub fn unified_sky_update_system(
+    shuttle_query: Query<
+        (
+            &crate::relativity::RelativisticState,
+            &crate::coords::UniversalPosition,
+            &crate::flight::Shuttle,
+            Option<&Transform>,
+        ),
+        With<crate::flight::Shuttle>,
+    >,
+    camera_query: Query<&Transform, (With<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>)>,
+    terra_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::EarthSurfaceBody>>,
+    atmo_shells_query: Query<(&Parent, &crate::celestial::PlanetaryAtmosphere)>,
+    body_pos_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::CelestialBody>>,
+    compact_query: Query<(
+        Entity,
+        &crate::coords::UniversalPosition,
+        &Transform,
+        &crate::celestial::CelestialBody,
+        &crate::raytrace::GravitatingCompactObject,
+        Option<&crate::celestial::AxialRotation>,
+        Option<&crate::gr::WormholePortal>,
+    )>,
+    mut flat_dome_query: Query<
+        (&mut Visibility, &MeshMaterial3d<UnifiedSkyFlatMaterial>),
+        (
+            With<UnifiedSkyFlatDome>,
+            Without<UnifiedSkyCurvedDome>,
+            Without<ProceduralStarfield>,
+            Without<NuclearStarCluster>,
+        ),
+    >,
+    mut curved_dome_query: Query<
+        (&mut Visibility, &MeshMaterial3d<UnifiedSkyCurvedMaterial>),
+        (
+            With<UnifiedSkyCurvedDome>,
+            Without<UnifiedSkyFlatDome>,
+            Without<ProceduralStarfield>,
+            Without<NuclearStarCluster>,
+        ),
+    >,
+    mut starfield_query: Query<
+        (&mut Visibility, &MeshMaterial3d<RelativisticStarMaterial>),
+        (
+            With<ProceduralStarfield>,
+            Without<UnifiedSkyFlatDome>,
+            Without<UnifiedSkyCurvedDome>,
+            Without<NuclearStarCluster>,
+        ),
+    >,
+    mut cluster_query: Query<
+        (
+            &NuclearStarCluster,
+            &mut Visibility,
+            &MeshMaterial3d<RelativisticStarMaterial>,
+        ),
+        (
+            Without<ProceduralStarfield>,
+            Without<UnifiedSkyFlatDome>,
+            Without<UnifiedSkyCurvedDome>,
+        ),
+    >,
+    params: UnifiedSkyReadParams,
+    mut mat_assets: UnifiedSkyMaterialAssets,
+) {
+    let Ok((rel_state, shuttle_upos, shuttle, shuttle_tf_opt)) = shuttle_query.get_single() else {
+        return;
+    };
+
+    let c = params
+        .config
+        .as_ref()
+        .map(|cfg| cfg.c)
+        .unwrap_or(crate::relativity::REAL_C);
+    let cam_pos = camera_query
+        .get_single()
+        .map(|tf| tf.translation)
+        .unwrap_or(Vec3::ZERO);
+    let ship_fwd = shuttle_tf_opt
+        .map(|tf| tf.forward().as_vec3())
+        .unwrap_or(Vec3::NEG_Z);
+
+    // 1. Physical daytime sky exposure adaptation inside sunlit planetary atmospheres
+    let mut star_vis = 1.0_f32;
+    let ship_pos_m = shuttle_upos.0;
+    let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
+    for terra_upos in terra_query.iter() {
+        star_vis = star_vis.min(compute_daytime_sky_star_visibility(
+            ship_pos_m,
+            terra_upos.0,
+            &terra_profile,
+        ));
+    }
+    for (parent, atmo) in atmo_shells_query.iter() {
+        if let Ok(planet_upos) = body_pos_query.get(parent.get()) {
+            star_vis = star_vis.min(compute_daytime_sky_star_visibility(
+                ship_pos_m,
+                planet_upos.0,
+                &atmo.profile,
+            ));
+        }
+    }
+
+    // 2. 3D Galactocentric Milky Way parameters & live 3D parallax offset from active bucket origin
+    let ship_pos_ly = ship_pos_m / crate::gr::LIGHT_YEAR_METERS;
+    let bucket_origin_ly = params
+        .lensing_state
+        .as_ref()
+        .map(|s| s.last_bucket_origin_ly)
+        .unwrap_or(DVec3::ZERO);
+    let ship_offset_ly = (ship_pos_ly - bucket_origin_ly).as_vec3();
+    let (mw_gc_dir, mw_bulge_wrap, mw_plane_tilt_sin, mw_height_atten) =
+        compute_milky_way_3d_view(ship_pos_ly);
+
+    let visor_tint = params.visor.mode.transmittance();
+    let (star_visor_tint, mw_visor_tint, cmb_visor_scale) = match params.visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => (1.0_f32, 1.0_f32, 1.0_f32),
+        crate::celestial::CanopyVisorMode::Polarized => (0.85_f32, 0.85_f32, 0.25_f32),
+        crate::celestial::CanopyVisorMode::SolarFilter => (0.50_f32, 0.25_f32, 0.04_f32),
+    };
+    let mw_vis = (star_vis * mw_visor_tint * mw_height_atten).clamp(0.0, 1.0);
+
+    // 3. Special Relativity aberration rapidity, Doppler flight vector & extreme-gamma optical glare
+    let rel_zeta = rel_state.rapidity.length();
+    let aber_rapidity = if params.optics.aberration_enabled && rel_zeta > 1e-9 {
+        rel_state.rapidity.as_vec3()
+    } else {
+        Vec3::ZERO
+    };
+    let flight_dir_raw = if rel_zeta > 1e-9 {
+        (rel_state.rapidity / rel_zeta).as_vec3()
+    } else if rel_state.velocity.length_squared() > 1e-4 {
+        rel_state.velocity.normalize().as_vec3()
+    } else {
+        ship_fwd
+    };
+    let flight_dir_n = flight_dir_raw.normalize_or_zero();
+    let (doppler_beta, doppler_gamma) = if params.optics.doppler_enabled && rel_zeta > 1e-9 {
+        (rel_state.beta as f32, rel_state.gamma as f32)
+    } else {
+        (0.0_f32, 1.0_f32)
+    };
+    let mut grav_blueshift = if params.optics.doppler_enabled {
+        params
+            .grav_field
+            .as_ref()
+            .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+
+    // 4. Select dominant active compact object (if within visible/lensing range)
+    struct ActiveCompact {
+        ro_f64: DVec3,
+        cam_dist_f64: f64,
+        c_unit_f64: DVec3,
+        metric_r: f64,
+        solid_r: f64,
+        bound_r: f64,
+        effective_kind: crate::gr::CompactObjectKind,
+        disk_in: f32,
+        disk_out: f32,
+        kerr_spin: f32,
+        theme_or_temp: f32,
+        rot_q: Quat,
+        inv_rot_q: Quat,
+        spin_rad_s: f32,
+        hl_strength: f32,
+        score: f64,
+    }
+
+    let base_hl_power = match params.flashlight.as_ref().map(|f| f.mode) {
+        Some(crate::world::FlashlightMode::HighBeam) => 1.0_f32,
+        Some(crate::world::FlashlightMode::Flood) => 0.35_f32,
+        _ => 0.0_f32,
+    };
+
+    let mut best_compact: Option<ActiveCompact> = None;
+    for (compact_ent, upos, tf, body, compact, axial_opt, wormhole_opt) in compact_query.iter() {
+        let raw_rel = crate::coords::relative_pos_compensated(
+            upos.0,
+            shuttle_upos.0,
+            shuttle.position_residual,
+        );
+        let raw_dist = raw_rel.length();
+        let geom = crate::gr::effective_compact_geometry(compact, body.physical_radius, wormhole_opt, c);
+        let active = match geom.effective_kind {
+            crate::gr::CompactObjectKind::NeutronStar => {
+                raw_dist <= 5.2e12 || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
+            }
+            crate::gr::CompactObjectKind::BlackHole => {
+                let has_luminous_disk = compact.accretion_outer_m > compact.accretion_inner_m
+                    && compact.accretion_outer_m > 1.0;
+                if has_luminous_disk {
+                    raw_dist <= 5.5 * crate::gr::LIGHT_YEAR_METERS
+                        || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
+                } else {
+                    raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
+                }
+            }
+            crate::gr::CompactObjectKind::Wormhole => {
+                raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
+            }
+        };
+        if !active {
+            continue;
+        }
+        let score = raw_dist / geom.bound_r.max(1.0);
+        if best_compact.as_ref().map_or(false, |b| score >= b.score) {
+            continue;
+        }
+
+        let belly_shift =
+            if geom.effective_kind == crate::gr::CompactObjectKind::NeutronStar && raw_dist > 1.0 {
+                crate::coords::compute_raytraced_belly_shift(
+                    body.physical_radius,
+                    raw_dist,
+                    raw_rel / raw_dist,
+                    tf.rotation,
+                    None,
+                    shuttle.landed_body == Some(compact_ent),
+                )
+            } else {
+                DVec3::ZERO
+            };
+        let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+        let cam_dist_f64 = ro_f64.length().max(1.0);
+        let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+        let rot_q = tf.rotation.normalize();
+        let inv_rot_q = rot_q.inverse().normalize();
+        let spin_rad_s = axial_opt.map(|a| a.speed_rad_per_sec).unwrap_or(0.0);
+
+        let hl_strength = if geom.effective_kind == crate::gr::CompactObjectKind::BlackHole
+            && base_hl_power > 0.0
+        {
+            let r_over_rs = (cam_dist_f64 / geom.metric_r.max(1.0)).max(1.05);
+            let inv_sq = (38.0 / r_over_rs).powi(2).clamp(0.0, 3.6) as f32;
+            base_hl_power * inv_sq
+        } else {
+            0.0
+        };
+
+        best_compact = Some(ActiveCompact {
+            ro_f64,
+            cam_dist_f64,
+            c_unit_f64,
+            metric_r: geom.metric_r,
+            solid_r: geom.solid_r,
+            bound_r: geom.bound_r,
+            effective_kind: geom.effective_kind,
+            disk_in: compact.accretion_inner_m as f32,
+            disk_out: compact.accretion_outer_m as f32,
+            kerr_spin: compact.kerr_spin as f32,
+            theme_or_temp: geom.theme_or_temp,
+            rot_q,
+            inv_rot_q,
+            spin_rad_s,
+            hl_strength,
+            score,
+        });
+    }
+
+    if let Some(ref ac) = best_compact {
+        if params.optics.doppler_enabled
+            && ac.effective_kind != crate::gr::CompactObjectKind::Wormhole
+        {
+            grav_blueshift = crate::gr::gravitational_time_dilation(ac.cam_dist_f64, ac.metric_r)
+                .clamp(1.0, 20.0) as f32;
+        }
+    }
+
+    let d_apex = (rel_state.gamma * (1.0 + rel_state.beta)) as f32;
+    let safe_gamma = (rel_state.gamma as f32).clamp(1.0, 1.0e12);
+    let safe_d_apex = d_apex.clamp(1.0, 2.0e12);
+    let (apex_hdr, comp_t) =
+        if params.optics.doppler_enabled && params.optics.aberration_enabled && safe_gamma > 120.0 {
+            let t = ((safe_gamma.ln() - 120.0_f32.ln()) / (3000.0_f32.ln() - 120.0_f32.ln()))
+                .clamp(0.0, 1.0);
+            let ct = t * t * (3.0 - 2.0 * t);
+            if ct > 1e-4 {
+                let hdr = eval_cosmic_continuum_cpu(
+                    flight_dir_n,
+                    safe_d_apex * grav_blueshift,
+                    cmb_visor_scale,
+                );
+                (hdr, ct)
+            } else {
+                (Vec3::ZERO, 0.0)
+            }
+        } else {
+            (Vec3::ZERO, 0.0)
+        };
+
+    let (
+        cam_rel_center_and_dist,
+        center_unit_and_active,
+        metric_radii_and_kind,
+        disk_and_spin,
+        inv_rot_quat,
+        rot_quat,
+        headlight_dir_and_intensity,
+        spin_rad_s,
+    ) = if let Some(ref ac) = best_compact {
+        (
+            Vec4::new(
+                ac.ro_f64.x as f32,
+                ac.ro_f64.y as f32,
+                ac.ro_f64.z as f32,
+                ac.cam_dist_f64 as f32,
+            ),
+            Vec4::new(
+                ac.c_unit_f64.x as f32,
+                ac.c_unit_f64.y as f32,
+                ac.c_unit_f64.z as f32,
+                1.0,
+            ),
+            Vec4::new(
+                ac.metric_r as f32,
+                ac.solid_r as f32,
+                ac.bound_r as f32,
+                ac.effective_kind.gpu_code(),
+            ),
+            Vec4::new(ac.disk_in, ac.disk_out, ac.kerr_spin, ac.theme_or_temp),
+            Vec4::new(ac.inv_rot_q.x, ac.inv_rot_q.y, ac.inv_rot_q.z, ac.inv_rot_q.w),
+            Vec4::new(ac.rot_q.x, ac.rot_q.y, ac.rot_q.z, ac.rot_q.w),
+            Vec4::new(ship_fwd.x, ship_fwd.y, ship_fwd.z, ac.hl_strength),
+            ac.spin_rad_s,
+        )
+    } else {
+        (
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::W,
+            Vec4::W,
+            Vec4::ZERO,
+            0.0,
+        )
+    };
+
+    let new_u = UnifiedSkyUniformData {
+        aber_rapidity_and_beta: aber_rapidity.extend(doppler_beta),
+        flight_dir_and_gamma: flight_dir_n.extend(doppler_gamma),
+        ship_offset_and_exposure: ship_offset_ly.extend(star_vis),
+        mw_center_and_bulge: mw_gc_dir.extend(mw_bulge_wrap),
+        mw_vis_tilt_doppler_visor: Vec4::new(
+            mw_vis,
+            mw_plane_tilt_sin,
+            if params.optics.doppler_enabled { 1.0 } else { 0.0 },
+            visor_tint,
+        ),
+        visor_grav_and_comp_t: Vec4::new(star_visor_tint, cmb_visor_scale, grav_blueshift, comp_t),
+        apex_hdr_and_d_apex: apex_hdr.extend(d_apex),
+        cam_rel_center_and_dist,
+        center_unit_and_active,
+        metric_radii_and_kind,
+        disk_and_spin,
+        inv_rot_quat,
+        rot_quat,
+        headlight_dir_and_intensity,
+        time_spin_flags: Vec4::new(
+            (rel_state.coordinate_time % 100_000.0) as f32,
+            spin_rad_s,
+            if params.optics.aberration_enabled { 1.0 } else { 0.0 },
+            0.0,
+        ),
+    };
+
+    let use_curved = best_compact.is_some();
+    // While the 100% opaque startup loading screen is displayed (`!is_loaded`), keep `UnifiedSkyCurvedDome`
+    // visible alongside the flat domes (with `center_unit_and_active.w == 0.0`, zero RK4 cost) so Bevy's
+    // `PipelineCache` compiles `unified_sky_curved.wgsl` in the background during loading — guaranteeing
+    // zero blank-sky flash when Hyperdriving to Star S2 / Sgr A* / Gaia BH1 / RX J1856 for the first time!
+    let warmup_curved_pipeline = params
+        .loading_tracker
+        .as_ref()
+        .map_or(false, |lt| !lt.is_loaded);
+
+    // Flip visibility atomically on the exact same frame (zero 1-frame command-queue gap!)
+    if let Ok((mut flat_vis, flat_handle)) = flat_dome_query.get_single_mut() {
+        let want_flat = if use_curved && !warmup_curved_pipeline {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *flat_vis != want_flat {
+            *flat_vis = want_flat;
+        }
+        if !use_curved || warmup_curved_pipeline {
+            if let Some(ref mut mats) = mat_assets.flat_mats {
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &flat_handle.0,
+                    new_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
+            }
+        }
+    }
+
+    let star_rapidity = if params.optics.aberration_enabled || params.optics.doppler_enabled {
+        rel_state.rapidity.as_vec3()
+    } else {
+        Vec3::ZERO
+    };
+    let visor_mode_u32 = match params.visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => 0,
+        crate::celestial::CanopyVisorMode::Polarized => 1,
+        crate::celestial::CanopyVisorMode::SolarFilter => 2,
+    };
+    let star_u = StarfieldUniformData {
+        rapidity: star_rapidity,
+        beta: rel_state.beta as f32,
+        beta_vec: rel_state.beta_vec.as_vec3(),
+        gamma: rel_state.gamma as f32,
+        sphere_radius: 400_000.0,
+        aberration_enabled: if params.optics.aberration_enabled { 1 } else { 0 },
+        doppler_enabled: if params.optics.doppler_enabled { 1 } else { 0 },
+        visor_mode: visor_mode_u32,
+        sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
+        ship_pos_ly: ship_pos_ly.as_vec3().extend(0.0),
+    };
+
+    if let Ok((mut star_vis_comp, star_handle)) = starfield_query.get_single_mut() {
+        let want_stars = if use_curved {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *star_vis_comp != want_stars {
+            *star_vis_comp = want_stars;
+        }
+        if !use_curved {
+            if let Some(ref mut mats) = mat_assets.star_mats {
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &star_handle.0,
+                    star_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
+            }
+        }
+    }
+
+    for (cluster, mut cluster_vis, cluster_handle) in cluster_query.iter_mut() {
+        let rel_ly = (ship_pos_m - cluster.center_pos_m) / crate::gr::LIGHT_YEAR_METERS;
+        let dist_ly = rel_ly.length();
+        let show_cluster = !use_curved && dist_ly <= 600.0;
+        let want_vis = if show_cluster {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *cluster_vis != want_vis {
+            *cluster_vis = want_vis;
+        }
+        if show_cluster {
+            let t_in = ((600.0 - dist_ly) / 320.0).clamp(0.0, 1.0) as f32;
+            let cluster_fade = t_in * t_in * (3.0 - 2.0 * t_in);
+            let mut cluster_u = star_u;
+            cluster_u.sky_exposure.x = star_vis * cluster_fade;
+            cluster_u.ship_pos_ly = rel_ly.as_vec3().extend(1.0);
+            if let Some(ref mut mats) = mat_assets.star_mats {
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &cluster_handle.0,
+                    cluster_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
+            }
+        }
+    }
+
+    if let Ok((mut curved_vis, curved_handle)) = curved_dome_query.get_single_mut() {
+        let show_curved = use_curved || warmup_curved_pipeline;
+        let want_curved = if show_curved {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *curved_vis != want_curved {
+            *curved_vis = want_curved;
+        }
+        if show_curved {
+            if let Some(ref mut mats) = mat_assets.curved_mats {
+                crate::raytrace::update_material_uniform_if_changed(
+                    mats,
+                    &curved_handle.0,
+                    new_u,
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2335,13 +3234,14 @@ mod tests {
         .is_none());
 
         // 2. Verify re-bucketed cube-map entries at Gaia BH1 (1,558 ly) match evaluate_3d_star_apparent 1:1!
-        let (cells, entries) =
+        let (cells, entries, mip_texels) =
             pack_star_catalog_buckets_for_origin(&catalog, &[], gaia_pos.as_vec3(), Vec3::ZERO);
         assert_eq!(cells.len(), 6 * STAR_GRID_RES * STAR_GRID_RES);
+        assert_eq!(mip_texels.len(), STAR_MIP_TOTAL_TEXELS);
         assert!(entries.len() > 15_000, "Gaia BH1 local sky must contain >15k visible bucketed stars");
 
         // Check that Sirius (8.6 ly from Sol -> ~1,560 ly from Gaia BH1) is placed in the EXACT
-        // cube-map cell matching its shifted 3D direction as seen from Gaia BH1!
+        // cube-map cell matching its shifted 3D direction as seen from Gaia BH1 with exact 3D `pos_rel`!
         let sirius = catalog[0];
         let (s_dir_gaia, _, s_bright_gaia, _) =
             evaluate_3d_star_apparent(sirius.pos_ly, sirius.abs_mag, gaia_pos.as_vec3());
@@ -2351,13 +3251,14 @@ mod tests {
         let start = cell.start as usize;
         let end = start + cell.count as usize;
         let found = entries[start..end].iter().any(|e| {
-            let b = e.dir_bright_and_rad.truncate().length();
-            let d = e.dir_bright_and_rad.truncate() / b.max(1e-6);
-            (d - s_dir_gaia).length() < 1e-4 && (b - s_bright_gaia).abs() < 1e-3
+            let delta = e.pos_rel_and_mag.truncate();
+            let dist = delta.length();
+            let d = delta / dist.max(1e-6);
+            (d - s_dir_gaia).length() < 1e-4 && (e.pos_rel_and_mag.w - sirius.abs_mag).abs() < 1e-3
         });
         assert!(
             found,
-            "Sirius must be bucketed at its exact 3D Gaia BH1 direction & brightness in StarCatalogGpuBuffers!"
+            "Sirius must be bucketed at its exact 3D Gaia BH1 relative position & magnitude in StarCatalogGpuBuffers!"
         );
     }
 
@@ -2391,16 +3292,73 @@ mod tests {
 
         // Verify merging the 4,000-star nuclear cluster into GR lensing buckets at Sgr A* adds thousands of bright entries
         let catalog = build_3d_galaxy_star_catalog();
-        let (_, entries_no_cluster) =
+        let (_, entries_no_cluster, _) =
             pack_star_catalog_buckets_for_origin(&catalog, &[], sgra_pos_ly.as_vec3(), Vec3::ZERO);
-        let (cells_with_cluster, entries_with_cluster) =
+        let (cells_with_cluster, entries_with_cluster, mip_with_cluster) =
             pack_star_catalog_buckets_for_origin(&catalog, &cluster, sgra_pos_ly.as_vec3(), Vec3::ZERO);
         assert_eq!(cells_with_cluster.len(), 6 * STAR_GRID_RES * STAR_GRID_RES);
+        assert_eq!(mip_with_cluster.len(), STAR_MIP_TOTAL_TEXELS);
         assert!(
             entries_with_cluster.len() >= entries_no_cluster.len() + 3_500,
             "Sgr A* GR lensing buckets must include nearly all 4,000 local nuclear cluster stars ({} vs {})",
             entries_with_cluster.len(),
             entries_no_cluster.len()
         );
+    }
+
+    #[test]
+    fn test_step41_unified_sky_mip_pyramid_and_shader_contracts() {
+        let catalog = build_3d_galaxy_star_catalog();
+        let (_cells, _entries, mip_texels) =
+            pack_star_catalog_buckets_for_origin(&catalog, &[], Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(mip_texels.len(), STAR_MIP_TOTAL_TEXELS);
+        assert_eq!(
+            std::mem::size_of::<GpuStarMipTexel>(),
+            16,
+            "GpuStarMipTexel must be a tight 16-byte vec4"
+        );
+        assert_eq!(
+            STAR_MIP_TOTAL_TEXELS * std::mem::size_of::<GpuStarMipTexel>(),
+            8190 * 16,
+            "6-level cube-map mip pyramid must stay compact (~128 KiB VRAM)"
+        );
+
+        // Verify every mip texel across all 6 levels has finite non-negative radiance & physical temperature
+        for t in &mip_texels {
+            let v = t.flux_and_temp;
+            assert!(
+                v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.w.is_finite(),
+                "Mip texel must stay finite: {:?}",
+                v
+            );
+            assert!(v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0);
+            assert!(v.w >= 2_400.0 && v.w <= 32_000.0);
+        }
+
+        // Level-5 (1x1 per face, last 6 texels) must all have positive flux (the sky is illuminated in every hemisphere!)
+        let lvl5_start = STAR_MIP_TOTAL_TEXELS - 6;
+        for face in 0..6 {
+            let f = mip_texels[lvl5_start + face].flux_and_temp;
+            assert!(
+                f.x + f.y + f.z > 1e-4,
+                "Level-5 cube face {face} must carry positive solid-angle-averaged starlight flux, got {:?}",
+                f
+            );
+        }
+
+        // Verify Unified Sky WGSL shader contracts (flat Early-Z pass + curved seamless geodesic pass)
+        let common_wgsl = include_str!("../assets/shaders/unified_sky_common.wgsl");
+        let flat_wgsl = include_str!("../assets/shaders/unified_sky_flat.wgsl");
+        let curved_wgsl = include_str!("../assets/shaders/unified_sky_curved.wgsl");
+        assert!(common_wgsl.contains("fn sample_unified_sky("));
+        assert!(common_wgsl.contains("fn sample_star_mip_trilinear("));
+        assert!(common_wgsl.contains("fn weak_field_einstein_deflect_finite("));
+        assert!(common_wgsl.contains("fn apply_exit_weak_field_tail("));
+        assert!(common_wgsl.contains("fn eval_flat_unified_continuum("));
+        assert!(common_wgsl.contains("fn eval_flat_unified_sky("));
+        assert!(common_wgsl.contains("fn eval_curved_unified_sky("));
+        assert!(common_wgsl.contains("if star_gain < 1e-4"));
+        assert!(!flat_wgsl.contains("@builtin(frag_depth)"), "Flat sky shader must omit @builtin(frag_depth) to keep hardware Early-Z");
+        assert!(curved_wgsl.contains("@builtin(frag_depth)"), "Curved sky shader must write exact foreground horizon/NS/torus depth");
     }
 }

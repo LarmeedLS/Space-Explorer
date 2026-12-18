@@ -17,6 +17,8 @@
 #import space_explorer::cosmic_sky::{
     GALACTIC_NORTH,
     eval_cosmic_continuum,
+    apparent_mag_to_brightness_and_ang_rad,
+    star_dir_to_cube_cell_idx,
 }
 
 struct ShipSkyReflectionUniform {
@@ -43,8 +45,8 @@ struct GpuStarCell {
 }
 
 struct GpuCatalogStar {
-    // xyz = unit rest dir * brightness (`length = brightness`, `normalize = n0`), w = ang_rad
-    dir_bright_and_rad: vec4<f32>,
+    // xyz = 3D position in light-years relative to active bucket origin, w = absolute magnitude M_V
+    pos_rel_and_mag: vec4<f32>,
     // rgb = rest linear color, a = rest temperature in Kelvin
     color_and_temp: vec4<f32>,
 }
@@ -55,55 +57,6 @@ var<uniform> ship_sky: ShipSkyReflectionUniform;
 var<storage, read> star_cells: array<GpuStarCell>;
 @group(2) @binding(102)
 var<storage, read> star_entries: array<GpuCatalogStar>;
-
-/// Maps any unit sky direction into the exact same `6 x 32 x 32` cube-map cell as `src/stars.rs`.
-fn ship_star_cube_cell_idx(d: vec3<f32>) -> u32 {
-    let ax = abs(d.x);
-    let ay = abs(d.y);
-    let az = abs(d.z);
-    var face = 0u;
-    var uc = 0.0;
-    var vc = 0.0;
-    if ax >= ay && ax >= az {
-        let inv = 1.0 / max(ax, 1e-8);
-        if d.x >= 0.0 {
-            face = 0u;
-            uc = -d.z * inv;
-            vc = -d.y * inv;
-        } else {
-            face = 1u;
-            uc = d.z * inv;
-            vc = -d.y * inv;
-        }
-    } else if ay >= az {
-        let inv = 1.0 / max(ay, 1e-8);
-        if d.y >= 0.0 {
-            face = 2u;
-            uc = d.x * inv;
-            vc = d.z * inv;
-        } else {
-            face = 3u;
-            uc = d.x * inv;
-            vc = -d.z * inv;
-        }
-    } else {
-        let inv = 1.0 / max(az, 1e-8);
-        if d.z >= 0.0 {
-            face = 4u;
-            uc = d.x * inv;
-            vc = -d.y * inv;
-        } else {
-            face = 5u;
-            uc = -d.x * inv;
-            vc = -d.y * inv;
-        }
-    }
-    let u = clamp(0.5 * (uc + 1.0), 0.0, 0.999999);
-    let v = clamp(0.5 * (vc + 1.0), 0.0, 0.999999);
-    let ix = min(u32(u * 32.0), 31u);
-    let iy = min(u32(v * 32.0), 31u);
-    return (face * 32u + iy) * 32u + ix;
-}
 
 /// Tests a rest-frame reflected ray `r_rest` analytically against one nearby celestial occluder.
 /// Returns `rgb = sunlit planetshine reflection`, `w = occlusion mask in [0, 1]`.
@@ -143,14 +96,19 @@ fn eval_occluder_reflection(
 }
 
 /// Evaluates individual catalog stars along reflected rest-frame direction `r_rest` using the exact
-/// shared GPU star catalog (`star_cells` + `star_entries`), broadened cleanly by surface roughness.
+/// shared 3D GPU star catalog (`star_cells` + `star_entries`), broadened cleanly by surface roughness.
 fn sample_reflected_catalog_stars(
     r_rest: vec3<f32>,
     d_refl: f32,
     roughness: f32,
     doppler_active: bool,
 ) -> vec3<f32> {
-    let cell_idx = ship_star_cube_cell_idx(r_rest);
+    let beaming = select(1.0, star_relativistic_beaming(d_refl), doppler_active);
+    // Fast-path early-out for heavily redshifted backward hemisphere during ultra-relativistic warp!
+    if beaming < 1e-4 {
+        return vec3<f32>(0.0);
+    }
+    let cell_idx = star_dir_to_cube_cell_idx(r_rest);
     let cell = star_cells[cell_idx];
     if cell.count == 0u {
         return vec3<f32>(0.0);
@@ -160,21 +118,23 @@ fn sample_reflected_catalog_stars(
     // Glossy glass/metal reflects sharp pinpoint star glints; satin titanium softens them smoothly
     let rough_ang = 0.0025 + r2 * 0.032;
     let doppler = min(max(d_refl, 0.001), 24.0);
-    let beaming = select(1.0, star_relativistic_beaming(d_refl), doppler_active);
     let end_i = cell.start + min(cell.count, 32u);
 
     var acc = vec3<f32>(0.0);
     for (var i = cell.start; i < end_i; i = i + 1u) {
         let s = star_entries[i];
-        let v = s.dir_bright_and_rad.xyz;
-        let bright = length(v);
-        if bright <= 1e-5 {
+        let delta_ly = s.pos_rel_and_mag.xyz;
+        let dist_ly = max(length(delta_ly), 1e-4);
+        let s_dir = delta_ly / dist_ly;
+        let v_mag = s.pos_rel_and_mag.w + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;
+        let mag_props = apparent_mag_to_brightness_and_ang_rad(v_mag);
+        let bright = mag_props.x;
+        if bright <= 0.002 {
             continue;
         }
-        let s_dir = v / bright;
         let diff = r_rest - s_dir;
         let dist2 = dot(diff, diff);
-        let base_rad = max(s.dir_bright_and_rad.w, 0.0015);
+        let base_rad = max(mag_props.y, 0.0015);
         let eff_rad = max(base_rad, rough_ang);
         let u2 = dist2 / (eff_rad * eff_rad);
         if u2 < 3.5 {

@@ -240,3 +240,82 @@ fn eval_diffuse_milky_way(
     let mw_hdr = (disk_col * disk_energy + bulge_col * bulge_energy) * (dust_trans * reddening * beaming);
     return mw_hdr * mw_vis;
 }
+
+// Maps real-time apparent visual magnitude V = M_V + 5*log10(d_pc / 10) to HDR (brightness, ang_rad).
+// Matches `src/stars.rs::apparent_mag_to_brightness_and_ang_rad` bit-for-bit across the entire galaxy!
+fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> vec2<f32> {
+    if (v_mag <= 6.8) {
+        // Exact Pogson flux^0.38: (10^(-0.4*(V-4.0)))^0.38 = 2^(-0.5049331*(V-4.0))
+        let p = exp2(clamp(-0.5049331 * (v_mag - 4.0), -20.0, 20.0));
+        let brightness = clamp(3.1 * p, 1.15, 28.0);
+        let mag_t = clamp((6.8 - v_mag) / 8.24, 0.0, 1.0);
+        var ang_rad = 0.00034 + 0.00114 * pow(mag_t, 1.55);
+        if (v_mag < -1.44) {
+            let extra = clamp((-1.44 - v_mag) / 10.0, 0.0, 1.0);
+            ang_rad += 0.00080 * extra * extra;
+        }
+        return vec2<f32>(brightness, ang_rad);
+    } else {
+        let fade = exp2(clamp(-1.3287712 * (v_mag - 6.8), -30.0, 0.0));
+        let brightness = clamp(1.15 * fade, 0.0, 1.15);
+        let ang_rad = clamp(0.00027 + 0.00007 * fade, 0.00026, 0.00034);
+        return vec2<f32>(brightness, ang_rad);
+    }
+}
+
+// Maps any unit sky direction `d` to cube-map `(face_f32 [0..5], u [0..1], v [0..1])`.
+// Matches `src/stars.rs::star_dir_to_cube_cell` bit-for-bit!
+fn star_dir_to_cube_face_uv(d: vec3<f32>) -> vec3<f32> {
+    let ax = abs(d.x);
+    let ay = abs(d.y);
+    let az = abs(d.z);
+    var face = 0.0;
+    var uc = 0.0;
+    var vc = 0.0;
+    if ax >= ay && ax >= az {
+        let inv = 1.0 / max(ax, 1e-8);
+        if d.x >= 0.0 {
+            face = 0.0;
+            uc = -d.z * inv;
+            vc = -d.y * inv;
+        } else {
+            face = 1.0;
+            uc = d.z * inv;
+            vc = -d.y * inv;
+        }
+    } else if ay >= az {
+        let inv = 1.0 / max(ay, 1e-8);
+        if d.y >= 0.0 {
+            face = 2.0;
+            uc = d.x * inv;
+            vc = d.z * inv;
+        } else {
+            face = 3.0;
+            uc = d.x * inv;
+            vc = -d.z * inv;
+        }
+    } else {
+        let inv = 1.0 / max(az, 1e-8);
+        if d.z >= 0.0 {
+            face = 4.0;
+            uc = d.x * inv;
+            vc = -d.y * inv;
+        } else {
+            face = 5.0;
+            uc = -d.x * inv;
+            vc = -d.y * inv;
+        }
+    }
+    let u = clamp(0.5 * (uc + 1.0), 0.0, 0.999999);
+    let v = clamp(0.5 * (vc + 1.0), 0.0, 0.999999);
+    return vec3<f32>(face, u, v);
+}
+
+// Maps any unit sky direction into the exact `6 x 32 x 32` cube-map cell index.
+fn star_dir_to_cube_cell_idx(d: vec3<f32>) -> u32 {
+    let fuv = star_dir_to_cube_face_uv(d);
+    let face = u32(fuv.x + 0.5);
+    let ix = min(u32(fuv.y * 32.0), 31u);
+    let iy = min(u32(fuv.z * 32.0), 31u);
+    return (face * 32u + iy) * 32u + ix;
+}

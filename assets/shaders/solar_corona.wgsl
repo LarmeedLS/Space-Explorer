@@ -115,7 +115,7 @@ fn fragment(
         uniforms.doppler_params.x,
     );
     var corona_hdr = uniforms.hdr_color.rgb;
-    if abs(d_pixel - 1.0) >= 1e-4 {
+    if abs(d_pixel - 1.0) >= 1e-6 {
         let t_eff = d_pixel * rest_temp_k;
         if t_eff < 300.0 {
             discard;
@@ -128,13 +128,16 @@ fn fragment(
         } else {
             beaming = clamp(pow(d_pixel, 1.25), 1.0, 3.5);
         }
+        // Mirror `sun.wgsl`: gate sapphire-blue saturation ramp on actual relativistic blueshift (`d_pixel > 1.0`)
+        // with C1-smooth `shift_t` so hot B0V stars like Star S2 (28,500 K) NEVER snap dim/blue at 30 km/s!
         var final_chroma = chroma;
         var final_peak = base_peak * beaming;
-        if t_eff > 6500.0 {
+        if d_pixel > 1.0 && t_eff > 6500.0 {
+            let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
             let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
-            let blue_t = log_t * log_t * (3.0 - 2.0 * log_t);
-            final_chroma = mix(final_chroma, vec3<f32>(0.02, 0.22, 1.0), blue_t);
-            final_peak = mix(final_peak, min(final_peak, 11.0), blue_t);
+            let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
+            final_chroma = mix(final_chroma, vec3<f32>(0.14, 0.42, 1.0), blue_t);
+            final_peak = mix(final_peak, min(final_peak, max(base_peak * 2.2, 32.0)), blue_t);
         }
         corona_hdr = final_chroma * final_peak;
     }

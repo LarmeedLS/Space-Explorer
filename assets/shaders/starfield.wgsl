@@ -173,6 +173,12 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     }
 
     let star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
+    // Early-out cull invisible heavily-redshifted backward stars in @vertex (0 fragment cost during gamma > 50 warp!)
+    if (beaming * brightness * aa_flux * star_exposure < 1e-4) {
+        out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
     let rgb = min(shifted_col * (beaming * brightness * aa_flux * visor_tint * star_exposure), vec3<f32>(120.0));
     out.color = vec4<f32>(rgb, 1.0);
 

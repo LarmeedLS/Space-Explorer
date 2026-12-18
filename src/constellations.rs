@@ -45,6 +45,14 @@ impl ConstellationOverlayMode {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::LinesOnly,
+            Self::LinesAndLabels => Self::Off,
+            Self::LinesOnly => Self::LinesAndLabels,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "OFF (Press U)",
@@ -461,14 +469,21 @@ pub fn setup_constellation_overlay(
     }
 }
 
-/// Cycles 3D Constellation Lines & Famous Star Labels via `[U]` (`OFF -> LINES+LABELS -> LINES ONLY -> OFF`).
+/// Cycles 3D Constellation Lines & Famous Star Labels via `[U]` (`OFF -> LINES+LABELS -> LINES ONLY -> OFF`),
+/// or reverses the cycle with `[Shift+U]` (matching `[T]` / `[Shift+T]` target cycling).
 /// Intentionally works even while paused so players can inspect constellations and 3D parallax freely.
 pub fn constellation_overlay_input_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<ConstellationOverlayState>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyU) {
-        state.mode = state.mode.next();
+        let shift_pressed =
+            keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
+        state.mode = if shift_pressed {
+            state.mode.prev()
+        } else {
+            state.mode.next()
+        };
         info!("[Constellations] Overlay mode -> {}", state.mode.label());
     }
 }
@@ -824,5 +839,9 @@ mod tests {
         assert_eq!(m2, ConstellationOverlayMode::LinesOnly);
         assert!(m2.show_lines() && !m2.show_star_labels());
         assert_eq!(m2.next(), ConstellationOverlayMode::Off);
+        // Reverse cycle (`Shift+U`)
+        assert_eq!(ConstellationOverlayMode::Off.prev(), ConstellationOverlayMode::LinesOnly);
+        assert_eq!(ConstellationOverlayMode::LinesOnly.prev(), ConstellationOverlayMode::LinesAndLabels);
+        assert_eq!(ConstellationOverlayMode::LinesAndLabels.prev(), ConstellationOverlayMode::Off);
     }
 }

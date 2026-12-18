@@ -355,7 +355,7 @@ pub fn spawn_realistic_solar_system(
     earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
     earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
     atmo_luts: &crate::atmosphere::AtmosphereLutBank,
-    star_catalog_gpu: &crate::stars::StarCatalogGpuBuffers,
+    _star_catalog_gpu: &crate::stars::StarCatalogGpuBuffers,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
@@ -2873,14 +2873,10 @@ pub fn spawn_realistic_solar_system(
     //     ICRS J2000: RA 18h 56m 35.41s (284.14754°), Dec -37° 54' 35.8" (-37.90994°)
     //     Walter et al. (2010) HST parallax; Tiengo & Mereghetti (2007) XMM-Newton period P = 7.055 s
     //     Mass ~1.40 M_sun (r_s = 4.13 km), R = 11.5 km (r_s/R = 0.360 -> >210° bent crust visibility!)
+    //     Rendered seamlessly inside the Single Unified Relativistic Sky & Geodesic Pass (`UnifiedSkyCurvedDome`).
     let rxj_pos = crate::ephemeris::icrs_j2000_to_bevy_position(284.14754, -37.90994, 401.17 * ly);
     let rxj_mass = 1.40 * crate::gr::SOLAR_MASS_KG;
     let rxj_radius = 11_500.0; // 11.5 km
-    let rxj_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
-        uniform_data: crate::gr::GrCompactUniformData::default(),
-        star_cells: star_catalog_gpu.star_cells.clone(),
-        star_entries: star_catalog_gpu.star_entries.clone(),
-    });
     commands.spawn((
         UniverseEntity,
         UniversalPosition(rxj_pos),
@@ -2907,8 +2903,6 @@ pub fn spawn_realistic_solar_system(
             classification: "Closest Neutron Star (1.40 M☉ • 401 ly)",
             radius_m: rxj_radius,
         },
-        Mesh3d(sphere_mesh.clone()),
-        MeshMaterial3d(rxj_mat),
         Transform::from_rotation(Quat::from_rotation_z(0.24)).with_scale(Vec3::splat(rxj_radius as f32)),
     ));
 
@@ -2917,14 +2911,10 @@ pub fn spawn_realistic_solar_system(
     //     El-Badry et al. (2023) Gaia DR3 astrometry: M = 9.62 M_sun -> r_s = 28.41 km, shadow = 73.8 km.
     //     Truly dormant stellar-mass black hole (no luminous accretion disk): pure Event Horizon shadow,
     //     Einstein gravitational lensing ring, extreme tidal gradient, & real horizon crossing!
+    //     Rendered seamlessly inside `UnifiedSkyCurvedDome` (zero two-layer boundary!).
     let gaia_bh1_pos = crate::ephemeris::icrs_j2000_to_bevy_position(262.17121, -0.58097, 1_558.0 * ly);
     let gaia_bh1_mass = 9.62 * crate::gr::SOLAR_MASS_KG;
     let gaia_bh1_rs = crate::gr::schwarzschild_radius_m(gaia_bh1_mass, REAL_C); // 28.41 km
-    let gaia_bh1_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
-        uniform_data: crate::gr::GrCompactUniformData::default(),
-        star_cells: star_catalog_gpu.star_cells.clone(),
-        star_entries: star_catalog_gpu.star_entries.clone(),
-    });
     commands.spawn((
         UniverseEntity,
         UniversalPosition(gaia_bh1_pos),
@@ -2948,8 +2938,6 @@ pub fn spawn_realistic_solar_system(
             classification: "Closest Black Hole (9.62 M☉ • 1,558 ly)",
             radius_m: gaia_bh1_rs,
         },
-        Mesh3d(sphere_mesh.clone()),
-        MeshMaterial3d(gaia_bh1_mat),
         Transform::from_scale(Vec3::splat(gaia_bh1_rs as f32)),
     ));
 
@@ -2957,16 +2945,11 @@ pub fn spawn_realistic_solar_system(
     //     ICRS J2000: RA 17h 45m 40.04s (266.41683°), Dec -29° 00' 28.1" (-29.00781°)
     //     GRAVITY Collaboration (2022): M = 4.297 × 10^6 M_sun -> r_s = 12.69 million km (~18.2 R_sun),
     //     shadow diameter ~66 million km (~0.44 AU). EHT (2022) favored high prograde Kerr spin (a* ~ 0.90)
-    //     with a warm golden-amber Advection-Dominated Accretion Flow (ADAF) ring, surrounded by our
-    //     4,000-star Bahcall-Wolf Nuclear Star Cluster!
+    //     with a warm golden-amber Advection-Dominated Accretion Flow (ADAF) 3D torus, surrounded by our
+    //     4,000-star Bahcall-Wolf Nuclear Star Cluster — all rendered in ONE unified curved-sky pass!
     let sgra_pos = crate::stars::sgra_universal_position_m();
     let sgra_mass = 4.297e6 * crate::gr::SOLAR_MASS_KG;
     let sgra_rs = crate::gr::schwarzschild_radius_m(sgra_mass, REAL_C); // ~12.69M km
-    let sgra_mat = celestial_mats.gr_compact.add(crate::gr::GrCompactObjectMaterial {
-        uniform_data: crate::gr::GrCompactUniformData::default(),
-        star_cells: star_catalog_gpu.star_cells.clone(),
-        star_entries: star_catalog_gpu.star_entries.clone(),
-    });
     // Orient Sgr A*'s accretion disk at a dramatic ~32 deg viewing inclination from Sol's approach vector
     let sgra_rot = Quat::from_euler(EulerRot::XYZ, 0.56, 0.35, -0.28);
     let sgra_entity = commands
@@ -2995,8 +2978,6 @@ pub fn spawn_realistic_solar_system(
                 classification: "Supermassive Black Hole (4.30M M☉ • 26.7 kly)",
                 radius_m: sgra_rs,
             },
-            Mesh3d(sphere_mesh.clone()),
-            MeshMaterial3d(sgra_mat),
             Transform::from_rotation(sgra_rot).with_scale(Vec3::splat(sgra_rs as f32)),
         ))
         .id();
@@ -3030,37 +3011,73 @@ pub fn spawn_realistic_solar_system(
         photosphere_texture: sun_texture.clone(),
         atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
     });
-    commands.spawn((
-        UniverseEntity,
-        UniversalPosition(s2_pos_hi),
-        crate::coords::UniversalPositionResidual(s2_pos_lo),
-        BodyVelocity(s2_rel_vel),
-        s2_orbit,
-        CelestialBody {
-            physical_radius: s2_radius,
-            mass_kg: s2_mass,
+    let s2_corona_bb = crate::relativity::blackbody_temperature_to_linear_rgb(28_500.0);
+    let s2_corona_hdr = LinearRgba::new(
+        s2_corona_bb.red * 2.4,
+        s2_corona_bb.green * 2.4,
+        s2_corona_bb.blue * 2.4,
+        1.0,
+    );
+    let s2_corona_mat = celestial_mats.corona.add(SolarCoronaMaterial {
+        uniform_data: SolarCoronaUniformData {
+            hdr_color: Vec4::new(s2_corona_hdr.red, s2_corona_hdr.green, s2_corona_hdr.blue, 1.0),
+            corona_radii_and_temp: Vec4::new(
+                s2_radius as f32,
+                (s2_radius as f32) * SOLAR_CORONA_SCALE,
+                0.0,
+                28_500.0,
+            ),
+            doppler_params: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            ..default()
         },
-        AxialRotation {
-            speed_rad_per_sec: (std::f64::consts::TAU / (2.5 * 86_400.0)) as f32,
-        },
-        RayTracedCelestialBody {
-            envelope_multiplier: 1.0,
-        },
-        RelativisticOpticsBody {
-            base_color: LinearRgba::rgb(14.0, 20.0, 42.0),
-            base_emissive: LinearRgba::BLACK,
-            is_emissive_star: true,
-            rest_temperature_k: 28_500.0,
-        },
-        NavTarget {
-            name: "Star S2",
-            classification: "B0V Star (Sgr A* Orbit • e=0.885 • 2.55% c)",
-            radius_m: s2_radius,
-        },
-        Mesh3d(sphere_mesh.clone()),
-        MeshMaterial3d(s2_mat),
-        Transform::from_scale(Vec3::splat(s2_radius as f32)),
-    ));
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+    });
+    commands
+        .spawn((
+            UniverseEntity,
+            UniversalPosition(s2_pos_hi),
+            crate::coords::UniversalPositionResidual(s2_pos_lo),
+            BodyVelocity(s2_rel_vel),
+            s2_orbit,
+            CelestialBody {
+                physical_radius: s2_radius,
+                mass_kg: s2_mass,
+            },
+            AxialRotation {
+                speed_rad_per_sec: (std::f64::consts::TAU / (2.5 * 86_400.0)) as f32,
+            },
+            RayTracedCelestialBody {
+                envelope_multiplier: 1.40,
+            },
+            RelativisticOpticsBody {
+                base_color: LinearRgba::rgb(14.0, 20.0, 42.0),
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: true,
+                rest_temperature_k: 28_500.0,
+            },
+            NavTarget {
+                name: "Star S2",
+                classification: "B0V Star (Sgr A* Orbit • e=0.885 • 2.55% c)",
+                radius_m: s2_radius,
+            },
+            Mesh3d(sphere_mesh.clone()),
+            MeshMaterial3d(s2_mat),
+            Transform::from_scale(Vec3::splat(s2_radius as f32)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                SolarCorona,
+                Mesh3d(sphere_mesh.clone()),
+                MeshMaterial3d(s2_corona_mat),
+                RelativisticOpticsBody {
+                    base_color: s2_corona_hdr,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: true,
+                    rest_temperature_k: 28_500.0,
+                },
+                Transform::IDENTITY,
+            ));
+        });
 }
 
 /// Generates a flat ring annulus mesh with inner and outer radii multipliers

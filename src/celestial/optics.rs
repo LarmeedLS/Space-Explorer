@@ -233,6 +233,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
         's,
         (
             Option<&'static UniversalPosition>,
+            Option<&'static crate::coords::UniversalPositionResidual>,
             Option<&'static Transform>,
             Option<&'static CelestialBody>,
             Option<&'static BodyVelocity>,
@@ -313,7 +314,7 @@ pub fn celestial_optics_system(
             let Some(ent) = cursor else {
                 break;
             };
-            if let Ok((u_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p)) =
+            if let Ok((u_opt, _res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p)) =
                 parent_body_q.get(ent)
             {
                 if let Some(u) = u_opt {
@@ -369,39 +370,7 @@ pub fn celestial_optics_system(
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
 
-    // True physical distance from shuttle to Sol (located at universal origin DVec3::ZERO)
-    let dist_to_sol = shuttle_upos.0.length();
-
-    // Smooth visual brightness scaling across Solar System -> Interstellar space:
-    // Real Sol absolute magnitude M_V = +4.83 -> naked-eye visibility limit (m_V ~ +6.5) is ~70 ly!
-    // - Inside 1 AU: 1.0x (full blazing photosphere)
-    // - Outer Solar System (5..500 AU) & nearest stars (<= 5 ly): bright star beacon
-    // - Interstellar fade (5 ly -> 75 ly): smoothly drops to 0.0 (at 401 ly m_V=+10.3, at 1.56 kly m_V=+13.2 -> invisible!)
     const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
-    let dist_ly = dist_to_sol / LIGHT_YEAR_M;
-    let sol_interstellar_vis = if dist_ly <= 5.0 {
-        1.0_f32
-    } else if dist_ly >= 75.0 {
-        0.0_f32
-    } else {
-        let t = ((75.0 - dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
-        t * t * (3.0 - 2.0 * t)
-    };
-
-    let star_dist_au = (dist_to_sol / ASTRONOMICAL_UNIT).max(0.1);
-
-    // Smooth corona distance attenuation: full close-up corona (< 4 AU), soft outer-system halo (0.35),
-    // fading physically to 0.0 beyond naked-eye interstellar visibility (~75 ly).
-    let corona_dist_fade = if dist_to_sol < 4.0 * ASTRONOMICAL_UNIT {
-        1.0_f32
-    } else if dist_to_sol <= 8.0 * ASTRONOMICAL_UNIT {
-        let t = (8.0 * ASTRONOMICAL_UNIT - dist_to_sol) / (4.0 * ASTRONOMICAL_UNIT);
-        let smooth_t = (t * t * (3.0 - 2.0 * t)) as f32;
-        0.35 + 0.65 * smooth_t
-    } else {
-        let outer_ratio = (star_dist_au / 8.0).max(1.0);
-        (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35) * sol_interstellar_vis
-    };
 
     let visor_mode_f32 = match visor.mode {
         CanopyVisorMode::Clear => 0.0_f32,
@@ -666,14 +635,62 @@ pub fn celestial_optics_system(
         }
     }
 
-    // 2. Update Sol Volumetric Corona per-pixel relativistic ray-traced GPU shader (`assets/shaders/solar_corona.wgsl`)
+    // 2. Update Star Volumetric Coronas (Sol & Star S2) per-pixel relativistic ray-traced GPU shader (`solar_corona.wgsl`)
     if let Some(ref mut corona_mats) = mats.corona {
-        let base = sol_corona_visor_base_hdr(visor.mode);
-        let corona_strength = base.alpha * corona_dist_fade;
+        let base_sol_corona = sol_corona_visor_base_hdr(visor.mode);
         for (corona_ent, mat_handle, body_optics, upos_opt, parent_opt, vis_opt) in queries.corona.iter() {
             if corona_mats.get(&mat_handle.0).is_none() {
                 continue;
             }
+            let (parent_ent, ancestor_pos, parent_tf, parent_r_opt, parent_vel, _) =
+                resolve_ancestor_body(parent_opt);
+            let parent_lo = parent_ent
+                .and_then(|e| parent_body_q.get(e).ok())
+                .and_then(|t| t.1)
+                .map(|r| r.0)
+                .unwrap_or(DVec3::ZERO);
+            let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
+            let r_sol_f64 = parent_r_opt.unwrap_or(696_340_000.0).max(1.0);
+            let r_corona_f64 = r_sol_f64 * (SOLAR_CORONA_SCALE as f64);
+
+            let raw_rel = crate::coords::relative_pos_compensated(
+                body_pos,
+                shuttle_upos.0,
+                shuttle.position_residual - parent_lo,
+            );
+            let ro_f64 = cam_pos.as_dvec3() - raw_rel;
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+
+            // Exact Planck visible-band luminosity scaling per star (Sol = 1.0x, Star S2 B0V ~ 2,982x)
+            let r_ratio = r_sol_f64 / crate::lighting::SOLAR_RADIUS_M;
+            let t_star_k = (body_optics.rest_temperature_k.max(1_000.0)) as f64;
+            let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
+            let planck_ratio = sol_planck_denom / ((26_160.0 / t_star_k).exp() - 1.0).max(1e-6);
+            let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8);
+            let lum_dist_scale = l_vis_sol.sqrt();
+
+            let eq_dist_ly = (cam_dist_f64 / LIGHT_YEAR_M) / lum_dist_scale;
+            let this_interstellar_vis = if eq_dist_ly <= 5.0 {
+                1.0_f32
+            } else if eq_dist_ly >= 75.0 {
+                0.0_f32
+            } else {
+                let t = ((75.0 - eq_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
+                t * t * (3.0 - 2.0 * t)
+            };
+            let eq_dist_au = ((cam_dist_f64 / ASTRONOMICAL_UNIT) / lum_dist_scale).max(0.1);
+            let this_corona_dist_fade = if eq_dist_au < 4.0 {
+                1.0_f32
+            } else if eq_dist_au <= 8.0 {
+                let t = (8.0 - eq_dist_au) / 4.0;
+                let smooth_t = (t * t * (3.0 - 2.0 * t)) as f32;
+                0.35 + 0.65 * smooth_t
+            } else {
+                let outer_ratio = (eq_dist_au / 8.0).max(1.0);
+                (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35) * this_interstellar_vis
+            };
+
+            let corona_strength = base_sol_corona.alpha * this_corona_dist_fade;
             if corona_strength <= 0.001 {
                 if let Some(vis) = vis_opt {
                     if *vis != Visibility::Hidden {
@@ -699,8 +716,6 @@ pub fn celestial_optics_system(
                 }
             }
 
-            let (parent_ent, ancestor_pos, parent_tf, parent_r_opt, parent_vel, _) =
-                resolve_ancestor_body(parent_opt);
             if crate::raytrace::is_proxy_strictly_offscreen(
                 has_camera,
                 cam_pos,
@@ -710,14 +725,10 @@ pub fn celestial_optics_system(
             ) {
                 continue;
             }
-            let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
-            let r_sol_f64 = parent_r_opt.unwrap_or(696_340_000.0).max(1.0);
-            let r_corona_f64 = r_sol_f64 * (SOLAR_CORONA_SCALE as f64);
+
             let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(parent_ent, parent_vel);
 
-            let ro_f64 = cam_pos.as_dvec3() - (body_pos - shuttle_upos.0);
-            let cam_dist_f64 = ro_f64.length().max(1.0);
             let h_sol_f64 = cam_dist_f64 - r_sol_f64;
             let h_corona_f64 = cam_dist_f64 - r_corona_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
@@ -725,6 +736,31 @@ pub fn celestial_optics_system(
                 1.0_f32
             } else {
                 0.0_f32
+            };
+
+            // Preserve calibrated warm-white corona for Sol; tint hot B0V stars (Star S2, 28,500 K)
+            // with their real CIE 1931 Planckian sapphire-blue-white corona glow!
+            let base = if body_optics.rest_temperature_k > 8_000.0
+                && visor.mode != CanopyVisorMode::SolarFilter
+            {
+                let bb = crate::relativity::blackbody_temperature_to_linear_rgb(
+                    body_optics.rest_temperature_k,
+                );
+                let peak = base_sol_corona
+                    .red
+                    .max(base_sol_corona.green)
+                    .max(base_sol_corona.blue)
+                    * 1.35;
+                LinearRgba::new(bb.red * peak, bb.green * peak, bb.blue * peak, base_sol_corona.alpha)
+            } else {
+                base_sol_corona
+            };
+
+            let is_primary_sol = body_pos.length_squared() < 1.0e24;
+            let (cor_atmo_cam, cor_atmo_unit, cor_atmo_radii) = if is_primary_sol {
+                (sol_atmo_cam_rel_h, sol_atmo_unit_dist, sol_atmo_radii_active)
+            } else {
+                (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
             };
 
             let new_u = SolarCoronaUniformData {
@@ -760,9 +796,9 @@ pub fn celestial_optics_system(
                     doppler_beta,
                 ),
                 doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, 0.0, 0.0),
-                atmo_cam_rel_and_h: sol_atmo_cam_rel_h,
-                atmo_unit_and_dist: sol_atmo_unit_dist,
-                atmo_radii_and_active: sol_atmo_radii_active,
+                atmo_cam_rel_and_h: cor_atmo_cam,
+                atmo_unit_and_dist: cor_atmo_unit,
+                atmo_radii_and_active: cor_atmo_radii,
             };
             if let Some(ref lut_h) = sol_atmo_lut_handle {
                 if corona_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {

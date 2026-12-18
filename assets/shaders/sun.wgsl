@@ -83,8 +83,8 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
         let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
         let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
         let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
-        final_chroma = mix(final_chroma, vec3<f32>(0.06, 0.28, 1.0), blue_t);
-        let blue_cap = select(28.0, 10.5, visor_mode > 0.5);
+        final_chroma = mix(final_chroma, vec3<f32>(0.18, 0.48, 1.0), blue_t);
+        let blue_cap = select(max(base_peak * 2.4, 38.0), max(base_peak * 1.4, 12.0), visor_mode > 0.5);
         final_peak = mix(final_peak, min(final_peak, blue_cap), blue_t);
     }
     return final_chroma * final_peak;
@@ -120,22 +120,27 @@ fn fragment(
     let obs_perp = length(obs_dir - obs_center * obs_cos);
     let psf_u = obs_perp / max(psf_rad, 1e-4);
     let core_psf = select(0.0, exp(-2.85 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
-    // Physical CIE inverse-square corneal/lens diffraction glow around blazing unresolved stars
-    // (tight incandescent pinpoint core + smooth translucent sapphire/solar radiance veil, ZERO fat ball!)
+    // Physical CIE inverse-square corneal/lens diffraction glow around blazing stars (Sol & Star S2):
+    // stays crisp and tight around the pinpoint core from afar, and hugs the resolved photosphere limb
+    // closely at near range (where the real 3D volumetric `SolarCorona` + HDR Bloom take over so the star
+    // looks incandescent and razor-sharp rather than a diffuse cloud!), turning off under [K] Solar Filter!
     let glare_amp = uniforms.atmo_radii_and_active.w;
     var optical_glare = 0.0;
     if glare_amp > 0.001 && obs_cos > 0.0 {
-        let glare_bound = 0.024;
+        let glare_bound = clamp(max(0.022, apparent_rad * 1.65), 0.022, 0.14);
         if obs_perp < glare_bound {
-            let edge_fade = smoothstep(glare_bound, glare_bound * 0.12, obs_perp);
-            let u_g = obs_perp / 0.0020;
-            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.38);
-            optical_glare = cie_veil * (0.14 * glare_amp) * edge_fade;
+            let limb_perp = max(obs_perp - apparent_rad * 0.96, 0.0);
+            let limb_span = max(glare_bound - apparent_rad * 0.96, 0.003);
+            let edge_fade = smoothstep(limb_span, limb_span * 0.15, limb_perp);
+            let u_g = limb_perp / max(0.0018, apparent_rad * 0.14);
+            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.85);
+            // Smoothly hand off from wide far-field diffraction veil to tight close-up limb sheen
+            let close_atten = mix(0.16, 0.08, smoothstep(0.003, 0.025, apparent_rad));
+            optical_glare = cie_veil * (close_atten * glare_amp) * edge_fade;
         }
     }
-    let psf = core_psf + optical_glare;
 
-    let hit_valid = hit_disk || (far_t > 0.01 && psf > 0.0004);
+    let hit_valid = hit_disk || (far_t > 0.01 && core_psf > 0.0004) || (optical_glare > 0.0004);
 
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;
@@ -205,7 +210,7 @@ fn fragment(
     // - On the far-field optical diffraction PSF halo (`hit_disk == false`): `alpha = 0.0` (100% pure
     //   additive starlight!) and `out.depth = 0.0` (NEVER punches a black depth hole out of the bright
     //   CMB behind it, while foreground planets in Opaque3d still cleanly eclipse it via GreaterEqual!).
-    let psf_contrib = psf * far_t;
+    let psf_contrib = core_psf * far_t + optical_glare;
     let detail = select(psf_contrib, max(disk_detail, psf_contrib), hit_disk);
     let alpha = select(0.0, 1.0, hit_disk);
     let peak_hdr = max(sol_hdr.r, max(sol_hdr.g, sol_hdr.b)) * detail;

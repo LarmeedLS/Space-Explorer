@@ -391,8 +391,9 @@ pub fn spawn_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut unified_flat_materials: ResMut<Assets<crate::stars::UnifiedSkyFlatMaterial>>,
+    mut unified_curved_materials: ResMut<Assets<crate::stars::UnifiedSkyCurvedMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
-    mut cmb_materials: ResMut<Assets<crate::stars::RealCmbMaterial>>,
     mut storage_buffers: ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>,
     mut celestial_mats: crate::celestial::CelestialMaterialAssets,
     mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
@@ -469,13 +470,16 @@ pub fn spawn_world(
         j2000_days,
     );
 
-    // 3. Spawn Procedural 12,000-star Cosmos & Real GPU CMB Sphere (Morgan-Keenan Blackbody Spectra)
-    //    Also uploads the exact same 12,000 stars to a ~0.5 MB GPU spatial buffer for 1:1 GR lensing!
-    let star_catalog_gpu = crate::stars::spawn_procedural_starfield(
+    // 3. Spawn the Single Unified Relativistic Sky & Geodesic Pass (Phase 4 / Step 4.1):
+    //    ONE 3D Milky Way + Sgr A* Nuclear Cluster spatial catalog & 6-level mip pyramid shared 1:1
+    //    between open space (`UnifiedSkyFlatDome`), curved GR spacetime (`UnifiedSkyCurvedDome`),
+    //    and per-pixel ship hull reflections (`ShipRelativisticSkyMaterial`)!
+    let star_catalog_gpu = crate::stars::spawn_unified_sky(
         &mut commands,
         &mut meshes,
+        &mut unified_flat_materials,
+        &mut unified_curved_materials,
         &mut star_materials,
-        &mut cmb_materials,
         &mut storage_buffers,
     );
 

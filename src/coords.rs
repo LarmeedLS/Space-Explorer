@@ -382,8 +382,10 @@ pub fn floating_origin_system(
                         250.0 * 149_597_870_700.0
                     };
                     if dist < glare_reach_m {
-                        // Room for smooth 0.024 rad CIE optical diffraction glare veil (V < -15!)
-                        0.026
+                        // Room for smooth CIE optical diffraction glare veil both far (0.026 rad)
+                        // and close up (`2.85 * apparent_rad` up to 0.25 rad) without proxy clipping!
+                        let close_glare_pad = (alpha_prime_env * 2.15).min(0.25);
+                        0.026_f64.max(close_glare_pad)
                     } else if dist < max_vis_ly * LIGHT_YEAR_M {
                         0.0028
                     } else {
