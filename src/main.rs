@@ -428,7 +428,12 @@ fn main() {
             Update,
             (
                 axial_rotation_system,
-                (planet_orbit_system, satellite_orbit_system).chain(),
+                (
+                    planet_orbit_system,
+                    satellite_orbit_system,
+                    flight::relativistic_kinematics_system,
+                )
+                    .chain(),
             )
                 .in_set(UpdateSimSet::CelestialDynamics),
         )

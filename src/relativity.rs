@@ -230,6 +230,152 @@ impl RelativisticState {
     }
 }
 
+/// Shared lightweight relativistic kinematics, proper clock, and gravitational redshift component
+/// usable by **any** dynamic entity in spacetime (player shuttle, probes, NPC ships, ejecta).
+///
+/// Pairs with `UniversalPosition`, optional `UniversalPositionResidual` (106-bit Knuth TwoSum),
+/// and optional `BodyVelocity` (kept automatically synced by `relativistic_kinematics_system` so
+/// optics, floating origin, targeting, and radar work identically on every dynamic relativistic entity).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct RelativisticKinematics {
+    /// Rapidity vector ζ in direction of motion (`dζ = (a_proper / c) dτ`, dimensionless).
+    pub rapidity: DVec3,
+    /// Physical coordinate velocity `v = c * tanh(||ζ||) * ζ_hat` (m/s).
+    pub velocity: DVec3,
+    /// Speed fraction `β = ||v|| / c` in `[0.0, 1.0)`.
+    pub beta: f64,
+    /// Special-relativistic Lorentz factor `γ = cosh(||ζ||) >= 1.0`.
+    pub gamma: f64,
+    /// Entity's onboard proper time clock `τ` (seconds in its own rest frame).
+    /// Advances as `dτ = dt_coord * grav_redshift_factor / gamma`.
+    pub proper_time: f64,
+    /// Local gravitational emission redshift factor `g_emit = sqrt(1 - r_s / r)` in `(0.0, 1.0]`.
+    /// Equals `1.0` in flat space and drops smoothly toward `0.0` approaching an Event Horizon.
+    pub grav_redshift_factor: f64,
+    /// Local gravitational time dilation factor `γ_grav = 1 / g_emit >= 1.0`.
+    pub grav_time_dilation: f64,
+    /// Magnitude of local gravitational acceleration `|a_grav|` (m/s²) on the last integration step.
+    pub current_grav_accel: f64,
+    /// Optional proper thrust acceleration vector in universal coordinates (m/s²).
+    /// `DVec3::ZERO` for ballistic free-fall probes/debris; non-zero for powered ships/drones.
+    pub proper_thrust_accel: DVec3,
+    /// Whether gravitational acceleration acts on this entity (true by default).
+    pub affected_by_gravity: bool,
+}
+
+impl Default for RelativisticKinematics {
+    fn default() -> Self {
+        Self {
+            rapidity: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            beta: 0.0,
+            gamma: 1.0,
+            proper_time: 0.0,
+            grav_redshift_factor: 1.0,
+            grav_time_dilation: 1.0,
+            current_grav_accel: 0.0,
+            proper_thrust_accel: DVec3::ZERO,
+            affected_by_gravity: true,
+        }
+    }
+}
+
+impl RelativisticKinematics {
+    /// Constructs a relativistic kinematics state from an initial 3-velocity `vel` (m/s) at `c`.
+    pub fn from_velocity(vel: DVec3, c: f64) -> Self {
+        let mut s = Self {
+            rapidity: rapidity_from_velocity(vel, c),
+            ..default()
+        };
+        s.update_from_rapidity(c);
+        s
+    }
+
+    /// Constructs a relativistic kinematics state directly from a rapidity vector `rapidity` at `c`.
+    #[allow(dead_code)]
+    pub fn from_rapidity(rapidity: DVec3, c: f64) -> Self {
+        let mut s = Self {
+            rapidity,
+            ..default()
+        };
+        s.update_from_rapidity(c);
+        s
+    }
+
+    /// Recomputes `beta`, `gamma`, and `velocity` from `rapidity` at active speed of light `c`.
+    #[inline]
+    pub fn update_from_rapidity(&mut self, c: f64) {
+        let zeta = self.rapidity.length();
+        if zeta < 1e-14 || c <= 0.0 {
+            self.beta = 0.0;
+            self.gamma = 1.0;
+            self.velocity = DVec3::ZERO;
+            return;
+        }
+        let dir = self.rapidity / zeta;
+        let beta = zeta.tanh();
+        self.beta = beta;
+        self.gamma = zeta.cosh();
+        self.velocity = dir * (beta * c);
+    }
+
+    /// Applies an instantaneous proper thrust acceleration `accel_proper` (m/s²) over proper time `d_tau`.
+    #[inline]
+    pub fn apply_proper_acceleration(&mut self, accel_proper: DVec3, d_tau: f64, c: f64) {
+        if d_tau <= 0.0 || c <= 0.0 || accel_proper.length_squared() <= 1e-24 {
+            return;
+        }
+        self.rapidity += (accel_proper / c) * d_tau;
+        self.update_from_rapidity(c);
+    }
+
+    /// Advances the entity's onboard proper time clock `τ` across coordinate time step `dt_coordinate`,
+    /// combining exact Special Relativistic (`1 / γ_sr`) and General Relativistic (`g_emit = 1 / γ_grav`)
+    /// time dilation.
+    #[inline]
+    pub fn advance_proper_clock(&mut self, dt_coordinate: f64) {
+        if dt_coordinate > 0.0 {
+            let g_emit = self.grav_redshift_factor.clamp(1e-6, 1.0);
+            let sr_gamma = self.gamma.max(1.0);
+            self.proper_time += dt_coordinate * (g_emit / sr_gamma);
+        }
+    }
+
+    /// Preserves physical 3-velocity when the speed of light `c` is tuned continuously via `O`/`P`.
+    pub fn preserve_velocity_on_c_change(&mut self, new_c: f64) {
+        let current_speed = self.velocity.length();
+        if current_speed < 1e-6 || new_c <= 0.0 {
+            self.rapidity = DVec3::ZERO;
+            self.update_from_rapidity(new_c);
+            return;
+        }
+        let dir = self.velocity / current_speed;
+        let new_beta = (current_speed / new_c).min(0.99999999);
+        self.rapidity = dir * new_beta.atanh();
+        self.update_from_rapidity(new_c);
+    }
+
+    /// Synchronizes the player shuttle's shared `RelativisticKinematics` mirror from its authoritative
+    /// `RelativisticState` and local gravitational field telemetry.
+    #[inline]
+    pub fn sync_from_shuttle(
+        &mut self,
+        rel_state: &RelativisticState,
+        grav_time_dilation: f64,
+        current_grav_accel: f64,
+    ) {
+        let g_td = grav_time_dilation.max(1.0);
+        self.rapidity = rel_state.rapidity;
+        self.velocity = rel_state.velocity;
+        self.beta = rel_state.beta;
+        self.gamma = rel_state.gamma;
+        self.proper_time = rel_state.proper_time;
+        self.grav_time_dilation = g_td;
+        self.grav_redshift_factor = (1.0 / g_td).clamp(1e-6, 1.0);
+        self.current_grav_accel = current_grav_accel;
+    }
+}
+
 /// System to toggle speed of light presets or continuously adjust c while holding O/P.
 /// Single canonical list of simulation time-scale presets (F6 / '[' slows down, F7 / ']' speeds up, F8 / '\' resets to 1.0x)
 pub const TIME_SCALE_PRESETS: &[f64] = &[0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0];
@@ -259,6 +405,7 @@ pub fn relativistic_config_system(
     mut config: ResMut<RelativisticConfig>,
     mut optics: ResMut<RelativisticOpticsConfig>,
     mut shuttle_query: Query<&mut RelativisticState>,
+    mut dyn_kin_query: Query<&mut RelativisticKinematics>,
 ) {
     let mut config_changed = false;
     let dt = time.delta_secs_f64();
@@ -336,6 +483,9 @@ pub fn relativistic_config_system(
     if config_changed {
         for mut state in shuttle_query.iter_mut() {
             state.preserve_velocity_on_c_change(config.c);
+        }
+        for mut kin in dyn_kin_query.iter_mut() {
+            kin.preserve_velocity_on_c_change(config.c);
         }
     }
 }

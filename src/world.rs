@@ -586,10 +586,14 @@ fn spawn_shuttle(
     initial_rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, crate::relativity::REAL_C);
     initial_rel_state.update_from_rapidity(crate::relativity::REAL_C);
 
+    let initial_kinematics =
+        crate::relativity::RelativisticKinematics::from_velocity(spawn_vel, crate::relativity::REAL_C);
+
     let shuttle_entity = commands
         .spawn((
             Shuttle::default(),
             initial_rel_state,
+            initial_kinematics,
             UniversalPosition(spawn_pos),
             Transform::from_rotation(spawn_rot),
             Visibility::default(),

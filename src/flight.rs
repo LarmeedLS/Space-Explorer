@@ -24,6 +24,7 @@ use attitude::{
 };
 use autopilot::resolve_local_reference_velocity;
 use gravity::{resolve_surface_collisions, step_gravity_and_position_integration};
+pub use gravity::relativistic_kinematics_system;
 
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::math::{DQuat, DVec3};
@@ -587,6 +588,7 @@ pub struct OptionalFlightResources<'w> {
     pub loading_tracker: Option<Res<'w, crate::ui::StartupLoadingTracker>>,
     pub epoch: Option<ResMut<'w, crate::ephemeris::RealTimeEpoch>>,
     pub step_state: Option<Res<'w, SimulationStepState>>,
+    pub grav_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
 }
 
 pub fn shuttle_input_system(
@@ -600,7 +602,13 @@ pub fn shuttle_input_system(
     target_query: TargetFlightQuery,
     celestial_query: CelestialFlightQuery,
     mut query: Query<
-        (&mut Shuttle, &mut RelativisticState, &mut UniversalPosition, &mut Transform),
+        (
+            &mut Shuttle,
+            &mut RelativisticState,
+            Option<&mut crate::relativity::RelativisticKinematics>,
+            &mut UniversalPosition,
+            &mut Transform,
+        ),
         (With<Shuttle>, Without<crate::celestial::NavTarget>),
     >,
     time: Res<Time>,
@@ -686,7 +694,7 @@ pub fn shuttle_input_system(
         }
     }
 
-    let in_autonomous_flight = query.iter().next().map(|(s, _, _, _)| {
+    let in_autonomous_flight = query.iter().next().map(|(s, _, _, _, _)| {
         matches!(
             s.autopilot_mode,
             AutopilotMode::Hyperdrive | AutopilotMode::Lorentz | AutopilotMode::OrbitInsert
@@ -710,7 +718,7 @@ pub fn shuttle_input_system(
 
     // Apply mouse sensitivity change if triggered (operates in both active flight and pause modes)
     if sens_change != 0.0 {
-        for (mut shuttle, _, _, _) in query.iter_mut() {
+        for (mut shuttle, _, _, _, _) in query.iter_mut() {
             let new_sens = (shuttle.mouse_sensitivity.x * (1.0 + sens_change)).clamp(0.00005, 0.0030);
             shuttle.mouse_sensitivity.x = new_sens;
             shuttle.mouse_sensitivity.y = new_sens;
@@ -722,14 +730,14 @@ pub fn shuttle_input_system(
     let boost_rate = 2.5_f64;
     let boost_dt = dt_real_wall as f64;
     if keyboard.pressed(KeyCode::Digit1) {
-        for (mut shuttle, _, _, _) in query.iter_mut() {
+        for (mut shuttle, _, _, _, _) in query.iter_mut() {
             shuttle.boost_accel_m_s2 =
                 (shuttle.boost_accel_m_s2 * (1.0 / boost_rate).powf(boost_dt))
                     .clamp(MIN_BOOST_ACCEL_M_S2, MAX_BOOST_ACCEL_M_S2);
         }
     }
     if keyboard.pressed(KeyCode::Digit2) {
-        for (mut shuttle, _, _, _) in query.iter_mut() {
+        for (mut shuttle, _, _, _, _) in query.iter_mut() {
             shuttle.boost_accel_m_s2 = (shuttle.boost_accel_m_s2 * boost_rate.powf(boost_dt))
                 .clamp(MIN_BOOST_ACCEL_M_S2, MAX_BOOST_ACCEL_M_S2);
         }
@@ -804,13 +812,13 @@ pub fn shuttle_input_system(
     }
 
     // 4. Update Camera Orbit / Look if Free-Look is active, or smooth return to center if not
-    let shuttle_sens = query.iter().next().map(|(s, _, _, _)| s.mouse_sensitivity.x).unwrap_or(0.0004);
+    let shuttle_sens = query.iter().next().map(|(s, _, _, _, _)| s.mouse_sensitivity.x).unwrap_or(0.0004);
     // Free orbit camera sensitivity matches the player's calibrated steering sensitivity 1:1,
     // eliminating pixel jumps on micro-movements
     let orbit_sens = shuttle_sens;
 
     if is_free_look || numpad_active {
-        let is_landed = query.iter().next().map_or(false, |(s, _, _, _)| s.landed_body.is_some());
+        let is_landed = query.iter().next().map_or(false, |(s, _, _, _, _)| s.landed_body.is_some());
         for mut cam in camera_query.iter_mut() {
             cam.target_look_yaw -= mouse_delta.x * orbit_sens;
             let pitch_max = if is_landed {
@@ -843,7 +851,7 @@ pub fn shuttle_input_system(
 
     // 4. If PAUSED: Freeze entire spaceship completely! No rotation, no movement, no physics!
     if pause.0 {
-        for (mut shuttle, _rel_state, mut upos, mut transform) in query.iter_mut() {
+        for (mut shuttle, _rel_state, _kin_opt, mut upos, mut transform) in query.iter_mut() {
             transform.translation = Vec3::ZERO;
             shuttle.smoothed_angular_speed_deg = 0.0;
             shuttle.prev_rotation = transform.rotation;
@@ -876,7 +884,7 @@ pub fn shuttle_input_system(
         return;
     }
 
-    for (mut shuttle, mut rel_state, mut upos, mut transform) in query.iter_mut() {
+    for (mut shuttle, mut rel_state, mut kin_opt, mut upos, mut transform) in query.iter_mut() {
         // Toggle Flight Assist (SAS attitude damping vs raw Newtonian tumble) with physical 'W' (KeyZ on AZERTY)
         if keyboard.just_pressed(KeyCode::KeyZ) {
             shuttle.flight_assist = !shuttle.flight_assist;
@@ -2877,6 +2885,16 @@ pub fn shuttle_input_system(
             strafe_input,
             vertical_input,
         );
+
+        // Keep shared `RelativisticKinematics` component synchronized on the player Shuttle
+        if let Some(ref mut kin) = kin_opt {
+            let grav_td = opt_res
+                .grav_field
+                .as_ref()
+                .map(|gf| gf.total_time_dilation)
+                .unwrap_or(1.0);
+            kin.sync_from_shuttle(&rel_state, grav_td, shuttle.current_grav_accel);
+        }
 
         transform.translation = Vec3::ZERO;
     }

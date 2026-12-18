@@ -1,12 +1,259 @@
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
-use crate::coords::UniversalPosition;
-use crate::relativity::{RelativisticConfig, RelativisticState};
+use crate::coords::{UniversalPosition, UniversalPositionResidual};
+use crate::relativity::{RelativisticConfig, RelativisticKinematics, RelativisticState};
 
 use super::{
     align_shuttle_to_surface, AutopilotMode, AutopilotPhase, CelestialFlightQuery, Shuttle,
-    TargetFlightQuery,
+    SimulationPause, SimulationStepState, TargetFlightQuery,
 };
+
+/// Lightweight stack-allocated snapshot of a gravitating celestial body for zero-allocation
+/// relativistic gravity & adaptive symplectic Leapfrog evaluation across arbitrary dynamic entities.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GravitatingSource {
+    pub pos_hi: DVec3,
+    pub vel: DVec3,
+    pub mass_kg: f64,
+    pub radius_m: f64,
+}
+
+/// Instantaneous gravitational acceleration, Schwarzschild emission redshift `g_emit`, and
+/// orbital angular frequency sampled at a 106-bit universal spacetime position.
+#[derive(Clone, Copy, Debug)]
+pub struct GravFieldSample {
+    pub accel: DVec3,
+    pub min_g_emit: f64,
+    pub max_omega: f64,
+    pub min_r: f64,
+}
+
+/// Pure, zero-allocation gravitational field evaluator shared across all dynamic relativistic
+/// entities (probes, NPC ships, ejecta). Computes exact Paczyński–Wiita gravity with 106-bit
+/// compensated relative vectors, local Schwarzschild emission redshift `g_emit = sqrt(1 - r_s / r)`,
+/// and maximum orbital angular frequency for adaptive symplectic substepping.
+pub fn evaluate_gravitational_field_at(
+    pos_hi: DVec3,
+    pos_lo: DVec3,
+    vel: DVec3,
+    sources: &[GravitatingSource],
+    back_dt: f64,
+    c: f64,
+) -> GravFieldSample {
+    let mut accel = DVec3::ZERO;
+    let mut min_g_emit = 1.0_f64;
+    let mut max_omega = 0.0_f64;
+    let mut min_r = f64::MAX;
+    let inv_c2 = if c > 0.0 { 1.0 / (c * c) } else { 0.0 };
+
+    for s in sources {
+        if s.mass_kg <= 0.0 {
+            continue;
+        }
+        let body_pos_sync = s.pos_hi - s.vel * back_dt;
+        let rel_to_body = crate::coords::relative_pos_compensated(body_pos_sync, pos_hi, pos_lo);
+        let r = rel_to_body.length();
+        let g = crate::relativity::paczynski_wiita_gravity(
+            DVec3::ZERO,
+            rel_to_body,
+            s.mass_kg,
+            s.radius_m,
+            c,
+        );
+        let g_mag = g.length();
+        if g_mag > 1e-3 {
+            let r_safe = r.max(1_000.0);
+            min_r = min_r.min(r_safe);
+            let v_rel_mag = (vel - s.vel).length().max(1_000.0);
+            let omega_g = (g_mag / r_safe).sqrt();
+            let omega_v = v_rel_mag / r_safe;
+            let omega_a = g_mag / v_rel_mag;
+            max_omega = max_omega.max(omega_g).max(omega_v).max(omega_a);
+        }
+        if inv_c2 > 0.0 && r > 1.0 {
+            let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * s.mass_kg * inv_c2;
+            if r_s > 0.0 {
+                // Local Schwarzschild gravitational redshift factor g_emit = sqrt(1 - r_s / r)
+                // Clamped at 1e-4 (γ_grav = 10,000) right at/inside r_s until Phase 2.1 Gullstrand-Painlevé.
+                let ratio = (r_s / r).min(1.0 - 1e-8);
+                let g_emit = (1.0 - ratio).max(1e-8).sqrt();
+                min_g_emit = min_g_emit.min(g_emit);
+            }
+        }
+        accel += g;
+    }
+
+    GravFieldSample {
+        accel,
+        min_g_emit,
+        max_omega,
+        min_r,
+    }
+}
+
+/// Integrates a single coordinate-time step `dt_coordinate` for any dynamic `RelativisticKinematics`
+/// entity using:
+/// 1. Optional relativistic proper thrust (`kin.proper_thrust_accel`)
+/// 2. Adaptive multi-substep 2nd-order symplectic Drift-Kick-Drift Leapfrog (up to 2048 substeps
+///    for tight compact-object orbits)
+/// 3. 106-bit Knuth TwoSum position accumulation (`add_compensated_dvec3`)
+/// 4. Exact combined SR + GR proper clock advancement (`dτ = dt_coord * g_emit / γ_sr`)
+pub fn integrate_relativistic_kinematics_step(
+    kin: &mut RelativisticKinematics,
+    pos_hi: &mut DVec3,
+    pos_lo: &mut DVec3,
+    sources: &[GravitatingSource],
+    dt_coordinate: f64,
+    c: f64,
+) {
+    if dt_coordinate <= 0.0 || c <= 0.0 {
+        return;
+    }
+
+    // 1. Sample initial gravitational field & local redshift g_emit
+    let start_sample = if kin.affected_by_gravity && !sources.is_empty() {
+        evaluate_gravitational_field_at(*pos_hi, *pos_lo, kin.velocity, sources, dt_coordinate, c)
+    } else {
+        GravFieldSample {
+            accel: DVec3::ZERO,
+            min_g_emit: 1.0,
+            max_omega: 0.0,
+            min_r: f64::MAX,
+        }
+    };
+    let start_g_mag = start_sample.accel.length();
+    kin.grav_redshift_factor = start_sample.min_g_emit.clamp(1e-4, 1.0);
+    kin.grav_time_dilation = 1.0 / kin.grav_redshift_factor;
+    kin.current_grav_accel = start_g_mag;
+
+    // 2. Apply optional proper thrust over this entity's local proper time step dτ
+    let has_thrust = kin.proper_thrust_accel.length_squared() > 1e-24;
+    if has_thrust {
+        let d_tau_entity = dt_coordinate * (kin.grav_redshift_factor / kin.gamma.max(1.0));
+        kin.apply_proper_acceleration(kin.proper_thrust_accel, d_tau_entity, c);
+    }
+
+    // 3. Adaptive symplectic Drift-Kick-Drift Leapfrog (free-fall) or single-step integration (powered)
+    let use_leapfrog = kin.affected_by_gravity && !has_thrust && !sources.is_empty();
+    let substeps: usize = if use_leapfrog && start_g_mag > 1e-3 && start_sample.min_r < f64::MAX {
+        ((start_sample.max_omega * dt_coordinate) / 0.04)
+            .ceil()
+            .clamp(1.0, 2048.0) as usize
+    } else {
+        1
+    };
+
+    if use_leapfrog {
+        let sub_dt = dt_coordinate / (substeps as f64);
+        let sub_half = 0.5 * sub_dt;
+        let mut last_sample = start_sample;
+        for step_i in 0..substeps {
+            crate::coords::add_compensated_dvec3(pos_hi, pos_lo, kin.velocity * sub_half);
+            let mid_back_dt = dt_coordinate - ((step_i as f64) + 0.5) * sub_dt;
+            let sample =
+                evaluate_gravitational_field_at(*pos_hi, *pos_lo, kin.velocity, sources, mid_back_dt, c);
+            last_sample = sample;
+            if sample.accel.length_squared() > 1e-12 {
+                kin.rapidity = crate::relativity::integrate_relativistic_acceleration(
+                    kin.rapidity,
+                    sample.accel,
+                    sub_dt,
+                    c,
+                );
+                kin.update_from_rapidity(c);
+            }
+            crate::coords::add_compensated_dvec3(pos_hi, pos_lo, kin.velocity * sub_half);
+            kin.grav_redshift_factor = sample.min_g_emit.clamp(1e-4, 1.0);
+            kin.grav_time_dilation = 1.0 / kin.grav_redshift_factor;
+            kin.advance_proper_clock(sub_dt);
+        }
+        kin.current_grav_accel = last_sample.accel.length();
+    } else {
+        if kin.affected_by_gravity && start_sample.accel.length_squared() > 1e-12 {
+            kin.rapidity = crate::relativity::integrate_relativistic_acceleration(
+                kin.rapidity,
+                start_sample.accel,
+                dt_coordinate,
+                c,
+            );
+            kin.update_from_rapidity(c);
+        }
+        crate::coords::add_compensated_dvec3(pos_hi, pos_lo, kin.velocity * dt_coordinate);
+        kin.advance_proper_clock(dt_coordinate);
+    }
+}
+
+/// Shared ECS dynamics system that integrates every non-player dynamic `RelativisticKinematics`
+/// entity (probes, NPC ships, relativistic ejecta) using the exact same adaptive symplectic Leapfrog,
+/// 106-bit TwoSum precision, and SR+GR proper-clock math as the player shuttle, then keeps
+/// `BodyVelocity` automatically synchronized for optics, floating origin, targeting, and radar.
+///
+/// Zero-cost early return (< 5 ns) when no external dynamic relativistic entities are present.
+pub fn relativistic_kinematics_system(
+    pause: Res<SimulationPause>,
+    config: Res<RelativisticConfig>,
+    step_state: Option<Res<SimulationStepState>>,
+    gravitating_query: Query<
+        (
+            &UniversalPosition,
+            &crate::celestial::CelestialBody,
+            Option<&crate::celestial::BodyVelocity>,
+        ),
+        Without<RelativisticKinematics>,
+    >,
+    mut dyn_query: Query<
+        (
+            &mut RelativisticKinematics,
+            &mut UniversalPosition,
+            Option<&mut UniversalPositionResidual>,
+            Option<&mut crate::celestial::BodyVelocity>,
+        ),
+        (Without<Shuttle>, Without<crate::celestial::KeplerOrbit>),
+    >,
+) {
+    if pause.0 || dyn_query.is_empty() {
+        return;
+    }
+    let dt_coordinate = step_state.as_ref().map(|s| s.dt_coordinate).unwrap_or(0.0);
+    if dt_coordinate <= 0.0 {
+        return;
+    }
+
+    // Collect gravitating celestial sources once into a stack buffer (zero heap allocation!)
+    let mut sources_buf = [GravitatingSource::default(); 64];
+    let mut source_count = 0usize;
+    for (upos, body, vel_opt) in gravitating_query.iter() {
+        if body.mass_kg <= 0.0 || source_count >= sources_buf.len() {
+            continue;
+        }
+        sources_buf[source_count] = GravitatingSource {
+            pos_hi: upos.0,
+            vel: vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
+            mass_kg: body.mass_kg,
+            radius_m: body.physical_radius,
+        };
+        source_count += 1;
+    }
+    let sources = &sources_buf[..source_count];
+
+    for (mut kin, mut upos, res_opt, vel_opt) in dyn_query.iter_mut() {
+        let mut pos_lo = res_opt.as_ref().map(|r| r.0).unwrap_or(DVec3::ZERO);
+        integrate_relativistic_kinematics_step(
+            &mut kin,
+            &mut upos.0,
+            &mut pos_lo,
+            sources,
+            dt_coordinate,
+            config.c,
+        );
+        if let Some(mut res) = res_opt {
+            res.0 = pos_lo;
+        }
+        if let Some(mut bvel) = vel_opt {
+            bvel.0 = kin.velocity;
+        }
+    }
+}
 
 /// Ground contact elevation offset for the Federal Corvette airframe:
 /// The 3D model spans 27.9m in height, with landing skids positioned 13.95m below the center.

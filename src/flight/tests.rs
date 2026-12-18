@@ -6481,3 +6481,189 @@ fn test_autopilot_scales_acceleration_and_standoff_with_custom_c() {
         );
     }
 }
+
+#[test]
+fn test_step12_shared_relativistic_kinematics_freefall_probe_and_npc_ship() {
+    use crate::coords::UniversalPositionResidual;
+    use crate::relativity::{RelativisticKinematics, REAL_C};
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(16),
+    ));
+    app.insert_resource(RelativisticConfig {
+        c: REAL_C,
+        time_scale: 1.0,
+    });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState {
+        d_tau: 1.0,
+        dt_coordinate: 1.0,
+        throttled_for_autopilot: false,
+    });
+
+    // Place Sagittarius A* at its real 26,670 ly coordinate (~2.52e20 m, where raw f64 ULP is ~56 km!)
+    let gc_origin = crate::stars::sgra_universal_position_m();
+    let sgra_mass = 4.30e6 * crate::gr::SOLAR_MASS_KG;
+    let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * sgra_mass / (REAL_C * REAL_C);
+    app.world_mut().spawn((
+        UniversalPosition(gc_origin),
+        crate::celestial::CelestialBody {
+            physical_radius: r_s,
+            mass_kg: sgra_mass,
+        },
+        crate::celestial::BodyVelocity(DVec3::ZERO),
+    ));
+
+    // 1. Fast NPC Ship cruising at 0.95 c in deep space near the Galactic Center (affected_by_gravity = false)
+    let npc_v0 = DVec3::new(0.95 * REAL_C, 0.0, 0.0);
+    let mut npc_kin = RelativisticKinematics::from_velocity(npc_v0, REAL_C);
+    npc_kin.affected_by_gravity = false;
+    let npc_gamma_expected = npc_kin.gamma;
+    let npc_start = gc_origin + DVec3::new(0.0, 1.0e15, 0.0);
+    let npc_ent = app
+        .world_mut()
+        .spawn((
+            npc_kin,
+            UniversalPosition(npc_start),
+            UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+        ))
+        .id();
+
+    // 2. Ballistic Free-Fall Probe in exact relativistic circular orbit at r = 10 r_s around Sgr A*
+    let r_orb = 10.0 * r_s;
+    let v_orb = compute_relativistic_circular_orbit_speed(sgra_mass, r_orb, r_s, REAL_C)
+        .expect("10 r_s must have a valid circular orbit");
+    let probe_orb_ent = app
+        .world_mut()
+        .spawn((
+            RelativisticKinematics::from_velocity(DVec3::new(0.0, 0.0, v_orb), REAL_C),
+            UniversalPosition(gc_origin + DVec3::new(r_orb, 0.0, 0.0)),
+            UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+        ))
+        .id();
+
+    // 3. Radially infalling probe starting at r = 4 r_s falling inward toward Sgr A*
+    let probe_fall_ent = app
+        .world_mut()
+        .spawn((
+            RelativisticKinematics::from_velocity(DVec3::new(-0.25 * REAL_C, 0.0, 0.0), REAL_C),
+            UniversalPosition(gc_origin + DVec3::new(4.0 * r_s, 0.0, 0.0)),
+            UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+        ))
+        .id();
+
+    // 4. Powered NPC ship firing constant 5,000,000 m/s² proper thrust in flat space
+    let mut powered_kin = RelativisticKinematics::default();
+    powered_kin.affected_by_gravity = false;
+    powered_kin.proper_thrust_accel = DVec3::new(0.0, 5_000_000.0, 0.0);
+    let powered_ent = app
+        .world_mut()
+        .spawn((
+            powered_kin,
+            UniversalPosition(DVec3::ZERO),
+            UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+        ))
+        .id();
+
+    app.add_systems(Update, relativistic_kinematics_system);
+
+    let g_emit_fall_start = (1.0 - 1.0 / 4.0_f64).sqrt();
+    // Run 100 coordinate seconds (100 steps of 1.0 s)
+    for _ in 0..100 {
+        app.update();
+    }
+
+    // Verify 1: Fast 0.95 c NPC Ship (exact SR proper clock, 106-bit displacement at 26.7 kly, BodyVelocity sync)
+    let npc_k = app.world().get::<RelativisticKinematics>(npc_ent).unwrap();
+    let npc_p = app.world().get::<UniversalPosition>(npc_ent).unwrap().0;
+    let npc_res = app.world().get::<UniversalPositionResidual>(npc_ent).unwrap().0;
+    let npc_bv = app.world().get::<crate::celestial::BodyVelocity>(npc_ent).unwrap().0;
+    let expected_tau = 100.0 / npc_gamma_expected;
+    assert!(
+        (npc_k.proper_time - expected_tau).abs() < 1e-6,
+        "0.95c NPC proper clock must match t/gamma: got {:.6}, expected {:.6}",
+        npc_k.proper_time,
+        expected_tau
+    );
+    let npc_disp = (npc_p - npc_start) + npc_res;
+    let expected_dx = 0.95 * REAL_C * 100.0;
+    assert!(
+        (npc_disp.x - expected_dx).abs() < 1.0,
+        "106-bit TwoSum displacement at 26.7 kly must stay sub-meter accurate: err = {:.3} m",
+        (npc_disp.x - expected_dx).abs()
+    );
+    assert!((npc_bv - npc_k.velocity).length() < 1e-6, "BodyVelocity must mirror RelativisticKinematics");
+
+    // Verify 2: Ballistic 10 r_s circular orbit probe around Sgr A*
+    let orb_k = app.world().get::<RelativisticKinematics>(probe_orb_ent).unwrap();
+    let orb_p = app.world().get::<UniversalPosition>(probe_orb_ent).unwrap().0;
+    let orb_res = app.world().get::<UniversalPositionResidual>(probe_orb_ent).unwrap().0;
+    let r_orb_final = ((orb_p - gc_origin) + orb_res).length();
+    assert!(
+        (r_orb_final - r_orb).abs() / r_orb < 0.005,
+        "10 r_s circular probe orbit around Sgr A* drifted: {:.3}%",
+        ((r_orb_final - r_orb).abs() / r_orb) * 100.0
+    );
+    let expected_g_emit_10 = (1.0 - 0.1_f64).sqrt();
+    assert!(
+        (orb_k.grav_redshift_factor - expected_g_emit_10).abs() < 0.005,
+        "10 r_s probe g_emit must match sqrt(0.9) ≈ 0.9487, got {:.5}",
+        orb_k.grav_redshift_factor
+    );
+    let expected_orb_tau = 100.0 * expected_g_emit_10 / orb_k.gamma;
+    assert!(
+        (orb_k.proper_time - expected_orb_tau).abs() < 0.15,
+        "Orbiting probe proper time must combine SR + GR dilation: got {:.4}, expected {:.4}",
+        orb_k.proper_time,
+        expected_orb_tau
+    );
+
+    // Verify 3: Infalling probe plunges deeper into Sgr A* well -> g_emit drops monotonically & γ_grav climbs
+    let fall_k = app.world().get::<RelativisticKinematics>(probe_fall_ent).unwrap();
+    let fall_p = app.world().get::<UniversalPosition>(probe_fall_ent).unwrap().0;
+    let fall_res = app.world().get::<UniversalPositionResidual>(probe_fall_ent).unwrap().0;
+    let r_fall_final = ((fall_p - gc_origin) + fall_res).length();
+    assert!(
+        r_fall_final < 3.5 * r_s,
+        "Infalling probe should plunge inward from 4 r_s, got {:.2} r_s",
+        r_fall_final / r_s
+    );
+    let expected_g_emit_fall = (1.0 - r_s / r_fall_final).sqrt();
+    assert!(
+        fall_k.grav_redshift_factor < g_emit_fall_start - 0.02
+            && (fall_k.grav_redshift_factor - expected_g_emit_fall).abs() < 0.005,
+        "Infalling probe g_emit must redden accurately as r -> r_s: start={:.4}, now={:.4}, expected={:.4}",
+        g_emit_fall_start,
+        fall_k.grav_redshift_factor,
+        expected_g_emit_fall
+    );
+    assert!(
+        fall_k.grav_time_dilation > 1.0 / g_emit_fall_start + 0.02,
+        "Infalling probe grav_time_dilation must increase approaching horizon"
+    );
+
+    // Verify 4: Powered NPC ship accelerates relativistically without exceeding c
+    let pow_k = app.world().get::<RelativisticKinematics>(powered_ent).unwrap();
+    assert!(
+        pow_k.beta > 0.70 && pow_k.beta < 1.0 && pow_k.gamma > 1.4,
+        "Powered NPC ship must accelerate relativistically with beta < 1: beta={:.6}, gamma={:.3}",
+        pow_k.beta,
+        pow_k.gamma
+    );
+
+    // Verify 5: Velocity preservation on custom `c` change
+    let mut c_test_kin = RelativisticKinematics::from_velocity(DVec3::new(30_000.0, 0.0, 0.0), REAL_C);
+    c_test_kin.preserve_velocity_on_c_change(60_000.0);
+    assert!(
+        (c_test_kin.velocity.x - 30_000.0).abs() < 1e-4 && (c_test_kin.beta - 0.5).abs() < 1e-6,
+        "RelativisticKinematics must preserve 3-velocity on c change: v={:.2}, beta={:.6}",
+        c_test_kin.velocity.x,
+        c_test_kin.beta
+    );
+}
