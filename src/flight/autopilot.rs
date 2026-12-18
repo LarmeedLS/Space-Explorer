@@ -150,20 +150,20 @@ pub fn target_arrival_distance(body_radius: f64, c: f64) -> f64 {
         // Sol (Sun, radius ~696,340 km): ~5.5 light-seconds (~1.65 million km)
         body_radius * 2.4
     } else if body_radius > 40_000_000.0 {
-        // Gas Giants (Jupiter, Saturn): 3.2 light-seconds (~960,000 km)
-        3.2 * c
+        // Gas Giants (Jupiter, Saturn): 3.2 light-seconds (~960,000 km; >= 3 R at low custom c)
+        (3.2 * c).max(body_radius * 3.0)
     } else if body_radius > 15_000_000.0 {
-        // Ice Giants (Uranus, Neptune): 1.5 light-seconds (~450,000 km)
-        1.5 * c
+        // Ice Giants (Uranus, Neptune): 1.5 light-seconds (~450,000 km; >= 3 R at low custom c)
+        (1.5 * c).max(body_radius * 3.0)
     } else if body_radius > 5_000_000.0 {
-        // Major Terrestrial (Terra, Venus): 0.6 light-seconds (~180,000 km)
-        0.6 * c
+        // Major Terrestrial (Terra, Venus): 0.6 light-seconds (~180,000 km; >= 3 R at low custom c)
+        (0.6 * c).max(body_radius * 3.0)
     } else if body_radius > 2_000_000.0 {
-        // Small Terrestrial (Mars, Mercury): 0.2 light-seconds (~60,000 km)
-        0.2 * c
+        // Small Terrestrial (Mars, Mercury): 0.2 light-seconds (~60,000 km; >= 3 R at low custom c)
+        (0.2 * c).max(body_radius * 3.0)
     } else if body_radius >= 1_000.0 {
-        // Moons & Minor Bodies (Luna, Phobos, Deimos, Dwarf Planets): 0.1 light-seconds (~30,000 km)
-        0.1 * c
+        // Moons & Minor Bodies (Luna, Phobos, Deimos, Dwarf Planets): 0.1 light-seconds (~30,000 km; >= 3 R at low custom c)
+        (0.1 * c).max(body_radius * 3.0)
     } else {
         // Orbital Stations & Probes (Station Alpha, future ISS/Hubble/JWST): 100 km clean standoff
         100_000.0
@@ -206,15 +206,20 @@ pub fn calculate_exponential_brake_stopping_distance(c: f64, theta: f64, k: f64,
     distance
 }
 
-/// Selects an adaptive proper acceleration (m/s²) based on trip distance so both short orbital/lunar
-/// hops and interplanetary/interstellar trips feel fast, responsive, and stop cleanly in one shot.
-/// - Short orbital / lunar hops (< 2 ls): scales briskly (`dist / 20`, 100 km/s² – 25 Mm/s², ~6–8 s transit).
-/// - Interplanetary & interstellar flights (>= 2 ls): full 25,000,000 m/s² relativistic drive.
+/// Selects an adaptive proper acceleration (m/s²) based on trip distance AND current speed of light `c`
+/// so both short orbital/lunar hops and interplanetary/interstellar trips feel fast, responsive, and
+/// maintain the exact same ~12 s rapidity ramp time (`c / a_max`) even when `c` is lowered via `KeyO`.
+/// - At `REAL_C`: short hops (< 2 ls) scale `dist / 20` in `[100 km/s², 25 Mm/s²]`; long hops use `25 Mm/s²`.
+/// - At lowered custom `c`: both bounds scale linearly by `c / REAL_C` so autopilot never rockets to `γ >> 1000`
+///   in a single frame!
 pub fn select_autopilot_proper_accel(dist_m: f64, _body_radius_m: f64, c: f64) -> f64 {
+    let c_scale = (c / crate::relativity::REAL_C).clamp(1e-6, 1.0);
+    let max_accel = 25_000_000.0 * c_scale;
+    let min_accel = 100_000.0 * c_scale;
     if dist_m < 2.0 * c {
-        (dist_m / 20.0).clamp(100_000.0, 25_000_000.0)
+        (dist_m / 20.0).clamp(min_accel, max_accel)
     } else {
-        25_000_000.0
+        max_accel
     }
 }
 
@@ -500,31 +505,61 @@ where
     let rel_vel_live = ship_vel - target_vel_now;
     let rel_speed_live = rel_vel_live.length();
 
-    // Lorentz Flipping / Decelerating: face retrograde with gentle cross-track corridor correction
+    // Lorentz Flipping / Decelerating: face exact momentum-space retrograde (`target_rap - ship_rap`)
+    // so when custom `c` makes planetary orbital speed relativistic (e.g. Terra at 0.48 c), braking
+    // stays 99.9% longitudinal at high γ instead of tilting 25° sideways and drifting millions of km!
     if mode == AutopilotMode::Lorentz
         && matches!(phase, AutopilotPhase::Flipping | AutopilotPhase::Decelerating)
     {
         if rel_speed_live <= 25.0 {
             return -live_dir;
         }
+        let ship_rap = if ship_gamma > 1.000_000_1 && ship_vel.length_squared() > 1e-6 {
+            ship_vel.normalize() * ship_gamma.acosh()
+        } else {
+            crate::relativity::rapidity_from_velocity(ship_vel, c)
+        };
+        let target_rap = crate::relativity::rapidity_from_velocity(target_vel_now, c);
+        let delta_rap = target_rap - ship_rap;
         let vel_dir = rel_vel_live / rel_speed_live;
-        let retro_dir = -vel_dir;
+        let retro_dir = if delta_rap.length_squared() > 1e-12 {
+            delta_rap.normalize()
+        } else {
+            -vel_dir
+        };
         if phase == AutopilotPhase::Decelerating && vel_dir.dot(live_dir) > 0.3 && rel_speed_live > 100.0 {
-            // Live target direction slightly ahead over short remaining braking time
-            let t_brake_rem = (remaining_dist / rel_speed_live.max(1.0)).min(120.0);
-            let (p_int, _) = predict_target(t_now + t_brake_rem);
+            // Predict target across the FULL remaining braking coordinate time (never capped at 120 s,
+            // since low-c interplanetary deceleration burns span days of coordinate time!).
+            let max_brake_t = plan.planned_coord_duration_s.max(120.0);
+            let mut t_brake_rem = (remaining_dist / rel_speed_live.max(1.0)).min(max_brake_t);
+            let mut p_int = target_pos_now;
+            for _ in 0..3 {
+                let (p_fut, _) = predict_target(t_now + t_brake_rem);
+                p_int = p_fut;
+                let d_fut = ((p_fut - ship_pos).length() - plan.planned_arrival_dist_m).max(0.0);
+                let v_coord = ship_vel.length().max(rel_speed_live).max(1.0);
+                let t_next = (d_fut / v_coord).min(max_brake_t);
+                t_brake_rem = 0.5 * t_brake_rem + 0.5 * t_next;
+            }
             let to_int = p_int - ship_pos;
             let int_dir = if to_int.length_squared() > 1.0 {
                 to_int.normalize()
             } else {
                 live_dir
             };
-            // Component of target line-of-sight perpendicular to velocity: tilting nose slightly
-            // toward +target_perp pushes the ship back onto the dead-center approach line while braking!
-            let target_perp = int_dir - vel_dir * int_dir.dot(vel_dir);
+            // Component of future intercept line-of-sight perpendicular to current travel axis `ship_dir`:
+            // tilting the retro-burn nose toward `+target_perp` pulls `ship_vel` dead-center onto `p_int`
+            // (and vanishes identically to 0 once `ship_dir == int_dir`!).
+            let ship_dir = if ship_vel.length_squared() > 1e-6 {
+                ship_vel.normalize()
+            } else {
+                vel_dir
+            };
+            let target_perp = int_dir - ship_dir * int_dir.dot(ship_dir);
             let perp_len = target_perp.length();
             if perp_len > 1e-5 {
-                let steer_weight = (perp_len * 2.5).min(0.18); // Max ~10.2° tilt -> >98% braking efficiency
+                let rap_gain = ship_gamma.max(1.0).acosh().max(1.0);
+                let steer_weight = (perp_len * 3.0 * rap_gain).min(0.22); // Max ~12.4° tilt -> >97.5% braking efficiency
                 return (retro_dir + (target_perp / perp_len) * steer_weight).normalize();
             }
         }
@@ -564,13 +599,13 @@ where
         };
     }
 
-    // Accelerating / Cruising: dynamic live orbital intercept + γ-invariant linear cross-track trim
+    // Accelerating / Cruising: exact fixed-point relativistic orbital intercept + smooth cross-track trim
     let accel = plan.planned_accel.max(50.0);
     let closing_speed = rel_vel_live.dot(live_dir).max(0.0);
-    let max_t_go = plan.planned_coord_duration_s.max(1.0);
+    let max_t_go = (plan.planned_coord_duration_s * 1.6).max(1.0);
     let light_time_min = remaining_dist / c.max(1.0);
 
-    let t_go_coord = if mode == AutopilotMode::Hyperdrive {
+    let mut t_go_coord = if mode == AutopilotMode::Hyperdrive {
         let t_kin = (((closing_speed * closing_speed + 2.0 * accel * remaining_dist).sqrt()
             - closing_speed)
             .max(0.0)
@@ -592,13 +627,12 @@ where
         t_kin.max(light_time_min).min(max_t_go)
     };
 
-    let (p_int, v_int) = predict_target(t_now + t_go_coord);
-
     // Regime A: Close-range sublight local orbital hop (e.g. Station Alpha around Terra, γ ≈ 1).
     // Uses constant feedforward `plan.launch_vel` (NEVER live `ship_vel * ship_gamma`!) so shared
     // host-planet orbital motion (37 km/s) cancels to 0 m with zero closed-loop oscillation.
     let local_sublight_hop = is_small_station || (ship_gamma < 1.15 && remaining_dist < 0.5 * c);
     if local_sublight_hop {
+        let (p_int, v_int) = predict_target(t_now + t_go_coord);
         let t_go_tau_eff = (t_go_coord / ship_gamma.max(1.0)).min(plan.planned_proper_duration_s.max(0.5));
         let v_launch_perp = plan.launch_vel - live_dir * plan.launch_vel.dot(live_dir);
         let eff_int = p_int - v_launch_perp * t_go_tau_eff;
@@ -624,10 +658,54 @@ where
     }
 
     // Regime B: Relativistic / interplanetary / interstellar cruise (up to γ = 30,000+ and beyond).
-    // In the inertial universal frame, aligning `ship_vel` with `p_int - ship_pos` hits the moving
-    // target dead-center at `t_now + t_go_coord`. Using the dimensionless, γ-invariant cross-track
-    // angle `sin(α) = |v_perp| / v_ref` keeps the nose rock-steady with exponential critically damped
-    // decay (impossible to bang-bang oscillate at any γ or time_scale).
+    // Solve fixed-point coordinate intercept `t_go` using exact closed-form relativistic acceleration
+    // + cruise kinematics from current `(γ_now, v_now)` so even 0.47 AU curved Keplerian drifts across
+    // multi-week low-c flights converge to sub-kilometer accuracy from launch all the way to drop!
+    let c2_over_a = (c * c) / accel;
+    let c_over_a = c / accel;
+    let g_now = ship_gamma.max(1.0);
+    let sh_now = (g_now * g_now - 1.0).max(0.0).sqrt();
+    let g_peak = plan.planned_peak_gamma.max(g_now);
+    let sh_peak = (g_peak * g_peak - 1.0).max(0.0).sqrt();
+    let v_peak = if g_peak > 1.000_001 {
+        c * (sh_peak / g_peak)
+    } else {
+        c
+    };
+
+    for _ in 0..8 {
+        let (p_fut, _) = predict_target(t_now + t_go_coord);
+        let d_int = ((p_fut - ship_pos).length() - plan.planned_arrival_dist_m).max(0.0);
+        let t_next = if mode == AutopilotMode::Hyperdrive {
+            if phase == AutopilotPhase::Cruising || g_now >= g_peak * 0.999 {
+                let v_coord = ship_vel.length().max(v_peak * 0.5).max(1.0);
+                (d_int / v_coord).min(max_t_go)
+            } else {
+                let d_accel_rem = c2_over_a * (g_peak - g_now).max(0.0);
+                if d_int <= d_accel_rem {
+                    let g_f = g_now + d_int / c2_over_a;
+                    let sh_f = (g_f * g_f - 1.0).max(0.0).sqrt();
+                    (c_over_a * (sh_f - sh_now).max(0.0)).min(max_t_go)
+                } else {
+                    let t_accel = c_over_a * (sh_peak - sh_now).max(0.0);
+                    let t_cruise = (d_int - d_accel_rem) / v_peak.max(1.0);
+                    (t_accel + t_cruise).min(max_t_go)
+                }
+            }
+        } else {
+            // Exact Lorentz remaining time: accelerate γ_now -> γ_mid, flip 4.5 s, decelerate γ_mid -> 1
+            let g_mid = ((d_int + c2_over_a * (g_now + 1.0)) / (2.0 * c2_over_a + 4.5 * c)).max(g_now);
+            let sh_mid = (g_mid * g_mid - 1.0).max(0.0).sqrt();
+            (c_over_a * (2.0 * sh_mid - sh_now).max(0.0) + 4.5 * g_mid).min(max_t_go)
+        };
+        if (t_next - t_go_coord).abs() < 0.05 {
+            t_go_coord = t_next;
+            break;
+        }
+        t_go_coord = t_next;
+    }
+    let (p_int, _) = predict_target(t_now + t_go_coord);
+
     let to_int = p_int - ship_pos;
     let los = if to_int.length_squared() > 1.0 {
         to_int.normalize()
@@ -643,8 +721,17 @@ where
             .max((accel * remaining_dist).sqrt().min(c) * 0.5)
             .max(500.0);
         let cross_ratio = v_perp_len / v_ref;
-        let max_bias = if ship_gamma > 1.5 { 0.08 } else { 0.25 };
-        let bias = (3.0 * cross_ratio).min(max_bias);
+        // Scale cross-track gain by current rapidity `θ = acosh(γ)` because turning a relativistic
+        // rapidity vector `ζ = θ * n` by angle `α` requires transverse impulse `Δζ_perp = θ * sin(α)`.
+        let rap_gain = g_now.acosh().max(1.0);
+        let max_bias = if ship_gamma > 25.0 {
+            0.18
+        } else if ship_gamma > 2.5 {
+            0.30
+        } else {
+            0.45
+        };
+        let bias = (3.0 * cross_ratio * rap_gain).min(max_bias);
         return (los - (v_perp / v_perp_len) * bias).normalize();
     }
 

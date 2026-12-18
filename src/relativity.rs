@@ -1,4 +1,4 @@
-use bevy::math::DVec3;
+use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
 
 pub const REAL_C: f64 = 299_792_458.0; // True speed of light in vacuum (m/s)
@@ -294,6 +294,21 @@ pub fn relativistic_config_system(
         let rate = 1.6_f64;
         config.c = (config.c * rate.powf(dt)).min(REAL_C);
         config_changed = true;
+    }
+
+    if keyboard.just_released(KeyCode::KeyO)
+        || keyboard.just_released(KeyCode::NumpadSubtract)
+        || keyboard.just_released(KeyCode::Minus)
+        || keyboard.just_released(KeyCode::KeyP)
+        || keyboard.just_released(KeyCode::NumpadAdd)
+        || keyboard.just_released(KeyCode::Equal)
+    {
+        info!(
+            "[RELATIVITY] Speed of light set: c = {:.2} m/s ({:.3} km/s, {:.6}x REAL c)",
+            config.c,
+            config.c / 1000.0,
+            config.c / REAL_C
+        );
     }
 
     // TIME SCALE / BULLET-TIME CONTROLS (driven by single canonical TIME_SCALE_PRESETS):
@@ -720,33 +735,170 @@ pub fn exact_penrose_bounding_cone(
     (penrose_dir, alpha_prime)
 }
 
-/// Computes the exact observer-frame relative rapidity for relativistic aberration and Doppler:
-/// - At sublight speeds (`beta < 0.05`, e.g., orbiting or hovering near Terra at 30 km/s), reduces to
-///   `rapidity_from_velocity(ship_vel - body_vel, c)` so comoving bodies have exact zero aberration.
-/// - At relativistic speeds (`beta >= 0.05`, up to `gamma > 10^6`), applies exact Lorentz transverse
-///   time dilation (`body_vel_perp / (gamma * c)`) instead of raw 3D vector subtraction `rapidity - body_vel/c`,
-///   which previously tilted `beta_hat` by `~0.00044°` (`17,500×` too big at `gamma = 229,000`) and
-///   slingshotted orbiting planets wildly across the sky inside the `0.0005°` aberration beam!
+/// Exact 3D Special Relativity decomposition of the composite Lorentz transformation between an
+/// observer moving with rapidity `ship_rapidity` (`S1`) and a target body/ship moving with rapidity
+/// `body_rapidity` (`S2`), both measured in the universal inertial frame `S0`:
+///
+///   `L(-body_rapidity) * L(ship_rapidity) = R_wigner * L(rel_rapidity_obs)`
+///
+/// Valid across ALL velocities from `0` to `0.999999999999 c` (`gamma > 10^12`) with zero
+/// catastrophic subtraction cancellation!
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelativeLorentzFrame {
+    /// Exact observer-frame relative rapidity vector (`u_rel_obs = -u_{body in obs}`):
+    /// drives exact relativistic aberration & Doppler in the observer's camera frame for any `v1, v2 < c`.
+    pub rel_rapidity_obs: DVec3,
+    /// Exact target-frame relative rapidity vector (`u_rel_body = +u_{obs in body} = R_wigner * rel_rapidity_obs`):
+    /// direction & rapidity of the observer expressed in the target's proper rest-frame axes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub rel_rapidity_body: DVec3,
+    /// Exact Lorentz-invariant relative Lorentz factor `gamma_rel = u_ship · u_body >= 1.0`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub rel_gamma: f64,
+    /// Exact Thomas–Wigner spatial rotation mapping observer-frame un-aberrated spatial vectors into
+    /// the target's rest-frame spatial axes (`DQuat::IDENTITY` for collinear boosts).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub wigner_rotation: DQuat,
+}
+
+/// Computes the exact, cancellation-free 3D Lorentz boost composition and Thomas–Wigner rotation
+/// between an observer boost `ship_rapidity` and a target boost `body_rapidity`.
+///
+/// Uses the strictly non-negative hyperbolic half-angle identities:
+///   `gamma_rel = cosh(z1 - z2) + 2 * sinh(z1) * sinh(z2) * sin²(theta / 2)`
+///   `u_rel_obs_par = sinh(z1 - z2) + 2 * cosh(z1) * sinh(z2) * sin²(theta / 2)`
+///   `u_rel_obs_perp = -sinh(z2) * (n2 - (n2 · n1) * n1)`
+/// and the exact Rhodes–Semon / Ungar half-angle Wigner rotation:
+///   `tan(omega_W / 2) = tanh(z1/2) * tanh(z2/2) * sin(theta) / (1 - tanh(z1/2) * tanh(z2/2) * cos(theta))`
+/// so both collinear (`theta = 0, pi`) and extreme `gamma > 10^11` regimes remain accurate to machine epsilon.
+pub fn compose_relative_lorentz_frame(
+    ship_rapidity: DVec3,
+    body_rapidity: DVec3,
+) -> RelativeLorentzFrame {
+    let z1 = ship_rapidity.length();
+    let z2 = body_rapidity.length();
+
+    if z2 < 1e-14 {
+        return RelativeLorentzFrame {
+            rel_rapidity_obs: ship_rapidity,
+            rel_rapidity_body: ship_rapidity,
+            rel_gamma: z1.cosh(),
+            wigner_rotation: DQuat::IDENTITY,
+        };
+    }
+    if z1 < 1e-14 {
+        return RelativeLorentzFrame {
+            rel_rapidity_obs: -body_rapidity,
+            rel_rapidity_body: -body_rapidity,
+            rel_gamma: z2.cosh(),
+            wigner_rotation: DQuat::IDENTITY,
+        };
+    }
+
+    let n1 = ship_rapidity / z1;
+    let n2 = body_rapidity / z2;
+    let diff_n = n1 - n2;
+    let sin2_half = (0.25 * diff_n.length_squared()).clamp(0.0, 1.0);
+    let cos_theta = (1.0 - 2.0 * sin2_half).clamp(-1.0, 1.0);
+    let cross_12 = n1.cross(n2);
+    let sin_theta = cross_12.length();
+
+    // Exact overflow-safe Wigner rotation quaternion `R_wigner` (uses bounded `tanh(z/2) in [0, 1)`!)
+    let wigner_rotation = if sin_theta > 1e-14 {
+        let th1 = (0.5 * z1).tanh();
+        let th2 = (0.5 * z2).tanh();
+        let prod = th1 * th2;
+        let num = prod * sin_theta;
+        // Cancellation-free denominator `1 - prod * cos(theta) = (1 - prod) + 2 * prod * sin²(theta/2) > 0`
+        let den = (1.0 - prod) + 2.0 * prod * sin2_half;
+        let omega = 2.0 * num.atan2(den);
+        let axis = cross_12 / sin_theta;
+        // Maps observer-frame un-aberrated vectors into target's rest-frame axes (`R_wigner * u_obs = u_body`)
+        DQuat::from_axis_angle(axis, -omega).normalize()
+    } else {
+        DQuat::IDENTITY
+    };
+
+    // Extreme overflow guard only if `z1 + z2 > 650` (`gamma1 * gamma2 > 1e282`)
+    if z1 + z2 > 650.0 {
+        let dz = z1 - z2;
+        let (rel_zeta, rel_dir_obs, rel_dir_body) = if sin2_half > 1e-15 {
+            let z_rel = (z1 + z2 + sin2_half.ln()).max(dz.abs());
+            (z_rel, n1, -n2)
+        } else if dz >= 0.0 {
+            (dz, n1, n1)
+        } else {
+            (-dz, -n1, -n1)
+        };
+        return RelativeLorentzFrame {
+            rel_rapidity_obs: rel_dir_obs * rel_zeta,
+            rel_rapidity_body: rel_dir_body * rel_zeta,
+            rel_gamma: rel_zeta.min(700.0).cosh(),
+            wigner_rotation,
+        };
+    }
+
+    let dz = z1 - z2;
+    let sh1 = z1.sinh();
+    let ch1 = z1.cosh();
+    let sh2 = z2.sinh();
+    let ch2 = z2.cosh();
+
+    // 1. Exact cancellation-free relative Lorentz factor `gamma_rel = u_ship · u_body >= 1.0`
+    let rel_gamma = dz.cosh() + 2.0 * sh1 * sh2 * sin2_half;
+
+    // 2. Observer-frame relative proper velocity `u_rel_obs = -u_{body in obs}`
+    let u_obs_par = dz.sinh() + 2.0 * ch1 * sh2 * sin2_half;
+    let n2_perp_n1 = n2 - n1 * cos_theta;
+    let u_rel_obs = n1 * u_obs_par - n2_perp_n1 * sh2;
+
+    // 3. Target-frame relative proper velocity `u_rel_body = +u_{obs in body}`
+    let u_body_par = dz.sinh() - 2.0 * ch2 * sh1 * sin2_half;
+    let n1_perp_n2 = n1 - n2 * cos_theta;
+    let u_rel_body = n2 * u_body_par + n1_perp_n2 * sh1;
+
+    let u_obs_mag = u_rel_obs.length();
+    if u_obs_mag < 1e-15 {
+        return RelativeLorentzFrame {
+            rel_rapidity_obs: DVec3::ZERO,
+            rel_rapidity_body: DVec3::ZERO,
+            rel_gamma: 1.0,
+            wigner_rotation: DQuat::IDENTITY,
+        };
+    }
+
+    let rel_zeta = u_obs_mag.asinh();
+    let u_body_mag = u_rel_body.length().max(1e-15);
+
+    RelativeLorentzFrame {
+        rel_rapidity_obs: (u_rel_obs / u_obs_mag) * rel_zeta,
+        rel_rapidity_body: (u_rel_body / u_body_mag) * rel_zeta,
+        rel_gamma,
+        wigner_rotation,
+    }
+}
+
+/// Computes the exact observer-frame relative rapidity for relativistic aberration and Doppler
+/// using full 3D Lorentz boost composition (`compose_relative_lorentz_frame`).
+///
+/// Exact for ANY combination of observer and target speeds (`0 <= v1, v2 < c`, up to `gamma > 10^12`):
+/// - Automatically gives exact zero relative rapidity for comoving observers at ANY speed (sublight or `0.9999c`).
+/// - Automatically applies exact Lorentz transverse time dilation at ultra-high `gamma` (e.g., `gamma = 229,042`
+///   past Terra's 30 km/s perpendicular orbit tilts the apex by only `~4.3e-10 rad`).
+/// - Automatically obeys Einstein 3D relativistic velocity addition when both observer and target move near `c`!
 pub fn exact_relative_rapidity(
     ship_rapidity: DVec3,
-    ship_vel: DVec3,
-    ship_beta: f64,
-    ship_gamma: f64,
+    _ship_vel: DVec3,
+    _ship_beta: f64,
+    _ship_gamma: f64,
     body_vel: DVec3,
     c: f64,
 ) -> DVec3 {
-    if body_vel.length_squared() < 1e-6 {
+    if body_vel.length_squared() < 1e-12 || c <= 0.0 {
         return ship_rapidity;
     }
-    let zeta = ship_rapidity.length();
-    if ship_beta < 0.05 || zeta < 1e-9 {
-        return rapidity_from_velocity(ship_vel - body_vel, c);
-    }
-    let beta_hat = ship_rapidity / zeta;
-    let body_beta = body_vel / c;
-    let body_par = beta_hat * body_beta.dot(beta_hat);
-    let body_perp = body_beta - body_par;
-    ship_rapidity - body_par - (body_perp / ship_gamma.max(1.0))
+    let body_rapidity = rapidity_from_velocity(body_vel, c);
+    compose_relative_lorentz_frame(ship_rapidity, body_rapidity).rel_rapidity_obs
 }
 
 /// Calculates the relativistic Doppler shift factor D = nu' / nu (legacy f32 helper kept for unit tests;
@@ -2096,5 +2248,146 @@ mod tests {
                 shifted_y
             );
         }
+    }
+
+    /// Reference 4x4 pure Lorentz boost matrix `L(zeta)` transforming a 4-vector `(t, x, y, z)` from
+    /// a frame at rest in `S_boost` to `S_0` (so `L(zeta) * (1, 0) = (cosh z, sinh z * n)`).
+    fn lorentz_boost_matrix_4x4(rapidity: DVec3) -> [[f64; 4]; 4] {
+        let z = rapidity.length();
+        if z < 1e-14 {
+            return [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+        }
+        let n = rapidity / z;
+        let g = z.cosh();
+        let sh = z.sinh();
+        let gm1 = g - 1.0;
+        let nv = [n.x, n.y, n.z];
+        let mut m = [[0.0_f64; 4]; 4];
+        m[0][0] = g;
+        for i in 0..3 {
+            m[0][i + 1] = sh * nv[i];
+            m[i + 1][0] = sh * nv[i];
+            for j in 0..3 {
+                let delta = if i == j { 1.0 } else { 0.0 };
+                m[i + 1][j + 1] = delta + gm1 * nv[i] * nv[j];
+            }
+        }
+        m
+    }
+
+    fn spatial_rot_matrix_4x4(q: DQuat) -> [[f64; 4]; 4] {
+        let ex = q * DVec3::X;
+        let ey = q * DVec3::Y;
+        let ez = q * DVec3::Z;
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, ex.x, ey.x, ez.x],
+            [0.0, ex.y, ey.y, ez.y],
+            [0.0, ex.z, ey.z, ez.z],
+        ]
+    }
+
+    fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+        let mut c = [[0.0_f64; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    c[i][j] += a[i][k] * b[k][j];
+                }
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn test_step11_exact_3d_lorentz_boost_composition_and_wigner_rotation() {
+        // 1. Verify FULL 4x4 Minkowski matrix identity:
+        //      L(-zeta_2) * L(zeta_1) == R_wigner * L(rel_rapidity_obs)
+        //    across arbitrary 3D non-collinear speeds (low speed, 0.9c perp, 0.99c oblique, head-on, comoving)!
+        let test_pairs: &[(DVec3, DVec3)] = &[
+            // Slow orbital vs relativistic ship
+            (DVec3::new(0.0, 0.0, -2.5), DVec3::new(1e-4, 2e-5, -5e-5)),
+            // Two ships at 0.90c perpendicular (classic strong Thomas-Wigner rotation ~42.88 deg!)
+            (DVec3::new(0.9_f64.atanh(), 0.0, 0.0), DVec3::new(0.0, 0.9_f64.atanh(), 0.0)),
+            // Oblique 3D relativistic flyby (0.85c vs 0.95c at arbitrary 3D angles)
+            (
+                DVec3::new(0.4, -0.7, 1.1).normalize() * 0.85_f64.atanh(),
+                DVec3::new(-0.6, 0.5, 0.3).normalize() * 0.95_f64.atanh(),
+            ),
+            // Ultra-relativistic oblique (0.999c vs 0.995c)
+            (
+                DVec3::new(1.0, 0.3, -0.5).normalize() * 0.999_f64.atanh(),
+                DVec3::new(-0.2, 0.9, 0.4).normalize() * 0.995_f64.atanh(),
+            ),
+            // Head-on relativistic collision (0.9c vs -0.9c -> exact beta_rel = 1.8 / 1.81)
+            (DVec3::new(0.9_f64.atanh(), 0.0, 0.0), DVec3::new(-0.9_f64.atanh(), 0.0, 0.0)),
+            // Exact comoving at 0.9999c (cancellation-free zero!)
+            (DVec3::new(0.0, 0.0, 5.3), DVec3::new(0.0, 0.0, 5.3)),
+            // Target moving fast while observer is stationary
+            (DVec3::ZERO, DVec3::new(0.0, 0.0, 2.2)),
+            // Observer moving fast while target is stationary
+            (DVec3::new(0.0, -3.1, 0.0), DVec3::ZERO),
+        ];
+
+        for &(z1, z2) in test_pairs {
+            let frame = compose_relative_lorentz_frame(z1, z2);
+            let lhs = mat4_mul(lorentz_boost_matrix_4x4(-z2), lorentz_boost_matrix_4x4(z1));
+            let rhs = mat4_mul(
+                spatial_rot_matrix_4x4(frame.wigner_rotation),
+                lorentz_boost_matrix_4x4(frame.rel_rapidity_obs),
+            );
+            let scale = frame.rel_gamma.max(1.0);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let err = (lhs[i][j] - rhs[i][j]).abs();
+                    assert!(
+                        err <= 1e-10 * scale,
+                        "4x4 Lorentz identity mismatch at ({i},{j}) for z1={z1:?}, z2={z2:?}: lhs={} rhs={} err={err:.3e}",
+                        lhs[i][j],
+                        rhs[i][j]
+                    );
+                }
+            }
+            // Verify Wigner rotation maps observer-frame relative rapidity onto target-frame relative rapidity
+            let mapped = frame.wigner_rotation * frame.rel_rapidity_obs;
+            assert!(
+                (mapped - frame.rel_rapidity_body).length() <= 1e-11 * frame.rel_rapidity_obs.length().max(1.0),
+                "R_wigner * rel_rapidity_obs must equal rel_rapidity_body ({:?} vs {:?})",
+                mapped,
+                frame.rel_rapidity_body
+            );
+        }
+
+        // 2. Verify exact Einstein velocity addition for 0.9c head-on vs 0.9c: beta_rel = 1.8 / 1.81
+        let z09 = 0.9_f64.atanh();
+        let head_on = compose_relative_lorentz_frame(DVec3::new(z09, 0.0, 0.0), DVec3::new(-z09, 0.0, 0.0));
+        let beta_rel = head_on.rel_rapidity_obs.length().tanh();
+        assert!((beta_rel - (1.8 / 1.81)).abs() < 1e-14);
+        assert!((head_on.rel_rapidity_obs.length() - 2.0 * z09).abs() < 1e-13);
+
+        // 3. Verify exact Thomas-Wigner angle for perpendicular 0.9c x 0.9c boosts (~42.88 deg)
+        let perp = compose_relative_lorentz_frame(DVec3::new(z09, 0.0, 0.0), DVec3::new(0.0, z09, 0.0));
+        let expected_wigner_rad = 2.0 * ((0.5 * z09).tanh().powi(2)).atan();
+        let (_, actual_angle) = perp.wigner_rotation.to_axis_angle();
+        assert!(
+            (actual_angle - expected_wigner_rad).abs() < 1e-12,
+            "Perp 0.9c x 0.9c Wigner angle must be {:.6} rad, got {:.6} rad",
+            expected_wigner_rad,
+            actual_angle
+        );
+
+        // 4. Verify extreme gamma = 70 billion comoving cancellation-free zero (no NaN / Inf!)
+        let z_warp = (7.0e10_f64).acosh();
+        let comoving_warp = compose_relative_lorentz_frame(
+            DVec3::new(0.0, 0.0, -z_warp),
+            DVec3::new(0.0, 0.0, -z_warp),
+        );
+        assert!(comoving_warp.rel_rapidity_obs.length() < 1e-12);
+        assert!((comoving_warp.rel_gamma - 1.0).abs() < 1e-12);
     }
 }

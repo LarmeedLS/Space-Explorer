@@ -5046,6 +5046,9 @@ fn test_autopilot_low_speed_of_light_no_clamp_panic() {
         for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
             let mut app = App::new();
             app.add_plugins(MinimalPlugins);
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ));
             app.insert_resource(ButtonInput::<KeyCode>::default());
             app.insert_resource(ButtonInput::<MouseButton>::default());
             app.init_resource::<Events<MouseMotion>>();
@@ -6106,5 +6109,375 @@ fn test_neutron_star_tight_orbit_stable_at_20x_and_50x_fast_forward() {
                 r0 / 1_000.0
             );
         }
+    }
+}
+
+#[test]
+fn test_autopilot_scales_acceleration_and_standoff_with_custom_c() {
+    let real_c = crate::relativity::REAL_C;
+    let low_c = 50_000.0_f64;
+    let demo_c = crate::relativity::DEMO_C;
+    let r_terra = 6_371_000.0_f64;
+    let r_jupiter = 71_492_000.0_f64;
+
+    // 1. Rapidity ramp rate `a_max / c` must remain invariant (~0.08339 rad/s, ~12 s ramp) at any custom c
+    let a_real = select_autopilot_proper_accel(1.0e11, r_terra, real_c);
+    let a_low = select_autopilot_proper_accel(1.0e11, r_terra, low_c);
+    let a_demo = select_autopilot_proper_accel(1.0e11, r_terra, demo_c);
+    assert!((a_real - 25_000_000.0).abs() < 1e-6);
+    assert!(
+        ((a_low / low_c) - (a_real / real_c)).abs() < 1e-9,
+        "Low-c rapidity ramp rate must match real c: {} vs {}",
+        a_low / low_c,
+        a_real / real_c
+    );
+    assert!(
+        ((a_demo / demo_c) - (a_real / real_c)).abs() < 1e-9,
+        "Demo-c rapidity ramp rate must match real c: {} vs {}",
+        a_demo / demo_c,
+        a_real / real_c
+    );
+
+    // 2. Arrival standoff must stay safely outside solid planetary radii (>= 3 R) even at very low c,
+    //    while remaining 100% unchanged at REAL_C!
+    assert_eq!(target_arrival_distance(r_terra, real_c), 0.6 * real_c);
+    assert_eq!(target_arrival_distance(r_jupiter, real_c), 3.2 * real_c);
+    assert!(
+        target_arrival_distance(r_terra, low_c) >= r_terra * 3.0,
+        "Terra standoff at c=50 km/s must stay outside surface!"
+    );
+    assert!(
+        target_arrival_distance(r_jupiter, low_c) >= r_jupiter * 3.0,
+        "Jupiter standoff at c=50 km/s must stay outside surface!"
+    );
+
+    // 3. End-to-end simulated flights at low custom c = 90 km/s toward a moving planet (`v = 29.8 km/s = 0.33 c`,
+    //    both head-on and tail-chase!) must arrive cleanly in ONE single burn/drop without multiple restarts!
+    let test_c = 90_000.0_f64;
+    for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
+        for &target_vx in &[-29_800.0_f64, 29_800.0_f64] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins);
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ));
+            app.insert_resource(ButtonInput::<KeyCode>::default());
+            app.insert_resource(ButtonInput::<MouseButton>::default());
+            app.init_resource::<Events<MouseMotion>>();
+            app.init_resource::<Events<MouseWheel>>();
+            app.insert_resource(RelativisticConfig {
+                c: test_c,
+                time_scale: 1.0,
+            });
+            app.insert_resource(SimulationPause(false));
+            app.insert_resource(SimulationStepState::default());
+            app.insert_resource(crate::navigation::NavigationComputer::default());
+
+            app.world_mut().spawn(Window::default());
+            app.world_mut().spawn((SpaceCamera::default(), Transform::default()));
+
+            let planet_pos = DVec3::new(350_000_000.0, 0.0, 0.0);
+            let planet_vel = DVec3::new(target_vx, 0.0, 0.0);
+            let planet_ent = app
+                .world_mut()
+                .spawn((
+                    UniversalPosition(planet_pos),
+                    crate::celestial::CelestialBody {
+                        physical_radius: r_terra,
+                        mass_kg: 0.0,
+                    },
+                    crate::celestial::BodyVelocity(planet_vel),
+                    crate::celestial::NavTarget {
+                        name: "Terra",
+                        classification: "Planet",
+                        radius_m: r_terra,
+                    },
+                    Transform::default(),
+                ))
+                .id();
+
+            {
+                let mut nav = app
+                    .world_mut()
+                    .resource_mut::<crate::navigation::NavigationComputer>();
+                nav.pending_target_entity = Some(planet_ent);
+            }
+
+            let shuttle_ent = app
+                .world_mut()
+                .spawn((
+                    Shuttle::default(),
+                    RelativisticState::default(),
+                    UniversalPosition(DVec3::ZERO),
+                    Transform::from_rotation(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)),
+                ))
+                .id();
+
+            app.add_systems(
+                Update,
+                (
+                    shuttle_time_system,
+                    shuttle_input_system,
+                    crate::navigation::navigation_targeting_system,
+                )
+                    .chain(),
+            );
+
+            // Warm-up frame so NavigationComputer locks Terra cleanly
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+
+            // Press H (Hyperdrive) or L (Lorentz) exactly like a player
+            let key = if mode == AutopilotMode::Hyperdrive {
+                KeyCode::KeyH
+            } else {
+                KeyCode::KeyL
+            };
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            {
+                let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                kb.release(key);
+                kb.clear_just_pressed(key);
+                kb.clear_just_released(key);
+            }
+
+            let mut accel_entries = 0u32;
+            let mut prev_phase = AutopilotPhase::Calculating;
+            let mut arrived = false;
+            let mut min_dist = f64::MAX;
+
+            for _ in 0..12_000 {
+                let dt_c = app.world().resource::<SimulationStepState>().dt_coordinate;
+                if dt_c > 0.0 {
+                    app.world_mut()
+                        .get_mut::<UniversalPosition>(planet_ent)
+                        .unwrap()
+                        .0 += planet_vel * dt_c;
+                }
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_millis(16));
+                app.update();
+
+                let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+                let p_ship = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0
+                    + s.position_residual;
+                let p_tgt = app.world().get::<UniversalPosition>(planet_ent).unwrap().0;
+                min_dist = min_dist.min((p_tgt - p_ship).length());
+                if s.autopilot_phase == AutopilotPhase::Accelerating
+                    && prev_phase != AutopilotPhase::Accelerating
+                {
+                    accel_entries += 1;
+                }
+                prev_phase = s.autopilot_phase;
+                if s.autopilot_mode == AutopilotMode::Off {
+                    arrived = true;
+                    break;
+                }
+            }
+
+            assert!(
+                arrived,
+                "{:?} (target_vx={}) at c=90 km/s failed to arrive (last phase={:?}, accel_entries={}, ship_v={:?}, dist={:.1} km, ang_v={:?})",
+                mode,
+                target_vx,
+                prev_phase,
+                accel_entries,
+                app.world().get::<RelativisticState>(shuttle_ent).unwrap().velocity,
+                (app.world().get::<UniversalPosition>(planet_ent).unwrap().0
+                    - app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0)
+                    .length()
+                    / 1000.0,
+                app.world().get::<Shuttle>(shuttle_ent).unwrap().angular_velocity
+            );
+            assert_eq!(
+                accel_entries, 1,
+                "{:?} (target_vx={}) at c=90 km/s should arrive in ONE burn/drop, not {} restarts!",
+                mode, target_vx, accel_entries
+            );
+            assert!(
+                min_dist > r_terra * 1.1,
+                "{:?} (target_vx={}) at c=90 km/s came too close to Terra surface: {:.1} km",
+                mode,
+                target_vx,
+                min_dist / 1000.0
+            );
+        }
+    }
+
+    // 4. Real curved Keplerian interplanetary Terra -> Mars (~1.0 AU, 0.47 AU curved orbital drift!)
+    //    at c = 61.7 km/s (Earth moving at 0.48 c, Mars orbiting Sol at 0.39 c) & 10x time_scale:
+    //    both Hyperdrive and Lorentz must arrive cleanly in ONE single burn/drop!
+    let low_interplanetary_c = 61_698.15_f64;
+    let r_mars = 3_389_500.0_f64;
+    for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(16),
+        ));
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.init_resource::<Events<MouseMotion>>();
+        app.init_resource::<Events<MouseWheel>>();
+        app.insert_resource(RelativisticConfig {
+            c: low_interplanetary_c,
+            time_scale: 10.0,
+        });
+        app.insert_resource(SimulationPause(false));
+        app.insert_resource(SimulationStepState::default());
+        app.insert_resource(crate::navigation::NavigationComputer::default());
+
+        app.world_mut().spawn(Window::default());
+        app.world_mut().spawn((SpaceCamera::default(), Transform::default()));
+
+        let terra_orbit = crate::celestial::KeplerOrbit::circular(
+            None,
+            149_597_870_700.0,
+            0.0,
+            365.256 * 86_400.0,
+            0.0,
+        );
+        let (terra_p0, terra_v0) = terra_orbit.evaluate_state_at_time(0.0);
+        app.world_mut().spawn((
+            UniversalPosition(terra_p0),
+            crate::celestial::CelestialBody {
+                physical_radius: r_terra,
+                mass_kg: 0.0,
+            },
+            crate::celestial::BodyVelocity(terra_v0),
+            terra_orbit,
+            Transform::default(),
+        ));
+
+        let mars_orbit = crate::celestial::KeplerOrbit::circular(
+            None,
+            227_939_200_000.0,
+            0.0,
+            686.98 * 86_400.0,
+            0.7,
+        );
+        let (mars_p0, mars_v0) = mars_orbit.evaluate_state_at_time(0.0);
+        let mars_ent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(mars_p0),
+                crate::celestial::CelestialBody {
+                    physical_radius: r_mars,
+                    mass_kg: 0.0,
+                },
+                crate::celestial::BodyVelocity(mars_v0),
+                mars_orbit,
+                crate::celestial::NavTarget {
+                    name: "Mars",
+                    classification: "Planet",
+                    radius_m: r_mars,
+                },
+                Transform::default(),
+            ))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<crate::navigation::NavigationComputer>()
+            .pending_target_entity = Some(mars_ent);
+
+        let mut init_rel = RelativisticState::default();
+        init_rel.rapidity =
+            crate::relativity::rapidity_from_velocity(terra_v0, low_interplanetary_c);
+        init_rel.update_from_rapidity(low_interplanetary_c);
+
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                Shuttle::default(),
+                init_rel,
+                UniversalPosition(terra_p0 + DVec3::new(0.0, 20_000_000.0, 0.0)),
+                Transform::default(),
+            ))
+            .id();
+
+        app.add_systems(
+            Update,
+            (
+                shuttle_time_system,
+                crate::celestial::planet_orbit_system,
+                shuttle_input_system,
+                crate::navigation::navigation_targeting_system,
+            )
+                .chain(),
+        );
+
+        // Warm-up frame
+        app.update();
+
+        // Press H or L
+        let key = if mode == AutopilotMode::Hyperdrive {
+            KeyCode::KeyH
+        } else {
+            KeyCode::KeyL
+        };
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(key);
+            kb.clear_just_pressed(key);
+            kb.clear_just_released(key);
+        }
+
+        let mut accel_entries = 0u32;
+        let mut prev_phase = AutopilotPhase::Calculating;
+        let mut arrived = false;
+        let mut min_dist = f64::MAX;
+
+        for _ in 0..8_000 {
+            app.update();
+            let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+            let p_ship = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0
+                + s.position_residual;
+            let p_tgt = app.world().get::<UniversalPosition>(mars_ent).unwrap().0;
+            min_dist = min_dist.min((p_tgt - p_ship).length());
+            if s.autopilot_phase == AutopilotPhase::Accelerating
+                && prev_phase != AutopilotPhase::Accelerating
+            {
+                accel_entries += 1;
+            }
+            prev_phase = s.autopilot_phase;
+            if s.autopilot_mode == AutopilotMode::Off {
+                arrived = true;
+                break;
+            }
+        }
+
+        let final_dist = (app.world().get::<UniversalPosition>(mars_ent).unwrap().0
+            - app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0)
+            .length();
+        assert!(
+            arrived,
+            "Keplerian {:?} Terra->Mars at c=61.7 km/s failed to arrive (phase={:?}, accel_entries={}, dist={:.1} km)",
+            mode,
+            prev_phase,
+            accel_entries,
+            final_dist / 1000.0
+        );
+        assert_eq!(
+            accel_entries, 1,
+            "Keplerian {:?} Terra->Mars at c=61.7 km/s must arrive in 1 burn/drop, got {} restarts! (final_dist={:.1} km)",
+            mode,
+            accel_entries,
+            final_dist / 1000.0
+        );
+        assert!(
+            min_dist > r_mars * 1.1,
+            "Keplerian {:?} Terra->Mars at c=61.7 km/s came too close to Mars surface: {:.1} km",
+            mode,
+            min_dist / 1000.0
+        );
     }
 }

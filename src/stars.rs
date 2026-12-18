@@ -162,7 +162,7 @@ impl Material for UnifiedSkyCurvedMaterial {
     ) -> Result<(), SpecializedMeshPipelineError> {
         descriptor.primitive.cull_mode = None;
         if let Some(ds) = descriptor.depth_stencil.as_mut() {
-            ds.depth_write_enabled = true;
+            ds.depth_write_enabled = false;
             ds.depth_compare = CompareFunction::GreaterEqual;
         }
         Ok(())
@@ -1581,6 +1581,7 @@ pub fn spawn_unified_sky(
             half_extents: Vec3A::splat(370_000.0),
         },
         NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
     ));
 
     // 2. Flat-space razor-sharp pinpoint starfield (`starfield.wgsl` — hidden atomically when `UnifiedSkyCurvedDome` is active!)
@@ -1612,6 +1613,7 @@ pub fn spawn_unified_sky(
             half_extents: Vec3A::splat(400_000.0),
         },
         NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
     ));
 
     // 3. Curved-spacetime SINGLE UNIFIED pass (active near Black Holes, Neutron Stars, and Wormholes:
@@ -1635,6 +1637,7 @@ pub fn spawn_unified_sky(
             half_extents: Vec3A::splat(370_000.0),
         },
         NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
     ));
 
     // 4. Local 4,000-star Sgr A* Nuclear Star Cluster for open-space Galactic Core approach (`5.5 .. 600 ly`,
@@ -1672,6 +1675,7 @@ pub fn spawn_unified_sky(
             half_extents: Vec3A::splat(400_000.0),
         },
         NoFrustumCulling,
+        bevy::pbr::NotShadowCaster,
     ));
 
     commands.insert_resource(StarCatalogLensingState {
@@ -3451,7 +3455,7 @@ mod tests {
         assert!(common_wgsl.contains("fn eval_curved_unified_sky("));
         assert!(common_wgsl.contains("if star_gain < 1e-4"));
         assert!(!flat_wgsl.contains("@builtin(frag_depth)"), "Flat sky shader must omit @builtin(frag_depth) to keep hardware Early-Z");
-        assert!(curved_wgsl.contains("@builtin(frag_depth)"), "Curved sky shader must write exact foreground horizon/NS/torus depth");
+        assert!(!curved_wgsl.contains("@builtin(frag_depth)"), "Curved sky shader must omit @builtin(frag_depth) to keep hardware Early-Z and prevent Z-cull photon-ring bleedthrough");
     }
 
     #[test]
