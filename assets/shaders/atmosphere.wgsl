@@ -5,6 +5,8 @@
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::spectral_reflected_sunlight_rgb
 #import space_explorer::atmosphere_common::{
@@ -37,6 +39,10 @@ struct AtmosphereUniformData {
     mie_ext_and_g: vec4<f32>,
     abs_beta_and_center: vec4<f32>,
     abs_width_sun_rad_scale: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> planet rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective planet velocity boost for universal retarded depth: xyz = beta, w = gamma
+    body_beta_and_gamma: vec4<f32>,
 }
 
 struct AtmoShellFragOut {
@@ -71,9 +77,10 @@ fn fragment(
     let visor_tint = atmo.sun_dir_and_twilight.w;
     let sun_intensity = atmo.color_and_alpha.a;
 
-    // 1. Per-pixel camera ray un-aberration into the planet's rest frame
+    // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into the planet's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rd = unaberrate_ray_from_rapidity(obs_dir, atmo.aber_rapidity_and_beta.xyz);
+    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, atmo.aber_rapidity_and_beta.xyz);
+    let rd = apply_wigner_quat(rest_dir, atmo.wigner_quat);
 
     // 2. Millimeter-exact analytical intersections with outer atmosphere and inner solid planet
     let hit_atmo = intersect_ray_planet_exact(ro, rd, r_atmo, h_atmo, c_unit, dist_m);
@@ -168,7 +175,7 @@ fn fragment(
         color = (phys.inscatter + phys.spot_inscatter) * visor_tint;
     } else {
         let d_pixel = doppler_from_rest_dir(
-            rd,
+            rest_dir,
             atmo.flight_dir_and_gamma.xyz,
             atmo.aber_rapidity_and_beta.w,
             atmo.flight_dir_and_gamma.w,
@@ -196,8 +203,9 @@ fn fragment(
 
     // 6. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres
     let t_depth_raw = select(t_end * 0.995, t_start, outside_atmo);
+    let t_depth_univ = body_rest_t_to_univ_depth(t_depth_raw, rd, atmo.body_beta_and_gamma);
     var out: AtmoShellFragOut;
     out.color = vec4<f32>(color, opacity);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_raw, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }

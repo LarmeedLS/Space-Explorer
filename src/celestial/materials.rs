@@ -142,8 +142,17 @@ mod solar_materials {
         pub atmo_cam_rel_and_h: Vec4,
         /// Foreground atmospheric planet: xyz = exact f64 unit dir from cam toward planet, w = exact f64 dist (m)
         pub atmo_unit_and_dist: Vec4,
-        /// Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
+        /// Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = far glare
         pub atmo_radii_and_active: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> star rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective star velocity boost for exact universal-frame retarded depth conversion: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
+        /// Per-star General Relativistic frequency shift: X = `g_emit * g_obs` (`<= 0.0` defaults to `1.0`)
+        pub rel_gr_params: Vec4,
+        /// Foreground Black Hole shadow eclipse cone in observer frame:
+        /// XYZ = unit observed direction toward foreground BH center (`(0,0,0)` if none), W = `cos(alpha_shadow)`
+        pub bh_shadow_dir_and_cos: Vec4,
     }
 
     /// Custom GPU Material for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`):
@@ -202,7 +211,7 @@ mod solar_materials {
         pub aber_rapidity_and_inside: Vec4,
         /// xyz: unit flight direction, w: beta (0 if F5 OFF)
         pub flight_dir_and_beta: Vec4,
-        /// x: gamma (>= 1.0), y: visor_mode, z: reserved, w: reserved
+        /// x: gamma (>= 1.0), y: visor_mode, z: grav_freq_ratio (`g_emit * g_obs`), w: reserved
         pub doppler_params: Vec4,
         /// Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
         pub atmo_cam_rel_and_h: Vec4,
@@ -210,6 +219,12 @@ mod solar_materials {
         pub atmo_unit_and_dist: Vec4,
         /// Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
         pub atmo_radii_and_active: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> star rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective star velocity boost for universal retarded depth: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
+        /// Foreground Black Hole shadow eclipse cone in observer frame: XYZ = unit obs dir, W = cos(alpha_shadow)
+        pub bh_shadow_dir_and_cos: Vec4,
     }
 
     /// Custom GPU Material for Sol's per-pixel relativistic volumetric corona (`assets/shaders/solar_corona.wgsl`)
@@ -289,6 +304,10 @@ mod solar_materials {
         pub mie_ext_and_g: Vec4,
         pub abs_beta_and_center: Vec4,
         pub abs_width_sun_rad_scale: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> planet rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective planet velocity boost for universal retarded depth: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
     }
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced physical planetary atmospheres
@@ -378,6 +397,12 @@ mod solar_materials {
         /// Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad),
         /// w = style (0 = rocky/icy diurnal, 1 = gas/ice giant belts & zones, 2 = volcanic Io, 3 = greenhouse)
         pub thermal_profile: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> planet rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective body velocity boost for exact universal-frame retarded depth conversion: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
+        /// Per-object General Relativistic frequency shift: X = `g_emit * g_obs` (`<= 0.0` defaults to `1.0`)
+        pub rel_gr_params: Vec4,
     }
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
@@ -424,6 +449,10 @@ mod solar_materials {
         pub sun_dir_local_and_pad: Vec4,
         /// XYZ = `r_planet / ellipsoid_radii` (`(1, 1, 1)` for spheres, exact triaxial shadow for Haumea), W = pad
         pub ellipsoid_inv_scale_and_pad: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> host planet rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective host planet velocity boost for universal retarded depth: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
     }
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced planetary ring systems (e.g. Saturn)
@@ -499,6 +528,10 @@ mod solar_materials {
         /// Secondary analytical eclipse occluder
         pub eclipse_occ1_rel_and_r: Vec4,
         pub eclipse_occ1_params: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> Terra rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective Terra velocity boost for universal retarded depth: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -571,6 +604,10 @@ mod solar_materials {
         /// Secondary analytical eclipse occluder
         pub eclipse_occ1_rel_and_r: Vec4,
         pub eclipse_occ1_params: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion (observer un-aberrated -> Terra rest-frame axes)
+        pub wigner_quat: Vec4,
+        /// Effective Terra velocity boost for universal retarded depth: XYZ = beta, W = gamma
+        pub body_beta_and_gamma: Vec4,
     }
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer

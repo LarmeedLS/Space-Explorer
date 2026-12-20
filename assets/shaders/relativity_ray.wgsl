@@ -448,6 +448,42 @@ fn project_obs_depth(
     return clamp(clip_pos.z / max(clip_pos.w, 1e-6), 0.0, 1.0);
 }
 
+// Applies exact Thomas-Wigner spatial rotation quaternion (`wigner_quat`) from observer-frame
+// un-aberrated axes into the body's proper rest-frame axes, safely defaulting to identity if zero.
+// Never thresholds near `w == 1` (since `acos(0.9999995) * 2 = 0.002 rad ~ 3.5 px` would snap!).
+fn apply_wigner_quat(rest_dir: vec3<f32>, wigner_quat: vec4<f32>) -> vec3<f32> {
+    if dot(wigner_quat, wigner_quat) < 0.5 {
+        return rest_dir;
+    }
+    return normalize(quat_rotate(wigner_quat, rest_dir));
+}
+
+// Converts a body-rest-frame backward null ray distance `t_hit_body` into the exact universal-frame
+// retarded light-travel distance `t_hit_0 = t_hit_body * gamma_b * (1 - dot(beta_b, d_body))`,
+// using the strictly non-negative cancellation-free cross-product form when `dot(beta_b, d_body) > 0`.
+// Guarantees monotonic, physically exact Reversed-Z depth ordering across stationary and relativistic
+// (`0.5c - 0.995c`) bodies alike, with a 1-ALU fast-out when `gamma_b <= 1.000001`.
+fn body_rest_t_to_univ_depth(
+    t_hit_body: f32,
+    body_world_dir: vec3<f32>,
+    body_beta_and_gamma: vec4<f32>,
+) -> f32 {
+    let gamma_b = body_beta_and_gamma.w;
+    if gamma_b <= 1.000001 {
+        return t_hit_body;
+    }
+    let beta_b = body_beta_and_gamma.xyz;
+    let b_dot_d = dot(beta_b, body_world_dir);
+    var scale = 1.0;
+    if b_dot_d <= 0.0 {
+        scale = gamma_b * (1.0 - b_dot_d);
+    } else {
+        let cr = cross(beta_b, body_world_dir);
+        scale = (1.0 / gamma_b + gamma_b * dot(cr, cr)) / max(1.0 + b_dot_d, 1e-4);
+    }
+    return t_hit_body * max(scale, 1e-4);
+}
+
 // Exact analytical finite-solar-disk circle-circle overlap visibility fraction in [0, 1].
 fn eval_solar_disk_visibility_wgsl(alpha: f32, r_occ: f32, r_sun: f32) -> f32 {
     let rs = max(r_sun, 1e-6);

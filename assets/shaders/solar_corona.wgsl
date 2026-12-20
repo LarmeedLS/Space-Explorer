@@ -5,6 +5,8 @@
     doppler_from_rest_dir,
     intersect_ray_planet_exact,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::spectral_solar_blackbody_chroma
 #import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
@@ -22,7 +24,7 @@ struct SolarCoronaUniform {
     aber_rapidity_and_inside: vec4<f32>,
     // xyz: unit flight direction, w: beta (0.0 when F5 Doppler OFF)
     flight_dir_and_beta: vec4<f32>,
-    // x: gamma (>= 1.0), y: visor_mode, z: reserved, w: reserved
+    // x: gamma (>= 1.0), y: visor_mode, z: grav_freq_ratio (`g_emit * g_obs`, <= 0 defaults to 1.0), w: reserved
     doppler_params: vec4<f32>,
     // Foreground atmospheric planet: xyz = cam offset from planet center (m), w = exact f64 h_planet (m)
     atmo_cam_rel_and_h: vec4<f32>,
@@ -30,6 +32,12 @@ struct SolarCoronaUniform {
     atmo_unit_and_dist: vec4<f32>,
     // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0, w = pad
     atmo_radii_and_active: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> star rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective star boost for universal retarded depth: xyz = beta_body, w = gamma_body
+    body_beta_and_gamma: vec4<f32>,
+    // Foreground Black Hole shadow eclipse cone: xyz = unit obs dir toward BH (0 if none), w = cos(alpha_shadow)
+    bh_shadow_dir_and_cos: vec4<f32>,
 };
 
 struct CoronaFragOut {
@@ -58,9 +66,15 @@ fn fragment(
     let c_unit = uniforms.center_unit_and_dist.xyz;
     let dist_m = uniforms.center_unit_and_dist.w;
 
-    // 1. Per-pixel camera ray un-aberration into Sol's rest frame
+    // 1. Per-pixel camera ray un-aberration + Thomas-Wigner rotation into star's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rd = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);
+    if dot(uniforms.bh_shadow_dir_and_cos.xyz, uniforms.bh_shadow_dir_and_cos.xyz) > 0.5
+        && dot(obs_dir, uniforms.bh_shadow_dir_and_cos.xyz) > uniforms.bh_shadow_dir_and_cos.w
+    {
+        discard;
+    }
+    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);
+    let rd = apply_wigner_quat(rest_dir, uniforms.wigner_quat);
 
     // 2. Cancellation-free analytical intersections with outer corona and solid photosphere
     let hit_corona = intersect_ray_planet_exact(ro, rd, r_corona, h_corona, c_unit, dist_m);
@@ -107,13 +121,15 @@ fn fragment(
         discard;
     }
 
-    // 3. Per-pixel CIE 1931 Planck blackbody Doppler matching Sol's photosphere
-    let d_pixel = doppler_from_rest_dir(
-        rd,
+    // 3. Per-pixel CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`) matching photosphere
+    let d_sr = doppler_from_rest_dir(
+        rest_dir,
         uniforms.flight_dir_and_beta.xyz,
         uniforms.flight_dir_and_beta.w,
         uniforms.doppler_params.x,
     );
+    let g_grav = select(1.0, max(uniforms.doppler_params.z, 1e-4), uniforms.doppler_params.z > 0.0);
+    let d_pixel = d_sr * g_grav;
     var corona_hdr = uniforms.hdr_color.rgb;
     if abs(d_pixel - 1.0) >= 1e-6 {
         let t_eff = d_pixel * rest_temp_k;
@@ -166,8 +182,9 @@ fn fragment(
 
     // 4. Read-only Reversed-Z depth test so foreground planets/moons cleanly eclipse Sol's corona!
     let t_depth_raw = select(t_end * 0.995, t_start, h_corona >= 0.0);
+    let t_depth_univ = body_rest_t_to_univ_depth(t_depth_raw, rd, uniforms.body_beta_and_gamma);
     var out: CoronaFragOut;
     out.color = vec4<f32>(corona_hdr * (radial_glow * uniforms.hdr_color.a), 1.0);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_raw, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }

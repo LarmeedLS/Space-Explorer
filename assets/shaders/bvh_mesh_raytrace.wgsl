@@ -10,6 +10,8 @@
     finish_regolith_spotlight_lit,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -59,6 +61,12 @@ struct BvhRaytraceUniformData {
     eclipse_occ1_params: vec4<f32>,
     // Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad), w = style
     thermal_profile: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> body rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective body boost for universal retarded depth: xyz = beta_body, w = gamma_body
+    body_beta_and_gamma: vec4<f32>,
+    // Per-object GR frequency shift: x = g_emit * g_obs (<= 0 defaults to 1.0)
+    rel_gr_params: vec4<f32>,
 }
 
 struct BvhFragOut {
@@ -261,10 +269,11 @@ fn fragment(
     in: VertexOutput,
 ) -> BvhFragOut {
 
-    // 1. Per-pixel camera ray un-aberration into the irregular body's rest frame
+    // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into the body's proper rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, mesh_u.aber_rapidity_and_inside.xyz);
-    let rd_local = normalize(quat_rotate(mesh_u.inv_rot_quat, rest_dir));
+    let body_world_dir = apply_wigner_quat(rest_dir, mesh_u.wigner_quat);
+    let rd_local = normalize(quat_rotate(mesh_u.inv_rot_quat, body_world_dir));
 
     let ro_local = mesh_u.cam_local_and_dist.xyz;
     let dist_m = mesh_u.cam_local_and_dist.w;
@@ -302,8 +311,8 @@ fn fragment(
 
     let t_hit = t_entry + hit.t;
     let P_local = ro_trace + rd_trace * hit.t;
-    let P_world = view.world_position.xyz + rest_dir * t_hit;
-    let V = -rest_dir;
+    let P_world = view.world_position.xyz + body_world_dir * t_hit;
+    let V = -body_world_dir;
 
     let n_local = normalize(hit.normal);
     let N_world = normalize(quat_rotate(mesh_u.rot_quat, n_local));
@@ -320,13 +329,15 @@ fn fragment(
         albedo *= textureSampleLevel(albedo_tex, albedo_sampler, hit.uv, mip_lod).rgb;
     }
 
-    // 4. Per-pixel 16-band CIE 1931 spectral Doppler & thermal IR glow
-    let d_pixel = doppler_from_rest_dir(
+    // 4. Per-pixel 16-band CIE 1931 spectral Doppler (exact SR * GR `g_emit * g_obs`) & thermal IR glow
+    let d_sr = doppler_from_rest_dir(
         rest_dir,
         mesh_u.flight_dir_and_beta.xyz,
         mesh_u.flight_dir_and_beta.w,
         mesh_u.doppler_params.x,
     );
+    let g_grav = select(1.0, max(mesh_u.rel_gr_params.x, 1e-4), mesh_u.rel_gr_params.x > 0.0);
+    let d_pixel = d_sr * g_grav;
     let albedo_shifted = spectral_reflected_sunlight_rgb(albedo, d_pixel);
     let albedo_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
 
@@ -424,9 +435,10 @@ fn fragment(
 
     let final_rgb = day_contrib + bow_lit + belly_lit + thermal_pixel;
 
-    // 7. Write exact Reversed-Z depth along the observed camera ray
+    // 7. Write exact Reversed-Z depth along the observed camera ray (retarded universal light-travel depth)
+    let t_depth_univ = body_rest_t_to_univ_depth(t_hit, body_world_dir, mesh_u.body_beta_and_gamma);
     var out: BvhFragOut;
     out.color = vec4<f32>(final_rgb, 1.0);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_hit, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }

@@ -10,6 +10,8 @@
     eval_ship_spotlight_geom,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -60,6 +62,10 @@ struct EarthSurfaceUniformData {
     eclipse_occ0_params: vec4<f32>,
     eclipse_occ1_rel_and_r: vec4<f32>,
     eclipse_occ1_params: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> Terra rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective Terra velocity boost for universal retarded depth: xyz = beta, w = gamma
+    body_beta_and_gamma: vec4<f32>,
 }
 
 struct EarthFragOut {
@@ -138,9 +144,10 @@ fn perturb_normal(N: vec3<f32>, north_axis_raw: vec3<f32>, map_xy: vec2<f32>) ->
 fn fragment(
     in: VertexOutput,
 ) -> EarthFragOut {
-    // 1. Per-pixel camera ray un-aberration into Terra's rest frame (100% uniform control flow!)
+    // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into Terra's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, earth.aber_rapidity_and_inside.xyz);
+    let body_world_dir = apply_wigner_quat(rest_dir, earth.wigner_quat);
 
     let r_earth = earth.planet_center_and_radius.w;
     let ro = earth.cam_rel_center_and_h.xyz;
@@ -149,7 +156,7 @@ fn fragment(
     let dist_m = earth.center_unit_and_dist.w;
 
     // 2. Millimeter-exact analytical ray-sphere intersection at true 1:1 6,371 km radius
-    let hit = intersect_ray_planet_exact(ro, rest_dir, r_earth, h_cam, c_unit, dist_m);
+    let hit = intersect_ray_planet_exact(ro, body_world_dir, r_earth, h_cam, c_unit, dist_m);
     let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow
@@ -173,8 +180,8 @@ fn fragment(
 
     let t_hit = hit.t_range.x;
     // Exact world-space rest-frame hit point for ship floodlights (exact to < 1 mm on landing)
-    let P = view.world_position.xyz + rest_dir * t_hit;
-    let V = -rest_dir;
+    let P = view.world_position.xyz + body_world_dir * t_hit;
+    let V = -body_world_dir;
     let sun_dir = normalize(earth.sun_dir_and_intensity.xyz);
     let sun_scale = earth.sun_dir_and_intensity.w;
     let cloud_offset = earth.doppler_tint_and_cloud_offset.a;
@@ -362,8 +369,9 @@ fn fragment(
 
     // 9. Write exact Reversed-Z depth along the observed camera ray so Luna, Station Alpha,
     // clouds, and atmosphere occlude pixel-accurately against Terra at every speed & altitude
+    let t_depth_univ = body_rest_t_to_univ_depth(t_hit, body_world_dir, earth.body_beta_and_gamma);
     var out: EarthFragOut;
     out.color = vec4<f32>(final_rgb, 1.0);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_hit, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }

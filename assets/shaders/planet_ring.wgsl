@@ -6,6 +6,8 @@
     intersect_ray_ring_plane,
     quat_rotate,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -33,6 +35,10 @@ struct PlanetRingUniformData {
     sun_dir_local_and_pad: vec4<f32>,
     // XYZ = `r_planet / ellipsoid_radii` (`(1, 1, 1)` for spheres, exact triaxial shadow for Haumea), W = pad
     ellipsoid_inv_scale_and_pad: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> host planet rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective host planet velocity boost for universal retarded depth: xyz = beta, w = gamma
+    body_beta_and_gamma: vec4<f32>,
 }
 
 struct RingFragOut {
@@ -51,10 +57,11 @@ var ring_sampler: sampler;
 fn fragment(
     in: VertexOutput,
 ) -> RingFragOut {
-    // 1. Per-pixel ray un-aberration into host planet's equatorial plane (100% uniform control flow)
+    // 1. Per-pixel ray un-aberration + Thomas-Wigner rotation into host planet's equatorial plane
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, ring.aber_rapidity_and_beta.xyz);
-    let rd_local = normalize(quat_rotate(ring.inv_rot_quat, rest_dir));
+    let body_world_dir = apply_wigner_quat(rest_dir, ring.wigner_quat);
+    let rd_local = normalize(quat_rotate(ring.inv_rot_quat, body_world_dir));
 
     let r_inner = ring.radii_and_planet_r.x;
     let r_outer = ring.radii_and_planet_r.y;
@@ -141,8 +148,9 @@ fn fragment(
 
     // 4. Read-only Reversed-Z depth test so Saturn's globe cleanly occludes the back half of the rings
     //    while the front half passes over Saturn (and icy moons pass cleanly in front/behind rings!)
+    let t_depth_univ = body_rest_t_to_univ_depth(t_hit, body_world_dir, ring.body_beta_and_gamma);
     var out: RingFragOut;
     out.color = vec4<f32>(final_rgb, alpha);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_hit, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }

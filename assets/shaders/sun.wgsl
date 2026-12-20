@@ -7,6 +7,8 @@
     quat_rotate,
     sphere_uv_and_grads,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::spectral_solar_blackbody_chroma
 #import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
@@ -38,6 +40,14 @@ struct SolarUniform {
     // Foreground atmospheric planet: x = R_planet (m), y = R_atmo (m), z = 1.0 if active else 0.0,
     // w = far-field CIE optical diffraction glare strength (0 in SolarFilter / deep interstellar space)
     atmo_radii_and_active: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> star rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective star boost for universal retarded depth: xyz = beta_body, w = gamma_body
+    body_beta_and_gamma: vec4<f32>,
+    // Per-star GR frequency shift: x = g_emit * g_obs (<= 0 defaults to 1.0)
+    rel_gr_params: vec4<f32>,
+    // Foreground Black Hole shadow eclipse cone: xyz = unit obs dir toward BH (0 if none), w = cos(alpha_shadow)
+    bh_shadow_dir_and_cos: vec4<f32>,
 };
 
 struct SunFragOut {
@@ -94,9 +104,14 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
 fn fragment(
     in: VertexOutput,
 ) -> SunFragOut {
-    // 1. Per-pixel camera ray un-aberration into Sol's rest frame (100% uniform control flow)
+    // 1. Per-pixel camera ray un-aberration + Thomas-Wigner rotation into star's proper rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);
+    let body_world_dir = apply_wigner_quat(rest_dir, uniforms.wigner_quat);
+    // Exact foreground Black Hole photon-sphere shadow eclipse (prevents background stars like Star S2
+    // from shining through Sagittarius A*'s depth-less curved-sky Event Horizon!)
+    let bh_shadow_hit = dot(uniforms.bh_shadow_dir_and_cos.xyz, uniforms.bh_shadow_dir_and_cos.xyz) > 0.5
+        && dot(obs_dir, uniforms.bh_shadow_dir_and_cos.xyz) > uniforms.bh_shadow_dir_and_cos.w;
 
     let r_sol = uniforms.sol_radii_and_psf.x;
     let apparent_rad = uniforms.sol_radii_and_psf.y;
@@ -108,8 +123,8 @@ fn fragment(
     let c_unit = uniforms.center_unit_and_dist.xyz;
     let dist_m = uniforms.center_unit_and_dist.w;
 
-    // 2. Exact analytical ray-sphere intersection on 696,340 km Sol
-    let hit = intersect_ray_planet_exact(ro, rest_dir, r_sol, h_sol, c_unit, dist_m);
+    // 2. Exact analytical ray-sphere intersection on 696,340 km Sol / Star S2
+    let hit = intersect_ray_planet_exact(ro, body_world_dir, r_sol, h_sol, c_unit, dist_m);
     let hit_disk = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
@@ -140,7 +155,7 @@ fn fragment(
         }
     }
 
-    let hit_valid = hit_disk || (far_t > 0.01 && core_psf > 0.0004) || (optical_glare > 0.0004);
+    let hit_valid = (!bh_shadow_hit) && (hit_disk || (far_t > 0.01 && core_psf > 0.0004) || (optical_glare > 0.0004));
 
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;
@@ -166,17 +181,19 @@ fn fragment(
     }
 
     // Physical G2V stellar limb darkening across resolved disk
-    let ndotv = clamp(dot(N_geom, -rest_dir), 0.0, 1.0);
+    let ndotv = clamp(dot(N_geom, -body_world_dir), 0.0, 1.0);
     let limb_dark = 0.58 + 0.42 * pow(ndotv, 0.45);
     let disk_detail = select(0.0, granule * limb_dark, hit_disk);
 
-    // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler across Sol's disk!
-    let d_pixel = doppler_from_rest_dir(
+    // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`)!
+    let d_sr = doppler_from_rest_dir(
         rest_dir,
         uniforms.flight_dir_and_beta.xyz,
         uniforms.flight_dir_and_beta.w,
         uniforms.obs_center_and_gamma.w,
     );
+    let g_grav = select(1.0, max(uniforms.rel_gr_params.x, 1e-4), uniforms.rel_gr_params.x > 0.0);
+    let d_pixel = d_sr * g_grav;
     var sol_hdr = eval_sol_spectral_hdr(uniforms.hdr_color.rgb, visor_mode, rest_temp_k, d_pixel);
 
     // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening when viewing Sol through
@@ -222,7 +239,8 @@ fn fragment(
     var out: SunFragOut;
     out.color = vec4<f32>(sol_hdr * detail, alpha);
     if hit_disk {
-        out.depth = project_obs_depth(view.world_position.xyz, obs_dir, hit.t_range.x, view.clip_from_world);
+        let t_depth_univ = body_rest_t_to_univ_depth(hit.t_range.x, body_world_dir, uniforms.body_beta_and_gamma);
+        out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     } else {
         out.depth = 0.0;
     }

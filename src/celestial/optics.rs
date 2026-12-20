@@ -144,6 +144,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             Option<&'static UniversalPosition>,
             Option<&'static crate::coords::UniversalPositionResidual>,
             Option<&'static BodyVelocity>,
+            Option<&'static crate::relativity::RelativisticKinematics>,
         ),
     >,
     pub corona: Query<
@@ -173,6 +174,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static MeshMaterial3d<RelativisticPlanetMaterial>,
             &'static RelativisticOpticsBody,
             Option<&'static super::NavTarget>,
+            Option<&'static crate::relativity::RelativisticKinematics>,
         ),
         Without<PrimaryStar>,
     >,
@@ -191,6 +193,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static MeshMaterial3d<crate::bvh::BvhMeshRaytraceMaterial>,
             &'static RelativisticOpticsBody,
             Option<&'static super::NavTarget>,
+            Option<&'static crate::relativity::RelativisticKinematics>,
         ),
         Without<PrimaryStar>,
     >,
@@ -239,8 +242,20 @@ pub struct CelestialOpticsQueries<'w, 's> {
             Option<&'static BodyVelocity>,
             Option<&'static EllipsoidRadii>,
             Option<&'static Parent>,
+            Option<&'static crate::relativity::RelativisticKinematics>,
         ),
     >,
+    pub compact_sources: Query<
+        'w,
+        's,
+        (
+            &'static UniversalPosition,
+            &'static crate::raytrace::GravitatingCompactObject,
+            Option<&'static CelestialBody>,
+            Option<&'static Transform>,
+        ),
+    >,
+    pub gr_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
     pub eclipse_occluders: Query<
         'w,
         's,
@@ -314,7 +329,7 @@ pub fn celestial_optics_system(
             let Some(ent) = cursor else {
                 break;
             };
-            if let Ok((u_opt, _res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p)) =
+            if let Ok((u_opt, _res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p, _kin_opt)) =
                 parent_body_q.get(ent)
             {
                 if let Some(u) = u_opt {
@@ -335,20 +350,155 @@ pub fn celestial_optics_system(
         (None, DVec3::ZERO, Transform::IDENTITY, None, DVec3::ZERO, None)
     };
 
-    // Helper: compute exact relative rapidity, aberration vector, and Doppler parameters for a body
-    let body_kinematics = |body_entity: Option<Entity>, body_vel: DVec3| -> (DVec3, Vec3, Vec3, f32, f32) {
-        let is_landed = body_entity.is_some() && shuttle.landed_body == body_entity;
-        let rel_rapidity = if is_landed {
-            DVec3::ZERO
+    // Collect active compact-object Schwarzschild wells once per frame (<= 3 objects, < 0.0001 ms)
+    // and observer-frame gravitational sky blueshift `g_obs = 1 / sqrt(1 - r_s / r_obs)`.
+    // Tuple: `(pos, r_s_m, is_black_hole, kerr_spin, has_disk, spin_axis)`
+    let compact_wells: Vec<(DVec3, f64, bool, f64, bool, DVec3)> = queries
+        .compact_sources
+        .iter()
+        .filter_map(|(u, co, body_opt, tf_opt)| {
+            let r_s = co.schwarzschild_radius_m(c);
+            if r_s <= 0.0 {
+                return None;
+            }
+            let solid_r = body_opt.map(|b| b.physical_radius).unwrap_or(0.0);
+            let is_bh = co.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= solid_r;
+            let has_disk = co.accretion_outer_m > co.accretion_inner_m && co.accretion_inner_m > 0.0;
+            let spin_axis = tf_opt
+                .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+                .filter(|v| v.length_squared() > 0.5)
+                .unwrap_or(DVec3::Y);
+            Some((u.0, r_s, is_bh, co.kerr_spin, has_disk, spin_axis))
+        })
+        .collect();
+    let g_obs = queries
+        .gr_field
+        .as_ref()
+        .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0))
+        .unwrap_or(1.0);
+
+    // Per-object exact General Relativistic frequency shift ratio `g_emit * g_obs` (1.0 when F5 OFF).
+    // Uses authoritative `RelativisticKinematics.grav_redshift_factor` when present (probes, NPC ships)
+    // and analytical Schwarzschild `sqrt(1 - r_s / r)` against compact objects otherwise (Star S2, etc.).
+    let body_grav_freq_ratio = |body_pos: DVec3,
+                                kin_opt: Option<&crate::relativity::RelativisticKinematics>|
+     -> f32 {
+        if !optics.doppler_enabled {
+            return 1.0_f32;
+        }
+        let g_emit = if let Some(kin) = kin_opt {
+            kin.grav_redshift_factor.clamp(1e-4, 1.0)
         } else {
-            crate::relativity::exact_relative_rapidity(
+            let mut g = 1.0_f64;
+            for &(c_pos, r_s, _, _, _, _) in &compact_wells {
+                let r = (body_pos - c_pos).length();
+                if r > 1.0 && r < r_s * 1.0e7 {
+                    g = g.min((1.0 - r_s / r).max(1e-8).sqrt());
+                }
+            }
+            g
+        };
+        (g_emit * g_obs).clamp(1e-4, 25.0) as f32
+    };
+
+    // Exact foreground Black Hole shadow eclipse cone `(bh_obs_dir.xyz, cos(alpha_shadow))`
+    // matched to `unified_sky_common.wgsl`'s RK4 Event Horizon & Kerr frame-dragged shadow,
+    // preventing background stars (e.g. Star S2 behind Sagittarius A*) from shining through
+    // the depth-less curved-sky Event Horizon.
+    let foreground_bh_shadow_cone = |star_dist_m: f64, obs_star_dir: DVec3| -> Vec4 {
+        let mut best_cone = Vec4::ZERO;
+        let mut best_margin = f64::INFINITY;
+        for &(bh_pos, r_s, is_bh, kerr_spin, has_disk, spin_axis) in &compact_wells {
+            if !is_bh || r_s <= 0.0 {
+                continue;
+            }
+            let bh_rel = crate::coords::relative_pos_compensated(
+                bh_pos,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            ) - cam_pos.as_dvec3();
+            let dist_bh = bh_rel.length();
+            if dist_bh >= star_dist_m || dist_bh <= r_s * 1.001 {
+                continue;
+            }
+            let bh_dir_raw = bh_rel / dist_bh;
+            // Account for Kerr frame-dragging shadow centroid shift along `(bh_dir x spin_axis)`
+            // matching `gr_geodesic.wgsl`'s `cross(spin_axis, vel) * 0.45 / r^3` twist.
+            let kerr_shift = bh_dir_raw.cross(spin_axis) * (0.35 * kerr_spin * r_s / dist_bh);
+            let bh_dir = (bh_dir_raw + kerr_shift).normalize_or_zero();
+            // Match `unified_sky_common.wgsl`'s Euclidean RK4 capture shadow + inner disk cavity
+            let b_shadow_rs = if has_disk {
+                3.05
+            } else if kerr_spin.abs() > 0.1 {
+                2.75
+            } else {
+                2.65
+            };
+            let sin_a = ((b_shadow_rs * r_s) / dist_bh).clamp(0.0, 1.0);
+            let alpha_eff = if dist_bh > 1.5 * r_s {
+                sin_a.asin()
+            } else {
+                std::f64::consts::PI - sin_a.asin()
+            }
+            .clamp(1e-6, std::f64::consts::PI - 1e-4);
+
+            let (bh_obs_dir, bh_obs_alpha) = if optics.aberration_enabled
+                && rel_state.rapidity.length_squared() > 1e-18
+                && alpha_eff < std::f64::consts::FRAC_PI_2 - 1e-3
+            {
+                crate::relativity::exact_penrose_bounding_cone(
+                    dist_bh * alpha_eff.sin(),
+                    dist_bh,
+                    bh_dir,
+                    rel_state.rapidity,
+                )
+            } else if optics.aberration_enabled && rel_state.rapidity.length_squared() > 1e-18 {
+                (
+                    crate::relativity::aberrate_direction_from_rapidity(bh_dir, rel_state.rapidity),
+                    alpha_eff,
+                )
+            } else {
+                (bh_dir, alpha_eff)
+            };
+
+            let sep = obs_star_dir.dot(bh_obs_dir).clamp(-1.0, 1.0).acos();
+            let margin = sep - bh_obs_alpha;
+            if margin < 0.25 && margin < best_margin {
+                best_margin = margin;
+                best_cone = Vec4::new(
+                    bh_obs_dir.x as f32,
+                    bh_obs_dir.y as f32,
+                    bh_obs_dir.z as f32,
+                    bh_obs_alpha.cos() as f32,
+                );
+            }
+        }
+        best_cone
+    };
+
+    // Helper: compute exact 3D relative Lorentz frame (rapidity, Thomas-Wigner rotation, aberration, Doppler).
+    // Strictly pairs `wigner_rot` with `use_full_body_frame` so `L(-v_body)` and `R_wigner` are
+    // NEVER split apart (preventing artificial sideways drift on Keplerian bodies at lowered `c`).
+    let body_kinematics = |body_entity: Option<Entity>,
+                           body_vel: DVec3,
+                           use_full_body_frame: bool|
+     -> (DVec3, bevy::math::DQuat, Vec3, Vec3, f32, f32) {
+        let is_landed = body_entity.is_some() && shuttle.landed_body == body_entity;
+        let (rel_rapidity, wigner_rot) = if is_landed {
+            (DVec3::ZERO, bevy::math::DQuat::IDENTITY)
+        } else {
+            let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+            let body_rapidity = crate::relativity::rapidity_from_velocity(body_vel_sub, c);
+            let frame = crate::relativity::compose_relative_lorentz_frame(
                 rel_state.rapidity,
-                rel_state.velocity,
-                rel_state.beta,
-                rel_state.gamma,
-                body_vel,
-                c,
-            )
+                body_rapidity,
+            );
+            let wq = if optics.aberration_enabled && use_full_body_frame {
+                frame.wigner_rotation
+            } else {
+                bevy::math::DQuat::IDENTITY
+            };
+            (frame.rel_rapidity_obs, wq)
         };
         let rel_zeta = rel_rapidity.length();
         let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
@@ -365,7 +515,14 @@ pub fn celestial_optics_system(
             } else {
                 (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
             };
-        (rel_rapidity, aber_rapidity, flight_dir, doppler_beta, doppler_gamma)
+        (
+            rel_rapidity,
+            wigner_rot,
+            aber_rapidity,
+            flight_dir,
+            doppler_beta,
+            doppler_gamma,
+        )
     };
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
@@ -447,8 +604,17 @@ pub fn celestial_optics_system(
     // 1. Update Star Photospheres (Sol & Star S2) per-pixel relativistic ray-traced GPU shader (`sun.wgsl`)
     if let Some(ref mut sun_mats) = mats.sun {
         let base_sol = sol_visor_base_hdr(visor.mode);
-        for (sol_ent, sol_tf_opt, mat_handle, body_optics, body, upos_opt, body_res_opt, vel_opt) in
-            queries.sun.iter()
+        for (
+            sol_ent,
+            sol_tf_opt,
+            mat_handle,
+            body_optics,
+            body,
+            upos_opt,
+            body_res_opt,
+            vel_opt,
+            kin_opt,
+        ) in queries.sun.iter()
         {
             if sun_mats.get(&mat_handle.0).is_none() {
                 continue;
@@ -457,8 +623,10 @@ pub fn celestial_optics_system(
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
             let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
-            let (rel_rapidity, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(sol_ent), body_vel);
+            let is_landed = shuttle.landed_body == Some(sol_ent);
+            let use_full_body_frame = kin_opt.is_some();
+            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(sol_ent), body_vel, use_full_body_frame);
 
             let r_sol_f64 = body.physical_radius.max(1.0);
             let raw_rel = crate::coords::relative_pos_compensated(
@@ -468,8 +636,21 @@ pub fn celestial_optics_system(
             );
             let ro_f64 = cam_pos.as_dvec3() - raw_rel;
             let cam_dist_f64 = ro_f64.length().max(1.0);
-            let h_sol_f64 = cam_dist_f64 - r_sol_f64;
-            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+            let (ro_body_f64, eff_body_beta, eff_body_gamma) =
+                if optics.aberration_enabled && !is_landed {
+                    crate::relativity::body_rest_frame_spatial_offset(
+                        ro_f64,
+                        body_vel,
+                        use_full_body_frame,
+                        c,
+                    )
+                } else {
+                    (ro_f64, DVec3::ZERO, 1.0)
+                };
+            let cam_dist_body_f64 = ro_body_f64.length().max(1.0);
+            let h_sol_f64 = cam_dist_body_f64 - r_sol_f64;
+            let c_unit_f64 = (-ro_body_f64) / cam_dist_body_f64;
+            let grav_freq_ratio = body_grav_freq_ratio(body_pos, kin_opt);
 
             // Exact Planck visible-band (550 nm) luminosity relative to Sol (`1.0` for Sol;
             // `~2,982 L_V,sol` for 7 R_sol, 28,500 K B0V Star S2 -> V = -19.0 from 1,056 AU,
@@ -546,16 +727,17 @@ pub fn celestial_optics_system(
                 )
             };
 
+            let c_unit_pre_wigner = (wigner_rot.inverse() * c_unit_f64).normalize_or_zero();
             let (obs_center_dir, alpha_prime_sol) =
                 if optics.aberration_enabled && rel_rapidity.length_squared() > 1e-18 && h_sol_f64 > 0.0 {
                     crate::relativity::exact_penrose_bounding_cone(
                         r_sol_f64,
-                        cam_dist_f64,
-                        c_unit_f64,
+                        cam_dist_body_f64,
+                        c_unit_pre_wigner,
                         rel_rapidity,
                     )
                 } else {
-                    (c_unit_f64, (r_sol_f64 / cam_dist_f64).clamp(0.0, 0.999_999).asin())
+                    (c_unit_pre_wigner, (r_sol_f64 / cam_dist_body_f64).clamp(0.0, 0.999_999).asin())
                 };
 
             let inside_proxy = if (cam_pos - sol_tf.translation).length() < sol_tf.scale.x {
@@ -564,6 +746,7 @@ pub fn celestial_optics_system(
                 0.0_f32
             };
             let inv_rot = sol_tf.rotation.inverse().normalize();
+            let wigner_f32 = wigner_rot.as_quat().normalize();
 
             let new_u = SolarUniformData {
                 hdr_color: Vec4::new(
@@ -579,16 +762,16 @@ pub fn celestial_optics_system(
                     star_psf_rad,
                 ),
                 cam_rel_center_and_h: Vec4::new(
-                    ro_f64.x as f32,
-                    ro_f64.y as f32,
-                    ro_f64.z as f32,
+                    ro_body_f64.x as f32,
+                    ro_body_f64.y as f32,
+                    ro_body_f64.z as f32,
                     h_sol_f64 as f32,
                 ),
                 center_unit_and_dist: Vec4::new(
                     c_unit_f64.x as f32,
                     c_unit_f64.y as f32,
                     c_unit_f64.z as f32,
-                    cam_dist_f64 as f32,
+                    cam_dist_body_f64 as f32,
                 ),
                 inv_rot_quat: Vec4::new(inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w),
                 aber_rapidity_and_inside: Vec4::new(
@@ -617,6 +800,15 @@ pub fn celestial_optics_system(
                     sol_atmo_radii_active.z,
                     far_glare_strength,
                 ),
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
+                rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
+                bh_shadow_dir_and_cos: foreground_bh_shadow_cone(cam_dist_f64, obs_center_dir),
             };
             if let Some(ref lut_h) = sol_atmo_lut_handle {
                 if sun_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {
@@ -726,12 +918,38 @@ pub fn celestial_optics_system(
                 continue;
             }
 
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, parent_vel);
+            let parent_kin_opt = parent_ent
+                .and_then(|e| parent_body_q.get(e).ok())
+                .and_then(|t| t.7);
+            let use_full_body_frame = parent_kin_opt.is_some();
+            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, parent_vel, use_full_body_frame);
+            let corona_grav_ratio = body_grav_freq_ratio(body_pos, parent_kin_opt);
+            let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
+            let raw_star_dist_f64 = cam_dist_f64;
+            let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
+                crate::relativity::body_rest_frame_spatial_offset(
+                    ro_f64,
+                    parent_vel,
+                    use_full_body_frame,
+                    c,
+                )
+            } else {
+                (ro_f64, DVec3::ZERO, 1.0)
+            };
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let wigner_f32 = wigner_rot.as_quat().normalize();
 
             let h_sol_f64 = cam_dist_f64 - r_sol_f64;
             let h_corona_f64 = cam_dist_f64 - r_corona_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
+            let c_unit_pre_wigner = (wigner_rot.inverse() * c_unit_f64).normalize_or_zero();
+            let obs_corona_dir = if optics.aberration_enabled && rel_rapidity.length_squared() > 1e-18 {
+                crate::relativity::aberrate_direction_from_rapidity(c_unit_pre_wigner, rel_rapidity)
+            } else {
+                c_unit_pre_wigner
+            };
+            let bh_shadow_cone = foreground_bh_shadow_cone(raw_star_dist_f64, obs_corona_dir);
             let inside_proxy = if (cam_pos - parent_tf.translation).length() < parent_tf.scale.x {
                 1.0_f32
             } else {
@@ -795,10 +1013,18 @@ pub fn celestial_optics_system(
                     flight_dir.z,
                     doppler_beta,
                 ),
-                doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, 0.0, 0.0),
+                doppler_params: Vec4::new(doppler_gamma, visor_mode_f32, corona_grav_ratio, 0.0),
                 atmo_cam_rel_and_h: cor_atmo_cam,
                 atmo_unit_and_dist: cor_atmo_unit,
                 atmo_radii_and_active: cor_atmo_radii,
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
+                bh_shadow_dir_and_cos: bh_shadow_cone,
             };
             if let Some(ref lut_h) = sol_atmo_lut_handle {
                 if corona_mats.get(&mat_handle.0).map_or(false, |m| m.atmo_transmittance_lut != *lut_h) {
@@ -819,8 +1045,19 @@ pub fn celestial_optics_system(
 
     // 3. Update All Per-Pixel Relativistic Ray-Traced Planets, Moons & Triaxial Ellipsoids (`assets/shaders/planet_raytrace.wgsl`)
     if let Some(ref mut planet_mats) = mats.planet {
-        for (entity, upos, tf_opt, body, vel_opt, ellipsoid_opt, axial_opt, mat_handle, body_optics, nav_opt) in
-            queries.planet.iter()
+        for (
+            entity,
+            upos,
+            tf_opt,
+            body,
+            vel_opt,
+            ellipsoid_opt,
+            axial_opt,
+            mat_handle,
+            body_optics,
+            nav_opt,
+            kin_opt,
+        ) in queries.planet.iter()
         {
             let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
             if crate::raytrace::is_proxy_strictly_offscreen(
@@ -841,8 +1078,9 @@ pub fn celestial_optics_system(
 
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(entity), body_vel);
+            let use_full_body_frame = kin_opt.is_some();
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
             let raw_rel = upos.0 - shuttle_upos.0;
             let raw_dist = raw_rel.length();
@@ -861,6 +1099,17 @@ pub fn celestial_optics_system(
             );
             let true_rel = raw_rel + belly_shift;
             let ro_f64 = cam_pos.as_dvec3() - true_rel;
+            let (ro_body_f64, eff_body_beta, eff_body_gamma) =
+                if optics.aberration_enabled && !is_landed {
+                    crate::relativity::body_rest_frame_spatial_offset(
+                        ro_f64,
+                        body_vel,
+                        use_full_body_frame,
+                        c,
+                    )
+                } else {
+                    (ro_f64, DVec3::ZERO, 1.0)
+                };
 
             // Body-local scaled ellipsoid coordinates in f64 (handles BOTH spheres & triaxial ellipsoids
             // like Haumea, Methone, Proteus with millimeter precision from 0.01 m to 100 AU+)
@@ -872,10 +1121,12 @@ pub fn celestial_optics_system(
             let rot_q = body_tf.rotation.normalize();
             let inv_rot_q = rot_q.inverse().normalize();
             let inv_rot_f64 = inv_rot_q.as_dquat();
-            let o_s_f64 = (inv_rot_f64 * ro_f64) * inv_scale_f64;
+            let o_s_f64 = (inv_rot_f64 * ro_body_f64) * inv_scale_f64;
             let o_s_len_f64 = o_s_f64.length().max(1.0);
             let h_s_f64 = o_s_len_f64 - r_ref_f64;
             let c_s_unit_f64 = (-o_s_f64) / o_s_len_f64;
+            let grav_freq_ratio = body_grav_freq_ratio(upos.0, kin_opt);
+            let wigner_f32 = wigner_rot.as_quat().normalize();
 
             // Lorentz-invariant rest-frame sunlight direction & proximity-scaled solar illuminance
             let to_sol_rest = (-upos.0).normalize_or_zero();
@@ -979,6 +1230,14 @@ pub fn celestial_optics_system(
                     nav_opt.map(|n| n.name),
                     body_optics.rest_temperature_k,
                 ),
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
+                rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 planet_mats,
@@ -1004,6 +1263,7 @@ pub fn celestial_optics_system(
             mat_handle,
             body_optics,
             nav_opt,
+            kin_opt,
         ) in queries.bvh.iter()
         {
             let body_tf = tf_opt.copied().unwrap_or(Transform::IDENTITY);
@@ -1025,8 +1285,9 @@ pub fn celestial_optics_system(
 
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(entity), body_vel);
+            let use_full_body_frame = kin_opt.is_some();
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
             let raw_rel = upos.0 - shuttle_upos.0;
             let raw_dist = raw_rel.length();
@@ -1045,13 +1306,26 @@ pub fn celestial_optics_system(
             );
             let true_rel = raw_rel + belly_shift;
             let ro_f64 = cam_pos.as_dvec3() - true_rel;
-            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let (ro_body_f64, eff_body_beta, eff_body_gamma) =
+                if optics.aberration_enabled && !is_landed {
+                    crate::relativity::body_rest_frame_spatial_offset(
+                        ro_f64,
+                        body_vel,
+                        use_full_body_frame,
+                        c,
+                    )
+                } else {
+                    (ro_f64, DVec3::ZERO, 1.0)
+                };
+            let cam_dist_f64 = ro_body_f64.length().max(1.0);
 
             let rot_q = body_tf.rotation.normalize();
             let inv_rot_q = rot_q.inverse().normalize();
             let inv_rot_f64 = inv_rot_q.as_dquat();
-            let ro_local_f64 = inv_rot_f64 * ro_f64;
+            let ro_local_f64 = inv_rot_f64 * ro_body_f64;
             let c_unit_local_f64 = (-ro_local_f64) / cam_dist_f64;
+            let grav_freq_ratio = body_grav_freq_ratio(upos.0, kin_opt);
+            let wigner_f32 = wigner_rot.as_quat().normalize();
 
             let to_sol_rest = (-upos.0).normalize_or_zero();
             let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
@@ -1148,6 +1422,14 @@ pub fn celestial_optics_system(
                     nav_opt.map(|n| n.name),
                     body_optics.rest_temperature_k,
                 ),
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
+                rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 bvh_mats,
@@ -1182,8 +1464,12 @@ pub fn celestial_optics_system(
             let r_outer_f64 = r_planet_f64 * (ring_cfg.outer_mult as f64);
 
             let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel);
+            let use_full_body_frame = parent_ent
+                .and_then(|e| parent_body_q.get(e).ok())
+                .and_then(|t| t.7)
+                .is_some();
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel, use_full_body_frame);
 
             let raw_rel = p_upos - shuttle_upos.0;
             let raw_dist = raw_rel.length();
@@ -1200,8 +1486,19 @@ pub fn celestial_optics_system(
                 p_ell_opt.as_ref(),
                 is_landed,
             );
-            let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+            let ro_univ = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+            let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
+                crate::relativity::body_rest_frame_spatial_offset(
+                    ro_univ,
+                    p_vel,
+                    use_full_body_frame,
+                    c,
+                )
+            } else {
+                (ro_univ, DVec3::ZERO, 1.0)
+            };
             let cam_dist_f64 = ro_f64.length().max(1.0);
+            let wigner_f32 = wigner_rot.as_quat().normalize();
 
             let inv_rot_q = p_tf.rotation.inverse().normalize();
             let inv_rot_f64 = inv_rot_q.as_dquat();
@@ -1279,6 +1576,13 @@ pub fn celestial_optics_system(
                     0.0,
                 ),
                 ellipsoid_inv_scale_and_pad: ell_inv.extend(0.0),
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 ring_mats,
@@ -1348,8 +1652,24 @@ pub fn celestial_optics_system(
                 continue;
             }
 
-            let (_, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel);
+            let use_full_body_frame = parent_ent
+                .and_then(|e| parent_body_q.get(e).ok())
+                .and_then(|t| t.7)
+                .is_some();
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel, use_full_body_frame);
+            let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
+                crate::relativity::body_rest_frame_spatial_offset(
+                    ro_f64,
+                    p_vel,
+                    use_full_body_frame,
+                    c,
+                )
+            } else {
+                (ro_f64, DVec3::ZERO, 1.0)
+            };
+            let cam_dist_f64 = ro_f64.length().max(1.0);
+            let wigner_f32 = wigner_rot.as_quat().normalize();
             let h_planet_f64 = cam_dist_f64 - r_planet_f64;
             let h_atmo_f64 = cam_dist_f64 - r_atmo_f64;
             let c_unit_f64 = (-ro_f64) / cam_dist_f64;
@@ -1432,6 +1752,13 @@ pub fn celestial_optics_system(
                 mie_ext_and_g: gpu_profile.mie_ext_and_g,
                 abs_beta_and_center: gpu_profile.abs_beta_and_center,
                 abs_width_sun_rad_scale: gpu_profile.abs_width_sun_rad_scale,
+                wigner_quat: Vec4::new(wigner_f32.x, wigner_f32.y, wigner_f32.z, wigner_f32.w),
+                body_beta_and_gamma: Vec4::new(
+                    eff_body_beta.x as f32,
+                    eff_body_beta.y as f32,
+                    eff_body_beta.z as f32,
+                    eff_body_gamma as f32,
+                ),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 atmo_mats,
@@ -1604,21 +1931,19 @@ pub fn earth_optics_system(
         CanopyVisorMode::SolarFilter => 0.45_f32,
     };
 
-    // Relative rapidity between shuttle and Terra (exactly ZERO when landed on Terra,
-    // and Lorentz-transverse-dilated at high gamma so Earth's 30 km/s orbit never wobbles the beam!)
-    let rel_rapidity = if is_landed_on_terra {
-        DVec3::ZERO
+    // Relative rapidity between shuttle and Terra (Keplerian planet: exact `rel_rapidity_obs`,
+    // identity Wigner & unstretched `ro_univ` so lowered custom `c` stays C^inf smooth and flush!)
+    let (rel_rapidity, earth_wigner_rot) = if is_landed_on_terra {
+        (DVec3::ZERO, bevy::math::DQuat::IDENTITY)
     } else {
         let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-        crate::relativity::exact_relative_rapidity(
-            rel_state.rapidity,
-            rel_state.velocity,
-            rel_state.beta,
-            rel_state.gamma,
-            body_vel,
-            c,
-        )
+        let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+        let body_rapidity = crate::relativity::rapidity_from_velocity(body_vel_sub, c);
+        let frame =
+            crate::relativity::compose_relative_lorentz_frame(rel_state.rapidity, body_rapidity);
+        (frame.rel_rapidity_obs, bevy::math::DQuat::IDENTITY)
     };
+    let earth_wigner_f32 = earth_wigner_rot.as_quat().normalize();
 
     let rel_zeta = rel_rapidity.length();
     let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
@@ -1690,6 +2015,8 @@ pub fn earth_optics_system(
         return;
     }
     let ro_f64 = cam_pos.as_dvec3() - true_earth_rel_shuttle_f64;
+    let earth_eff_beta = DVec3::ZERO;
+    let earth_eff_gamma = 1.0_f64;
     let cam_dist_f64 = ro_f64.length().max(1.0);
     let h_cam_f64 = cam_dist_f64 - r_earth_f64;
     let h_clouds_f64 = cam_dist_f64 - r_clouds_f64;
@@ -1903,6 +2230,18 @@ pub fn earth_optics_system(
                 eclipse_occ0_params: earth_eclipse_occs[0].params,
                 eclipse_occ1_rel_and_r: earth_eclipse_occs[1].rel_and_radius,
                 eclipse_occ1_params: earth_eclipse_occs[1].params,
+                wigner_quat: Vec4::new(
+                    earth_wigner_f32.x,
+                    earth_wigner_f32.y,
+                    earth_wigner_f32.z,
+                    earth_wigner_f32.w,
+                ),
+                body_beta_and_gamma: Vec4::new(
+                    earth_eff_beta.x as f32,
+                    earth_eff_beta.y as f32,
+                    earth_eff_beta.z as f32,
+                    earth_eff_gamma as f32,
+                ),
             };
             crate::raytrace::update_material_uniform_if_changed(
                 mats,
@@ -1980,6 +2319,18 @@ pub fn earth_optics_system(
                     eclipse_occ0_params: earth_eclipse_occs[0].params,
                     eclipse_occ1_rel_and_r: earth_eclipse_occs[1].rel_and_radius,
                     eclipse_occ1_params: earth_eclipse_occs[1].params,
+                    wigner_quat: Vec4::new(
+                        earth_wigner_f32.x,
+                        earth_wigner_f32.y,
+                        earth_wigner_f32.z,
+                        earth_wigner_f32.w,
+                    ),
+                    body_beta_and_gamma: Vec4::new(
+                        earth_eff_beta.x as f32,
+                        earth_eff_beta.y as f32,
+                        earth_eff_beta.z as f32,
+                        earth_eff_gamma as f32,
+                    ),
                 };
                 crate::raytrace::update_material_uniform_if_changed(
                     mats,

@@ -238,6 +238,7 @@ pub fn floating_origin_system(
             Option<&crate::bvh::RayTracedBvhBody>,
             Option<&crate::raytrace::GravitatingCompactObject>,
             Option<&crate::gr::WormholePortal>,
+            Option<&crate::relativity::RelativisticKinematics>,
         ),
         Without<Shuttle>,
     >,
@@ -264,6 +265,7 @@ pub fn floating_origin_system(
         bvh_opt,
         compact_opt,
         wormhole_opt,
+        rel_kin_opt,
     ) in world_query.iter_mut()
     {
         let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
@@ -290,19 +292,36 @@ pub fn floating_origin_system(
                 .or_else(|| rt_planet_opt.map(|_| 1.01));
 
             if let Some(envelope_mult) = rt_envelope_mult {
-                let rel_rapidity = if optics.aberration_enabled && !is_landed_on_this_body {
-                    let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-                    crate::relativity::exact_relative_rapidity(
-                        rel_state.rapidity,
-                        rel_state.velocity,
-                        rel_state.beta,
-                        rel_state.gamma,
-                        body_vel,
-                        c,
-                    )
-                } else {
-                    DVec3::ZERO
-                };
+                let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                let use_full_body_frame = rel_kin_opt.is_some();
+                let (rel_rapidity, body_dist, c_dir_pre_wigner) =
+                    if optics.aberration_enabled && !is_landed_on_this_body {
+                        let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+                        let body_rapidity =
+                            crate::relativity::rapidity_from_velocity(body_vel_sub, c);
+                        let frame = crate::relativity::compose_relative_lorentz_frame(
+                            rel_state.rapidity,
+                            body_rapidity,
+                        );
+                        let rel_rap = frame.rel_rapidity_obs;
+                        if use_full_body_frame {
+                            let (ro_body, _, _) = crate::relativity::body_rest_frame_spatial_offset(
+                                -relative_pos,
+                                body_vel,
+                                true,
+                                c,
+                            );
+                            let b_dist = ro_body.length().max(1.0);
+                            let c_body = (-ro_body) / b_dist;
+                            let c_pre =
+                                (frame.wigner_rotation.inverse() * c_body).normalize_or_zero();
+                            (rel_rap, b_dist, c_pre)
+                        } else {
+                            (rel_rap, dist, dir)
+                        }
+                    } else {
+                        (DVec3::ZERO, dist, dir)
+                    };
 
                 let compact_geom = compact_opt.map(|co| {
                     crate::gr::effective_compact_geometry(co, body.physical_radius, wormhole_opt, c)
@@ -340,14 +359,14 @@ pub fn floating_origin_system(
                 // bounding cone to strictly enclose the full outer envelope around `penrose_dir`.
                 let (penrose_dir, _) = crate::relativity::exact_penrose_bounding_cone(
                     max_r,
-                    dist,
-                    dir,
+                    body_dist,
+                    c_dir_pre_wigner,
                     rel_rapidity,
                 );
                 let (env_dir, alpha_prime_env) = crate::relativity::exact_penrose_bounding_cone(
                     r_envelope,
-                    dist,
-                    dir,
+                    body_dist,
+                    c_dir_pre_wigner,
                     rel_rapidity,
                 );
                 let env_offset = penrose_dir.dot(env_dir).clamp(-1.0, 1.0).acos();
@@ -359,7 +378,7 @@ pub fn floating_origin_system(
                 // stretched by SR aberration (e.g. Star S2 at 0.16 AU, 0.96c -> 70°!) NEVER clip
                 // against the proxy sphere's low-poly silhouette!
                 let outside_proxy =
-                    dist > r_envelope * 1.08 && alpha_bound < 58.0_f64.to_radians();
+                    dist.min(body_dist) > r_envelope * 1.08 && alpha_bound < 58.0_f64.to_radians();
                 // Keep interior back-face proxy shells strictly inside `far = 1.0e16` even if custom `c`
                 // makes `r_envelope` astronomically huge!
                 let render_dist = if outside_proxy {

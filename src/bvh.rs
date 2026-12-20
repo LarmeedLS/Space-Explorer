@@ -97,6 +97,15 @@ mod gpu_bvh_types {
         pub eclipse_occ1_params: Vec4,
         /// Per-pixel surface thermal profile: x = t_night_k, y = t_subsolar_k, z = afternoon lag (rad), w = style
         pub thermal_profile: Vec4,
+        /// Exact Thomas–Wigner spatial rotation quaternion mapping observer-frame un-aberrated rays into
+        /// the body's proper rest-frame axes (`(0,0,0,1)` for collinear boosts)
+        pub wigner_quat: Vec4,
+        /// Effective body velocity boost for exact universal-frame retarded depth conversion:
+        /// XYZ = `beta_body`, W = `gamma_body` (`<= 1.0` fast-out for slow/stationary bodies)
+        pub body_beta_and_gamma: Vec4,
+        /// Per-object General Relativistic frequency shift & flags:
+        /// X = `g_emit * g_obs` (`<= 0.0` defaults to `1.0`), Y/Z/W = reserved
+        pub rel_gr_params: Vec4,
     }
 }
 

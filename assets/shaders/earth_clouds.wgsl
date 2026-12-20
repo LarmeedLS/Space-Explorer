@@ -9,6 +9,8 @@
     eval_ship_spotlight_geom,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
+    apply_wigner_quat,
+    body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
     spectral_reflected_sunlight_rgb,
@@ -43,6 +45,10 @@ struct EarthCloudsUniformData {
     eclipse_occ0_params: vec4<f32>,
     eclipse_occ1_rel_and_r: vec4<f32>,
     eclipse_occ1_params: vec4<f32>,
+    // Exact Thomas-Wigner spatial rotation quaternion (observer un-aberrated -> Terra rest-frame axes)
+    wigner_quat: vec4<f32>,
+    // Effective Terra velocity boost for universal retarded depth: xyz = beta, w = gamma
+    body_beta_and_gamma: vec4<f32>,
 }
 
 struct CloudFragOut {
@@ -65,9 +71,10 @@ var night_sampler: sampler;
 fn fragment(
     in: VertexOutput,
 ) -> CloudFragOut {
-    // 1. Per-pixel ray un-aberration in uniform control flow
+    // 1. Per-pixel ray un-aberration + exact Thomas-Wigner rotation in uniform control flow
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, clouds.aber_rapidity_and_beta.xyz);
+    let body_world_dir = apply_wigner_quat(rest_dir, clouds.wigner_quat);
 
     let r_earth = clouds.planet_radii_and_heights.x;
     let r_clouds = clouds.planet_radii_and_heights.y;
@@ -77,8 +84,8 @@ fn fragment(
     let dist_m = clouds.cam_rel_center_and_dist.w;
     let c_unit = clouds.center_unit_and_inside.xyz;
 
-    let hit_clouds = intersect_ray_planet_exact(ro, rest_dir, r_clouds, h_clouds, c_unit, dist_m);
-    let hit_earth = intersect_ray_planet_exact(ro, rest_dir, r_earth, h_earth, c_unit, dist_m);
+    let hit_clouds = intersect_ray_planet_exact(ro, body_world_dir, r_clouds, h_clouds, c_unit, dist_m);
+    let hit_earth = intersect_ray_planet_exact(ro, body_world_dir, r_earth, h_earth, c_unit, dist_m);
 
     let above_clouds = h_clouds >= 0.0;
     let t_cloud = select(hit_clouds.t_range.y, hit_clouds.t_range.x, above_clouds);
@@ -161,7 +168,7 @@ fn fragment(
     var spot_cloud_rgb = vec3<f32>(0.0);
     var spot_boost = 0.0;
     if dot(clouds.bow_spot_power_cos_inner.rgb, clouds.bow_spot_power_cos_inner.rgb) > 1e-8 {
-        let P_cloud = view.world_position.xyz + rest_dir * t_cloud;
+        let P_cloud = view.world_position.xyz + body_world_dir * t_cloud;
         let spot_geom = eval_ship_spotlight_geom(
             P_cloud, N,
             clouds.bow_spot_pos_inv_range_sq,
@@ -185,7 +192,7 @@ fn fragment(
     // Smooth vertical cloud-deck thickness fade (±2.5 km around 14 km) & horizon grazing taper
     // eliminates any sudden pop when descending through the cloud layer!
     let alt_clear = smoothstep(0.0, 2500.0, abs(h_clouds));
-    let view_grazing = abs(dot(N, rest_dir));
+    let view_grazing = abs(dot(N, body_world_dir));
     let grazing_fade = mix(smoothstep(0.0, 0.16, view_grazing), 1.0, smoothstep(2500.0, 15000.0, abs(h_clouds)));
     let lit_presence = max(smoothstep(-0.20, 0.15, ndotl), spot_boost);
     let night_alpha_scale = mix(0.45, 0.92, lit_presence);
@@ -194,8 +201,9 @@ fn fragment(
     let final_rgb = day_rgb + spot_cloud_rgb + city_glow + thermal_pixel;
 
     // Depth-test (read-only, depth_write_enabled = false) at exact cloud shell distance along obs_dir
+    let t_depth_univ = body_rest_t_to_univ_depth(t_cloud * 0.9999, body_world_dir, clouds.body_beta_and_gamma);
     var out: CloudFragOut;
     out.color = vec4<f32>(final_rgb, alpha);
-    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_cloud * 0.9999, view.clip_from_world);
+    out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     return out;
 }
