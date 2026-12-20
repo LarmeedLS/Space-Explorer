@@ -125,14 +125,26 @@ fn fragment(
 
     // 2. Exact analytical ray-sphere intersection on 696,340 km Sol / Star S2
     let hit = intersect_ray_planet_exact(ro, body_world_dir, r_sol, h_sol, c_unit, dist_m);
-    let hit_disk = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
+    let obs_center = normalize(uniforms.obs_center_and_gamma.xyz);
+    let obs_cos = dot(obs_dir, obs_center);
+    let obs_perp = length(obs_dir - obs_center * obs_cos);
+    // At extreme gamma > 11,000 (`zeta > 10.0`), `f32` `vec3` un-aberration near the antapex reaches
+    // machine epsilon (`6e-8 rad`) and would quantize distant receding Sol into concentric rings.
+    // By Penrose (1959), the apparent disk of a sphere is an EXACT circle centered on `obs_center`
+    // with f64-computed half-angle `apparent_rad` — keeping Sol razor-smooth even at gamma = 10^9!
+    let ultra_gamma_penrose = dot(uniforms.aber_rapidity_and_inside.xyz, uniforms.aber_rapidity_and_inside.xyz) > 100.0
+        && h_sol > 0.0
+        && apparent_rad > 1e-5;
+    let obs_angle = atan2(obs_perp, obs_cos);
+    let hit_disk = select(
+        (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0),
+        obs_angle <= apparent_rad,
+        ultra_gamma_penrose,
+    );
 
     // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
     // pinpoint star PSF (<= 0.0009 rad, ~5 AU and beyond) so Sol shrinks naturally as you leave the inner system!
     let far_t = 1.0 - smoothstep(0.0009, 0.0028, apparent_rad);
-    let obs_center = normalize(uniforms.obs_center_and_gamma.xyz);
-    let obs_cos = dot(obs_dir, obs_center);
-    let obs_perp = length(obs_dir - obs_center * obs_cos);
     let psf_u = obs_perp / max(psf_rad, 1e-4);
     let core_psf = select(0.0, exp(-2.85 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
     // Physical CIE inverse-square corneal/lens diffraction glow around blazing stars (Sol & Star S2):
@@ -181,9 +193,11 @@ fn fragment(
     }
 
     // Physical G2V stellar limb darkening across resolved disk
-    let ndotv = clamp(dot(N_geom, -body_world_dir), 0.0, 1.0);
+    let penrose_r_norm = clamp(obs_angle / max(apparent_rad, 1e-6), 0.0, 1.0);
+    let ndotv_penrose = sqrt(max(1.0 - penrose_r_norm * penrose_r_norm, 0.0));
+    let ndotv = select(clamp(dot(N_geom, -body_world_dir), 0.0, 1.0), ndotv_penrose, ultra_gamma_penrose);
     let limb_dark = 0.58 + 0.42 * pow(ndotv, 0.45);
-    let disk_detail = select(0.0, granule * limb_dark, hit_disk);
+    let disk_detail = select(0.0, select(granule, 1.0, ultra_gamma_penrose) * limb_dark, hit_disk);
 
     // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`)!
     let d_sr = doppler_from_rest_dir(
@@ -239,7 +253,8 @@ fn fragment(
     var out: SunFragOut;
     out.color = vec4<f32>(sol_hdr * detail, alpha);
     if hit_disk {
-        let t_depth_univ = body_rest_t_to_univ_depth(hit.t_range.x, body_world_dir, uniforms.body_beta_and_gamma);
+        let t_hit_safe = select(hit.t_range.x, max(h_sol, 1.0), ultra_gamma_penrose);
+        let t_depth_univ = body_rest_t_to_univ_depth(t_hit_safe, body_world_dir, uniforms.body_beta_and_gamma);
         out.depth = project_obs_depth(view.world_position.xyz, obs_dir, t_depth_univ, view.clip_from_world);
     } else {
         out.depth = 0.0;

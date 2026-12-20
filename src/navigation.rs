@@ -228,6 +228,7 @@ pub fn navigation_targeting_system(
         Option<&crate::celestial::CelestialBody>,
     )>,
     optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
     mut nav: ResMut<NavigationComputer>,
 ) {
     let Ok((shuttle_upos, shuttle_tf, rel_state, shuttle)) = shuttle_query.get_single() else {
@@ -404,15 +405,37 @@ pub fn navigation_targeting_system(
 
         if dist > 0.001 {
             let dir_to_target = rel_pos / dist;
-            // True relative velocity: shuttle velocity minus target's dynamic velocity
+            let c = config
+                .as_ref()
+                .map(|cfg| cfg.c)
+                .unwrap_or(crate::relativity::REAL_C);
+            let is_landed_on_target = shuttle.landed_body == Some(target_ent);
+            // Coordinate velocity difference (for `dr/dt` closing/ETA telemetry & autopilot guidance)
             let v_rel = rel_state.velocity - target_vel;
             nav.relative_velocity = v_rel;
-            nav.relative_speed = v_rel.length();
+            // Exact Special-Relativistic relative speed `c * tanh(||zeta_rel||)` (strictly `< c` everywhere!)
+            let rel_rapidity = if is_landed_on_target {
+                DVec3::ZERO
+            } else {
+                crate::relativity::exact_relative_rapidity(
+                    rel_state.rapidity,
+                    rel_state.velocity,
+                    rel_state.beta,
+                    rel_state.gamma,
+                    target_vel,
+                    c,
+                )
+            };
+            nav.relative_speed = if is_landed_on_target {
+                0.0
+            } else {
+                (c * rel_rapidity.length().tanh()).min(c)
+            };
 
             // Radial velocity: rate of change of distance (closing if negative, opening if positive)
             // v_radial = - (v_rel . dir_to_target)
             let v_radial = -v_rel.dot(dir_to_target);
-            nav.radial_velocity = if shuttle.landed_body == Some(target_ent) {
+            nav.radial_velocity = if is_landed_on_target {
                 0.0
             } else {
                 v_radial
@@ -434,10 +457,11 @@ pub fn navigation_targeting_system(
             let cos_angle = forward.dot(dir_to_target).clamp(-1.0, 1.0);
             nav.bearing_deg = cos_angle.acos().to_degrees() as f32;
 
-            // Exact cancellation-free f64 Relativistic Doppler Factor & Thermodynamic Temperature Sensing
+            // Exact cancellation-free f64 Relativistic Doppler Factor using target-relative rapidity
+            // (so comoving with Terra/Phobos at lowered custom `c` correctly reports 1.00x [REST]!)
             let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
                 dir_to_target,
-                rel_state.rapidity,
+                rel_rapidity,
             ) as f32;
             nav.doppler_factor = doppler;
 
@@ -1696,5 +1720,111 @@ mod tests {
         app.update();
         assert_eq!(app.world().get::<Node>(reticle_ent).unwrap().display, Display::Flex);
         assert!(app.world().get::<Text>(label_ent).unwrap().0.contains("Ganymede"));
+    }
+
+    #[test]
+    fn test_relativistic_nav_speed_never_exceeds_c_and_comoving_doppler_is_rest() {
+        // 1. Ship approaching Star S2 at 0.999999c while S2 moves opposite at 791 km/s:
+        //    Exact Einstein relative speed MUST remain strictly < c (never 300,247 km/s!).
+        let mut app = App::new();
+        let c = crate::relativity::REAL_C;
+        app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0 });
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(NavigationComputer::default());
+
+        let mut ship_rel = RelativisticState::default();
+        ship_rel.rapidity = DVec3::new(0.0, 0.0, -(0.999_999_f64).atanh());
+        ship_rel.update_from_rapidity(c);
+        app.world_mut().spawn((
+            Shuttle::default(),
+            ship_rel,
+            UniversalPosition(DVec3::ZERO),
+            Transform::IDENTITY,
+        ));
+        let s2_ent = app
+            .world_mut()
+            .spawn((
+                NavTarget {
+                    name: "Star S2",
+                    classification: "B0V Star",
+                    radius_m: 4.87e9,
+                },
+                UniversalPosition(DVec3::new(0.0, 0.0, -1.0e14)),
+                crate::celestial::BodyVelocity(DVec3::new(0.0, 0.0, 791_120.0)),
+            ))
+            .id();
+        let mut nav_init = app.world_mut().resource_mut::<NavigationComputer>();
+        nav_init.selected_index = Some(0);
+        nav_init.target_entity = Some(s2_ent);
+        app.add_systems(Update, navigation_targeting_system);
+        app.update();
+
+        let nav = app.world().resource::<NavigationComputer>();
+        assert!(
+            nav.relative_speed < c && nav.relative_speed > 0.999_999 * c,
+            "Einstein relative speed must stay strictly below c (got {:.3} m/s vs c={:.3})",
+            nav.relative_speed,
+            c
+        );
+
+        // 2. Comoving with Terra (30 km/s) at lowered custom c = 52 km/s:
+        //    `nav.relative_speed` must be ~0 and `nav.doppler_factor` must be 1.00 (REST, not 0.58x RED!).
+        let mut app2 = App::new();
+        let c_low = 52_000.0;
+        let v_terra = DVec3::new(30_000.0, 0.0, 0.0);
+        app2.insert_resource(crate::relativity::RelativisticConfig { c: c_low, time_scale: 1.0 });
+        app2.insert_resource(ButtonInput::<KeyCode>::default());
+        app2.insert_resource(NavigationComputer::default());
+
+        let mut ship_comoving = RelativisticState::default();
+        ship_comoving.rapidity = crate::relativity::rapidity_from_velocity(v_terra, c_low);
+        ship_comoving.update_from_rapidity(c_low);
+        app2.world_mut().spawn((
+            Shuttle::default(),
+            ship_comoving,
+            UniversalPosition(DVec3::new(0.0, 10_000_000.0, 0.0)),
+            Transform::IDENTITY,
+        ));
+        let terra_ent = app2
+            .world_mut()
+            .spawn((
+                NavTarget {
+                    name: "Terra",
+                    classification: "Terrestrial",
+                    radius_m: 6_371_000.0,
+                },
+                UniversalPosition(DVec3::ZERO),
+                crate::celestial::BodyVelocity(v_terra),
+            ))
+            .id();
+        let mut nav2_init = app2.world_mut().resource_mut::<NavigationComputer>();
+        nav2_init.selected_index = Some(0);
+        nav2_init.target_entity = Some(terra_ent);
+        app2.add_systems(Update, navigation_targeting_system);
+        app2.update();
+
+        let nav2 = app2.world().resource::<NavigationComputer>();
+        assert!(
+            nav2.relative_speed < 1e-3,
+            "Comoving relative speed must be ~0 m/s, got {:.4}",
+            nav2.relative_speed
+        );
+        assert!(
+            (nav2.doppler_factor - 1.0).abs() < 1e-4,
+            "Comoving target Doppler must be 1.00 [REST], got {:.5}",
+            nav2.doppler_factor
+        );
+
+        // 3. Verify shader contracts: accretion disk respects F5 Doppler toggle & Weierstrass high-gamma unaberration
+        let sky_wgsl = include_str!("../assets/shaders/unified_sky_common.wgsl");
+        let ray_wgsl = include_str!("../assets/shaders/relativity_ray.wgsl");
+        assert!(
+            sky_wgsl.contains("let doppler_on = sky.mw_vis_tilt_doppler_visor.z > 0.5;"),
+            "Accretion disk beaming must respect F5 Doppler toggle"
+        );
+        assert!(
+            ray_wgsl.contains("(an * an - bn * bn) * inv_sum"),
+            "High-gamma unaberration must use cancellation-free Weierstrass half-angle algebra"
+        );
     }
 }

@@ -1369,11 +1369,22 @@ pub fn shuttle_input_system(
             upos.0 = spawn_pos;
             shuttle.position_residual = DVec3::ZERO;
             transform.rotation = spawn_rot;
+            transform.translation = Vec3::ZERO;
             rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, config.c);
             rel_state.update_from_rapidity(config.c);
             rel_state.proper_time = 0.0;
             rel_state.coordinate_time = 0.0;
             shuttle.angular_velocity = Vec3::ZERO;
+            shuttle.current_grav_accel = 0.0;
+            shuttle.boost_active = false;
+            shuttle.braking_active = false;
+            if let Some(ref mut kin) = kin_opt {
+                kin.sync_from_shuttle(&rel_state, 1.0, 0.0);
+            }
+            // Skip position/gravity integration on the respawn frame so a stale high-gamma
+            // `step_state.dt_coordinate = gamma_old * d_tau` computed earlier this frame NEVER
+            // displaces the freshly respawned ship away from Terra!
+            continue;
         }
 
         // Same-timestamp ship position at t_new = t_old + dt_coordinate:
@@ -1510,8 +1521,9 @@ pub fn shuttle_input_system(
                     let angle_to_retro_deg = cos_retro.acos().to_degrees() as f32;
 
                     // True velocity-vector overshoot check (immune to nose rotation tracking the target behind us!)
-                    let vel_to_target_cos = if nav.relative_speed > 1.0 {
-                        (nav.relative_velocity / nav.relative_speed)
+                    let vel_to_target_cos = if nav.relative_velocity.length_squared() > 1.0 {
+                        nav.relative_velocity
+                            .normalize_or_zero()
                             .dot(target_dir)
                             .clamp(-1.0, 1.0)
                     } else {

@@ -6667,3 +6667,76 @@ fn test_step12_shared_relativistic_kinematics_freefall_probe_and_npc_ship() {
         c_test_kin.beta
     );
 }
+
+#[test]
+fn test_extreme_gamma_respawn_zero_stale_displacement() {
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
+    app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(crate::celestial::CanopyVisorState::default());
+    // Simulate a huge pre-respawn coordinate time step (`gamma = 1e14 * 0.01 s = 1e12 s`)
+    app.insert_resource(SimulationStepState {
+        d_tau: 0.01,
+        dt_coordinate: 1.0e12,
+        throttled_for_autopilot: false,
+    });
+    let mut epoch = crate::ephemeris::RealTimeEpoch::now();
+    epoch.orbit_epoch_offset_secs = 0.0;
+    app.insert_resource(epoch);
+
+    let mut keys = ButtonInput::<KeyCode>::default();
+    keys.press(KeyCode::ShiftLeft);
+    keys.press(KeyCode::KeyR);
+    app.insert_resource(keys);
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    app.init_resource::<Time>();
+
+    app.world_mut().spawn((Window::default(), bevy::window::PrimaryWindow));
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let mut fast_state = RelativisticState::default();
+    fast_state.rapidity = DVec3::new(0.0, 0.0, -32.2); // gamma ~ 5e13
+    fast_state.update_from_rapidity(c);
+    fast_state.coordinate_time = 1.0e15;
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            fast_state,
+            UniversalPosition(DVec3::new(1.0e20, 0.0, -1.0e20)),
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    app.add_systems(Update, shuttle_input_system);
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(10));
+    app.update();
+
+    let ep = app.world().resource::<crate::ephemeris::RealTimeEpoch>();
+    let (expected_pos, _, _) = crate::celestial::realistic_earth_orbital_spawn_at_epoch_with_offset(
+        ep.startup_j2000_days,
+        ep.orbit_epoch_offset_secs,
+    );
+    let actual_pos = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
+    let err_m = (actual_pos - expected_pos).length();
+    assert!(
+        err_m < 1.0,
+        "Respawning from gamma ~ 5e13 must land at exact Terra orbit (err={err_m:.3e} m, expected < 1 m)"
+    );
+    let state_after = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+    assert_eq!(state_after.coordinate_time, 0.0);
+    assert_eq!(state_after.proper_time, 0.0);
+}

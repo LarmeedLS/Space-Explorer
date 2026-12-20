@@ -403,7 +403,8 @@ fn eval_volumetric_accretion_sample(
     let d_orb = 1.0 / max(gamma_orb * (1.0 - beta_orb * cos_orb), 0.15);
 
     let g_emit = sqrt(max(1.0 - 1.0 / r_sph, 0.005));
-    let g_total = clamp(d_sr * g_emit * g_obs * d_orb, 0.08, 12.0);
+    let doppler_on = sky.mw_vis_tilt_doppler_visor.z > 0.5;
+    let g_total = select(1.0, clamp(d_sr * g_emit * g_obs * d_orb, 0.08, 12.0), doppler_on);
 
     let radial_temp = peak_temp_k * pow(max(r_in_rs / max(r_cyl, r_in_rs), 0.02), 0.62);
     let vert_temp_mod = mix(1.12, 0.84, dust_knot) * (0.74 + 0.52 * clump);

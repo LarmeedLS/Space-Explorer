@@ -93,12 +93,19 @@ fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3
         return -beta_hat;
     }
 
-    // Use cotangent formulation for large zeta so exp(+zeta) never overflows f32 (> 3.4e38):
-    // tan(theta / 2) = exp(+zeta) * tan(theta' / 2)
-    // => theta = 2 * atan2(tan(theta'/2), exp(-zeta))
-    let tan_half_p = tan(theta_p * 0.5);
-    let exp_minus_zeta = exp(-min(zeta, 80.0));
-    let theta = 2.0 * atan2(tan_half_p, exp_minus_zeta);
+    // Cancellation-free Weierstrass half-angle algebra for large zeta (zero `pi - theta` f32 ULP
+    // quantization at extreme gamma > 10^6, eliminating blocky radial slices on receding Sol!):
+    //   tan(theta / 2) = sin(theta'/2) / (exp(-zeta) * cos(theta'/2)) = b / a
+    //   => cos(theta) = (a^2 - b^2) / (a^2 + b^2), sin(theta) = (2 * a * b) / (a^2 + b^2)
+    let half_p = theta_p * 0.5;
+    let a = exp(-min(zeta, 80.0)) * cos(half_p);
+    let b = sin(half_p);
+    let scale = max(a, b);
+    let an = a / max(scale, 1e-38);
+    let bn = b / max(scale, 1e-38);
+    let inv_sum = 1.0 / max(an * an + bn * bn, 1e-38);
+    let cos_theta = (an * an - bn * bn) * inv_sum;
+    let sin_theta = (2.0 * an * bn) * inv_sum;
 
     let n_perp = d - beta_hat * cos_theta_p;
     let len_perp = length(n_perp);
@@ -107,7 +114,7 @@ fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3
         u_perp = n_perp / len_perp;
     }
 
-    return normalize(beta_hat * cos(theta) + u_perp * sin(theta));
+    return normalize(beta_hat * cos_theta + u_perp * sin_theta);
 }
 
 // Cancellation-free relativistic Doppler factor from REST direction `rest_dir` toward source:
