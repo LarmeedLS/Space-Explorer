@@ -4042,6 +4042,8 @@ name = "space_explorer"
 version = "0.7.4"
 dependencies = [
  "bevy",
+ "naga",
+ "naga_oil",
  "winit",
 ]
 

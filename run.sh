@@ -129,7 +129,8 @@ print_help() {
     echo -e "  ${CYAN}run${RESET} (default)    Compile with peak native optimizations (-O3, LTO, native CPU) & launch"
     echo -e "  ${CYAN}build${RESET}          Compile the peak native release binary without running"
     echo -e "  ${CYAN}dev${RESET}            Fast incremental development build for editing/debugging"
-    echo -e "  ${CYAN}test${RESET}           Execute all physics, camera, and ECS unit test suites"
+    echo -e "  ${CYAN}test${RESET}           Execute all physics, shader (Naga WGSL), asset & ECS unit test suites"
+    echo -e "  ${CYAN}self-test${RESET}      Real GPU windowless self-test (loads everything, renders 60 frames & exits; 'self-test release' for -O3)"
     echo -e "  ${CYAN}check${RESET}          Fast syntax, type, and ECS borrow safety check"
     echo -e "  ${CYAN}status${RESET}         Display compiler toolchain and sccache cache statistics"
     echo -e "  ${CYAN}package${RESET}        Build standalone 7z release bundles (linux, windows, or all)"
@@ -141,7 +142,9 @@ print_help() {
     echo -e "${BOLD}Examples:${RESET}"
     echo -e "  ./run.sh               # Run fully-optimized native game"
     echo -e "  ./run.sh dev           # Fast iteration build while modifying code"
-    echo -e "  ./run.sh test          # Run automated unit tests"
+    echo -e "  ./run.sh test          # Run automated unit tests (physics + WGSL Naga validation + headless boot)"
+    echo -e "  ./run.sh self-test     # Run full game with zero window until loaded + 60 GPU frames, then exit"
+    echo -e "  ./run.sh self-test release # Same real-GPU self-test using the peak -O3 + ThinLTO release build"
     echo ""
 }
 
@@ -237,9 +240,24 @@ main() {
             SPACE_PERF="${SPACE_PERF:-1}" cargo run
             ;;
         test)
-            log_info "Running test suites..."
+            log_info "Running test suites (physics, WGSL shader validation, assets & headless boot)..."
             cargo test
             log_success "All tests passed!"
+            ;;
+        self-test)
+            shift || true
+            if [ "${1:-}" = "release" ] || [ "${1:-}" = "--release" ]; then
+                shift || true
+                log_info "Running real-GPU windowless self-test (Peak Release -O3 + ThinLTO + Native CPU)..."
+                SPACE_PERF="${SPACE_PERF:-1}" RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release -- --self-test "$@"
+            else
+                if [ "${1:-}" = "dev" ]; then
+                    shift || true
+                fi
+                log_info "Running real-GPU windowless self-test (fast dev build)..."
+                SPACE_PERF="${SPACE_PERF:-1}" cargo run -- --self-test "$@"
+            fi
+            log_success "Real-GPU self-test passed!"
             ;;
         check)
             log_info "Running cargo check..."

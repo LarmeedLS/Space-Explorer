@@ -179,6 +179,13 @@ impl PerfTelemetryState {
         }
         self.recent_frame_ms.push_back(frame_ms);
     }
+
+    pub fn hardware_snapshot(&self) -> HardwareResourceSnapshot {
+        self.shared_hw
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn is_perf_telemetry_enabled() -> bool {

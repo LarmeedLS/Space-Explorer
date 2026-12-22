@@ -10,6 +10,10 @@ winit = { version = "0.30", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 bevy = { version = "0.15", features = ["wayland"] }
 
+[dev-dependencies]
+naga = { version = "23.1.0", features = ["wgsl-in"] }
+naga_oil = "0.16.0"
+
 [profile.dev]
 opt-level = 1
 

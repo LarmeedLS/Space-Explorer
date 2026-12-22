@@ -15,6 +15,7 @@ mod perf;
 mod radar;
 mod raytrace;
 mod relativity;
+mod self_test;
 mod stars;
 mod ui;
 mod updater;
@@ -178,9 +179,50 @@ fn main() {
         }
     }
 
-    App::new()
-        // Default plugins with NVIDIA HighPerformance Vulkan preference, window settings, and simultaneous file logging
-        .add_plugins(
+    let self_test_cfg = self_test::SelfTestConfig::from_env_and_args();
+    let self_test_enabled = self_test_cfg.enabled;
+    let headless_gpu = self_test_enabled && !self_test_cfg.visible;
+    let initial_present_mode = if self_test_enabled {
+        PresentMode::AutoNoVsync
+    } else {
+        PresentMode::AutoVsync
+    };
+    let initial_resolution = if self_test_enabled {
+        (1280.0_f32, 720.0_f32)
+    } else {
+        (1600.0_f32, 900.0_f32)
+    };
+
+    let mut app = App::new();
+    if headless_gpu {
+        // Truly windowless real-GPU mode (works identically on Wayland, X11, Windows & CI):
+        // disables WinitPlugin so zero OS window is ever created, drives frames via
+        // ScheduleRunnerPlugin, and renders Camera 0 + Camera 1 onto a real 1280x720 Vulkan
+        // off-screen RenderTarget::Image!
+        app.add_plugins((
+            DefaultPlugins
+                .set(LogPlugin {
+                    custom_layer: file_log_layer,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                })
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(WgpuSettings {
+                        power_preference: PowerPreference::HighPerformance,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .disable::<bevy::winit::WinitPlugin>(),
+            bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO),
+        ));
+    } else {
+        // Standard windowed/fullscreen mode (or `--self-test --self-test-visible`)
+        app.add_plugins(
             DefaultPlugins
                 .set(LogPlugin {
                     custom_layer: file_log_layer,
@@ -191,9 +233,9 @@ fn main() {
                         title: "Space-Explorer".into(),
                         name: Some("space-explorer".into()),
                         mode: WindowMode::Windowed,
-                        resolution: (1600.0_f32, 900.0_f32).into(),
+                        resolution: initial_resolution.into(),
                         position: WindowPosition::Automatic,
-                        present_mode: PresentMode::AutoVsync,
+                        present_mode: initial_present_mode,
                         ..default()
                     }),
                     ..default()
@@ -205,7 +247,10 @@ fn main() {
                     }),
                     ..default()
                 }),
-        )
+        );
+    }
+
+    app
         // Shared Special/General Relativity WGSL Libraries (`space_explorer::spectral`, `space_explorer::relativity_ray`)
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
         // Custom GPU Unified Relativistic Sky, Geodesic & Ray-Traced Celestial Material Plugins
@@ -319,7 +364,13 @@ fn main() {
         // In-memory CPU texture pyramid cache (auto-enabled on >= 24GB RAM)
         .init_resource::<PlanetTextureRamCache>()
         // Startup asset loading tracker & cinematic loading screen state
-        .init_resource::<StartupLoadingTracker>()
+        .insert_resource(StartupLoadingTracker {
+            min_display_time: if self_test_enabled { 0.0 } else { 0.40 },
+            ..default()
+        })
+        // Real-GPU automated windowless self-test configuration (`--self-test` / `./run.sh self-test`)
+        .insert_resource(self_test_cfg)
+        .init_resource::<self_test::SelfTestRuntime>()
         // Auto-fullscreen initialization state
         .init_resource::<StartupFullscreenState>()
         // Background GitHub Release update checker & confirmation panel state
@@ -499,8 +550,13 @@ fn main() {
             )
                 .chain()
                 .in_set(PostSimSet::Reticle),
-        )
-        .run();
+        );
+
+    if self_test_enabled {
+        app.add_systems(Update, self_test::self_test_monitor_system);
+    }
+
+    app.run();
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -526,7 +582,13 @@ pub struct StartupFullscreenState {
     pub engaged: bool,
 }
 
-fn setup_window_cursor(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+fn setup_window_cursor(
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    self_test: Option<Res<self_test::SelfTestConfig>>,
+) {
+    if self_test.as_ref().map_or(false, |s| s.enabled) {
+        return;
+    }
     if let Ok(mut window) = windows.get_single_mut() {
         window.cursor_options.grab_mode = CursorGrabMode::Locked;
         window.cursor_options.visible = false;
@@ -577,7 +639,10 @@ fn load_window_icon_rgba(path: &std::path::Path) -> Option<(Vec<u8>, u32, u32)> 
 
 /// Loads `assets/icons/icon.png` at startup and sets the OS titlebar & taskbar icon (X11 / Windows).
 /// Note: On Wayland, KDE/GNOME matches `Window::name` ("space-explorer") to `space-explorer.desktop`.
-fn set_window_icon_system(winit_windows: NonSend<WinitWindows>) {
+fn set_window_icon_system(winit_windows: Option<NonSend<WinitWindows>>) {
+    let Some(winit_windows) = winit_windows else {
+        return;
+    };
     let Some(icon_path) = resolve_window_icon_path() else {
         return;
     };
@@ -600,8 +665,9 @@ fn auto_fullscreen_startup_system(
     mut state: ResMut<StartupFullscreenState>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     monitors: Query<&Monitor, With<PrimaryMonitor>>,
+    self_test: Option<Res<self_test::SelfTestConfig>>,
 ) {
-    if state.engaged {
+    if state.engaged || self_test.as_ref().map_or(false, |s| s.enabled) {
         return;
     }
 
@@ -656,7 +722,11 @@ fn fullscreen_toggle_system(
     }
 }
 
-fn setup_camera(mut commands: Commands) {
+fn setup_camera(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    self_test: Option<Res<self_test::SelfTestConfig>>,
+) {
     let initial_tf =
         Transform::from_xyz(0.0, 3.5, 14.0).looking_at(Vec3::new(0.0, 0.0, -10.0), Vec3::Y);
     let projection = Projection::Perspective(PerspectiveProjection {
@@ -665,6 +735,29 @@ fn setup_camera(mut commands: Commands) {
         fov: std::f32::consts::PI / 4.0,
         ..default()
     });
+
+    // In windowless GPU self-test mode, render both cameras onto a real 1280x720 Vulkan
+    // off-screen texture so every shader, Bloom, ACES, FXAA, and UI pass executes with zero OS window.
+    let render_target = if self_test.as_ref().map_or(false, |s| s.enabled && !s.visible) {
+        let mut offscreen = Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[0, 0, 0, 255],
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+            bevy::render::render_asset::RenderAssetUsages::default(),
+        );
+        offscreen.texture_descriptor.usage =
+            bevy::render::render_resource::TextureUsages::TEXTURE_BINDING
+                | bevy::render::render_resource::TextureUsages::COPY_DST
+                | bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT;
+        bevy::render::camera::RenderTarget::Image(images.add(offscreen))
+    } else {
+        bevy::render::camera::RenderTarget::default()
+    };
 
     // Camera 0 (Layer 0 — Celestial Universe): renders ray-traced planets, moons, rings, stars & CMB
     // (plus Station Alpha) into the shared HDR color + reversed-Z depth buffer.
@@ -675,6 +768,7 @@ fn setup_camera(mut commands: Commands) {
         Camera {
             order: 0,
             hdr: true,
+            target: render_target.clone(),
             output_mode: bevy::render::camera::CameraOutputMode::Skip,
             ..default()
         },
@@ -700,6 +794,7 @@ fn setup_camera(mut commands: Commands) {
         Camera {
             order: 1,
             hdr: true,
+            target: render_target,
             clear_color: ClearColorConfig::None,
             ..default()
         },
@@ -744,7 +839,11 @@ fn setup_soundtrack(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     audio_settings: Res<AudioSettings>,
+    self_test: Option<Res<self_test::SelfTestConfig>>,
 ) {
+    if self_test.as_ref().map_or(false, |s| s.enabled) {
+        return;
+    }
     let ogg_path = std::path::Path::new("assets/audio/scienceclic.ogg");
     let flac_path = std::path::Path::new("assets/audio/scienceclic.flac");
 

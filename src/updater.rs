@@ -575,7 +575,13 @@ pub fn spawn_detached_updater(script_path: &Path, pid: u32) -> Result<(), String
 }
 
 /// Startup system: kicks off a single non-blocking background thread to check GitHub Releases.
-pub fn start_background_update_check_system(mut state: ResMut<UpdateCheckState>) {
+pub fn start_background_update_check_system(
+    mut state: ResMut<UpdateCheckState>,
+    self_test: Option<Res<crate::self_test::SelfTestConfig>>,
+) {
+    if self_test.as_ref().map_or(false, |s| s.enabled) {
+        return;
+    }
     let env_check = std::env::var("SPACE_CHECK_UPDATE").ok();
     let env_mock = std::env::var("SPACE_MOCK_UPDATE").ok();
     let is_cargo_run = std::env::var_os("CARGO_MANIFEST_DIR").is_some();
