@@ -63,9 +63,6 @@ struct SunFragOut {
 
 // Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for stars (Sol & Star S2)
 fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
-    if abs(d_pixel - 1.0) < 1e-6 {
-        return base_hdr;
-    }
     let t_eff = d_pixel * rest_temp_k;
     if t_eff < 300.0 {
         return vec3<f32>(0.0);

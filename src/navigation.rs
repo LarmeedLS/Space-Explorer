@@ -146,49 +146,59 @@ where
         }
     }
 
-    // Step 2: Build a map of primary bodies and their orbital distances
+    // Step 2: Build maps of primary bodies (Sol-orbiting planets AND extrasolar primaries like Sgr A*)
+    // so orbiting children (moons around planets, or Star S2 around Sagittarius A*) always sort
+    // deterministically right after their parent instead of swapping indices as they orbit!
     let mut primary_dist_map: HashMap<Entity, f64> = HashMap::new();
+    let mut extrasolar_primary_map: HashMap<Entity, f64> = HashMap::new();
     for item in items.iter() {
         let (ent, name, orbit, dist_from_origin) = extract(item);
         if Some(ent) == sol_entity || name.eq_ignore_ascii_case("Sol") {
             continue;
         }
 
-        let is_primary = match orbit {
-            Some(orb) => orb.parent == sol_entity || orb.parent.is_none(),
-            None => false,
-        };
-
-        if is_primary {
-            let primary_a = orbit.map(|o| o.semi_major_axis).filter(|&a| a > 0.0).unwrap_or(dist_from_origin);
-            primary_dist_map.insert(ent, primary_a);
+        match orbit {
+            Some(orb) if orb.parent == sol_entity || orb.parent.is_none() => {
+                let primary_a = if orb.semi_major_axis > 0.0 {
+                    orb.semi_major_axis
+                } else {
+                    dist_from_origin
+                };
+                primary_dist_map.insert(ent, primary_a);
+            }
+            None => {
+                extrasolar_primary_map.insert(ent, dist_from_origin);
+            }
+            _ => {}
         }
     }
 
-    // Step 3: Compute sorting keys: (group, primary_dist, moon_dist)
-    let mut keys: Vec<(u32, f64, f64)> = Vec::with_capacity(items.len());
+    // Step 3: Compute sorting keys: (group, primary_dist, child_dist, name)
+    let mut keys: Vec<(u32, f64, f64, &'static str)> = Vec::with_capacity(items.len());
     for item in items.iter() {
         let (ent, name, orbit, dist_from_origin) = extract(item);
         let key = if Some(ent) == sol_entity || name.eq_ignore_ascii_case("Sol") {
-            (0, 0.0, 0.0)
+            (0, 0.0, 0.0, name)
         } else if let Some(orb) = orbit {
             if let Some(parent_ent) = orb.parent {
                 if let Some(&parent_a) = primary_dist_map.get(&parent_ent) {
-                    (1, parent_a, orb.semi_major_axis + 1.0)
+                    (1, parent_a, orb.semi_major_axis + 1.0, name)
+                } else if let Some(&parent_dist) = extrasolar_primary_map.get(&parent_ent) {
+                    (2, parent_dist, orb.semi_major_axis + 1.0, name)
                 } else if Some(parent_ent) == sol_entity {
                     let a = if orb.semi_major_axis > 0.0 { orb.semi_major_axis } else { dist_from_origin };
-                    (1, a, 0.0)
+                    (1, a, 0.0, name)
                 } else {
-                    (2, dist_from_origin, 0.0)
+                    (2, dist_from_origin, 0.0, name)
                 }
             } else {
                 let a = if orb.semi_major_axis > 0.0 { orb.semi_major_axis } else { dist_from_origin };
-                (1, a, 0.0)
+                (1, a, 0.0, name)
             }
         } else if let Some(&a) = primary_dist_map.get(&ent) {
-            (1, a, 0.0)
+            (1, a, 0.0, name)
         } else {
-            (2, dist_from_origin, 0.0)
+            (2, dist_from_origin, 0.0, name)
         };
         keys.push(key);
     }
@@ -201,6 +211,7 @@ where
         ka.0.cmp(&kb.0)
             .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| ka.3.cmp(kb.3))
     });
 
     let mut temp: Vec<Option<T>> = items.drain(..).map(Some).collect();
@@ -253,6 +264,14 @@ pub fn navigation_targeting_system(
 
     // Sort targets by astronomical hierarchy: Sol -> Mercury -> Venus -> Earth -> Luna -> Mars ...
     sort_nav_targets(&mut targets, |t| (t.0, t.1.name, t.8, t.2.0.length()));
+
+    // Keep `selected_index` synchronized to the currently locked `target_entity` so orbital motion
+    // or target-list reordering can NEVER silently swap the locked target under pilot or autopilot!
+    if let Some(locked_ent) = nav.target_entity {
+        if let Some(idx) = targets.iter().position(|(ent, ..)| *ent == locked_ent) {
+            nav.selected_index = Some(idx);
+        }
+    }
 
     let in_autonomous_flight = shuttle.autopilot_mode == crate::flight::AutopilotMode::Hyperdrive
         || shuttle.autopilot_mode == crate::flight::AutopilotMode::Lorentz;
@@ -1826,5 +1845,42 @@ mod tests {
             ray_wgsl.contains("(an * an - bn * bn) * inv_sum"),
             "High-gamma unaberration must use cancellation-free Weierstrass half-angle algebra"
         );
+    }
+
+    #[test]
+    fn test_sort_nav_targets_keeps_star_s2_stable_after_sgr_a_star() {
+        // Star S2 orbits Sagittarius A* at a = 970 AU, so half the time |pos_S2| < |pos_SgrA*|
+        // and half the time |pos_S2| > |pos_SgrA*|. `sort_nav_targets` MUST ALWAYS keep
+        // Star S2 immediately after Sagittarius A* so their indices NEVER swap mid-flight!
+        let sol_ent = Entity::from_raw(1);
+        let sgra_ent = Entity::from_raw(2);
+        let s2_ent = Entity::from_raw(3);
+        let s2_orbit = crate::celestial::KeplerOrbit::eccentric(
+            Some(sgra_ent),
+            970.0 * crate::celestial::ASTRONOMICAL_UNIT,
+            0.885,
+            0.0,
+            0.0,
+            0.0,
+            16.05 * 365.25 * 86_400.0,
+            0.0,
+        );
+        let d_sgra = 26_670.0 * LIGHT_YEAR_METERS;
+        let offset = 970.0 * crate::celestial::ASTRONOMICAL_UNIT;
+
+        for &s2_dist in &[d_sgra - offset, d_sgra + offset] {
+            let mut items: Vec<(Entity, &'static str, Option<&crate::celestial::KeplerOrbit>, f64)> = vec![
+                (s2_ent, "Star S2", Some(&s2_orbit), s2_dist),
+                (sgra_ent, "Sagittarius A*", None, d_sgra),
+                (sol_ent, "Sol", None, 0.0),
+            ];
+            sort_nav_targets(&mut items, |t| *t);
+            let order: Vec<&str> = items.iter().map(|t| t.1).collect();
+            assert_eq!(
+                order,
+                vec!["Sol", "Sagittarius A*", "Star S2"],
+                "Star S2 must always sort deterministically after Sagittarius A* regardless of orbital phase"
+            );
+        }
     }
 }

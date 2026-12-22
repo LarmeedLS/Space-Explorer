@@ -131,7 +131,7 @@ fn fragment(
     let g_grav = select(1.0, max(uniforms.doppler_params.z, 1e-4), uniforms.doppler_params.z > 0.0);
     let d_pixel = d_sr * g_grav;
     var corona_hdr = uniforms.hdr_color.rgb;
-    if abs(d_pixel - 1.0) >= 1e-6 {
+    {
         let t_eff = d_pixel * rest_temp_k;
         if t_eff < 300.0 {
             discard;

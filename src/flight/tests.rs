@@ -6740,3 +6740,202 @@ fn test_extreme_gamma_respawn_zero_stale_displacement() {
     assert_eq!(state_after.coordinate_time, 0.0);
     assert_eq!(state_after.proper_time, 0.0);
 }
+
+#[test]
+fn test_lorentz_autopilot_to_star_s2_no_flip_stall_or_target_swap() {
+    // Regression test for Star S2 Lorentz autopilot midcourse flip bug:
+    // Previously, Star S2's 16-year orbit around Sagittarius A* caused |pos_S2| to oscillate
+    // above/below |pos_SgrA*|, swapping their indices in `navigation_targeting_system` every
+    // few frames at γ ~ 2.9e10 and slamming RCS spin brakes during the 180° turnover flip!
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig {
+        c,
+        time_scale: 500.0,
+    });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+    app.insert_resource(time);
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn(win);
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    // Sol at origin
+    app.world_mut().spawn((
+        UniversalPosition(DVec3::ZERO),
+        crate::celestial::CelestialBody {
+            physical_radius: 696_340_000.0,
+            mass_kg: 0.0,
+        },
+        crate::celestial::NavTarget {
+            name: "Sol",
+            classification: "G2V Star",
+            radius_m: 696_340_000.0,
+        },
+        Transform::default(),
+    ));
+
+    // Sagittarius A* at 26.67 kly
+    let ly = crate::navigation::LIGHT_YEAR_METERS;
+    let sgra_pos = DVec3::new(-1_457.7 * ly, -2_606.1 * ly, 26_502.3 * ly);
+    let sgra_mass = 4.30e6 * 1.988_47e30;
+    let sgra_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(sgra_pos),
+            crate::celestial::CelestialBody {
+                physical_radius: 1.27e10,
+                mass_kg: sgra_mass,
+            },
+            crate::celestial::NavTarget {
+                name: "Sagittarius A*",
+                classification: "Supermassive Black Hole",
+                radius_m: 1.27e10,
+            },
+            Transform::default(),
+        ))
+        .id();
+
+    // Star S2 orbiting Sagittarius A* with real 1PN GR precession
+    let s2_orbit = crate::celestial::KeplerOrbit::eccentric(
+        Some(sgra_ent),
+        970.0 * crate::celestial::ASTRONOMICAL_UNIT,
+        0.885,
+        1.14,
+        2.34,
+        3.97,
+        16.05 * 365.25 * 86_400.0,
+        0.2,
+    )
+    .with_1pn_gr_precession(sgra_mass);
+    let (s2_rel_p0, s2_v0) = s2_orbit.evaluate_state_at_time(0.0);
+    let s2_r = 4.87e9;
+    let s2_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(sgra_pos + s2_rel_p0),
+            crate::celestial::CelestialBody {
+                physical_radius: s2_r,
+                mass_kg: 0.0,
+            },
+            crate::celestial::BodyVelocity(s2_v0),
+            s2_orbit,
+            crate::celestial::NavTarget {
+                name: "Star S2",
+                classification: "B0V Star",
+                radius_m: s2_r,
+            },
+            Transform::default(),
+        ))
+        .id();
+
+    app.world_mut()
+        .resource_mut::<crate::navigation::NavigationComputer>()
+        .pending_target_entity = Some(s2_ent);
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState::default(),
+            UniversalPosition(DVec3::new(crate::celestial::ASTRONOMICAL_UNIT, 0.0, 0.0)),
+            Transform::default(),
+        ))
+        .id();
+
+    app.add_systems(
+        Update,
+        (
+            shuttle_time_system,
+            crate::celestial::planet_orbit_system,
+            shuttle_input_system,
+            crate::navigation::navigation_targeting_system,
+        )
+            .chain(),
+    );
+
+    // Warm-up frame to lock Star S2
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<crate::navigation::NavigationComputer>()
+            .target_entity,
+        Some(s2_ent)
+    );
+
+    // Press L (Lorentz autopilot)
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyL);
+    app.update();
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::KeyL);
+        kb.clear_just_pressed(KeyCode::KeyL);
+        kb.clear_just_released(KeyCode::KeyL);
+    }
+
+    let mut flip_frames = 0u32;
+    let mut max_flip_tau = 0.0_f64;
+    let mut flip_start_tau: Option<f64> = None;
+    let mut arrived = false;
+
+    for _ in 0..8_000 {
+        app.update();
+        let nav = app.world().resource::<crate::navigation::NavigationComputer>();
+        assert_eq!(
+            nav.target_entity,
+            Some(s2_ent),
+            "Locked target entity must NEVER swap away from Star S2 during Lorentz autopilot!"
+        );
+
+        let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        let rs = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+        if s.autopilot_phase == AutopilotPhase::Flipping {
+            flip_frames += 1;
+            let t0 = *flip_start_tau.get_or_insert(rs.proper_time);
+            max_flip_tau = max_flip_tau.max(rs.proper_time - t0);
+            assert!(
+                !s.tracking_braking,
+                "Flipping must NEVER engage RCS spin braking mid-turnover!"
+            );
+        } else {
+            flip_start_tau = None;
+        }
+        if s.autopilot_mode == AutopilotMode::Off {
+            arrived = true;
+            break;
+        }
+    }
+
+    let final_dist = (app.world().get::<UniversalPosition>(s2_ent).unwrap().0
+        - app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0)
+        .length();
+    assert!(
+        arrived,
+        "Lorentz autopilot to Star S2 at 500x must arrive cleanly! (final_dist={:.3} AU, flip_frames={}, max_flip_tau={:.2} s)",
+        final_dist / crate::celestial::ASTRONOMICAL_UNIT,
+        flip_frames,
+        max_flip_tau
+    );
+    assert!(
+        max_flip_tau > 0.5 && max_flip_tau < 4.4,
+        "Midcourse 180° flip must complete well inside 4.5 s d_flip budget (took {:.2} s proper time)",
+        max_flip_tau
+    );
+}

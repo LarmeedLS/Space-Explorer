@@ -2268,3 +2268,104 @@ fn test_per_pixel_surface_thermal_profiles_and_shaders() {
     let ring = std::fs::read_to_string("assets/shaders/planet_ring.wgsl").unwrap();
     assert!(ring.contains("t_ring"));
 }
+
+#[test]
+fn test_step14_1pn_schwarzschild_perihelion_precession() {
+    // 1. Einstein (1915) Mercury perihelion advance around Sol: +42.98 arcsec / Julian century!
+    let sol_mass_kg = 1.9885e30_f64;
+    let mercury = crate::ephemeris::MERCURY_JPL
+        .to_kepler_orbit(None, 0.0)
+        .with_1pn_gr_precession(sol_mass_kg);
+    let julian_century_s = 100.0 * 365.25 * 86_400.0;
+    let mercury_arcsec_per_century =
+        (mercury.gr_precession_rad_per_s * julian_century_s).to_degrees() * 3600.0;
+    assert!(
+        (mercury_arcsec_per_century - 42.98).abs() < 0.25,
+        "Mercury 1PN GR precession must match Einstein's +42.98\"/century, got {:.3}\"/century",
+        mercury_arcsec_per_century
+    );
+
+    // 2. ESO GRAVITY (2020) Star S2 Schwarzschild precession around Sagittarius A* (4.30M M_sun):
+    //    - With a = 1,031 AU (GRAVITY 2020): +12.1' / orbit
+    //    - With our solar_system.rs a = 970 AU, e = 0.8846: +13.04' / orbit -> +21.7 deg in 100 orbits!
+    let sgra_mass_kg = 4.30e6 * crate::gr::SOLAR_MASS_KG;
+    let s2_period_s = 16.0518 * 365.25 * 86_400.0;
+    let s2_gravity_rate = KeplerOrbit::schwarzschild_1pn_precession_rad_per_s(
+        sgra_mass_kg,
+        1031.0 * ASTRONOMICAL_UNIT,
+        0.8846,
+        s2_period_s,
+        crate::relativity::REAL_C,
+    );
+    let s2_gravity_arcmin_per_orbit = (s2_gravity_rate * s2_period_s).to_degrees() * 60.0;
+    assert!(
+        (s2_gravity_arcmin_per_orbit - 12.1).abs() < 0.35,
+        "Star S2 (a=1031 AU) 1PN precession must match GRAVITY 2020's ~12.1'/orbit, got {:.2}'/orbit",
+        s2_gravity_arcmin_per_orbit
+    );
+
+    let s2_base = KeplerOrbit::eccentric(
+        None,
+        970.0 * ASTRONOMICAL_UNIT,
+        0.8846,
+        134.57_f64.to_radians(),
+        228.17_f64.to_radians(),
+        66.26_f64.to_radians(),
+        s2_period_s,
+        2.35,
+    );
+    let s2_gr = s2_base.with_1pn_gr_precession(sgra_mass_kg);
+    let s2_arcmin_per_orbit = (s2_gr.gr_precession_rad_per_s * s2_period_s).to_degrees() * 60.0;
+    assert!(
+        s2_arcmin_per_orbit > 12.5 && s2_arcmin_per_orbit < 13.5,
+        "Star S2 (a=970 AU) 1PN precession should be ~13.0'/orbit, got {:.2}'/orbit",
+        s2_arcmin_per_orbit
+    );
+
+    // 3. Epoch invariance at t = 0: position is bit-for-bit identical to non-precessing Kepler orbit
+    let (p0_base, _) = s2_base.evaluate_state_at_time(0.0);
+    let (p0_gr, _) = s2_gr.evaluate_state_at_time(0.0);
+    assert!(
+        (p0_gr - p0_base).length() < 1e-6,
+        "Precessing orbit at t=0 must preserve exact J2000 epoch spawn position"
+    );
+
+    // 4. Rosette advance after 100 full orbits (~1,605 yr): periapsis advances by ~+21.7 deg while
+    //    preserving exact periapsis radius `r_p = a * (1 - e)`!
+    let t_peri_0 = (-s2_gr.initial_mean_anomaly / (2.0 * std::f64::consts::PI)) * s2_period_s;
+    let t_peri_100 = t_peri_0 + 100.0 * s2_period_s;
+    let (p_peri_0, _) = s2_gr.evaluate_state_at_time(t_peri_0);
+    let (p_peri_100, _) = s2_gr.evaluate_state_at_time(t_peri_100);
+    let r_peri_expected = s2_gr.semi_major_axis * (1.0 - s2_gr.eccentricity);
+    assert!((p_peri_0.length() - r_peri_expected).abs() < 1.0);
+    assert!((p_peri_100.length() - r_peri_expected).abs() < 1.0);
+    let rot_deg = p_peri_0
+        .normalize()
+        .dot(p_peri_100.normalize())
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    let expected_rot_deg = (100.0 * s2_arcmin_per_orbit) / 60.0;
+    assert!(
+        (rot_deg - expected_rot_deg).abs() < 1e-3,
+        "After 100 orbits Star S2 periapsis must rotate by {:.3} deg, got {:.3} deg",
+        expected_rot_deg,
+        rot_deg
+    );
+
+    // 5. Analytical velocity `v(t)` matches exact central finite difference `dr(t)/dt` even under
+    //    strong artificial precession (verifying exact precession cross-term `ω̇ × r`!)
+    let mut fast_rosette = s2_gr;
+    fast_rosette.gr_precession_rad_per_s = 1e-5; // strong rosette to stress velocity cross-term
+    let t_probe = 123_456.789_f64;
+    let dt = 0.05_f64;
+    let (p_minus, _) = fast_rosette.evaluate_state_at_time(t_probe - dt);
+    let (p_plus, _) = fast_rosette.evaluate_state_at_time(t_probe + dt);
+    let (_, v_analytic) = fast_rosette.evaluate_state_at_time(t_probe);
+    let v_numeric = (p_plus - p_minus) / (2.0 * dt);
+    let rel_err = (v_analytic - v_numeric).length() / v_numeric.length().max(1.0);
+    assert!(
+        rel_err < 1e-7,
+        "Analytical velocity with GR precession must match dr/dt (rel_err={rel_err:.3e})"
+    );
+}

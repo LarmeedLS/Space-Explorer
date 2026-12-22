@@ -597,10 +597,13 @@ pub fn spawn_realistic_solar_system(
         })
         .id();
 
-    // 2. MERCURY
+    // 2. MERCURY (with exact Einstein 1915 1PN Schwarzschild perihelion precession: +42.98"/century!)
+    let sol_mass_kg = 1.9885e30;
     let mercury_radius = 2_439_700.0;
     let mercury_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, mercury_texture, 0.90, None);
-    let mercury_orbit = crate::ephemeris::MERCURY_JPL.to_kepler_orbit(Some(sol_entity), j2000_days);
+    let mercury_orbit = crate::ephemeris::MERCURY_JPL
+        .to_kepler_orbit(Some(sol_entity), j2000_days)
+        .with_1pn_gr_precession(sol_mass_kg);
     let (mercury_pos, mercury_vel) = mercury_orbit.evaluate_state_at_time(0.0);
     let (mercury_base_rot, mercury_spin_rad) =
         crate::ephemeris::iau_planet_axial_state_at_epoch(281.01, 61.45, 329.5988, 6.138_510_8, j2000_days);
@@ -3066,7 +3069,9 @@ pub fn spawn_realistic_solar_system(
         16.0518 * 365.25 * 86_400.0,
         // Start near inbound leg (~18% past apocenter, heading toward dramatic 2.55% c pericenter plunge)
         2.35,
-    );
+    )
+    // Exact 1PN Schwarzschild GR pericenter advance around Sagittarius A* (~13.0'/orbit, GRAVITY 2020 rosette!)
+    .with_1pn_gr_precession(sgra_mass);
     let (s2_rel_pos, s2_rel_vel) = s2_orbit.evaluate_state_at_time(0.0);
     let (s2_pos_hi, s2_pos_lo) = crate::coords::two_sum_dvec3(sgra_pos, s2_rel_pos);
     let s2_mat = celestial_mats.sun.add(SolarPhotosphereMaterial {

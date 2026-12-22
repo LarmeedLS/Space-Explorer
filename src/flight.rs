@@ -265,8 +265,9 @@ pub fn shuttle_time_system(
                     }
                 }
                 (AutopilotMode::Lorentz, AutopilotPhase::Flipping) => {
-                    // Keep flip rotation crisp & exact at 5x fast-forward without overshooting retrograde
-                    let max_d_tau = 0.025;
+                    // Keep flip rotation crisp & smooth at any fast-forward speed (<= 3°/frame at 60°/s)
+                    // without overshooting retrograde or stalling into multi-second wall-clock turns.
+                    let max_d_tau = 0.05;
                     if d_tau > max_d_tau {
                         d_tau = max_d_tau;
                         throttled = true;
@@ -276,12 +277,19 @@ pub fn shuttle_time_system(
                     let max_step_dist = (rem_dist.max(arrival_dist * 0.15) * 0.22).max(25.0);
                     let vel_cap = max_step_dist / coord_speed;
                     let accel_cap = (max_step_dist / (gamma * accel)).sqrt();
+                    // Guard against single-frame gravitational rapidity spikes at 500x-1000x near
+                    // compact objects (e.g., Sagittarius A* / Gaia BH1).
+                    let grav_cap = if shuttle.current_grav_accel > 10.0 {
+                        (0.05 * config.c / (gamma * shuttle.current_grav_accel)).max(1e-8)
+                    } else {
+                        f64::MAX
+                    };
                     let phase_cap = if shuttle.autopilot_phase == AutopilotPhase::TerminalApproach {
                         0.10
                     } else {
                         f64::MAX
                     };
-                    let max_d_tau = vel_cap.min(accel_cap).min(phase_cap).max(1e-8);
+                    let max_d_tau = vel_cap.min(accel_cap).min(grav_cap).min(phase_cap).max(1e-8);
                     if d_tau > max_d_tau {
                         d_tau = max_d_tau;
                         throttled = true;

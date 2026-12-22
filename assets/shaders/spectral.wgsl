@@ -527,9 +527,10 @@ fn star_relativistic_beaming(raw_doppler: f32) -> f32 {
     return star_relativistic_beaming_ex(raw_doppler, 12.0, 1.45, 50.0, 1200.0, 2500.0);
 }
 
-// Shared CIE 1931 Planck blackbody chromaticity for Sol's photosphere (`sun.wgsl`) and corona (`solar_corona.wgsl`):
-// Returns normalized chromaticity `chroma` (peak channel = 1.0), smoothly anchoring to `rest_tint` at D = 1.0
-// and applying monotonic H-alpha observatory filter tint when `visor_mode > 1.5`.
+// Shared CIE 1931 Planck blackbody chromaticity for Sol/Star S2 photosphere (`sun.wgsl`) and corona (`solar_corona.wgsl`):
+// Returns normalized chromaticity `chroma` (peak channel = 1.0), strictly C1-continuous across D = 1.0
+// (anchoring identically to `rest_tint` at D = 1.0 for ANY stellar temperature — including 28,500 K Star S2
+// under the H-Alpha Solar Filter — so the transverse Doppler D = 1.0 locus NEVER draws a seam line!).
 fn spectral_solar_blackbody_chroma(
     rest_tint: vec3<f32>,
     t_eff: f32,
@@ -539,9 +540,16 @@ fn spectral_solar_blackbody_chroma(
     let bb = spectral_blackbody_rgb(t_eff);
     let bb_norm = bb / max(max(bb.r, max(bb.g, bb.b)), 1e-4);
     if (visor_mode > 1.5) {
+        let rest_temp_k = t_eff / max(d_pixel, 1e-4);
+        let bb_rest = spectral_blackbody_rgb(rest_temp_k);
+        let bb_rest_norm = bb_rest / max(max(bb_rest.r, max(bb_rest.g, bb_rest.b)), 1e-4);
         let blue_breakthrough = smoothstep(0.0, 1.8, log(max(d_pixel, 1e-4)));
         let filter_tint = mix(rest_tint, vec3<f32>(1.0), blue_breakthrough);
-        let filtered = bb_norm * filter_tint;
+        // Divide out rest blackbody chromaticity so `rel_bb == (1, 1, 1)` identically at D = 1.0,
+        // then smoothly blend to raw `bb_norm` as strong blueshift breaks through the H-Alpha filter.
+        let rel_bb = bb_norm / max(bb_rest_norm, vec3<f32>(0.05));
+        let eff_bb = mix(rel_bb, bb_norm, blue_breakthrough);
+        let filtered = eff_bb * filter_tint;
         return filtered / max(max(filtered.r, max(filtered.g, filtered.b)), 1e-4);
     }
     let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);

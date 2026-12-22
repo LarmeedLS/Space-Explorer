@@ -182,12 +182,13 @@ pub(crate) fn step_angular_dynamics(
     // Detect target switching (`T`/`Y`/`G`) while `AlignOnly` (`F`) is active:
     // Reset `align_locked` immediately so switching from e.g. RX J1856 -> Gaia BH1 smoothly
     // rotates the ship at 30°/s instead of snapping the nose instantaneously!
+    // Never fire spin-braking (`initiate_target_alignment`) mid-flight during autonomous autopilot.
     if shuttle.align_to_target {
         if let Some(prev_tgt) = shuttle.last_aligned_target {
             if nav.target_entity != Some(prev_tgt) {
                 shuttle.align_locked = false;
                 shuttle.last_aligned_target = nav.target_entity;
-                if nav.target_entity.is_some() {
+                if nav.target_entity.is_some() && !in_autonomous_flight {
                     initiate_target_alignment(shuttle, transform);
                 }
             }
@@ -345,7 +346,7 @@ pub(crate) fn step_angular_dynamics(
                         let max_turn_speed = if shuttle.autopilot_mode == AutopilotMode::OrbitInsert {
                             90.0f32.max(omega_orbit_deg_s * 1.6 + 30.0)
                         } else if shuttle.autopilot_phase == AutopilotPhase::Flipping {
-                            50.0f32 // Snappy 50 deg/s flip
+                            60.0f32 // Crisp 60 deg/s turnover flip (~3.5 s proper time inside 4.5 s d_flip budget)
                         } else if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
                             if shuttle.align_locked {
                                 TARGET_ALIGN_SPEED_DEG.max(omega_orbit_deg_s * 1.6 + TARGET_ALIGN_SPEED_DEG)
@@ -358,6 +359,8 @@ pub(crate) fn step_angular_dynamics(
 
                         let accel = if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
                             50.0f32.max(omega_orbit_deg_s * 0.9)
+                        } else if shuttle.autopilot_phase == AutopilotPhase::Flipping {
+                            80.0f32
                         } else {
                             50.0f32
                         };

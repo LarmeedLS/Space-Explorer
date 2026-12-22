@@ -2454,6 +2454,7 @@ mod tests {
                 argument_of_periapsis_rad: 0.0,
                 orbital_period_seconds: 16.05 * 365.25 * 86_400.0,
                 initial_mean_anomaly: 0.0,
+                gr_precession_rad_per_s: 0.0,
             },
             crate::celestial::CelestialBody {
                 physical_radius: 7.0 * crate::lighting::SOLAR_RADIUS_M,

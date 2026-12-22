@@ -56,14 +56,20 @@ pub struct OrbitalRadarState {
     pub hovered_body_name: Option<String>,
     pub last_click_time_secs: f64,
     pub last_clicked_entity: Option<Entity>,
+    /// Optional celestial entity placed at the center of the radar scope (`None` = Sol at world origin).
+    /// Right-clicking the radar centers on the hovered body or locked target; right-clicking again returns to Sol.
+    pub center_entity: Option<Entity>,
     /// Pre-rendered static scope background (navy disc, outer rim, concentric range rings, Sol axes)
     pub static_bg: Vec<u8>,
-    /// Cached `static_bg` + Keplerian planetary orbit ellipses + Sol disc for `(cached_orbit_radius_m, cached_orbit_target)`
+    /// Cached `static_bg` + Keplerian planetary orbit ellipses + Sol disc for `(cached_orbit_radius_m, cached_orbit_target, cached_orbit_center)`
     pub orbit_cache: Vec<u8>,
     pub cached_orbit_radius_m: f64,
     pub cached_orbit_target: Option<Entity>,
+    pub cached_orbit_center: DVec3,
+    pub cached_orbit_time_s: f64,
     pub last_raster_secs: f64,
     pub last_rendered_target: Option<Entity>,
+    pub last_rendered_center: Option<Entity>,
     pub last_rendered_hover: Option<String>,
     pub last_rendered_heading: f32,
     pub was_visible: bool,
@@ -82,12 +88,16 @@ impl Default for OrbitalRadarState {
             hovered_body_name: None,
             last_click_time_secs: -100.0,
             last_clicked_entity: None,
+            center_entity: None,
             static_bg: Vec::new(),
             orbit_cache: Vec::new(),
             cached_orbit_radius_m: -1.0,
             cached_orbit_target: None,
+            cached_orbit_center: DVec3::splat(f64::NAN),
+            cached_orbit_time_s: f64::NAN,
             last_raster_secs: -100.0,
             last_rendered_target: None,
+            last_rendered_center: None,
             last_rendered_hover: None,
             last_rendered_heading: f32::NAN,
             was_visible: false,
@@ -266,6 +276,10 @@ pub fn planet_radar_color(name: &str) -> [u8; 4] {
         "Sedna" => [200, 75, 45, 255],       // Crimson red
         "Farfarout" => [160, 130, 140, 255], // Muted mauve
         "Planet Nine" => [140, 70, 210, 255], // Deep purple
+        "Sagittarius A*" => [255, 130, 40, 255], // Accretion amber-orange
+        "Star S2" => [145, 200, 255, 255],       // Hot B0V blue-white
+        "Gaia BH1" => [225, 110, 255, 255],      // Relativistic violet
+        "RX J1856.5-3754" => [120, 240, 255, 255], // Neutron cyan-white
         _ => [180, 210, 230, 255],           // Default sci-fi blue
     }
 }
@@ -290,7 +304,60 @@ fn put_pixel(buf: &mut [u8], x: i32, y: i32, color: [u8; 4]) {
     }
 }
 
-fn draw_line(buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+/// Liang-Barsky clip of a 2D line segment against `[0, RADAR_PIXEL_SIZE - 1]^2` so zooming tightly
+/// onto a planet (where outer solar-system orbits span millions of pixels) never stalls Bresenham!
+fn clip_line_to_radar(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<(i32, i32, i32, i32)> {
+    let min_b = 0.0_f64;
+    let max_b = (RADAR_PIXEL_SIZE - 1) as f64;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let checks = [
+        (-dx, x0 - min_b),
+        (dx, max_b - x0),
+        (-dy, y0 - min_b),
+        (dy, max_b - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    let cx0 = (x0 + t0 * dx).round() as i32;
+    let cy0 = (y0 + t0 * dy).round() as i32;
+    let cx1 = (x0 + t1 * dx).round() as i32;
+    let cy1 = (y0 + t1 * dy).round() as i32;
+    Some((cx0, cy0, cx1, cy1))
+}
+
+fn draw_line(buf: &mut [u8], x0_in: i32, y0_in: i32, x1_in: i32, y1_in: i32, color: [u8; 4]) {
+    let Some((mut x0, mut y0, x1, y1)) =
+        clip_line_to_radar(x0_in as f64, y0_in as f64, x1_in as f64, y1_in as f64)
+    else {
+        return;
+    };
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -317,6 +384,16 @@ fn draw_line(buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
             y0 += sy;
         }
     }
+}
+
+fn draw_line_f64(buf: &mut [u8], x0: f64, y0: f64, x1: f64, y1: f64, color: [u8; 4]) {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return;
+    }
+    let Some((cx0, cy0, cx1, cy1)) = clip_line_to_radar(x0, y0, x1, y1) else {
+        return;
+    };
+    draw_line(buf, cx0, cy0, cx1, cy1, color);
 }
 
 fn draw_disc(buf: &mut [u8], cx: i32, cy: i32, r: i32, color: [u8; 4]) {
@@ -466,9 +543,14 @@ fn draw_offscreen_arrow(buf: &mut [u8], rim_x: f32, rim_y: f32, phi: f32, color:
 pub fn update_orbital_radar_system(
     mut images: ResMut<Assets<Image>>,
     mut radar: ResMut<OrbitalRadarState>,
-    mut shuttle_query: Query<(&mut Shuttle, &UniversalPosition, &Transform)>,
+    mut shuttle_query: Query<(
+        &mut Shuttle,
+        &UniversalPosition,
+        &Transform,
+        Option<&crate::relativity::RelativisticState>,
+    )>,
     all_targets_query: Query<(Entity, &NavTarget, &UniversalPosition)>,
-    orbiting_bodies_query: Query<(Entity, &NavTarget, &UniversalPosition, &KeplerOrbit), Without<SatelliteOrbit>>,
+    orbiting_bodies_query: Query<(Entity, &NavTarget, &UniversalPosition, &KeplerOrbit, Option<&SatelliteOrbit>)>,
     mut nav: ResMut<NavigationComputer>,
     hud_state: Option<Res<crate::ui::HudDisplayState>>,
     time: Res<Time>,
@@ -480,9 +562,10 @@ pub fn update_orbital_radar_system(
     mut radar_root_query: Query<&mut Node, (With<OrbitalRadarRoot>, Without<OrbitalRadarImageNode>)>,
     mut radar_telemetry_query: Query<&mut Text, With<OrbitalRadarTelemetryText>>,
 ) {
-    let Ok((mut shuttle, shuttle_upos, shuttle_tf)) = shuttle_query.get_single_mut() else {
+    let Ok((mut shuttle, shuttle_upos, shuttle_tf, rel_state_opt)) = shuttle_query.get_single_mut() else {
         return;
     };
+    let sim_coord_time_s = rel_state_opt.map(|r| r.coordinate_time).unwrap_or(0.0);
 
     let in_autonomous_flight = matches!(
         shuttle.autopilot_mode,
@@ -566,55 +649,121 @@ pub fn update_orbital_radar_system(
             1.18f64
         };
         let zoom_factor = step_base.powf(-scroll_delta as f64);
-        let min_radius = 0.15 * ASTRONOMICAL_UNIT;
+        let min_radius = if radar.center_entity.is_some() {
+            0.002 * ASTRONOMICAL_UNIT
+        } else {
+            0.15 * ASTRONOMICAL_UNIT
+        };
         let max_radius = 40_000.0 * crate::navigation::LIGHT_YEAR_METERS;
         radar.target_radius_m = (radar.target_radius_m * zoom_factor).clamp(min_radius, max_radius);
     }
 
-    // Fall back to ShipAuto if locked target is cleared
-    if radar.zoom_mode == RadarZoomMode::TargetFocus && targeted_pos.is_none() {
+    // Resolve current map origin: either a user-centered body (`Right-Click`) or Sol at `(0, 0, 0)`.
+    let mut map_center_pos = DVec3::ZERO;
+    let mut map_center_name: Option<String> = None;
+    if let Some(c_ent) = radar.center_entity {
+        if let Ok((_, c_target, c_pos)) = all_targets_query.get(c_ent) {
+            if c_target.name.eq_ignore_ascii_case("Sol") {
+                radar.center_entity = None;
+            } else {
+                map_center_pos = c_pos.0;
+                map_center_name = Some(c_target.name.to_string());
+            }
+        } else {
+            radar.center_entity = None;
+        }
+    }
+
+    // Fall back to ShipAuto if locked target is cleared (unless centered on a specific body)
+    if radar.zoom_mode == RadarZoomMode::TargetFocus && targeted_pos.is_none() && radar.center_entity.is_none() {
         radar.zoom_mode = RadarZoomMode::ShipAuto;
     }
 
-    // 2. Compute Target Zoom Radius
+    // 2. Compute Target Zoom Radius (relative to `map_center_pos`)
+    let ship_rel = shuttle_upos.0 - map_center_pos;
+    let dist_center_m = (ship_rel.x * ship_rel.x + ship_rel.z * ship_rel.z).sqrt();
+    let dist_center_au = dist_center_m / ASTRONOMICAL_UNIT;
     let dist_sol_m = (shuttle_upos.0.x * shuttle_upos.0.x + shuttle_upos.0.z * shuttle_upos.0.z).sqrt();
     let dist_au = dist_sol_m / ASTRONOMICAL_UNIT;
 
     match radar.zoom_mode {
         RadarZoomMode::ShipAuto => {
-            let (target_r_au, name) = if dist_au <= 1.8 {
-                (2.2, "INNER / TERRESTRIAL")
-            } else if dist_au <= 3.8 {
-                (4.5, "ASTEROID BELT (CERES)")
-            } else if dist_au <= 7.5 {
-                (8.0, "JOVIAN SYSTEM (JUPITER)")
-            } else if dist_au <= 14.5 {
-                (15.0, "SATURNIAN SYSTEM (SATURN)")
-            } else if dist_au <= 24.0 {
-                (25.0, "URANIAN SYSTEM (URANUS)")
-            } else if dist_au <= 35.0 {
-                (38.0, "NEPTUNIAN SYSTEM (NEPTUNE)")
-            } else if dist_au <= 60.0 {
-                (65.0, "KUIPER BELT (PLUTO/HAUMEA)")
-            } else if dist_au <= 110.0 {
-                (120.0, "SCATTERED DISC (ERIS)")
-            } else if dist_au <= 2_000.0 {
-                ((dist_au * 1.35).max(150.0), "TRANS-NEPTUNIAN")
-            } else if dist_au < crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT {
-                (dist_au * 1.35, "OORT CLOUD")
-            } else if dist_au < 15_000.0 * (crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT) {
-                (dist_au * 1.35, "INTERSTELLAR SPACE")
+            if let Some(ref c_name) = map_center_name {
+                let target_r_au = (dist_center_au * 1.35).clamp(0.05, 40_000.0 * (crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT));
+                radar.target_radius_m = target_r_au * ASTRONOMICAL_UNIT;
+                let expected = format!("CENTER: {}", c_name.to_uppercase());
+                if radar.tier_name != expected {
+                    radar.tier_name = expected;
+                }
             } else {
-                (dist_au * 1.35, "GALACTIC CORE")
-            };
-            radar.target_radius_m = target_r_au * ASTRONOMICAL_UNIT;
-            if radar.tier_name != name {
-                radar.tier_name.clear();
-                radar.tier_name.push_str(name);
+                let (target_r_au, name) = if dist_au <= 1.8 {
+                    (2.2, "INNER / TERRESTRIAL")
+                } else if dist_au <= 3.8 {
+                    (4.5, "ASTEROID BELT (CERES)")
+                } else if dist_au <= 7.5 {
+                    (8.0, "JOVIAN SYSTEM (JUPITER)")
+                } else if dist_au <= 14.5 {
+                    (15.0, "SATURNIAN SYSTEM (SATURN)")
+                } else if dist_au <= 24.0 {
+                    (25.0, "URANIAN SYSTEM (URANUS)")
+                } else if dist_au <= 35.0 {
+                    (38.0, "NEPTUNIAN SYSTEM (NEPTUNE)")
+                } else if dist_au <= 60.0 {
+                    (65.0, "KUIPER BELT (PLUTO/HAUMEA)")
+                } else if dist_au <= 110.0 {
+                    (120.0, "SCATTERED DISC (ERIS)")
+                } else if dist_au <= 2_000.0 {
+                    ((dist_au * 1.35).max(150.0), "TRANS-NEPTUNIAN")
+                } else if dist_au < crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT {
+                    (dist_au * 1.35, "OORT CLOUD")
+                } else if dist_au < 15_000.0 * (crate::navigation::LIGHT_YEAR_METERS / ASTRONOMICAL_UNIT) {
+                    (dist_au * 1.35, "INTERSTELLAR SPACE")
+                } else {
+                    (dist_au * 1.35, "GALACTIC CORE")
+                };
+                radar.target_radius_m = target_r_au * ASTRONOMICAL_UNIT;
+                if radar.tier_name != name {
+                    radar.tier_name.clear();
+                    radar.tier_name.push_str(name);
+                }
             }
         }
         RadarZoomMode::TargetFocus => {
-            if let Some(t_pos) = targeted_pos {
+            if let Some(c_ent) = radar.center_entity {
+                // Frame the centered body's local orbital system cleanly (e.g., Sagittarius A* -> Star S2's
+                // 1,829 AU apoapsis; Jupiter -> Callisto's orbit; Star S2 -> its full orbit around Sgr A*).
+                let mut frame_r_m: f64 = 0.0;
+                for (_, _, _, orb, _) in orbiting_bodies_query.iter() {
+                    if orb.parent == Some(c_ent) {
+                        let apo = orb.semi_major_axis * (1.0 + orb.eccentricity);
+                        frame_r_m = frame_r_m.max(apo * 1.25);
+                    }
+                }
+                if frame_r_m <= 0.0 {
+                    if let Ok((_, _, _, own_orb, _)) = orbiting_bodies_query.get(c_ent) {
+                        // Centered on an orbiting body (e.g. Star S2): frame its entire orbit + parent!
+                        let span = own_orb.semi_major_axis * (1.0 + own_orb.eccentricity) * 1.35;
+                        frame_r_m = span;
+                    } else if let Some(t_pos) = targeted_pos {
+                        let d_rel = (t_pos - map_center_pos).length();
+                        if d_rel > 0.005 * ASTRONOMICAL_UNIT {
+                            frame_r_m = d_rel * 1.35;
+                        }
+                    }
+                }
+                if frame_r_m <= 0.0 {
+                    frame_r_m = 2.2 * ASTRONOMICAL_UNIT;
+                }
+                radar.target_radius_m = frame_r_m.clamp(
+                    0.002 * ASTRONOMICAL_UNIT,
+                    40_000.0 * crate::navigation::LIGHT_YEAR_METERS,
+                );
+                let c_label = map_center_name.as_deref().unwrap_or(nav.target_name.as_str());
+                let expected = format!("CENTER: {}", c_label.to_uppercase());
+                if radar.tier_name != expected {
+                    radar.tier_name = expected;
+                }
+            } else if let Some(t_pos) = targeted_pos {
                 let dist_target_sol = (t_pos.x * t_pos.x + t_pos.z * t_pos.z).sqrt();
                 let tgt_au = dist_target_sol / ASTRONOMICAL_UNIT;
 
@@ -647,33 +796,40 @@ pub fn update_orbital_radar_system(
             }
         }
         RadarZoomMode::Manual => {
-            let r_au = radar.target_radius_m / ASTRONOMICAL_UNIT;
-            let name = if r_au <= 1.8 {
-                "MANUAL (TERRESTRIAL)"
-            } else if r_au <= 3.8 {
-                "MANUAL (ASTEROID BELT)"
-            } else if r_au <= 7.5 {
-                "MANUAL (JOVIAN)"
-            } else if r_au <= 14.5 {
-                "MANUAL (SATURNIAN)"
-            } else if r_au <= 24.0 {
-                "MANUAL (URANIAN)"
-            } else if r_au <= 35.0 {
-                "MANUAL (NEPTUNIAN)"
-            } else if r_au <= 60.0 {
-                "MANUAL (KUIPER BELT)"
-            } else if r_au <= 110.0 {
-                "MANUAL (SCATTERED DISC)"
-            } else if r_au <= 2_000.0 {
-                "MANUAL (TRANS-NEPTUNIAN)"
-            } else if radar.target_radius_m < crate::navigation::LIGHT_YEAR_METERS {
-                "MANUAL (OORT CLOUD)"
+            if let Some(ref c_name) = map_center_name {
+                let expected = format!("MANUAL ({})", c_name.to_uppercase());
+                if radar.tier_name != expected {
+                    radar.tier_name = expected;
+                }
             } else {
-                "MANUAL (INTERSTELLAR)"
-            };
-            if radar.tier_name != name {
-                radar.tier_name.clear();
-                radar.tier_name.push_str(name);
+                let r_au = radar.target_radius_m / ASTRONOMICAL_UNIT;
+                let name = if r_au <= 1.8 {
+                    "MANUAL (TERRESTRIAL)"
+                } else if r_au <= 3.8 {
+                    "MANUAL (ASTEROID BELT)"
+                } else if r_au <= 7.5 {
+                    "MANUAL (JOVIAN)"
+                } else if r_au <= 14.5 {
+                    "MANUAL (SATURNIAN)"
+                } else if r_au <= 24.0 {
+                    "MANUAL (URANIAN)"
+                } else if r_au <= 35.0 {
+                    "MANUAL (NEPTUNIAN)"
+                } else if r_au <= 60.0 {
+                    "MANUAL (KUIPER BELT)"
+                } else if r_au <= 110.0 {
+                    "MANUAL (SCATTERED DISC)"
+                } else if r_au <= 2_000.0 {
+                    "MANUAL (TRANS-NEPTUNIAN)"
+                } else if radar.target_radius_m < crate::navigation::LIGHT_YEAR_METERS {
+                    "MANUAL (OORT CLOUD)"
+                } else {
+                    "MANUAL (INTERSTELLAR)"
+                };
+                if radar.tier_name != name {
+                    radar.tier_name.clear();
+                    radar.tier_name.push_str(name);
+                }
             }
         }
     }
@@ -683,47 +839,14 @@ pub fn update_orbital_radar_system(
     let blend = (1.0 - (-5.0 * dt).exp()).clamp(0.0, 1.0);
     radar.current_radius_m += (radar.target_radius_m - radar.current_radius_m) * blend;
 
-    let view_radius_m = radar.current_radius_m.max(0.1 * ASTRONOMICAL_UNIT);
-    let view_au = view_radius_m / ASTRONOMICAL_UNIT;
+    let view_radius_m = radar.current_radius_m.max(0.002 * ASTRONOMICAL_UNIT);
 
-    // Check if Target is off-screen
-    let mut offscreen_target: Option<(f32, f32, f32)> = None; // (rim_x, rim_y, phi)
-    if let Some(t_pos) = targeted_pos {
-        let px_f = RADAR_CX as f64 + (t_pos.x / view_radius_m) * (RADAR_MAX_R as f64);
-        let py_f = RADAR_CY as f64 + (t_pos.z / view_radius_m) * (RADAR_MAX_R as f64);
-        let dx = (px_f - RADAR_CX as f64) as f32;
-        let dy = (py_f - RADAR_CY as f64) as f32;
-        let r = (dx * dx + dy * dy).sqrt();
-
-        if r > RADAR_MAX_R {
-            let phi = dy.atan2(dx);
-            let rim_x = RADAR_CX + (RADAR_MAX_R - 4.0) * phi.cos();
-            let rim_y = RADAR_CY + (RADAR_MAX_R - 4.0) * phi.sin();
-            offscreen_target = Some((rim_x, rim_y, phi));
-        }
-    }
-
-    // Check if Ship is on-screen or off-screen
-    let ship_px_f = RADAR_CX as f64 + (shuttle_upos.0.x / view_radius_m) * (RADAR_MAX_R as f64);
-    let ship_py_f = RADAR_CY as f64 + (shuttle_upos.0.z / view_radius_m) * (RADAR_MAX_R as f64);
-    let ship_dx = (ship_px_f - RADAR_CX as f64) as f32;
-    let ship_dy = (ship_py_f - RADAR_CY as f64) as f32;
-    let ship_r = (ship_dx * ship_dx + ship_dy * ship_dy).sqrt();
-
-    let ship_is_offscreen = ship_r > RADAR_MAX_R;
-    let mut offscreen_ship: Option<(f32, f32, f32)> = None;
-    if ship_is_offscreen {
-        let phi = ship_dy.atan2(ship_dx);
-        let rim_x = RADAR_CX + (RADAR_MAX_R - 4.0) * phi.cos();
-        let rim_y = RADAR_CY + (RADAR_MAX_R - 4.0) * phi.sin();
-        offscreen_ship = Some((rim_x, rim_y, phi));
-    }
-
-    // 3. Mouse Hover & Click Detection using RelativeCursorPosition
+    // 3. Mouse Hover, Left-Click (Target/Aim), and Right-Click (Center Map on Target/Body)
     radar.is_hovered = false;
     radar.hovered_body_name = None;
     let mut hovered_candidate_screen_pos: Option<(f32, f32)> = None;
     let mut clicked_body: Option<(Entity, String, bool)> = None;
+    let mut center_changed = false;
 
     if let Ok((rel_cursor, interaction)) = radar_image_query.get_single() {
         if *interaction != Interaction::None || rel_cursor.mouse_over() {
@@ -746,13 +869,48 @@ pub fn update_orbital_radar_system(
                     let mut candidate = None;
 
                     for (ent, target, pos) in all_targets_query.iter() {
-                        let px_f = RADAR_CX as f64 + (pos.0.x / view_radius_m) * (RADAR_MAX_R as f64);
-                        let py_f = RADAR_CY as f64 + (pos.0.z / view_radius_m) * (RADAR_MAX_R as f64);
+                        let rel = pos.0 - map_center_pos;
+                        let px_f = RADAR_CX as f64 + (rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+                        let py_f = RADAR_CY as f64 + (rel.z / view_radius_m) * (RADAR_MAX_R as f64);
                         let d_px = ((cursor_radar_x - px_f as f32).powi(2) + (cursor_radar_y - py_f as f32).powi(2)).sqrt();
 
                         if d_px < min_dist_px {
                             min_dist_px = d_px;
                             candidate = Some((ent, target.name.to_string(), px_f as f32, py_f as f32));
+                        }
+                    }
+
+                    // Right-click on the radar map: center map on hovered body (or locked target if on empty space);
+                    // right-clicking again on the already-centered body (or empty space when centered on target) resets to Sol!
+                    if mouse_buttons.just_pressed(MouseButton::Right) {
+                        let desired_center = if let Some((h_ent, ref h_name, _, _)) = candidate {
+                            if h_name.eq_ignore_ascii_case("Sol") || radar.center_entity == Some(h_ent) {
+                                None
+                            } else {
+                                Some(h_ent)
+                            }
+                        } else if let Some(tgt_ent) = nav.target_entity {
+                            let is_sol_target = all_targets_query
+                                .get(tgt_ent)
+                                .ok()
+                                .map_or(false, |(_, t, _)| t.name.eq_ignore_ascii_case("Sol"));
+                            if is_sol_target || radar.center_entity == Some(tgt_ent) {
+                                None
+                            } else {
+                                Some(tgt_ent)
+                            }
+                        } else {
+                            None
+                        };
+
+                        if desired_center != radar.center_entity {
+                            radar.center_entity = desired_center;
+                            center_changed = true;
+                            if desired_center.is_some() {
+                                radar.zoom_mode = RadarZoomMode::TargetFocus;
+                            } else {
+                                radar.zoom_mode = RadarZoomMode::ShipAuto;
+                            }
                         }
                     }
 
@@ -783,6 +941,77 @@ pub fn update_orbital_radar_system(
             }
         }
     }
+
+    // If right-click changed `radar.center_entity` this frame, snap `map_center_pos` & framing radius
+    // immediately so the scope centers cleanly on the very same frame!
+    if center_changed {
+        if let Some(c_ent) = radar.center_entity {
+            if let Ok((_, c_target, c_pos)) = all_targets_query.get(c_ent) {
+                map_center_pos = c_pos.0;
+                map_center_name = Some(c_target.name.to_string());
+                let mut snap_r_m: f64 = 0.0;
+                for (_, _, _, orb, _) in orbiting_bodies_query.iter() {
+                    if orb.parent == Some(c_ent) {
+                        snap_r_m = snap_r_m.max(orb.semi_major_axis * (1.0 + orb.eccentricity) * 1.25);
+                    }
+                }
+                if snap_r_m <= 0.0 {
+                    if let Ok((_, _, _, own_orb, _)) = orbiting_bodies_query.get(c_ent) {
+                        snap_r_m = own_orb.semi_major_axis * (1.0 + own_orb.eccentricity) * 1.35;
+                    } else {
+                        snap_r_m = 2.2 * ASTRONOMICAL_UNIT;
+                    }
+                }
+                let clamped = snap_r_m.clamp(
+                    0.002 * ASTRONOMICAL_UNIT,
+                    40_000.0 * crate::navigation::LIGHT_YEAR_METERS,
+                );
+                radar.target_radius_m = clamped;
+                radar.current_radius_m = clamped;
+            }
+        } else {
+            map_center_pos = DVec3::ZERO;
+            map_center_name = None;
+        }
+    }
+    let view_radius_m = radar.current_radius_m.max(0.002 * ASTRONOMICAL_UNIT);
+    let view_au = view_radius_m / ASTRONOMICAL_UNIT;
+    let ship_rel = shuttle_upos.0 - map_center_pos;
+    let dist_center_m = (ship_rel.x * ship_rel.x + ship_rel.z * ship_rel.z).sqrt();
+    let dist_center_au = dist_center_m / ASTRONOMICAL_UNIT;
+    let ship_px_f = RADAR_CX as f64 + (ship_rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+    let ship_py_f = RADAR_CY as f64 + (ship_rel.z / view_radius_m) * (RADAR_MAX_R as f64);
+    let ship_dx = (ship_px_f - RADAR_CX as f64) as f32;
+    let ship_dy = (ship_py_f - RADAR_CY as f64) as f32;
+    let ship_r = (ship_dx * ship_dx + ship_dy * ship_dy).sqrt();
+    let ship_is_offscreen = ship_r > RADAR_MAX_R;
+    let offscreen_ship = if ship_is_offscreen {
+        let phi = ship_dy.atan2(ship_dx);
+        Some((
+            RADAR_CX + (RADAR_MAX_R - 4.0) * phi.cos(),
+            RADAR_CY + (RADAR_MAX_R - 4.0) * phi.sin(),
+            phi,
+        ))
+    } else {
+        None
+    };
+    let offscreen_target = targeted_pos.and_then(|t_pos| {
+        let t_rel = t_pos - map_center_pos;
+        let px_f = RADAR_CX as f64 + (t_rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+        let py_f = RADAR_CY as f64 + (t_rel.z / view_radius_m) * (RADAR_MAX_R as f64);
+        let dx = (px_f - RADAR_CX as f64) as f32;
+        let dy = (py_f - RADAR_CY as f64) as f32;
+        if (dx * dx + dy * dy).sqrt() > RADAR_MAX_R {
+            let phi = dy.atan2(dx);
+            Some((
+                RADAR_CX + (RADAR_MAX_R - 4.0) * phi.cos(),
+                RADAR_CY + (RADAR_MAX_R - 4.0) * phi.sin(),
+                phi,
+            ))
+        } else {
+            None
+        }
+    });
 
     let body_was_clicked = clicked_body.is_some();
     if let Some((ent, name, is_double_click)) = clicked_body {
@@ -818,9 +1047,11 @@ pub fn update_orbital_radar_system(
     let is_zooming = (radar.target_radius_m - radar.current_radius_m).abs() > view_radius_m * 1e-4;
     let immediate_redraw = !radar.was_visible
         || zoom_mode_toggled
+        || center_changed
         || (cursor_unlocked && scroll_delta.abs() > 0.0)
         || body_was_clicked
         || nav.target_entity != radar.last_rendered_target
+        || radar.center_entity != radar.last_rendered_center
         || radar.hovered_body_name != radar.last_rendered_hover;
     let min_interval = if is_zooming || heading_turning {
         1.0 / 60.0
@@ -833,6 +1064,7 @@ pub fn update_orbital_radar_system(
 
     radar.last_raster_secs = now_secs;
     radar.last_rendered_target = nav.target_entity;
+    radar.last_rendered_center = radar.center_entity;
     radar.last_rendered_hover = radar.hovered_body_name.clone();
     radar.last_rendered_heading = heading_rad;
     radar.was_visible = true;
@@ -841,33 +1073,35 @@ pub fn update_orbital_radar_system(
     for mut text in radar_telemetry_query.iter_mut() {
         let line2 = if let Some(ref h_name) = radar.hovered_body_name {
             if in_autonomous_flight {
-                format!("HOVER: [{}] (AUTOPILOT ENGAGED • TARGET LOCKED)", h_name.to_uppercase())
+                format!("HOVER: [{}] (R-CLICK: CENTER • AP LOCKED)", h_name.to_uppercase())
             } else {
-                format!("HOVER: [{}] (CLICK: TARGET • 2x: AIM)", h_name.to_uppercase())
+                format!("HOVER: [{}] (L: TGT • 2x: AIM • R: CTR)", h_name.to_uppercase())
             }
+        } else if let Some(ref c_name) = map_center_name {
+            format!("CENTER: [{}] • [R-Click: Sol]", c_name.to_uppercase())
         } else {
             match radar.zoom_mode {
                 RadarZoomMode::TargetFocus => {
                     if ship_is_offscreen {
-                        format!("TGT FOCUS [{}] • SHIP OFF-SCREEN [Shift+N]", nav.target_name)
+                        format!("TGT FOCUS [{}] • [R-Click: Center]", nav.target_name)
                     } else {
-                        format!("MODE: TARGET FOCUS [{}] • [Shift+N: Ship Auto]", nav.target_name)
+                        format!("MODE: TARGET FOCUS [{}] • [R-Click: Center]", nav.target_name)
                     }
                 }
                 RadarZoomMode::ShipAuto => {
                     if offscreen_target.is_some() {
-                        format!("TGT: {} (OFF-SCREEN) • [Shift+N to Frame]", nav.target_name)
+                        format!("TGT: {} (OFF-SCREEN) • [R-Click: Center]", nav.target_name)
                     } else if targeted_pos.is_some() {
-                        format!("MODE: AUTO (SHIP) • [Shift+N: Focus {}]", nav.target_name)
+                        format!("MODE: AUTO • [Shift+N: Focus • R-Click: Ctr]")
                     } else {
                         "MODE: AUTO-ZOOM (SHIP) • [Tab] Free Mouse".to_string()
                     }
                 }
                 RadarZoomMode::Manual => {
                     if offscreen_target.is_some() {
-                        format!("MANUAL ZOOM • TGT OFF-SCREEN [Shift+N: Auto]")
+                        format!("MANUAL ZOOM • TGT OFF-SCREEN [R-Click: Ctr]")
                     } else if targeted_pos.is_some() {
-                        format!("MODE: MANUAL ZOOM • [Shift+N: Auto-Zoom]")
+                        format!("MODE: MANUAL • [Shift+N: Auto • R-Click: Ctr]")
                     } else {
                         "MODE: MANUAL ZOOM • [Shift+N: Reset Auto]".to_string()
                     }
@@ -875,17 +1109,20 @@ pub fn update_orbital_radar_system(
             }
         };
 
+        let origin_tag = if map_center_name.is_some() { "CTR" } else { "SOL" };
+        let origin_dist_au = if map_center_name.is_some() { dist_center_au } else { dist_au };
         let line3 = if ship_is_offscreen {
-            let d_str = format_radar_distance_au(dist_au);
-            format!("SOL: {} | SHIP: {} (OFF-SCREEN)", d_str, d_str)
+            let d_str = format_radar_distance_au(origin_dist_au);
+            format!("{}: {} | SHIP: {} (OFF-SCREEN)", origin_tag, d_str, d_str)
         } else {
-            let x_au = shuttle_upos.0.x / ASTRONOMICAL_UNIT;
-            let z_au = shuttle_upos.0.z / ASTRONOMICAL_UNIT;
+            let x_au = ship_rel.x / ASTRONOMICAL_UNIT;
+            let z_au = ship_rel.z / ASTRONOMICAL_UNIT;
             format!(
-                "SOL: {} | SHIP: (X: {}, Z: {})",
-                format_radar_distance_au(dist_au),
-                format_radar_coord_au(x_au, dist_au),
-                format_radar_coord_au(z_au, dist_au),
+                "{}: {} | SHIP: (X: {}, Z: {})",
+                origin_tag,
+                format_radar_distance_au(origin_dist_au),
+                format_radar_coord_au(x_au, origin_dist_au),
+                format_radar_coord_au(z_au, origin_dist_au),
             )
         };
 
@@ -908,11 +1145,23 @@ pub fn update_orbital_radar_system(
         radar.static_bg = build_static_radar_background();
     }
 
-    // Rebuild cached orbit-ellipse layer ONLY when zoom radius or highlighted target changes
+    // Rebuild cached orbit-ellipse layer when zoom radius, map center, highlighted target, or visible GR precession shifts
     let orbit_radius_changed = radar.cached_orbit_radius_m <= 0.0
         || ((view_radius_m - radar.cached_orbit_radius_m).abs() / view_radius_m) > 5e-4;
+    let orbit_center_changed = !radar.cached_orbit_center.is_finite()
+        || (map_center_pos - radar.cached_orbit_center).length() > view_radius_m * 1e-4;
+    let orbit_precession_changed = if radar.cached_orbit_time_s.is_nan() {
+        true
+    } else {
+        let dt_cache = (sim_coord_time_s - radar.cached_orbit_time_s).abs();
+        orbiting_bodies_query
+            .iter()
+            .any(|(_, _, _, o, _)| o.gr_precession_rad_per_s.abs() * dt_cache > 0.002)
+    };
     let orbit_cache_dirty = radar.orbit_cache.len() != expected_len
         || orbit_radius_changed
+        || orbit_center_changed
+        || orbit_precession_changed
         || radar.cached_orbit_target != targeted_entity;
 
     if orbit_cache_dirty {
@@ -921,21 +1170,30 @@ pub fn update_orbital_radar_system(
         radar_state.orbit_cache.copy_from_slice(&radar_state.static_bg);
         let cache_buf = &mut radar_state.orbit_cache;
 
-        // 5.4 Planetary & Stellar Orbits (Realistic Keplerian Elliptical Trajectories around their parent)
-        for (ent, _target, _pos, orbit) in orbiting_bodies_query.iter() {
+        // 5.4 Planetary, Stellar & Local Moon Orbits (projected relative to `map_center_pos`)
+        for (ent, _target, _pos, orbit, sat_opt) in orbiting_bodies_query.iter() {
             let parent_pos = orbit
                 .parent
                 .and_then(|p| all_targets_query.get(p).ok().map(|(_, _, p_pos)| p_pos.0))
                 .unwrap_or(DVec3::ZERO);
+            let parent_rel = parent_pos - map_center_pos;
             let a = orbit.semi_major_axis;
             let e = orbit.eccentricity;
-            let parent_dist_px = (parent_pos.length() / view_radius_m) * (RADAR_MAX_R as f64);
+            let parent_dist_px = ((parent_rel.x * parent_rel.x + parent_rel.z * parent_rel.z).sqrt()
+                / view_radius_m)
+                * (RADAR_MAX_R as f64);
             let r_min_px = ((a * (1.0 - e)) / view_radius_m) * (RADAR_MAX_R as f64);
             let r_max_px = ((a * (1.0 + e)) / view_radius_m) * (RADAR_MAX_R as f64);
+            // Only draw satellite/moon orbits when zoomed in closely around their parent planet
+            let min_visible_px = if sat_opt.is_some() { 6.0 } else { 1.2 };
+            let cull_margin = (RADAR_MAX_R as f64) * 1.15;
 
-            if r_max_px >= 1.2
-                && (parent_dist_px - r_max_px) <= (RADAR_MAX_R as f64) * 1.85
-                && (parent_dist_px > 1.0 || r_min_px <= (RADAR_MAX_R as f64) * 1.85)
+            // Exact annulus intersection test against the radar disc:
+            // - Outer apoapsis must reach the disc (`parent_dist_px - r_max_px <= cull_margin`)
+            // - Inner periapsis hole must NOT completely swallow the disc (`r_min_px - parent_dist_px <= cull_margin`)
+            if r_max_px >= min_visible_px
+                && (parent_dist_px - r_max_px) <= cull_margin
+                && (r_min_px - parent_dist_px) <= cull_margin
             {
                 let is_targeted = Some(ent) == targeted_entity;
                 let orbit_color = if is_targeted {
@@ -945,35 +1203,46 @@ pub fn update_orbital_radar_system(
                 };
 
                 let steps = ((r_max_px * 2.4).clamp(64.0, 240.0)) as usize;
-                let mut prev_pt: Option<(i32, i32)> = None;
-                let mut first_pt: Option<(i32, i32)> = None;
+                let mut prev_pt: Option<(f64, f64)> = None;
+                let mut first_pt: Option<(f64, f64)> = None;
 
+                let omega_now = orbit.argument_of_periapsis_at_time(sim_coord_time_s);
                 for i in 0..steps {
                     let e_anom = (i as f64) * 2.0 * PI / (steps as f64);
-                    let pt = parent_pos + orbit.position_at_eccentric_anomaly(e_anom);
-                    let px = (RADAR_CX as f64 + (pt.x / view_radius_m) * (RADAR_MAX_R as f64)).round() as i32;
-                    let py = (RADAR_CY as f64 + (pt.z / view_radius_m) * (RADAR_MAX_R as f64)).round() as i32;
+                    let pt_rel =
+                        parent_rel + orbit.position_at_eccentric_anomaly_and_omega(e_anom, omega_now);
+                    let px = RADAR_CX as f64 + (pt_rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+                    let py = RADAR_CY as f64 + (pt_rel.z / view_radius_m) * (RADAR_MAX_R as f64);
 
                     if first_pt.is_none() {
                         first_pt = Some((px, py));
                     }
                     if let Some((x0, y0)) = prev_pt {
-                        draw_line(cache_buf, x0, y0, px, py, orbit_color);
+                        draw_line_f64(cache_buf, x0, y0, px, py, orbit_color);
                     }
                     prev_pt = Some((px, py));
                 }
                 if let (Some((x0, y0)), Some((xf, yf))) = (prev_pt, first_pt) {
-                    draw_line(cache_buf, x0, y0, xf, yf, orbit_color);
+                    draw_line_f64(cache_buf, x0, y0, xf, yf, orbit_color);
                 }
             }
         }
 
-        // 5.5 Sol (The Sun at Center 0, 0)
-        draw_disc(cache_buf, RADAR_CX as i32, RADAR_CY as i32, 4, [255, 200, 60, 110]);
-        draw_disc(cache_buf, RADAR_CX as i32, RADAR_CY as i32, 2, [255, 245, 170, 255]);
+        // 5.5 Sol Golden Glow (only when Sol is within the radar scope!)
+        let sol_rel = DVec3::ZERO - map_center_pos;
+        let sol_px_f = RADAR_CX as f64 + (sol_rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+        let sol_py_f = RADAR_CY as f64 + (sol_rel.z / view_radius_m) * (RADAR_MAX_R as f64);
+        let sol_dx = (sol_px_f - RADAR_CX as f64) as f32;
+        let sol_dy = (sol_py_f - RADAR_CY as f64) as f32;
+        if sol_dx * sol_dx + sol_dy * sol_dy <= RADAR_MAX_R * RADAR_MAX_R {
+            draw_disc(cache_buf, sol_px_f.round() as i32, sol_py_f.round() as i32, 4, [255, 200, 60, 110]);
+            draw_disc(cache_buf, sol_px_f.round() as i32, sol_py_f.round() as i32, 2, [255, 245, 170, 255]);
+        }
 
         radar.cached_orbit_radius_m = view_radius_m;
         radar.cached_orbit_target = targeted_entity;
+        radar.cached_orbit_center = map_center_pos;
+        radar.cached_orbit_time_s = sim_coord_time_s;
     }
 
     let Some(image) = images.get_mut(&radar.image_handle) else {
@@ -984,12 +1253,11 @@ pub fn update_orbital_radar_system(
         buf.copy_from_slice(&radar.orbit_cache);
     }
 
-    // 5.6 Planetary Bodies
+    // 5.6 Planetary & Stellar Bodies (projected relative to `map_center_pos`)
     for (ent, target, pos) in all_targets_query.iter() {
-        let x = pos.0.x;
-        let z = pos.0.z;
-        let px_f = RADAR_CX as f64 + (x / view_radius_m) * (RADAR_MAX_R as f64);
-        let py_f = RADAR_CY as f64 + (z / view_radius_m) * (RADAR_MAX_R as f64);
+        let rel = pos.0 - map_center_pos;
+        let px_f = RADAR_CX as f64 + (rel.x / view_radius_m) * (RADAR_MAX_R as f64);
+        let py_f = RADAR_CY as f64 + (rel.z / view_radius_m) * (RADAR_MAX_R as f64);
 
         let dx = (px_f - RADAR_CX as f64) as f32;
         let dy = (py_f - RADAR_CY as f64) as f32;
@@ -1001,7 +1269,7 @@ pub fn update_orbital_radar_system(
 
             let color = planet_radar_color(target.name);
             let radius = match target.name {
-                "Jupiter" | "Saturn" | "Chronos" => 3,
+                "Jupiter" | "Saturn" | "Chronos" | "Sagittarius A*" => 3,
                 "Ceres" | "Pluto" | "Haumea" | "Makemake" | "Eris" | "Farfarout" => 2,
                 _ => 2,
             };
@@ -1416,5 +1684,169 @@ mod tests {
         // Pixel along Sol crosshair arm (cx + 20, cy) should be alpha-blended brighter than navy interior
         let axis_idx = ((RADAR_CY as usize) * RADAR_PIXEL_SIZE + (RADAR_CX as usize + 20)) * 4;
         assert!(bg[axis_idx + 2] > 20, "Static background must include pre-rendered Sol crosshair");
+    }
+
+    #[test]
+    fn test_radar_right_click_centers_on_target_and_toggles_back_to_sol() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        app.add_event::<MouseWheel>();
+        app.insert_resource(Assets::<Image>::default());
+
+        let img = Image::new_fill(
+            Extent3d {
+                width: RADAR_PIXEL_SIZE as u32,
+                height: RADAR_PIXEL_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        );
+        let img_handle = app.world_mut().resource_mut::<Assets<Image>>().add(img);
+
+        let mut radar_state = OrbitalRadarState::default();
+        radar_state.image_handle = img_handle;
+        app.insert_resource(radar_state);
+
+        // Unlocked window (Free Mouse mode)
+        let mut win = Window::default();
+        win.cursor_options.grab_mode = CursorGrabMode::None;
+        app.world_mut().spawn((win, PrimaryWindow));
+
+        // Shuttle near Sol
+        app.world_mut().spawn((
+            Shuttle::default(),
+            UniversalPosition(DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0)),
+            Transform::IDENTITY,
+            crate::relativity::RelativisticState::default(),
+        ));
+
+        // Sagittarius A* at 26.67 kly + Star S2 orbiting it at a = 970 AU, e = 0.885
+        let sgra_pos = DVec3::new(
+            -1_457.7 * crate::navigation::LIGHT_YEAR_METERS,
+            -2_606.1 * crate::navigation::LIGHT_YEAR_METERS,
+            26_502.3 * crate::navigation::LIGHT_YEAR_METERS,
+        );
+        let sgra_ent = app
+            .world_mut()
+            .spawn((
+                NavTarget {
+                    name: "Sagittarius A*",
+                    classification: "Supermassive Black Hole",
+                    radius_m: 1.27e10,
+                },
+                UniversalPosition(sgra_pos),
+            ))
+            .id();
+        let s2_orbit = KeplerOrbit::eccentric(
+            Some(sgra_ent),
+            970.0 * ASTRONOMICAL_UNIT,
+            0.885,
+            0.0,
+            0.0,
+            0.0,
+            16.05 * 365.25 * 86_400.0,
+            0.0,
+        );
+        let (s2_offset, _) = s2_orbit.evaluate_state_at_time(0.0);
+        let _s2_ent = app
+            .world_mut()
+            .spawn((
+                NavTarget {
+                    name: "Star S2",
+                    classification: "B0V Star",
+                    radius_m: 4.87e9,
+                },
+                UniversalPosition(sgra_pos + s2_offset),
+                s2_orbit,
+            ))
+            .id();
+
+        let mut nav = NavigationComputer::default();
+        nav.target_entity = Some(sgra_ent);
+        nav.target_name = "Sagittarius A*".to_string();
+        app.insert_resource(nav);
+
+        // Radar UI node with cursor over the center of the radar disc
+        let mut rel_cur = RelativeCursorPosition::default();
+        rel_cur.normalized = Some(Vec2::new(0.5, 0.5));
+        app.world_mut().spawn((
+            OrbitalRadarImageNode,
+            rel_cur,
+            Interaction::Hovered,
+        ));
+        app.world_mut().spawn((OrbitalRadarTelemetryText, Text::new("")));
+
+        app.add_systems(Update, update_orbital_radar_system);
+
+        // 1. Right-click empty radar space -> centers on locked target (Sagittarius A*) and frames S2's orbit!
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear_just_pressed(MouseButton::Right);
+            mb.clear_just_released(MouseButton::Right);
+        }
+
+        let r1 = app.world().resource::<OrbitalRadarState>();
+        assert_eq!(
+            r1.center_entity,
+            Some(sgra_ent),
+            "Right-clicking radar must center map on locked target (Sagittarius A*)"
+        );
+        let r_au = r1.current_radius_m / ASTRONOMICAL_UNIT;
+        assert!(
+            r_au > 1_800.0 && r_au < 3_000.0,
+            "Centering on Sagittarius A* must auto-frame Star S2's ~1,829 AU apoapsis (got {:.1} AU)",
+            r_au
+        );
+        assert!(
+            (r1.cached_orbit_center - sgra_pos).length() < 1.0,
+            "Orbit cache center must match Sagittarius A* world position"
+        );
+
+        // 2. Right-click again -> toggles center back to Sol!
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+
+        let r2 = app.world().resource::<OrbitalRadarState>();
+        assert_eq!(
+            r2.center_entity, None,
+            "Second right-click on already-centered target must toggle radar center back to Sol"
+        );
+        assert_eq!(r2.zoom_mode, RadarZoomMode::ShipAuto);
+    }
+
+    #[test]
+    fn test_radar_line_clipping_handles_huge_zoomed_orbits_in_o1() {
+        // When zoomed tightly onto Terra/Jupiter (e.g. 0.002 AU), outer planetary orbits span
+        // tens of millions of pixels. Liang-Barsky clipping must reject off-screen segments
+        // and clip crossing chords cleanly in O(RADAR_PIXEL_SIZE) without ever stalling!
+        let mut buf = vec![0u8; RADAR_PIXEL_SIZE * RADAR_PIXEL_SIZE * 4];
+        let start = std::time::Instant::now();
+        for _ in 0..240 {
+            // Wholly off-screen 60-million-pixel segment (like Sedna at 0.002 AU zoom)
+            draw_line_f64(&mut buf, -60_000_000.0, 5_000_000.0, 60_000_000.0, 5_000_000.0, [255, 255, 255, 255]);
+            // Crossing chord spanning 100 million pixels right through radar center
+            draw_line_f64(&mut buf, -50_000_000.0, RADAR_CY as f64, 50_000_000.0, RADAR_CY as f64, [65, 215, 255, 255]);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 50.0,
+            "240 clipped 100M-pixel chords must finish in < 50 ms (took {:.2} ms)",
+            elapsed_ms
+        );
+        // Center pixel must have been painted by the clipped crossing chord
+        let idx = ((RADAR_CY as usize) * RADAR_PIXEL_SIZE + (RADAR_CX as usize)) * 4;
+        assert_eq!(&buf[idx..idx + 4], &[65, 215, 255, 255]);
     }
 }
