@@ -6,10 +6,10 @@ pub use attitude::{align_shuttle_to_surface, initiate_target_alignment, TARGET_A
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use attitude::target_rotation_facing;
 pub use autopilot::{
-    calculate_exponential_brake_stopping_distance, compute_autopilot_flight_plan,
-    compute_live_autopilot_steer_dir, compute_relativistic_circular_orbit_speed,
-    predict_entity_world_state, safe_clamp_f64, target_arrival_distance, AutopilotFlightPlan,
-    AutopilotMode, AutopilotPhase,
+    calculate_exponential_brake_stopping_distance, choose_orbit_insertion_tangent,
+    compute_autopilot_flight_plan, compute_live_autopilot_steer_dir,
+    compute_relativistic_circular_orbit_speed, predict_entity_world_state, safe_clamp_f64,
+    target_arrival_distance, AutopilotFlightPlan, AutopilotMode, AutopilotPhase,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use autopilot::{
@@ -989,10 +989,20 @@ pub fn shuttle_input_system(
                 shuttle.tracking_braking = false;
                 shuttle.tracking_brake_to_zero = false;
                 if shift_pressed {
-                    shuttle.angular_velocity = shuttle.last_align_ang_vel_local;
+                    let mut release_omega = shuttle.last_align_ang_vel_local;
+                    // Subtract local Schiff gyroscopic precession (already baked into world-frame
+                    // `last_align_ang_vel_local` while Focus-locked!) so `[Shift+F]` never adds an
+                    // extra +Ω_Schiff jump (+276 deg/s around Gaia BH1) on the release frame!
+                    if let Some(ref gf) = opt_res.grav_field {
+                        let schiff_world = gf.schiff_total_omega.as_vec3();
+                        if schiff_world.length_squared() > 1e-12 {
+                            release_omega -= transform.rotation.inverse() * schiff_world;
+                        }
+                    }
+                    shuttle.angular_velocity = release_omega;
                     info!(
                         "[AUTOPILOT] Focus released [Shift+F] preserving angular momentum ({:.1} deg/s)",
-                        shuttle.angular_velocity.length().to_degrees()
+                        shuttle.last_align_ang_vel_local.length().to_degrees()
                     );
                 } else {
                     shuttle.angular_velocity = Vec3::ZERO;
@@ -1288,16 +1298,31 @@ pub fn shuttle_input_system(
                         let r_hat = rel_from_body / dist.max(1.0);
                         let v_rel = rel_state.velocity - target_vel;
                         let v_tang = v_rel - r_hat * v_rel.dot(r_hat);
-                        let t_hat = if v_tang.length() > 5.0 {
-                            v_tang.normalize()
-                        } else {
-                            let prograde = DVec3::Y.cross(r_hat);
-                            if prograde.length_squared() > 1e-4 {
-                                prograde.normalize()
-                            } else {
-                                DVec3::X.cross(r_hat).normalize()
-                            }
-                        };
+                        // Determine target body's true tilted spin axis (accounting for axial tilt &
+                        // retrograde rotators like Venus; Kerr compact objects spin right-handedly around +Y).
+                        let body_spin_axis = celestial_query
+                            .get(target_ent)
+                            .ok()
+                            .map(|(_, _, _, _, axial_opt, tf_opt, _, _, _)| {
+                                let base_axis = tf_opt
+                                    .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+                                    .filter(|v| v.length_squared() > 0.5)
+                                    .unwrap_or(DVec3::Y);
+                                let sign = axial_opt
+                                    .map(|a| if a.speed_rad_per_sec < -1e-9 { -1.0 } else { 1.0 })
+                                    .unwrap_or(1.0);
+                                base_axis * sign
+                            })
+                            .unwrap_or(DVec3::Y);
+                        let ship_fwd = transform.forward().as_vec3().as_dvec3();
+                        let ship_right = transform.right().as_vec3().as_dvec3();
+                        let (t_hat, orbit_plane_label) = choose_orbit_insertion_tangent(
+                            r_hat,
+                            ship_fwd,
+                            ship_right,
+                            body_spin_axis,
+                            v_tang,
+                        );
 
                         shuttle.force_align = false;
                         shuttle.autopilot_mode = AutopilotMode::OrbitInsert;
@@ -1315,8 +1340,9 @@ pub fn shuttle_input_system(
                         shuttle.orbit_remaining_dv_m_s = ((target_vel + t_hat * v_circ) - rel_state.velocity).length();
                         initiate_target_alignment(&mut shuttle, &transform);
                         info!(
-                            "[ORBIT] Engaging physical circular orbit insertion around '{}' | r={} ({:.1} r_s) | Target v_circ={:.2} km/s (β={:.4}) | Δv={:.2} km/s",
+                            "[ORBIT] Engaging physical circular orbit insertion around '{}' [{}] | r={} ({:.1} r_s) | Target v_circ={:.2} km/s (β={:.4}) | Δv={:.2} km/s",
                             nav.target_name,
+                            orbit_plane_label,
                             crate::navigation::format_nav_distance(dist),
                             if r_s > 1e-3 { dist / r_s } else { 0.0 },
                             v_circ / 1_000.0,
@@ -2634,6 +2660,7 @@ pub fn shuttle_input_system(
             ap_rot_dt_f32,
             dt_real_wall,
             d_tau,
+            opt_res.grav_field.as_deref(),
         );
 
         // --- PROPER ACCELERATION SCALING ---

@@ -1313,18 +1313,27 @@ pub fn update_ui_system(
                 } else {
                     String::new()
                 };
+                let gyro_deg_s = gf.schiff_total_omega.length().to_degrees();
+                let gyro_tag = if gyro_deg_s >= 0.05 {
+                    format!(" • GYRO:{:.2}°/s", gyro_deg_s)
+                } else if gyro_deg_s >= 0.0005 {
+                    format!(" • GYRO:{:.2}°/m", gyro_deg_s * 60.0)
+                } else {
+                    String::new()
+                };
                 if gf.tidal_accel_m_s2 >= 0.05 {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{} • TIDAL: {}",
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}{} • TIDAL: {}",
                         gf.nearest_r_over_rs,
                         v_esc_pct,
                         lt_tag,
+                        gyro_tag,
                         format_compact_accel(gf.tidal_accel_m_s2),
                     ));
                 } else {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}",
-                        gf.nearest_r_over_rs, v_esc_pct, lt_tag
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}{}",
+                        gf.nearest_r_over_rs, v_esc_pct, lt_tag, gyro_tag
                     ));
                 }
             }

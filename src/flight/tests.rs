@@ -7143,3 +7143,271 @@ fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezin
         probe_k.grav_redshift_factor
     );
 }
+
+#[test]
+fn test_step23_ecs_schiff_gyro_precession_and_tidal_radial_alignment() {
+    use crate::celestial::{BodyVelocity, CelestialBody};
+    use crate::gr::{
+        gravitational_field_system, CompactObjectKind, GravitationalFieldState, SOLAR_MASS_KG,
+    };
+    use crate::raytrace::GravitatingCompactObject;
+    use bevy::input::mouse::{MouseMotion, MouseWheel};
+    use bevy::window::{CursorGrabMode, PrimaryWindow};
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<MouseMotion>();
+    app.add_event::<MouseWheel>();
+    use crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(GravitationalFieldState::default());
+    app.add_systems(
+        Update,
+        (
+            gravitational_field_system,
+            shuttle_time_system,
+            shuttle_input_system,
+        )
+            .chain(),
+    );
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = CursorGrabMode::Locked;
+    app.world_mut().spawn((win, PrimaryWindow));
+    app.world_mut().spawn(SpaceCamera::default());
+
+    // Spawn Gaia BH1-like spinning Black Hole (9.62 M_sun, a* = 0.90) at origin
+    let mass = 9.62 * SOLAR_MASS_KG;
+    let r_s = crate::gr::schwarzschild_radius_m(mass, REAL_C);
+    let bh_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(DVec3::ZERO),
+            BodyVelocity(DVec3::ZERO),
+            CelestialBody {
+                physical_radius: r_s,
+                mass_kg: mass,
+            },
+            GravitatingCompactObject {
+                kind: CompactObjectKind::BlackHole,
+                mass_kg: mass,
+                kerr_spin: 0.90,
+                accretion_inner_m: 0.0,
+                accretion_outer_m: 0.0,
+            },
+            Transform::IDENTITY,
+        ))
+        .id();
+    let _ = bh_ent;
+
+    // Phase A (SAS ON): Place ship over North Pole at r = 15 r_s (~426 km) in polar circular orbit
+    // (`v_orb = sqrt(GM / r)`), advancing 6 ms (~12 deg polar arc) so it stays near the North Pole
+    // where Lense-Thirring Ω_LT is purely positive +Y!
+    let r_pole = 15.0 * r_s;
+    let v_orb_pole = (crate::raytrace::GRAVITATIONAL_CONSTANT * mass / r_pole).sqrt();
+    let mut shuttle = Shuttle::default();
+    shuttle.flight_assist = true;
+    let mut rel_pole = RelativisticState::default();
+    rel_pole.rapidity = crate::relativity::rapidity_from_velocity(
+        DVec3::new(0.0, 0.0, -v_orb_pole),
+        REAL_C,
+    );
+    rel_pole.update_from_rapidity(REAL_C);
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            shuttle,
+            rel_pole,
+            UniversalPosition(DVec3::new(0.0, r_pole, 0.0)),
+            Transform::IDENTITY, // forward = -Z
+        ))
+        .id();
+
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(1),
+    ));
+    let fwd_initial = app.world().get::<Transform>(shuttle_ent).unwrap().forward().as_vec3();
+    for _ in 0..4 {
+        app.update();
+    }
+    let gf = app.world().resource::<GravitationalFieldState>();
+    assert!(
+        gf.schiff_lt_omega.y > 0.3,
+        "Over spinning BH North Pole at 15 r_s, Ω_LT must be strong positive +Y, got {:?}",
+        gf.schiff_lt_omega
+    );
+    let fwd_after_schiff = app.world().get::<Transform>(shuttle_ent).unwrap().forward().as_vec3();
+    // Both terms of Schiff precession act simultaneously over the polar orbit:
+    // - Positive +Y Lense-Thirring Ω_LT rotates -Z forward vector toward -X
+    // - Negative -X de Sitter geodetic Ω_geo = (3 r_s / 4 r^3)(r x v) rotates -Z toward -Y!
+    assert!(
+        fwd_after_schiff.x < -0.001
+            && fwd_after_schiff.y < -0.005
+            && fwd_after_schiff.angle_between(fwd_initial) > 0.005,
+        "Schiff precession (Lense-Thirring -X + geodetic -Y) must rotate SAS-stabilized ship (fwd={:?})",
+        fwd_after_schiff
+    );
+
+    // Phase B (SAS OFF): Place ship from rest at r = 60 r_s (~1,704 km) above the BH (body strictly at -Y),
+    // pitched 35 deg down toward -Y, with SAS OFF.
+    // Over 50 ms, pure radial infall keeps the body strictly along -Y while gravity-gradient tidal torque
+    // pulls the elongated Corvette nose (-Z) strongly downward toward radial alignment (-Y)!
+    let r_tidal = 60.0 * r_s;
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.flight_assist = false;
+        s.angular_velocity = Vec3::ZERO;
+        s.gp_active_body = None;
+        s.gp_singularity_warning = false;
+        s.position_residual = DVec3::ZERO;
+        let mut rs = app.world_mut().get_mut::<RelativisticState>(shuttle_ent).unwrap();
+        rs.rapidity = DVec3::ZERO;
+        rs.update_from_rapidity(REAL_C);
+        let mut up = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+        up.0 = DVec3::new(0.0, r_tidal, 0.0);
+        let mut tf = app.world_mut().get_mut::<Transform>(shuttle_ent).unwrap();
+        // Pitch nose 35 deg down toward -Y (angle from -Y is 55 deg)
+        tf.rotation = Quat::from_rotation_x(-35.0_f32.to_radians());
+    }
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(5),
+    ));
+    let angle_to_radial_before = app
+        .world()
+        .get::<Transform>(shuttle_ent)
+        .unwrap()
+        .forward()
+        .as_vec3()
+        .angle_between(Vec3::NEG_Y);
+    for _ in 0..10 {
+        app.update();
+    }
+    let pos_after = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
+    let to_bh_after = (-pos_after.normalize()).as_vec3();
+    let angle_to_radial_after = app
+        .world()
+        .get::<Transform>(shuttle_ent)
+        .unwrap()
+        .forward()
+        .as_vec3()
+        .angle_between(to_bh_after);
+    let ang_vel_after = app.world().get::<Shuttle>(shuttle_ent).unwrap().angular_velocity;
+    assert!(
+        ang_vel_after.x < -0.10 && angle_to_radial_after < angle_to_radial_before - 0.005,
+        "With SAS OFF, gravity-gradient tidal torque must swing nose toward radial alignment (omega_x={:.3}, before={:.3} rad, after={:.3} rad)",
+        ang_vel_after.x,
+        angle_to_radial_before,
+        angle_to_radial_after
+    );
+
+    // Phase C (Shift+F high orbital spin preservation under tidal torque):
+    // Releasing a 4,855 deg/s (~84.7 rad/s) orbital spin in SAS OFF near Gaia BH1 MUST NOT clamp to 8 rad/s!
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.flight_assist = false;
+        s.angular_velocity = Vec3::new(0.0, 4_855.0_f32.to_radians(), 0.0);
+    }
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_millis(1),
+    ));
+    app.update();
+    let spin_preserved_deg = app
+        .world()
+        .get::<Shuttle>(shuttle_ent)
+        .unwrap()
+        .angular_velocity
+        .length()
+        .to_degrees();
+    assert!(
+        spin_preserved_deg > 4_800.0,
+        "Tidal torque integration must preserve high Shift+F orbital spin momentum (got {:.1} deg/s)",
+        spin_preserved_deg
+    );
+}
+
+#[test]
+fn test_directional_and_prograde_orbit_insertion_tangent_selection() {
+    // Tilted Kerr spin axis like Sagittarius A*
+    let sgra_rot = Quat::from_euler(EulerRot::XYZ, 0.56, 0.35, -0.28);
+    let spin_axis = (sgra_rot * Vec3::Y).as_dvec3().normalize();
+    let r_hat = DVec3::Z; // ship at +Z, target at -Z
+    let expected_prograde = spin_axis.cross(r_hat).normalize();
+
+    // 1. Nose aimed directly at center (-Z) or within 12 deg deadzone (e.g. 6 deg off):
+    //    must automatically pick exact tilted PROGRADE even with retrograde residual velocity!
+    let fwd_center = DVec3::NEG_Z;
+    let (t_center, mode_center) = choose_orbit_insertion_tangent(
+        r_hat,
+        fwd_center,
+        DVec3::X,
+        spin_axis,
+        -expected_prograde * 500.0, // residual retrograde drift must NOT override prograde!
+    );
+    assert_eq!(mode_center, "PROGRADE");
+    assert!(
+        t_center.dot(expected_prograde) > 0.9999,
+        "Centered aim must orbit prograde around tilted spin axis"
+    );
+
+    let fwd_within_deadzone = DVec3::new(6.0_f64.to_radians().sin(), 0.0, -6.0_f64.to_radians().cos());
+    let (t_dz, mode_dz) = choose_orbit_insertion_tangent(
+        r_hat,
+        fwd_within_deadzone,
+        DVec3::X,
+        spin_axis,
+        DVec3::ZERO,
+    );
+    assert_eq!(mode_dz, "PROGRADE");
+    assert!(t_dz.dot(expected_prograde) > 0.9999);
+
+    // 2. Nose aimed 45 deg to the left (-X) of target (-Z): must orbit left (-X) [PILOT-AIMED]!
+    let fwd_left = DVec3::new(-1.0, 0.0, -1.0).normalize();
+    let (t_left, mode_left) = choose_orbit_insertion_tangent(
+        r_hat,
+        fwd_left,
+        DVec3::X,
+        spin_axis,
+        DVec3::ZERO,
+    );
+    assert_eq!(mode_left, "PILOT-AIMED");
+    assert!(
+        t_left.dot(DVec3::NEG_X) > 0.9999 && t_left.dot(r_hat).abs() < 1e-9,
+        "45 deg left aim must insert into leftward orbit tangent (-X), got {:?}",
+        t_left
+    );
+
+    // 3. Hovering directly over North Pole (r_hat == spin_axis):
+    //    - Aiming 30 deg off-center picks that exact polar direction
+    let pole_perp = DVec3::X - spin_axis * DVec3::X.dot(spin_axis);
+    let pole_perp_n = pole_perp.normalize();
+    let fwd_pole_tilted = (-spin_axis * 30.0_f64.to_radians().cos()
+        + pole_perp_n * 30.0_f64.to_radians().sin())
+    .normalize();
+    let (t_pole_aim, mode_pole_aim) = choose_orbit_insertion_tangent(
+        spin_axis,
+        fwd_pole_tilted,
+        pole_perp_n,
+        spin_axis,
+        DVec3::ZERO,
+    );
+    assert_eq!(mode_pole_aim, "PILOT-AIMED");
+    assert!(t_pole_aim.dot(pole_perp_n) > 0.9999);
+
+    //    - Aiming straight down at singularity from the pole falls back cleanly to POLAR along ship right!
+    let (t_pole_center, mode_pole_center) = choose_orbit_insertion_tangent(
+        spin_axis,
+        -spin_axis,
+        pole_perp_n,
+        spin_axis,
+        DVec3::ZERO,
+    );
+    assert_eq!(mode_pole_center, "POLAR");
+    assert!(
+        t_pole_center.dot(pole_perp_n) > 0.9999 && t_pole_center.dot(spin_axis).abs() < 1e-9
+    );
+}

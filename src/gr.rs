@@ -32,8 +32,10 @@ pub const SOLAR_MASS_KG: f64 = 1.98847e30;
 /// One Julian light-year in meters
 #[cfg_attr(not(test), allow(dead_code))]
 pub const LIGHT_YEAR_METERS: f64 = 9.460_730_472_580_8e15;
-/// Federal Corvette hull length (meters) used for tidal spaghettification gradient `2GM L / r^3`
+/// Federal Corvette hull dimensions (meters) for exact tidal gradient & rigid-body principal inertia tensor
 pub const SHIP_TIDAL_LENGTH_M: f64 = 167.0;
+pub const SHIP_TIDAL_WIDTH_M: f64 = 87.0;
+pub const SHIP_TIDAL_HEIGHT_M: f64 = 28.0;
 
 /// Physical class of a Step 5 General Relativity compact object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,16 @@ pub struct GravitationalFieldState {
     pub gp_local_gamma: f64,
     /// Kerr Lense–Thirring frame-dragging swirl speed `|v_LT| / c` at the shuttle's position
     pub frame_dragging_beta: f64,
+    /// Relative position vector `r_ship - r_body` (m) of the dominant compact object for tidal torque
+    pub dominant_rel_from_body: DVec3,
+    /// Mass (kg) of the dominant compact object for gravity-gradient tidal torque
+    pub dominant_mass_kg: f64,
+    /// Exact de Sitter geodetic gyroscopic precession angular velocity `Ω_geo` in world space (rad/s)
+    pub schiff_geodetic_omega: DVec3,
+    /// Exact Kerr Lense–Thirring gravitomagnetic precession angular velocity `Ω_LT` in world space (rad/s)
+    pub schiff_lt_omega: DVec3,
+    /// Total Schiff gyroscopic precession angular velocity `Ω_Schiff = Ω_geo + Ω_LT` in world space (rad/s)
+    pub schiff_total_omega: DVec3,
 }
 
 impl Default for GravitationalFieldState {
@@ -125,6 +137,11 @@ impl Default for GravitationalFieldState {
             gp_active: false,
             gp_local_gamma: 1.0,
             frame_dragging_beta: 0.0,
+            dominant_rel_from_body: DVec3::ZERO,
+            dominant_mass_kg: 0.0,
+            schiff_geodetic_omega: DVec3::ZERO,
+            schiff_lt_omega: DVec3::ZERO,
+            schiff_total_omega: DVec3::ZERO,
         }
     }
 }
@@ -265,6 +282,93 @@ pub fn tidal_acceleration_m_s2(mass_kg: f64, r_m: f64, ship_length_m: f64) -> f6
         return 0.0;
     }
     (2.0 * GRAVITATIONAL_CONSTANT * mass_kg * ship_length_m) / (r_m * r_m * r_m)
+}
+
+/// Exact rigid-body gravity-gradient tidal angular acceleration `α_tidal = I⁻¹ [ (3GM / r³) (r̂ × I r̂) ]`
+/// in the Federal Corvette's local principal body frame (`+X` right 87 m, `+Y` up 28 m, `-Z` forward 167 m).
+///
+/// Naturally pulls the elongated nose-tail axis (`±Z`, smallest principal moment `I_z`) into radial
+/// alignment with the gravitating body, and vanishes identically at exact radial equilibrium (`0°` / `180°`).
+#[inline]
+pub fn gravity_gradient_tidal_angular_accel_local(
+    rel_from_body: DVec3,
+    mass_kg: f64,
+    ship_rot: Quat,
+) -> Vec3 {
+    let r2 = rel_from_body.length_squared();
+    if mass_kg <= 0.0 || r2 <= 1.0 {
+        return Vec3::ZERO;
+    }
+    let r = r2.sqrt();
+    let r_hat_world = (rel_from_body / r).as_vec3();
+    let n = (ship_rot.inverse() * r_hat_world).normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        return Vec3::ZERO;
+    }
+
+    // Principal moments of inertia (mass/12 factor cancels identically in I⁻¹ τ!):
+    const IX: f64 = SHIP_TIDAL_HEIGHT_M * SHIP_TIDAL_HEIGHT_M + SHIP_TIDAL_LENGTH_M * SHIP_TIDAL_LENGTH_M;
+    const IY: f64 = SHIP_TIDAL_WIDTH_M * SHIP_TIDAL_WIDTH_M + SHIP_TIDAL_LENGTH_M * SHIP_TIDAL_LENGTH_M;
+    const IZ: f64 = SHIP_TIDAL_WIDTH_M * SHIP_TIDAL_WIDTH_M + SHIP_TIDAL_HEIGHT_M * SHIP_TIDAL_HEIGHT_M;
+
+    // Cap effective `3GM/r^3` at 25.0 s^-2 for ultra-close stellar-mass compact objects while staying
+    // 100% exact everywhere `3GM/r^3 <= 25 s^-2` (all planets + Sagittarius A* down to r = 0.032 r_s!).
+    let k = ((3.0 * GRAVITATIONAL_CONSTANT * mass_kg) / (r2 * r)).min(25.0);
+    let nx = n.x as f64;
+    let ny = n.y as f64;
+    let nz = n.z as f64;
+
+    let alpha_x = k * ((IZ - IY) / IX) * ny * nz;
+    let alpha_y = k * ((IX - IZ) / IY) * nz * nx;
+    let alpha_z = k * ((IY - IX) / IZ) * nx * ny;
+    Vec3::new(alpha_x as f32, alpha_y as f32, alpha_z as f32)
+}
+
+/// Exact Schiff (1960) General Relativistic gyroscopic precession angular velocity (rad/s, world space):
+///
+///   Ω_Schiff = Ω_geodetic + Ω_LT
+///   Ω_geodetic = (3 G M / (2 c² r³)) (r × v) = (3 r_s / (4 r³)) (r × v)
+///   Ω_LT       = (G / (c² r³)) [ 3 r̂ (r̂ · J) - J ] = (a* c r_s² / (4 r³)) [ 3 r̂ (r̂ · ŝ) - ŝ ]
+///
+/// Returns `(omega_geodetic, omega_lt)` in world coordinates (rad/s).
+/// Matches NASA Gravity Probe B (`6.61 "/yr` geodetic in Earth polar orbit; `+2` polar / `-1` equatorial
+/// gravitomagnetic Lense–Thirring dipole precession).
+#[inline]
+pub fn schiff_gyroscopic_precession_rad_s(
+    rel_from_body: DVec3,
+    rel_vel: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+) -> (DVec3, DVec3) {
+    let r_raw = rel_from_body.length();
+    if r_raw <= 1.0 || r_s <= 1e-6 || c <= 1.0 {
+        return (DVec3::ZERO, DVec3::ZERO);
+    }
+    let r = r_raw.max(r_s * crate::relativity::GP_CORE_CUTOFF_RS);
+    let r3 = r * r * r;
+    let r_hat = rel_from_body / r_raw;
+
+    // 1. Exact de Sitter geodetic precession: Ω_geo = (3 r_s / (4 r³)) (r × v)
+    let omega_geo = rel_from_body.cross(rel_vel) * ((0.75 * r_s) / r3);
+
+    // 2. Exact Kerr Lense–Thirring gravitomagnetic dipole precession:
+    //    G J / c² = (a* c r_s² / 4) ŝ  =>  Ω_LT = (a* c r_s² / (4 r³)) [ 3 r̂ (r̂ · ŝ) - ŝ ]
+    let a_star = kerr_spin.clamp(-0.998, 0.998);
+    let omega_lt = if a_star.abs() > 1e-9 {
+        let s_hat = if spin_axis.length_squared() > 0.5 {
+            spin_axis.normalize()
+        } else {
+            DVec3::Y
+        };
+        let dipole = r_hat * (3.0 * r_hat.dot(s_hat)) - s_hat;
+        dipole * ((0.25 * a_star * c * r_s * r_s) / r3)
+    } else {
+        DVec3::ZERO
+    };
+
+    (omega_geo, omega_lt)
 }
 
 /// Exact Bardeen-Press-Teukolsky prograde ISCO radius in units of Schwarzschild radius `r_s = 2M`:
@@ -411,6 +515,7 @@ pub fn gravitational_field_system(
             &UniversalPosition,
             &GravitatingCompactObject,
             Option<&CelestialBody>,
+            Option<&crate::celestial::BodyVelocity>,
             Option<&NavTarget>,
             Option<&WormholePortal>,
             Option<&Transform>,
@@ -436,9 +541,14 @@ pub fn gravitational_field_system(
     let mut best_log_name: Option<&'static str> = None;
     let mut best_is_bh = false;
     let mut best_rel_from_body = DVec3::ZERO;
+    let mut best_mass_kg = 0.0_f64;
     let mut best_frame_drag_beta = 0.0_f64;
+    let mut best_schiff_geo = DVec3::ZERO;
+    let mut best_schiff_lt = DVec3::ZERO;
 
-    for (_ent, upos, compact, body_opt, nav_opt, wormhole_opt, tf_opt) in compact_query.iter() {
+    for (_ent, upos, compact, body_opt, vel_opt, nav_opt, wormhole_opt, tf_opt) in
+        compact_query.iter()
+    {
         if wormhole_opt.is_some() || compact.mass_kg <= 0.0 {
             continue;
         }
@@ -476,14 +586,32 @@ pub fn gravitational_field_system(
             best_dist_m = dist;
             best_is_bh = eff_is_bh;
             best_rel_from_body = rel_from_body;
+            best_mass_kg = compact.mass_kg;
             best_log_name = nav_opt.map(|n| n.name);
+            let spin_axis = tf_opt
+                .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+                .filter(|v| v.length_squared() > 0.5)
+                .unwrap_or(DVec3::Y);
+            let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let rel_vel = if shuttle.gp_active_body.is_some() {
+                shuttle.gp_coord_velocity
+            } else {
+                rel_state.velocity - body_vel
+            };
+            let (omega_geo, omega_lt) = schiff_gyroscopic_precession_rad_s(
+                rel_from_body,
+                rel_vel,
+                r_s,
+                compact.kerr_spin,
+                spin_axis,
+                c,
+            );
+            best_schiff_geo = omega_geo;
+            best_schiff_lt = omega_lt;
+
             if r_over_rs < 150.0 {
                 best_name = nav_opt.map(|n| n.name.to_string());
                 if compact.kerr_spin.abs() > 1e-6 {
-                    let spin_axis = tf_opt
-                        .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
-                        .filter(|v| v.length_squared() > 0.5)
-                        .unwrap_or(DVec3::Y);
                     let (omega_kerr, _) = crate::relativity::kerr_frame_dragging_omega_and_grad(
                         rel_from_body,
                         r_s,
@@ -512,6 +640,11 @@ pub fn gravitational_field_system(
     field.gp_active = gp_active;
     field.gp_local_gamma = gp_local_gamma;
     field.frame_dragging_beta = best_frame_drag_beta;
+    field.dominant_rel_from_body = best_rel_from_body;
+    field.dominant_mass_kg = best_mass_kg;
+    field.schiff_geodetic_omega = best_schiff_geo;
+    field.schiff_lt_omega = best_schiff_lt;
+    field.schiff_total_omega = best_schiff_geo + best_schiff_lt;
     field.total_time_dilation = if gp_active {
         gp_local_gamma
     } else {
@@ -554,7 +687,7 @@ pub fn gravitational_field_system(
             *gr_log_timer = 0.0;
             let obj_name = best_log_name.unwrap_or("Compact Object");
             info!(
-                "[GR] '{}' | dist={:.2} km ({:.1} r_s) | v={:.2} km/s (β={:.4}) | γ_sr={:.3} γ_grav={:.4} | v_esc={:.2}%c | g={:.1} m/s² | tidal={:.2} g | time={:.4}x | res={:.2} m | AP={:?}",
+                "[GR] '{}' | dist={:.2} km ({:.1} r_s) | v={:.2} km/s (β={:.4}) | γ_sr={:.3} γ_grav={:.4} | v_esc={:.2}%c | g={:.1} m/s² | tidal={:.2} g | gyro={:.3}°/s | ang={:.1}°/s | sas={} | time={:.4}x | res={:.2} m | AP={:?}",
                 obj_name,
                 best_dist_m / 1_000.0,
                 best_r_over_rs,
@@ -565,6 +698,9 @@ pub fn gravitational_field_system(
                 field.escape_vel_beta * 100.0,
                 shuttle.current_grav_accel,
                 field.tidal_accel_m_s2 / 9.80665,
+                field.schiff_total_omega.length().to_degrees(),
+                shuttle.smoothed_angular_speed_deg,
+                if shuttle.flight_assist { "ON" } else { "OFF" },
                 time_scale,
                 shuttle.position_residual.length(),
                 shuttle.autopilot_mode,
@@ -1357,5 +1493,97 @@ mod tests {
         assert!(sky_wgsl.contains("gp_local_rapidity_and_active"));
         assert!(sky_wgsl.contains("gr_gp_kerr_rk4_step"));
         assert!(sky_wgsl.contains("use_gp_tetrad"));
+    }
+
+    #[test]
+    fn test_step23_schiff_precession_and_gravity_gradient_tidal_torque() {
+        // 1. Exact Gravity Probe B validation around Earth (h = 642 km, r = 7,013 km, v = 7,540 m/s):
+        //    Predicted de Sitter geodetic precession = 6.606 arcsec/year!
+        let r_gpb = 7_013_000.0;
+        let v_gpb = 7_540.0;
+        let r_s_earth = schwarzschild_radius_m(5.9722e24, REAL_C);
+        let (omega_geo_gpb, omega_lt_zero) = schiff_gyroscopic_precession_rad_s(
+            DVec3::new(r_gpb, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, -v_gpb),
+            r_s_earth,
+            0.0,
+            DVec3::Y,
+            REAL_C,
+        );
+        assert_eq!(omega_lt_zero, DVec3::ZERO);
+        let arcsec_per_year = omega_geo_gpb.y * (180.0 / std::f64::consts::PI) * 3600.0 * 31_557_600.0;
+        assert!(
+            (arcsec_per_year - 6.63).abs() < 0.08,
+            "Gravity Probe B geodetic precession must be ~6.63 arcsec/yr along +Y orbital normal, got {:.3} \"/yr",
+            arcsec_per_year
+        );
+
+        // 2. Exact Kerr Lense-Thirring dipole geometry around Sagittarius A* (a* = 0.90, +Y spin axis):
+        //    - Over North Pole (+Y): +2 * Omega_0 parallel to +Y spin axis
+        //    - In Equatorial Plane (+X): -1 * Omega_0 anti-parallel to +Y spin axis
+        let m_sgra = 4.297e6 * SOLAR_MASS_KG;
+        let rs_sgra = schwarzschild_radius_m(m_sgra, REAL_C);
+        let r_test = 3.0 * rs_sgra;
+        let (_, lt_pole) = schiff_gyroscopic_precession_rad_s(
+            DVec3::new(0.0, r_test, 0.0),
+            DVec3::ZERO,
+            rs_sgra,
+            0.90,
+            DVec3::Y,
+            REAL_C,
+        );
+        let (_, lt_eq) = schiff_gyroscopic_precession_rad_s(
+            DVec3::new(r_test, 0.0, 0.0),
+            DVec3::ZERO,
+            rs_sgra,
+            0.90,
+            DVec3::Y,
+            REAL_C,
+        );
+        assert!(lt_pole.y > 0.0, "Polar Lense-Thirring precession must align with +Y spin axis");
+        assert!(lt_eq.y < 0.0, "Equatorial Lense-Thirring precession must oppose +Y spin axis");
+        assert!(
+            (lt_pole.y / (-lt_eq.y) - 2.0).abs() < 1e-9,
+            "Exact dipole ratio |Ω_LT(pole)| / |Ω_LT(eq)| must equal 2.0, got {}",
+            lt_pole.y / (-lt_eq.y)
+        );
+
+        // 3. Gravity-gradient tidal torque on the 167m x 87m x 28m Federal Corvette:
+        //    - Vanishes identically when nose (-Z) points straight at/away from the Black Hole
+        let rel_below = DVec3::new(0.0, 500_000.0, 0.0); // body directly below (-Y)
+        let rot_radial = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2); // nose (-Z) points straight down (-Y)
+        let alpha_eq = gravity_gradient_tidal_angular_accel_local(rel_below, 9.62 * SOLAR_MASS_KG, rot_radial);
+        assert!(
+            alpha_eq.length() < 1e-4,
+            "Tidal torque must vanish at exact radial alignment, got {:?}",
+            alpha_eq
+        );
+
+        //    - When pitched 30 deg down toward a body below (-Y), alpha_x MUST be negative (pulling nose further down!)
+        let rot_pitched_down = Quat::from_rotation_x(-30.0_f32.to_radians());
+        let alpha_pitch = gravity_gradient_tidal_angular_accel_local(
+            rel_below,
+            9.62 * SOLAR_MASS_KG,
+            rot_pitched_down,
+        );
+        assert!(
+            alpha_pitch.x < -0.5,
+            "Gravity-gradient pitch torque must pull nose (-Z) toward radial alignment (alpha_x < 0), got {:?}",
+            alpha_pitch
+        );
+
+        //    - When yawed 30 deg right toward a body on +X (rel_from_body = -X), alpha_y MUST be negative!
+        let rel_left = DVec3::new(-500_000.0, 0.0, 0.0);
+        let rot_yawed_right = Quat::from_rotation_y(-30.0_f32.to_radians());
+        let alpha_yaw = gravity_gradient_tidal_angular_accel_local(
+            rel_left,
+            9.62 * SOLAR_MASS_KG,
+            rot_yawed_right,
+        );
+        assert!(
+            alpha_yaw.y < -0.5,
+            "Gravity-gradient yaw torque must pull nose (-Z) toward radial alignment (alpha_y < 0), got {:?}",
+            alpha_yaw
+        );
     }
 }

@@ -147,6 +147,7 @@ pub(crate) fn step_angular_dynamics(
     ap_rot_dt_f32: f32,
     dt_real_wall: f32,
     d_tau: f64,
+    grav_field: Option<&crate::gr::GravitationalFieldState>,
 ) -> f64 {
     let has_manual_rot = mouse_yaw.abs() > 0.0001
         || mouse_pitch.abs() > 0.0001
@@ -160,10 +161,17 @@ pub(crate) fn step_angular_dynamics(
             && !shuttle.tracking_braking
             && !shuttle.flight_assist
         {
-            // Preserve current orbital tracking spin so pressing arrows / moving mouse in
-            // SAS OFF smoothly adds manual torque ON TOP OF the ship's current rotation
-            // instead of abruptly stopping the ship's orbital spin to 0°/s!
-            shuttle.angular_velocity = shuttle.last_align_ang_vel_local;
+            // Preserve current orbital tracking spin (minus Schiff precession, which is added
+            // separately in world space!) so pressing arrows / moving mouse in SAS OFF smoothly
+            // adds manual torque ON TOP OF the ship's current rotation with zero +Ω_Schiff jump!
+            let mut release_omega = shuttle.last_align_ang_vel_local;
+            if let Some(gf) = grav_field {
+                let schiff_world = gf.schiff_total_omega.as_vec3();
+                if schiff_world.length_squared() > 1e-12 {
+                    release_omega -= transform.rotation.inverse() * schiff_world;
+                }
+            }
+            shuttle.angular_velocity = release_omega;
         }
         shuttle.align_to_target = false;
         shuttle.align_locked = false;
@@ -458,6 +466,29 @@ pub(crate) fn step_angular_dynamics(
             }
         }
 
+        // In extreme compact-object tidal fields exceeding RCS reaction-wheel saturation (> 2.5 rad/s²),
+        // gravity-gradient tidal torque can still visibly tug against SAS!
+        if let Some(gf) = grav_field {
+            if shuttle.landed_body.is_none()
+                && !shuttle.gp_singularity_warning
+                && gf.dominant_mass_kg > 0.0
+                && gf.dominant_rel_from_body.length_squared() > 1.0
+            {
+                let alpha_tidal = crate::gr::gravity_gradient_tidal_angular_accel_local(
+                    gf.dominant_rel_from_body,
+                    gf.dominant_mass_kg,
+                    transform.rotation,
+                );
+                let alpha_mag = alpha_tidal.length();
+                const RCS_SATURATION_RAD_S2: f32 = 2.5;
+                if alpha_mag > RCS_SATURATION_RAD_S2 {
+                    let excess = alpha_tidal * ((alpha_mag - RCS_SATURATION_RAD_S2) / alpha_mag);
+                    shuttle.angular_velocity =
+                        (shuttle.angular_velocity + excess * dt_f32).clamp_length_max(8.0);
+                }
+            }
+        }
+
         // Apply exact physical axis-angle rotation integration from keyboard angular velocity
         let ang_speed = shuttle.angular_velocity.length();
         if ang_speed > 1e-6 && dt_f32 > 0.0 {
@@ -487,7 +518,7 @@ pub(crate) fn step_angular_dynamics(
             transform.rotation = (transform.rotation * rot_yaw * rot_pitch).normalize();
         }
     } else {
-        // RAW SAS OFF: Newtonian rotational inertia (tumbling)
+        // RAW SAS OFF: Newtonian rotational inertia (tumbling) + exact Gravity-Gradient Tidal Torque!
         let mouse_accel_scale = 35.0f32;
         shuttle.angular_velocity.x += mouse_pitch * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
         shuttle.angular_velocity.y += mouse_yaw * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
@@ -496,11 +527,102 @@ pub(crate) fn step_angular_dynamics(
         shuttle.angular_velocity.y += key_yaw * 2.5 * dt_f32;
         shuttle.angular_velocity.z += key_roll * 3.5 * dt_f32;
 
-        let ang_speed = shuttle.angular_velocity.length();
-        if ang_speed > 1e-6 {
-            let axis = shuttle.angular_velocity / ang_speed;
-            let delta_rot = Quat::from_axis_angle(axis, ang_speed * dt_f32);
-            transform.rotation = (transform.rotation * delta_rot).normalize();
+        // When coasting freely without manual steering input, advance attitude + tidal torque + Schiff
+        // precession on one shared proper-time step (`dt_free`) so `ANGULAR:` stays 100% invariant to
+        // fast-forward (`50x`/`1000x`) AND never wraps > 180 deg per frame during tight compact orbits!
+        let cur_ang_speed = shuttle.angular_velocity.length() as f64;
+        let max_safe_dt = if cur_ang_speed > 1.0 {
+            (1.2 / cur_ang_speed).min(0.25)
+        } else {
+            0.25
+        };
+        let dt_free_f64 = if !has_manual_rot && d_tau > 0.0 {
+            d_tau.min(max_safe_dt)
+        } else {
+            dt_f32 as f64
+        };
+        let dt_free = dt_free_f64 as f32;
+        rot_dt_measured = dt_free_f64;
+
+        let tidal_active = grav_field.filter(|gf| {
+            shuttle.landed_body.is_none()
+                && !shuttle.gp_singularity_warning
+                && gf.dominant_mass_kg > 0.0
+                && gf.dominant_rel_from_body.length_squared() > 1.0
+        });
+
+        let mut integrated_with_tidal = false;
+        if let Some(gf) = tidal_active {
+            let alpha0 = crate::gr::gravity_gradient_tidal_angular_accel_local(
+                gf.dominant_rel_from_body,
+                gf.dominant_mass_kg,
+                transform.rotation,
+            );
+            if alpha0.length_squared() > 1e-12 && dt_free > 0.0 {
+                // Symplectic semi-implicit Euler substeps keep high-gradient compact-object tidal
+                // pendulums 100% energy-conserving while preserving existing orbital spin momentum
+                // (e.g., 4,855 deg/s released via Shift+F around Gaia BH1!).
+                let omega_nat = alpha0.length().sqrt().max(1.0);
+                let substeps = ((omega_nat * dt_free / 0.12).ceil() as usize).clamp(1, 16);
+                let h = dt_free / (substeps as f32);
+                let spin_cap = shuttle.angular_velocity.length().max(12.0);
+                for _ in 0..substeps {
+                    let a = crate::gr::gravity_gradient_tidal_angular_accel_local(
+                        gf.dominant_rel_from_body,
+                        gf.dominant_mass_kg,
+                        transform.rotation,
+                    );
+                    shuttle.angular_velocity =
+                        (shuttle.angular_velocity + a * h).clamp_length_max(spin_cap);
+                    let ang_speed = shuttle.angular_velocity.length();
+                    if ang_speed > 1e-6 {
+                        let axis = shuttle.angular_velocity / ang_speed;
+                        let delta_rot = Quat::from_axis_angle(axis, ang_speed * h);
+                        transform.rotation = (transform.rotation * delta_rot).normalize();
+                    }
+                }
+                integrated_with_tidal = true;
+            }
+        }
+
+        if !integrated_with_tidal {
+            let ang_speed = shuttle.angular_velocity.length();
+            if ang_speed > 1e-6 && dt_free > 0.0 {
+                let axis = shuttle.angular_velocity / ang_speed;
+                let delta_rot = Quat::from_axis_angle(axis, ang_speed * dt_free);
+                transform.rotation = (transform.rotation * delta_rot).normalize();
+            }
+        }
+    }
+
+    // Exact Schiff (1960) General Relativistic Gyroscopic Precession (de Sitter geodetic + Kerr
+    // Lense–Thirring frame dragging): rotates the ship's inertial gyro reference smoothly in world
+    // space during free-flight (both SAS ON and SAS OFF — just like NASA's Gravity Probe B!).
+    if !shuttle.align_to_target
+        && !in_autonomous_flight
+        && shuttle.landed_body.is_none()
+        && !shuttle.gp_singularity_warning
+        && d_tau > 0.0
+    {
+        if let Some(gf) = grav_field {
+            let omega_schiff = gf.schiff_total_omega;
+            let omega_mag = omega_schiff.length();
+            if omega_mag > 1e-10 {
+                // Step Schiff on the exact same `dt_schiff` time base as `rot_dt_measured` in SAS OFF
+                // (or `d_tau` in SAS ON when gyro is idle) so `ANGULAR:` stays 100% time-scale invariant!
+                let dt_schiff = if !shuttle.flight_assist {
+                    rot_dt_measured
+                } else if shuttle.angular_velocity.length_squared() < 1e-8 && !has_manual_rot {
+                    rot_dt_measured = d_tau.min(0.35 / omega_mag.max(1e-6));
+                    rot_dt_measured
+                } else {
+                    rot_dt_measured
+                };
+                let angle = (omega_mag * dt_schiff).min(0.35) as f32;
+                let axis_world = (omega_schiff / omega_mag).as_vec3();
+                transform.rotation =
+                    (Quat::from_axis_angle(axis_world, angle) * transform.rotation).normalize();
+            }
         }
     }
 

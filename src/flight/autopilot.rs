@@ -143,6 +143,76 @@ pub fn compute_relativistic_circular_orbit_speed(
     Some(c * beta_sq.sqrt())
 }
 
+/// Minimum off-center nose deflection (degrees) before `[J]` Orbit Insertion switches from
+/// automatic prograde insertion into pilot-aimed directional orbit insertion.
+pub const ORBIT_DIRECTION_DEADZONE_DEG: f64 = 12.0;
+
+/// Chooses the circular orbital tangent unit vector `t_hat` (strictly perpendicular to `r_hat`)
+/// when the pilot engages `[J]` Orbit Insertion:
+/// - **Off-center aim (`angle(ship_fwd, -r_hat) > 12°` and `< 168°`):** orbits in the exact direction
+///   the pilot's nose is pointing projected onto the orbital tangent plane (enabling prograde,
+///   retrograde, inclined, or polar orbits from any latitude — including directly over the poles!).
+/// - **Centered aim (within `12°` of center or anti-center):** automatically selects **prograde**
+///   along the target body's true tilted spin axis (`body_spin_axis × r_hat`, matching Kerr spin &
+///   accretion disk rotation!).
+/// - **Directly over a pole while aiming straight at center (`|spin_axis × r_hat| <= 0.15`):**
+///   preserves existing tangential drift (`> 5 m/s`) if moving, otherwise orbits along the ship's
+///   projected local right axis so ship roll selects any polar plane cleanly.
+pub fn choose_orbit_insertion_tangent(
+    r_hat: DVec3,
+    ship_fwd: DVec3,
+    ship_right: DVec3,
+    body_spin_axis: DVec3,
+    v_rel_tang: DVec3,
+) -> (DVec3, &'static str) {
+    let r_n = if r_hat.length_squared() > 1e-12 {
+        r_hat.normalize()
+    } else {
+        DVec3::X
+    };
+    let fwd_n = if ship_fwd.length_squared() > 1e-12 {
+        ship_fwd.normalize()
+    } else {
+        DVec3::NEG_Z
+    };
+    let fwd_perp = fwd_n - r_n * fwd_n.dot(r_n);
+    let deadzone_sin = ORBIT_DIRECTION_DEADZONE_DEG.to_radians().sin();
+
+    // 1. Pilot explicitly pointed off-center (> 12 deg): orbit toward the direction the nose aims!
+    if fwd_perp.length() > deadzone_sin {
+        return (fwd_perp.normalize(), "PILOT-AIMED");
+    }
+
+    // 2. Nose aimed within 12 deg of target center: automatic prograde around body's true spin axis
+    let spin_n = if body_spin_axis.length_squared() > 1e-12 {
+        body_spin_axis.normalize()
+    } else {
+        DVec3::Y
+    };
+    let prograde = spin_n.cross(r_n);
+    if prograde.length() > 0.15 {
+        return (prograde.normalize(), "PROGRADE");
+    }
+
+    // 3. Hovering directly over a pole while pointing straight at center: predictable polar fallback
+    if v_rel_tang.length() > 5.0 {
+        let v_perp = v_rel_tang - r_n * v_rel_tang.dot(r_n);
+        if v_perp.length_squared() > 1e-6 {
+            return (v_perp.normalize(), "POLAR");
+        }
+    }
+    let right_perp = ship_right - r_n * ship_right.dot(r_n);
+    if right_perp.length_squared() > 1e-6 {
+        return (right_perp.normalize(), "POLAR");
+    }
+    let fallback = if r_n.y.abs() < 0.9 {
+        DVec3::Y.cross(r_n)
+    } else {
+        DVec3::X.cross(r_n)
+    };
+    (fallback.normalize(), "POLAR")
+}
+
 /// Computes the optimal orbital arrival distance for a celestial target based on its physical size.
 /// For the Sun: ~5.5 ls (outside solar corona)
 /// For Gas Giants (Jupiter, Saturn): ~3.2 ls

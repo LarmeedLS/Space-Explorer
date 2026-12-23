@@ -752,11 +752,15 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         let r_rk4 = max(weak_b_min * 2.1, 28.0);
         let cam_pos_u = quat_rotate(sky.inv_rot_quat, ro_world) / metric_r;
 
-        // Exact horizon-penetrating GP / Kerr-Schild observer tetrad whenever within `r_rk4`
-        // (and unconditionally inside `r <= 1.02 r_s` where no static exterior frame exists!):
-        let use_gp_tetrad = (sky.gp_local_rapidity_and_active.w > 0.5)
-            && (dist_u <= r_rk4)
-            && (aber_on || dist_u <= 1.02);
+        // Exact horizon-penetrating GP / Kerr-Schild observer tetrad blend:
+        // - For `dist_u >= 4.0 r_s` (`gp_tetrad_w == 0`): uses `rd_local` (un-aberrated by `rel_state.rapidity`,
+        //   matching the exterior sky AND HUD apparent reticle with 0.00 px jump across `r_rk4 = 31.5 r_s`!),
+        //   converted into exact GP `q_hat` via `gr_gp_coord_dir_to_q_hat`.
+        // - Smooth C1 blend across `4.0 -> 1.8 r_s` into pure singularity-free GP raindrop tetrad (`gp_tetrad_w == 1`)
+        //   for `dist_u <= 1.8 r_s` across and inside the Event Horizon `r <= 1.0 r_s`!
+        let gp_avail = (sky.gp_local_rapidity_and_active.w > 0.5) && (aber_on || dist_u <= 1.02);
+        let gp_tetrad_w = select(0.0, smoothstep(4.0, 1.8, dist_u), gp_avail);
+        let use_gp_tetrad = gp_tetrad_w > 1e-4;
 
         var q_world_cam = rd_world;
         var q_local_cam = rd_local;
@@ -769,7 +773,13 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         if use_gp_tetrad {
             gp_loc_rap_used = select(vec3<f32>(0.0), sky.gp_local_rapidity_and_active.xyz, aber_on);
             q_world_cam = unaberrate_ray_from_rapidity(obs_dir, gp_loc_rap_used);
-            q_local_cam = normalize(quat_rotate(sky.inv_rot_quat, q_world_cam));
+            let q_local_gp = normalize(quat_rotate(sky.inv_rot_quat, q_world_cam));
+            if gp_tetrad_w < 0.9999 && dist_u > 1.05 {
+                let q_local_ext = gr_gp_coord_dir_to_q_hat(cam_pos_u, rd_local, spin);
+                q_local_cam = normalize(mix(q_local_ext, q_local_gp, gp_tetrad_w));
+            } else {
+                q_local_cam = q_local_gp;
+            }
             let v_river_cam = gr_gp_river_velocity(cam_pos_u, spin);
             // Conserved Killing energy in local raindrop frame: E_rain = 1 - q_hat · v_river.
             // Inside the horizon (`dist_u < 1.0`), any ray with E_rain <= 0.001 cannot originate
@@ -787,7 +797,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     let loc_d_apex = exp(min(loc_zeta, 18.0));
                     d_loc = doppler_from_obs_dir(obs_dir, loc_dir, loc_beta, loc_gamma, loc_d_apex);
                 }
-                g_ray_obs = clamp(d_loc / e_rain, 0.001, 45.0);
+                let g_gp = clamp(d_loc / e_rain, 0.001, 45.0);
+                g_ray_obs = mix(g_ray_obs, g_gp, gp_tetrad_w);
             }
             let raw_coord_dir = q_local_cam - v_river_cam;
             if dot(raw_coord_dir, raw_coord_dir) > 1e-8 {
@@ -985,9 +996,10 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         // Sample the ONE unified sky along the exact curved geodesic direction with exact GP/Kerr shift!
         let lensed_world = normalize(quat_rotate(sky.rot_quat, escaped_dir_local));
         let d_sky_eff = select(1.0, g_ray_obs, doppler_on);
+        let d_aber_ext = sky_aberration_jacobian(rd_world);
         let d_aber_bh = select(
-            sky_aberration_jacobian(rd_world),
-            sky_aberration_jacobian_rap(q_world_cam, gp_loc_rap_used),
+            d_aber_ext,
+            mix(d_aber_ext, sky_aberration_jacobian_rap(q_world_cam, gp_loc_rap_used), gp_tetrad_w),
             use_gp_tetrad,
         );
         let lensed_sky = sample_unified_sky(lensed_world, d_aber_bh, obs_dir, d_sky_eff, 1.0, total_deflect, dist_u > 1.5);
