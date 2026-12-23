@@ -65,6 +65,8 @@ pub struct UnifiedSkyUniformData {
     pub atmo_up_and_air: Vec4,
     /// XYZ = unit direction from host planet toward Sol (`sun_dir`), W = reserved
     pub atmo_sun_and_pad: Vec4,
+    /// XYZ = Gullstrand–Painlevé local raindrop-frame rapidity (world space), W = GP tetrad active (`1.0`/`0.0`)
+    pub gp_local_rapidity_and_active: Vec4,
 }
 
 /// Flat-space Unified Sky Material (`assets/shaders/unified_sky_flat.wgsl`, no `frag_depth`, `Z = 0.0` far plane).
@@ -2298,6 +2300,7 @@ pub fn unified_sky_update_system(
         &Transform,
         &crate::celestial::CelestialBody,
         &crate::raytrace::GravitatingCompactObject,
+        Option<&crate::celestial::BodyVelocity>,
         Option<&crate::celestial::AxialRotation>,
         Option<&crate::gr::WormholePortal>,
     )>,
@@ -2434,6 +2437,8 @@ pub fn unified_sky_update_system(
 
     // 4. Select dominant active compact object (if within visible/lensing range)
     struct ActiveCompact {
+        entity: Entity,
+        body_vel: DVec3,
         ro_f64: DVec3,
         cam_dist_f64: f64,
         c_unit_f64: DVec3,
@@ -2459,7 +2464,9 @@ pub fn unified_sky_update_system(
     };
 
     let mut best_compact: Option<ActiveCompact> = None;
-    for (compact_ent, upos, tf, body, compact, axial_opt, wormhole_opt) in compact_query.iter() {
+    for (compact_ent, upos, tf, body, compact, vel_opt, axial_opt, wormhole_opt) in
+        compact_query.iter()
+    {
         let raw_rel = crate::coords::relative_pos_compensated(
             upos.0,
             shuttle_upos.0,
@@ -2524,6 +2531,8 @@ pub fn unified_sky_update_system(
         };
 
         best_compact = Some(ActiveCompact {
+            entity: compact_ent,
+            body_vel: vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
             ro_f64,
             cam_dist_f64,
             c_unit_f64,
@@ -2543,9 +2552,54 @@ pub fn unified_sky_update_system(
         });
     }
 
+    // Exact Gullstrand–Painlevé / Kerr–Schild observer tetrad state for horizon-penetrating optics!
+    let mut gp_local_rapidity_and_active = Vec4::ZERO;
     if let Some(ref ac) = best_compact {
+        let gp_on_this_bh = ac.effective_kind == crate::gr::CompactObjectKind::BlackHole
+            && (ac.cam_dist_f64 / ac.metric_r.max(1.0)) < crate::relativity::GP_STRONG_FIELD_RS_MULT;
+        if gp_on_this_bh {
+            let loc_rap = if shuttle.gp_active_body == Some(ac.entity) {
+                shuttle.gp_local_rapidity
+            } else {
+                let spin_axis = (ac.rot_q * Vec3::Y).as_dvec3().normalize_or_zero();
+                let spin_axis = if spin_axis.length_squared() > 0.5 {
+                    spin_axis
+                } else {
+                    DVec3::Y
+                };
+                let v_river_cam = crate::relativity::gp_river_velocity(
+                    ac.ro_f64,
+                    ac.metric_r,
+                    ac.kerr_spin as f64,
+                    spin_axis,
+                    c,
+                );
+                if v_river_cam.length() < 0.995 * c {
+                    crate::relativity::exact_relative_rapidity(
+                        rel_state.rapidity,
+                        rel_state.velocity,
+                        rel_state.beta,
+                        rel_state.gamma,
+                        ac.body_vel + v_river_cam,
+                        c,
+                    )
+                } else {
+                    // Inside Event Horizon without active GP body (e.g., instant custom-c collapse):
+                    // natural free-falling raindrop tetrad (zero coordinate singularity!)
+                    DVec3::ZERO
+                }
+            };
+            gp_local_rapidity_and_active = Vec4::new(
+                loc_rap.x as f32,
+                loc_rap.y as f32,
+                loc_rap.z as f32,
+                1.0,
+            );
+        }
+
         if params.optics.doppler_enabled
             && ac.effective_kind != crate::gr::CompactObjectKind::Wormhole
+            && shuttle.gp_active_body != Some(ac.entity)
         {
             grav_blueshift = crate::gr::gravitational_time_dilation(ac.cam_dist_f64, ac.metric_r)
                 .clamp(1.0, 20.0) as f32;
@@ -2650,6 +2704,7 @@ pub fn unified_sky_update_system(
         ),
         atmo_up_and_air,
         atmo_sun_and_pad,
+        gp_local_rapidity_and_active,
     };
 
     let use_curved = best_compact.is_some();

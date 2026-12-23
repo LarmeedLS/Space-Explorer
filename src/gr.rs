@@ -270,7 +270,6 @@ pub fn tidal_acceleration_m_s2(mass_kg: f64, r_m: f64, ship_length_m: f64) -> f6
 /// Exact Bardeen-Press-Teukolsky prograde ISCO radius in units of Schwarzschild radius `r_s = 2M`:
 /// returns `3.0` for non-spinning Schwarzschild (`a* = 0`), down to `~0.62` for extremal Kerr (`a* = 0.998`).
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn kerr_prograde_isco_rs(kerr_spin: f64) -> f64 {
     let a = kerr_spin.clamp(0.0, 0.998);
     let one_m_a2 = (1.0 - a * a).max(1e-9);
@@ -1165,5 +1164,198 @@ mod tests {
         );
         assert!((g_ns_collapsed.solid_r - g_ns_collapsed.metric_r).abs() < 1e-6);
         assert!(g_ns_collapsed.bound_r >= g_ns_collapsed.metric_r * 24.0);
+    }
+
+    #[test]
+    fn test_step22_kerr_isco_and_gp_null_geodesic_physics() {
+        // 1. Exact Bardeen-Press-Teukolsky (1972) Kerr prograde ISCO values
+        assert!((kerr_prograde_isco_rs(0.0) - 3.0).abs() < 1e-6);
+        let sgra_isco = kerr_prograde_isco_rs(0.90);
+        assert!(
+            (sgra_isco - 1.1604).abs() < 0.002,
+            "Sgr A* (a*=0.90) exact Kerr prograde ISCO must be ~1.1604 r_s, got {}",
+            sgra_isco
+        );
+        let extremal_isco = kerr_prograde_isco_rs(0.998);
+        assert!(
+            extremal_isco > 0.60 && extremal_isco < 0.65,
+            "Near-extremal Kerr ISCO must be ~0.62 r_s, got {}",
+            extremal_isco
+        );
+
+        // 2. CPU exact mirror of GPU `gr_gp_kerr_rk4_step` backward-in-time GP / Kerr-Schild null geodesic
+        fn kerr_omega_and_grad(_pos: DVec3, r: f64, r_hat: DVec3, spin: f64) -> (DVec3, f64) {
+            let a_star = spin.clamp(-0.998, 0.998);
+            if a_star.abs() <= 1e-4 {
+                return (DVec3::ZERO, 0.0);
+            }
+            let a = 0.5 * a_star;
+            let a2 = a * a;
+            let r2 = r * r;
+            let mu = r_hat.y.clamp(-1.0, 1.0);
+            let mu2 = mu * mu;
+            let sin2 = (1.0 - mu2).max(0.0);
+            let sigma = r2 + a2 * mu2;
+            let num = a * r;
+            let den = (sigma * (r2 + a2) + a2 * r * sin2).max(1e-9);
+            let omega = num / den;
+            let d_den_dr = 2.0 * r * (2.0 * r2 + a2 * (1.0 + mu2)) + a2 * sin2;
+            let d_omega_dr = (a * den - num * d_den_dr) / (den * den);
+            let delta = r2 - r + a2;
+            let d_omega_dmu = -(num * (2.0 * a2 * mu * delta)) / (den * den);
+            let s_perp = DVec3::Y - r_hat * mu;
+            (r_hat * d_omega_dr + s_perp * (d_omega_dmu / r.max(1e-4)), omega)
+        }
+        fn gp_river(pos: DVec3, spin: f64) -> DVec3 {
+            let r = pos.length().max(0.02);
+            let r_hat = pos / r;
+            let (_, omega) = kerr_omega_and_grad(pos, r, r_hat, spin);
+            -r_hat * (1.0 / r).sqrt() + DVec3::new(pos.z, 0.0, -pos.x) * omega
+        }
+        fn gp_deriv(pos: DVec3, q_in: DVec3, spin: f64) -> (DVec3, DVec3) {
+            let q = q_in.normalize();
+            let r = pos.length().max(0.02);
+            let r_hat = pos / r;
+            let v_r = (1.0 / r).sqrt();
+            let mut dr = q + r_hat * v_r;
+            let qr = q.dot(r_hat);
+            let mut dq = (1.5 * v_r / r * qr) * (r_hat - q * qr);
+            if spin.abs() > 1e-4 {
+                let (grad_o, omega) = kerr_omega_and_grad(pos, r, r_hat, spin);
+                let w = DVec3::new(pos.z, 0.0, -pos.x);
+                dr -= w * omega;
+                let y_x_q = DVec3::new(q.z, 0.0, -q.x);
+                let a_kerr = grad_o * q.dot(w) - y_x_q * omega;
+                dq += a_kerr - q * q.dot(a_kerr);
+            }
+            (dr, dq)
+        }
+        fn trace_gp_ray(start_pos: DVec3, start_q: DVec3, spin: f64) -> (bool, DVec3, f64) {
+            let v0 = gp_river(start_pos, spin);
+            let q0 = start_q.normalize();
+            let e_rain = 1.0 - q0.dot(v0);
+            if e_rain <= 0.001 {
+                return (true, q0, e_rain);
+            }
+            let mut pos = start_pos;
+            let mut q = q0;
+            let r_exit = 34.0;
+            let mut last_dr_ds = 0.0;
+            for step in 0..96 {
+                let r = pos.length();
+                let dr_ds = q.dot(pos / r.max(1e-6)) + (1.0 / r.max(0.015)).sqrt();
+                last_dr_ds = dr_ds;
+                if (step > 0 && r <= 0.015) || (r <= 1.055 && dr_ds <= 0.0) {
+                    return (true, q, e_rain);
+                }
+                if r > r_exit && dr_ds > 0.0 {
+                    let w_exit = (q - gp_river(pos, spin)).normalize();
+                    return (false, w_exit, e_rain);
+                }
+                let ds_inner = if r < 1.0 { 0.125 * r * r.max(0.015).sqrt() } else { 0.125 * r };
+                let ds = (ds_inner + 0.075 * (r - 4.0).max(0.0)).clamp(0.0003, 5.5);
+                if r <= 5.0 {
+                    let (k1p, k1q) = gp_deriv(pos, q, spin);
+                    let (k2p, k2q) = gp_deriv(pos + 0.5 * ds * k1p, q + 0.5 * ds * k1q, spin);
+                    let (k3p, k3q) = gp_deriv(pos + 0.5 * ds * k2p, q + 0.5 * ds * k2q, spin);
+                    let (k4p, k4q) = gp_deriv(pos + ds * k3p, q + ds * k3q, spin);
+                    pos += (ds / 6.0) * (k1p + 2.0 * k2p + 2.0 * k3p + k4p);
+                    q = (q + (ds / 6.0) * (k1q + 2.0 * k2q + 2.0 * k3q + k4q)).normalize();
+                } else {
+                    let (k1p, k1q) = gp_deriv(pos, q, spin);
+                    let (k2p, k2q) = gp_deriv(pos + 0.5 * ds * k1p, q + 0.5 * ds * k1q, spin);
+                    pos += ds * k2p;
+                    q = (q + ds * k2q).normalize();
+                }
+            }
+            let r = pos.length();
+            let hit = r <= 2.2 || last_dr_ds <= 0.0;
+            let w_exit = (q - gp_river(pos, spin)).normalize();
+            (hit, w_exit, e_rain)
+        }
+        fn coord_dir_to_q(pos: DVec3, w: DVec3, spin: f64) -> DVec3 {
+            let wn = w.normalize();
+            let v = gp_river(pos, spin);
+            let wv = wn.dot(v);
+            let lam = (-wv + (wv * wv + (1.0 - v.length_squared())).max(0.0).sqrt()).max(1e-5);
+            (wn * lam + v).normalize()
+        }
+
+        // 2a. Exact Schwarzschild shadow boundary (b_crit = 2.598 r_s) from exterior r = 20 r_s:
+        let pos_ext_in = DVec3::new(2.50, 0.0, 20.0);
+        let q_ext_in = coord_dir_to_q(pos_ext_in, DVec3::NEG_Z, 0.0);
+        assert!(
+            trace_gp_ray(pos_ext_in, q_ext_in, 0.0).0,
+            "Schwarzschild ray at b=2.50 < 2.598 must be captured by Event Horizon"
+        );
+        let pos_ext_out = DVec3::new(2.70, 0.0, 20.0);
+        let q_ext_out = coord_dir_to_q(pos_ext_out, DVec3::NEG_Z, 0.0);
+        assert!(
+            !trace_gp_ray(pos_ext_out, q_ext_out, 0.0).0,
+            "Schwarzschild ray at b=2.70 > 2.598 must escape around photon sphere"
+        );
+
+        // 2b. Authentic Kerr D-shaped asymmetric shadow for Sagittarius A* (a* = 0.90):
+        //     Prograde side (-X, approaching plasma) is flattened (escapes at b=2.10 < 2.598!),
+        //     Retrograde side (+X, receding plasma) bulges outward (captured at b=3.10 > 2.598!).
+        let pos_pro = DVec3::new(-2.10, 0.0, 20.0);
+        let q_pro = coord_dir_to_q(pos_pro, DVec3::NEG_Z, 0.90);
+        assert!(
+            !trace_gp_ray(pos_pro, q_pro, 0.90).0,
+            "Kerr a*=0.90 prograde ray at b=2.10 must ESCAPE (flattened D-shadow edge!)"
+        );
+        let pos_ret = DVec3::new(3.10, 0.0, 20.0);
+        let q_ret = coord_dir_to_q(pos_ret, DVec3::NEG_Z, 0.90);
+        assert!(
+            trace_gp_ray(pos_ret, q_ret, 0.90).0,
+            "Kerr a*=0.90 retrograde ray at b=3.10 must be CAPTURED (bulged D-shadow edge!)"
+        );
+
+        // 2c. Horizon-penetrating interior optics at r = 0.50 r_s (INSIDE Event Horizon!):
+        let pos_inside = DVec3::new(0.0, 0.0, 0.50);
+        // Overhead (chi = 0 deg): escapes smoothly OUT through r=1.0 r_s with redshifted g = 1/(1+sqrt(2)) = 0.414!
+        let (hit_zenith, _, e_zenith) = trace_gp_ray(pos_inside, DVec3::Z, 0.0);
+        assert!(!hit_zenith, "Overhead ray from r=0.5 r_s must escape outward through r=1.0 r_s");
+        assert!((1.0 / e_zenith - 1.0 / (1.0 + 2.0_f64.sqrt())).abs() < 1e-4);
+
+        // Sideways-downward rim (chi = 120 deg, cos = -0.5, b = 1.478 < 2.598): escapes with blueshift g = 3.41!
+        let q_rim = DVec3::new(3.0_f64.sqrt() * 0.5, 0.0, -0.5).normalize();
+        let (hit_rim, _, e_rim) = trace_gp_ray(pos_inside, q_rim, 0.0);
+        assert!(!hit_rim, "Interior ray at chi=120 deg (b=1.48 < 2.598) must escape outward through r=1.0 r_s");
+        assert!(1.0 / e_rim > 3.0, "Interior shadow-rim sky must be strongly blueshifted (g > 3.0, got {})", 1.0 / e_rim);
+
+        // Turning-point interior ray (chi = 132 deg, E_rain > 0 but b = 6.92 > 2.598): turns around & captured!
+        let chi_turn = 132.0_f64.to_radians();
+        let q_turn = DVec3::new(chi_turn.sin(), 0.0, chi_turn.cos()).normalize();
+        let (hit_turn, _, e_turn) = trace_gp_ray(pos_inside, q_turn, 0.0);
+        assert!(e_turn > 0.0, "chi=132 deg at r=0.5 r_s has positive E_rain");
+        assert!(hit_turn, "Interior ray with b > b_crit must turn back and be captured as dark shadow");
+
+        // Deep nadir ray (chi = 150 deg, E_rain < 0): instant 0-step horizon capture!
+        let chi_nadir = 150.0_f64.to_radians();
+        let q_nadir = DVec3::new(chi_nadir.sin(), 0.0, chi_nadir.cos()).normalize();
+        let (hit_nadir, _, e_nadir) = trace_gp_ray(pos_inside, q_nadir, 0.0);
+        assert!(e_nadir < 0.0 && hit_nadir, "Nadir ray inside horizon (E_rain < 0) must be captured instantly");
+
+        // Singularity core floor (r = 0.02 r_s): overhead sky MUST remain visible (never cut to black on step 0!)
+        let pos_core = DVec3::new(0.0, 0.0, 0.02);
+        let (hit_core_zenith, _, e_core_zenith) = trace_gp_ray(pos_core, DVec3::Z, 0.0);
+        assert!(
+            !hit_core_zenith && e_core_zenith > 7.0,
+            "At singularity core floor r=0.02 r_s, overhead sky must still escape with strong redshift (hit={}, E={})",
+            hit_core_zenith,
+            e_core_zenith
+        );
+
+        // 3. WGSL shader contracts for Step 2.2
+        let geo_wgsl = std::fs::read_to_string("assets/shaders/gr_geodesic.wgsl").unwrap();
+        assert!(geo_wgsl.contains("fn gr_gp_kerr_rk4_step"));
+        assert!(geo_wgsl.contains("fn gr_kerr_omega_and_grad"));
+        assert!(geo_wgsl.contains("fn gr_gp_river_velocity"));
+
+        let sky_wgsl = std::fs::read_to_string("assets/shaders/unified_sky_common.wgsl").unwrap();
+        assert!(sky_wgsl.contains("gp_local_rapidity_and_active"));
+        assert!(sky_wgsl.contains("gr_gp_kerr_rk4_step"));
+        assert!(sky_wgsl.contains("use_gp_tetrad"));
     }
 }

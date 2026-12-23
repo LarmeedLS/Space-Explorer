@@ -72,16 +72,26 @@ fn eval_occluder_reflection(
     if sin_r <= 0.0005 {
         return vec4<f32>(0.0);
     }
+    if sin_r >= 1.999 {
+        // Complete wide-angle Black Hole shadow enclosure (deep inside Event Horizon)
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let occ_dir = occ_dir_sin_r.xyz;
     let cos_ang = dot(r_rest, occ_dir);
-    let cos_lim = sqrt(max(1.0 - sin_r * sin_r, 0.0));
+    // w in (0, 1]: standard celestial occluder half-angle <= 90 deg -> cos_lim = +sqrt(1 - w^2)
+    // w in (1, 2): wide-angle Black Hole shadow half-angle in (90, 180) deg -> cos_lim = 1 - w in (-1, 0)
+    let cos_lim = select(
+        sqrt(max(1.0 - sin_r * sin_r, 0.0)),
+        1.0 - sin_r,
+        sin_r > 1.0,
+    );
     let occ_mask = smoothstep(cos_lim - edge_soft, cos_lim + edge_soft, cos_ang);
     if occ_mask <= 0.0001 {
         return vec4<f32>(0.0);
     }
 
     var planet_rgb = vec3<f32>(0.0);
-    if occ_albedo_lit.a > 0.001 && sun_scale > 0.001 {
+    if sin_r <= 1.0 && occ_albedo_lit.a > 0.001 && sun_scale > 0.001 {
         // Compute sphere hit normal in normalized units (R = 1, center distance = 1 / sin_r)
         let d_norm = 1.0 / max(sin_r, 1e-4);
         let b_dot = cos_ang * d_norm;

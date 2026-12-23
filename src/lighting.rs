@@ -631,15 +631,22 @@ pub fn evaluate_relativistic_sky_lighting(
 
         if dist < r_outer * 600.0 || dist < ring_reach {
             active_occs.push((occ, to_body, dist, r_outer));
-            let sin_ang = (occ.radius_m / dist.max(occ.radius_m)).clamp(0.0, 1.0);
-            let cos_ang = (1.0 - sin_ang * sin_ang).max(0.0).sqrt();
-            // Fraction of full 4pi sphere blocked by this globe (0.50 when sitting right on surface)
-            blocked_solid_frac += 0.5 * (1.0 - cos_ang);
+            if dist < occ.radius_m {
+                // Inside a Black Hole's photon-capture shadow radius (`2.598 r_s`): smoothly wrap
+                // shadow solid-angle fraction from 0.50 (photon sphere) toward 0.98 (interior core)
+                let interior_t = (1.0 - dist / occ.radius_m).clamp(0.0, 1.0);
+                blocked_solid_frac += 0.50 + 0.48 * interior_t;
+            } else {
+                let sin_ang = (occ.radius_m / dist.max(occ.radius_m)).clamp(0.0, 1.0);
+                let cos_ang = (1.0 - sin_ang * sin_ang).max(0.0).sqrt();
+                // Fraction of full 4pi sphere blocked by this globe (0.50 when sitting right on surface)
+                blocked_solid_frac += 0.5 * (1.0 - cos_ang);
+            }
         }
     }
 
     let base_ambient = LinearRgba::new(0.35, 0.45, 0.65, 1.0);
-    let rest_sky_vis = (1.0 - blocked_solid_frac.min(0.85)) as f32;
+    let rest_sky_vis = (1.0 - blocked_solid_frac.min(0.98)) as f32;
     let rest_ambient = 4.0 * rest_sky_vis;
 
     let flight_dir = if rapidity.length_squared() > 1e-12 {
@@ -906,19 +913,41 @@ pub fn pack_ship_reflection_occluders(
         if dist <= 1.0 {
             continue;
         }
-        let sin_r = (radius_m / dist).clamp(0.0, 0.9999);
+        // For Black Holes (`albedo_lit.w == 0.0` where `radius_m = 2.598076 * r_s`), compute the
+        // exact curved-spacetime shadow angular radius — including wide-angle `> 90°` enclosure
+        // (`w in (1.0, 2.0]`) inside the photon sphere (`r < 1.5 r_s`) and Event Horizon (`r < 1.0 r_s`)!
+        let occ_w = if albedo_lit.w <= 0.0001 {
+            const B_CRIT_RS: f64 = 2.598_076_211_353_316;
+            let r_s = radius_m / B_CRIT_RS;
+            let r_u = dist / r_s.max(1.0);
+            if r_u >= 1.5 {
+                let sin_alpha = (B_CRIT_RS * (1.0 - 1.0 / r_u).max(0.0).sqrt() / r_u).clamp(0.0, 1.0);
+                sin_alpha
+            } else if r_u > 1.0 {
+                let sin_alpha = (B_CRIT_RS * (1.0 - 1.0 / r_u).max(0.0).sqrt() / r_u).clamp(0.0, 1.0);
+                let neg_cos = (1.0 - sin_alpha * sin_alpha).max(0.0).sqrt();
+                // Smoothly wrap from 90 deg (w=1.0) at r=1.5 r_s toward ~138 deg (w=1.75) at horizon
+                1.0 + 0.75 * neg_cos
+            } else {
+                // Inside Event Horizon (`r <= 1.0 r_s`): wrap cleanly from 138 deg (w=1.75) to full 180 deg (w=2.0)
+                let core_t = ((1.0 - r_u) / 0.85).clamp(0.0, 1.0);
+                1.75 + 0.25 * core_t
+            }
+        } else {
+            (radius_m / dist).clamp(0.0, 0.9999)
+        };
         // Ignore negligible bodies (< ~0.15 deg angular radius)
-        if sin_r < 0.0025 {
+        if occ_w < 0.0025 {
             continue;
         }
         let dir = (to_body / dist).as_vec3();
-        let dir_sin = Vec4::new(dir.x, dir.y, dir.z, sin_r as f32);
+        let dir_sin = Vec4::new(dir.x, dir.y, dir.z, occ_w as f32);
 
-        if sin_r > best[0].0 {
+        if occ_w > best[0].0 {
             best[1] = best[0];
-            best[0] = (sin_r, dir_sin, albedo_lit);
-        } else if sin_r > best[1].0 {
-            best[1] = (sin_r, dir_sin, albedo_lit);
+            best[0] = (occ_w, dir_sin, albedo_lit);
+        } else if occ_w > best[1].0 {
+            best[1] = (occ_w, dir_sin, albedo_lit);
         }
     }
 
@@ -1247,13 +1276,47 @@ mod tests {
         let [(occ0_dir_sin, occ0_alb), (occ1_dir_sin, occ1_alb)] =
             pack_ship_reflection_occluders(DVec3::ZERO, &candidates);
 
-        // Terra has largest angular radius (0.6371), BH is second (0.1476), Luna is third (0.0579)
+        // Terra has largest angular radius (0.6371), BH is second (exact curved shadow sin(alpha) ~ 0.14335), Luna third
         assert!((occ0_dir_sin.w - 0.6371).abs() < 1e-3);
         assert!(occ0_dir_sin.y < -0.99);
         assert!(occ0_alb.z > occ0_alb.x && occ0_alb.w > 0.5, "Terra planetshine must be blue-tinted");
 
-        assert!((occ1_dir_sin.w - (bh_r / 500_000.0) as f32).abs() < 1e-3);
+        let bh_rs = bh_r / 2.598_076_211_353_316;
+        let bh_ru = 500_000.0 / bh_rs;
+        let expected_bh_sin = (2.598_076_211_353_316 * (1.0 - 1.0 / bh_ru).sqrt() / bh_ru) as f32;
+        assert!(
+            (occ1_dir_sin.w - expected_bh_sin).abs() < 1e-3,
+            "Exterior BH shadow must match exact Schwarzschild sin(alpha) (got {}, expected {})",
+            occ1_dir_sin.w,
+            expected_bh_sin
+        );
         assert_eq!(occ1_alb.w, 0.0, "Black hole silhouette must emit zero planetshine bounce");
+
+        // Inside photon sphere (r = 1.2 r_s) and inside Event Horizon (r = 0.05 r_s):
+        // wide-angle shadow must exceed 90 deg (`w > 1.0`) and reach full 180 deg (`w == 2.0`) at the core!
+        let bh_close = [(
+            DVec3::new(0.0, 0.0, -(1.2 * bh_rs)),
+            bh_r,
+            planetshine_bounce_for_body(None, true),
+        )];
+        let [(occ_close, _), _] = pack_ship_reflection_occluders(DVec3::ZERO, &bh_close);
+        assert!(
+            occ_close.w > 1.0 && occ_close.w < 1.75,
+            "At r=1.2 r_s, BH shadow must wrap past 90 deg (w in (1, 1.75), got {})",
+            occ_close.w
+        );
+
+        let bh_core = [(
+            DVec3::new(0.0, 0.0, -(0.05 * bh_rs)),
+            bh_r,
+            planetshine_bounce_for_body(None, true),
+        )];
+        let [(occ_core, _), _] = pack_ship_reflection_occluders(DVec3::ZERO, &bh_core);
+        assert!(
+            occ_core.w >= 1.999,
+            "Deep inside Event Horizon (r=0.05 r_s), BH hull shadow must enclose full 180 deg (w=2.0, got {})",
+            occ_core.w
+        );
 
         // Verify ship_sky_ibl.wgsl exists and binds uniform(100) + star storage(101, 102)
         let wgsl = std::fs::read_to_string("assets/shaders/ship_sky_ibl.wgsl").unwrap();

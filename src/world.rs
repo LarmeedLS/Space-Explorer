@@ -1568,6 +1568,7 @@ pub fn sun_light_tracking_system(
         //    every nearby planet, moon, ring system, atmosphere, and compact-object shadow horizon.
         //    Hiding behind Terra/Luna/Jupiter/Gaia BH1 cleanly blocks the relativistic sky beam!
         let mut sky_occluders = occluders;
+        let mut bh_interior_star_atten = 1.0_f32;
         for (compact_upos, compact, body_opt) in compact_stars_query.iter() {
             let r_s = compact.schwarzschild_radius_m(c_now);
             let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
@@ -1575,6 +1576,15 @@ pub fn sun_light_tracking_system(
             // or physical crust radius for neutron stars
             let is_bh_shadow =
                 compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+            if is_bh_shadow && r_s > 1.0 {
+                let r_u = (shuttle_upos.0 - compact_upos.0).length() / r_s;
+                if r_u < 1.0 {
+                    // Inside a Black Hole Event Horizon, distant external stars (Sol / Star S2) redshift
+                    // and dim rapidly behind the infalling ship instead of casting flat-space glare on the hull
+                    let t = ((r_u - 0.12) / 0.88).clamp(0.0, 1.0) as f32;
+                    bh_interior_star_atten = bh_interior_star_atten.min(t * t * t);
+                }
+            }
             let shadow_r = if is_bh_shadow {
                 (2.598_076_211_353_316 * r_s).max(r_phys)
             } else {
@@ -1594,6 +1604,9 @@ pub fn sun_light_tracking_system(
                     ring: None,
                 });
             }
+        }
+        if bh_interior_star_atten < 1.0 {
+            light.illuminance *= bh_interior_star_atten;
         }
 
         let (rap, vel, beta, gamma) = rel_state_opt

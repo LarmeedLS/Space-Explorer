@@ -3037,9 +3037,10 @@ pub fn spawn_realistic_solar_system(
                 kind: crate::gr::CompactObjectKind::BlackHole,
                 mass_kg: sgra_mass,
                 kerr_spin: 0.90,
-                accretion_inner_m: sgra_rs * 1.55,
-                // Authentic EHT (2022) & VLT GRAVITY luminous RIAF/ADAF plasma zone (~3..24 r_g = 1.5..12 r_s):
-                // inner glowing torus peaks at 3..10 r_g and fades smoothly by ~12 r_s (1.02 AU)!
+                // Exact Bardeen-Press-Teukolsky (1972) Kerr prograde ISCO for a* = 0.90 (~1.1604 r_s)!
+                accretion_inner_m: sgra_rs * crate::gr::kerr_prograde_isco_rs(0.90),
+                // Authentic EHT (2022) & VLT GRAVITY luminous RIAF/ADAF plasma zone (~2.3..24 r_g = 1.16..12 r_s):
+                // inner glowing torus peaks near the Kerr ISCO and fades smoothly by ~12 r_s (1.02 AU)!
                 accretion_outer_m: sgra_rs * 12.0,
             },
             RayTracedCelestialBody {
