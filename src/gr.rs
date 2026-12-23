@@ -101,6 +101,12 @@ pub struct GravitationalFieldState {
     pub nearest_compact_name: Option<String>,
     /// True if the dominant compact object is a Black Hole
     pub nearest_is_black_hole: bool,
+    /// True when the shuttle is actively integrated in Gullstrand–Painlevé / Kerr-Schild coordinates
+    pub gp_active: bool,
+    /// Local Gullstrand–Painlevé Lorentz factor `γ_loc = dT_GP / dτ` (finite across `r = r_s`!)
+    pub gp_local_gamma: f64,
+    /// Kerr Lense–Thirring frame-dragging swirl speed `|v_LT| / c` at the shuttle's position
+    pub frame_dragging_beta: f64,
 }
 
 impl Default for GravitationalFieldState {
@@ -116,6 +122,9 @@ impl Default for GravitationalFieldState {
             escape_vel_beta: 0.0,
             nearest_compact_name: None,
             nearest_is_black_hole: false,
+            gp_active: false,
+            gp_local_gamma: 1.0,
+            frame_dragging_beta: 0.0,
         }
     }
 }
@@ -399,11 +408,13 @@ pub fn gravitational_field_system(
     config: Option<Res<RelativisticConfig>>,
     compact_query: Query<
         (
+            Entity,
             &UniversalPosition,
             &GravitatingCompactObject,
             Option<&CelestialBody>,
             Option<&NavTarget>,
             Option<&WormholePortal>,
+            Option<&Transform>,
         ),
         Without<Shuttle>,
     >,
@@ -425,8 +436,10 @@ pub fn gravitational_field_system(
     let mut best_name: Option<String> = None;
     let mut best_log_name: Option<&'static str> = None;
     let mut best_is_bh = false;
+    let mut best_rel_from_body = DVec3::ZERO;
+    let mut best_frame_drag_beta = 0.0_f64;
 
-    for (upos, compact, body_opt, nav_opt, wormhole_opt) in compact_query.iter() {
+    for (_ent, upos, compact, body_opt, nav_opt, wormhole_opt, tf_opt) in compact_query.iter() {
         if wormhole_opt.is_some() || compact.mass_kg <= 0.0 {
             continue;
         }
@@ -440,13 +453,12 @@ pub fn gravitational_field_system(
             .unwrap_or(r_s);
         let eff_is_bh = compact.kind == CompactObjectKind::BlackHole
             || (compact.kind == CompactObjectKind::NeutronStar && r_s >= phys_r);
-        let dist = crate::coords::relative_pos_compensated(
+        let rel_from_body = -crate::coords::relative_pos_compensated(
             upos.0,
             shuttle_upos.0,
             shuttle.position_residual,
-        )
-        .length()
-        .max(1.0);
+        );
+        let dist = rel_from_body.length().max(1.0);
         let r_over_rs = dist / r_s;
 
         let g_gamma = gravitational_time_dilation(dist, r_s);
@@ -464,9 +476,24 @@ pub fn gravitational_field_system(
             best_rs = r_s;
             best_dist_m = dist;
             best_is_bh = eff_is_bh;
+            best_rel_from_body = rel_from_body;
             best_log_name = nav_opt.map(|n| n.name);
             if r_over_rs < 150.0 {
                 best_name = nav_opt.map(|n| n.name.to_string());
+                if compact.kerr_spin.abs() > 1e-6 {
+                    let spin_axis = tf_opt
+                        .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+                        .filter(|v| v.length_squared() > 0.5)
+                        .unwrap_or(DVec3::Y);
+                    let (omega_kerr, _) = crate::relativity::kerr_frame_dragging_omega_and_grad(
+                        rel_from_body,
+                        r_s,
+                        compact.kerr_spin,
+                        spin_axis,
+                        c,
+                    );
+                    best_frame_drag_beta = (spin_axis.cross(rel_from_body) * omega_kerr).length() / c;
+                }
             }
         }
 
@@ -475,15 +502,43 @@ pub fn gravitational_field_system(
         }
     }
 
+    let gp_active = shuttle.gp_active_body.is_some();
+    let gp_local_gamma = if gp_active {
+        shuttle.gp_local_rapidity.length().cosh().max(1.0)
+    } else {
+        rel_state.gamma * max_grav_gamma
+    };
+
     field.grav_gamma = max_grav_gamma;
-    field.total_time_dilation = rel_state.gamma * max_grav_gamma;
+    field.gp_active = gp_active;
+    field.gp_local_gamma = gp_local_gamma;
+    field.frame_dragging_beta = best_frame_drag_beta;
+    field.total_time_dilation = if gp_active {
+        gp_local_gamma
+    } else {
+        rel_state.gamma * max_grav_gamma
+    };
     field.tidal_accel_m_s2 = max_tidal;
-    field.sky_blueshift_factor = max_grav_gamma;
+    // Exact observer-tetrad sky shift when in Gullstrand–Painlevé river mode (smoothly finite ~0.5x
+    // across r = r_s in free fall instead of blowing up to 1,000x static hover blueshift!)
+    field.sky_blueshift_factor = if gp_active && best_rs > 1.0 && best_rel_from_body.length_squared() > 1.0 {
+        let u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, c);
+        let v_loc = crate::relativity::u_loc_to_v_loc(u_loc, c);
+        crate::relativity::gp_observer_sky_blueshift(
+            best_rel_from_body,
+            v_loc,
+            gp_local_gamma,
+            best_rs,
+            c,
+        )
+    } else {
+        max_grav_gamma
+    };
     field.inside_event_horizon = inside_horizon;
     field.nearest_r_over_rs = best_r_over_rs;
     field.nearest_rs_m = best_rs;
     field.escape_vel_beta = if best_r_over_rs.is_finite() && best_r_over_rs > 0.0 {
-        (1.0 / best_r_over_rs).min(1.0).sqrt()
+        (1.0 / best_r_over_rs).sqrt()
     } else {
         0.0
     };
@@ -574,6 +629,10 @@ pub fn wormhole_traversal_system(
                 let exit_offset = exit_dir * (portal.throat_radius_m * 1.35);
                 shuttle_upos.0 = portal.destination_pos + exit_offset;
                 shuttle.position_residual = DVec3::ZERO;
+                shuttle.gp_active_body = None;
+                shuttle.gp_local_rapidity = DVec3::ZERO;
+                shuttle.gp_coord_velocity = DVec3::ZERO;
+                shuttle.gp_singularity_warning = false;
 
                 // Disengage any autopilot locked onto the entry mouth so it doesn't U-turn back in!
                 if shuttle.autopilot_mode != AutopilotMode::Off {

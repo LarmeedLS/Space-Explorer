@@ -583,6 +583,378 @@ pub fn integrate_relativistic_acceleration(rapidity: DVec3, accel: DVec3, dt: f6
     }
 }
 
+/// Strong-field threshold (`r < 100 r_s`) for switching from weak-field gravity to the exact
+/// horizon-penetrating Gullstrand–Painlevé / Kerr-Schild "River Model" integrator.
+pub const GP_STRONG_FIELD_RS_MULT: f64 = 100.0;
+/// Hysteresis exit threshold (`r >= 102 r_s`) preventing boundary chatter at `100 r_s`.
+pub const GP_HYSTERESIS_EXIT_RS_MULT: f64 = 102.0;
+/// Microscopic singularity core floor (`0.02 r_s`) preventing `r -> 0` NaN/Inf inside a Black Hole.
+pub const GP_CORE_CUTOFF_RS: f64 = 0.02;
+
+/// Exact Kerr Boyer-Lindquist frame-dragging angular velocity `ω_Kerr(r, θ)` (rad/s) and its
+/// 3D spatial gradient `∇ω_Kerr` (rad / (s·m)) at vector `rel_from_body = r_ship - r_bh`:
+///
+///   ω(r, μ) = (2 M_g a c r) / [Σ (r² + a²) + 2 M_g a² r (1 - μ²)]
+///
+/// where `M_g = r_s / 2`, `a = a* M_g`, `μ = cos θ = r̂ · ŝ`, `Σ = r² + a² μ²`.
+/// Smooth and finite everywhere down to and across the Kerr horizon `r_+ = M_g (1 + sqrt(1 - a*²))`,
+/// reducing identically to weak-field Lense–Thirring `2 G J / (c² r³)` at large `r` and `0` when `a* = 0`.
+pub fn kerr_frame_dragging_omega_and_grad(
+    rel_from_body: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+) -> (f64, DVec3) {
+    let a_star = kerr_spin.clamp(-0.998, 0.998);
+    if a_star.abs() <= 1e-9 || r_s <= 1e-6 || c <= 1.0 {
+        return (0.0, DVec3::ZERO);
+    }
+    let r_raw = rel_from_body.length();
+    if r_raw <= 1e-6 {
+        return (0.0, DVec3::ZERO);
+    }
+    let r = r_raw.max(r_s * GP_CORE_CUTOFF_RS);
+    let r_hat = rel_from_body / r_raw;
+    let s_hat = if spin_axis.length_squared() > 0.5 {
+        spin_axis.normalize()
+    } else {
+        DVec3::Y
+    };
+
+    let m_g = 0.5 * r_s;
+    let a = a_star * m_g;
+    let a2 = a * a;
+    let r2 = r * r;
+    let mu = r_hat.dot(s_hat).clamp(-1.0, 1.0);
+    let mu2 = mu * mu;
+    let sin2 = (1.0 - mu2).max(0.0);
+    let sigma = r2 + a2 * mu2;
+    let r2_plus_a2 = r2 + a2;
+
+    let num = 2.0 * m_g * a * c * r;
+    let den = (sigma * r2_plus_a2 + 2.0 * m_g * a2 * r * sin2).max(1e-12);
+    let omega = num / den;
+
+    let d_num_dr = 2.0 * m_g * a * c;
+    let d_den_dr = 2.0 * r * (2.0 * r2 + a2 * (1.0 + mu2)) + 2.0 * m_g * a2 * sin2;
+    let d_omega_dr = (d_num_dr * den - num * d_den_dr) / (den * den);
+
+    // Exact identity: ∂D/∂μ = 2 a² μ (r² - r_s r + a²) = 2 a² μ Δ
+    let delta = r2 - r_s * r + a2;
+    let d_omega_dmu = -(num * (2.0 * a2 * mu * delta)) / (den * den);
+    let grad_omega = r_hat * d_omega_dr + (s_hat - r_hat * mu) * (d_omega_dmu / r);
+
+    (omega, grad_omega)
+}
+
+/// Exact Gullstrand–Painlevé / Kerr-Schild spacetime "river" velocity field `v_river(r)` (m/s):
+///
+///   v_river(r) = -c * sqrt(r_s / r) * r̂ + ω_Kerr(r, θ) * (ŝ × r)
+///
+/// - Outside Event Horizon (`r > r_s`): `|v_rad| < c` (subluminal; hover/escape possible).
+/// - At Event Horizon (`r = r_s`): `|v_rad| == c` smoothly with ZERO coordinate singularity.
+/// - Inside Event Horizon (`r < r_s`): `|v_rad| > c` (superluminal river; any local `|v_loc| < c`
+///   is inevitably swept inward toward `r -> 0`).
+pub fn gp_river_velocity(
+    rel_from_body: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+) -> DVec3 {
+    let r_raw = rel_from_body.length();
+    if r_raw <= 1e-6 || r_s <= 1e-6 || c <= 1.0 {
+        return DVec3::ZERO;
+    }
+    let r = r_raw.max(r_s * GP_CORE_CUTOFF_RS);
+    let r_hat = rel_from_body / r_raw;
+    let v_rad_mag = c * (r_s / r).sqrt();
+    let v_rad = -r_hat * v_rad_mag;
+
+    let (omega_kerr, _) = kerr_frame_dragging_omega_and_grad(rel_from_body, r_s, kerr_spin, spin_axis, c);
+    if omega_kerr.abs() > 1e-18 {
+        let s_hat = if spin_axis.length_squared() > 0.5 {
+            spin_axis.normalize()
+        } else {
+            DVec3::Y
+        };
+        let v_lt = s_hat.cross(rel_from_body) * omega_kerr;
+        v_rad + v_lt
+    } else {
+        v_rad
+    }
+}
+
+/// Exact Euler–Lagrange geodesic acceleration of local raindrop-frame 4-velocity spatial component
+/// `u_loc = γ_loc * v_loc` with respect to Gullstrand–Painlevé time `T`:
+///
+///   du_loc / dT = -(∇ v_river)^T · u_loc
+///               = -(v_r / (2r)) (u_loc · r̂) r̂ + (v_r / r) u_loc,⊥
+///                 - (u_loc · (ŝ × r)) ∇ω_Kerr + ω_Kerr (ŝ × u_loc)
+///
+/// Exact Schwarzschild/Kerr geodesic dynamics: reproduces exact circular orbits (`v = sqrt(GM/r)`),
+/// exact Photon Sphere (`1.5 r_s`), exact ISCO (`3.0 r_s` Schwarzschild, prograde/retrograde Kerr
+/// splitting), exact perihelion precession, and bump-free horizon crossing at `r = r_s`.
+pub fn gp_geodesic_u_accel(
+    rel_from_body: DVec3,
+    u_loc: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+) -> DVec3 {
+    let r_raw = rel_from_body.length();
+    if r_raw <= 1e-6 || r_s <= 1e-6 || c <= 1.0 || u_loc.length_squared() <= 1e-24 {
+        return DVec3::ZERO;
+    }
+    let r = r_raw.max(r_s * GP_CORE_CUTOFF_RS);
+    let r_hat = rel_from_body / r_raw;
+    let v_r = c * (r_s / r).sqrt();
+    let u_rad = u_loc.dot(r_hat);
+    let u_perp = u_loc - r_hat * u_rad;
+    let mut du_dt = r_hat * (-(v_r / (2.0 * r)) * u_rad) + u_perp * (v_r / r);
+
+    let (omega_kerr, grad_omega) =
+        kerr_frame_dragging_omega_and_grad(rel_from_body, r_s, kerr_spin, spin_axis, c);
+    if omega_kerr.abs() > 1e-18 {
+        let s_hat = if spin_axis.length_squared() > 0.5 {
+            spin_axis.normalize()
+        } else {
+            DVec3::Y
+        };
+        let w = s_hat.cross(rel_from_body);
+        du_dt += -grad_omega * u_loc.dot(w) + s_hat.cross(u_loc) * omega_kerr;
+    }
+    du_dt
+}
+
+/// Exact Gullstrand–Painlevé observer-tetrad radial sky frequency shift `g_obs = ν_obs / ν_∞`:
+///
+///   g_obs = γ_loc * (1 + (v_loc · r̂) / c) / (1 + sqrt(r_s / r))
+///
+/// - Static hovering observer (`v_loc · r̂ = +sqrt(r_s/r) c`, `γ_loc = 1/sqrt(1 - r_s/r)`):
+///   recovers exact Schwarzschild blueshift `1 / sqrt(1 - r_s / r)`.
+/// - Free-falling raindrop from rest at ∞ (`v_loc = 0`, `γ_loc = 1`):
+///   yields exact finite `1 / (1 + sqrt(r_s / r))` -> **`0.50x`** smoothly across `r = r_s`!
+/// - Circular orbit (`v_loc · r̂ = +sqrt(r_s/r) c`, `γ_loc = 1/sqrt(1 - 3 r_s / (2r))`):
+///   recovers exact `1 / sqrt(1 - 3 r_s / (2r))`.
+#[inline]
+pub fn gp_observer_sky_blueshift(
+    rel_from_body: DVec3,
+    v_loc: DVec3,
+    gamma_loc: f64,
+    r_s: f64,
+    c: f64,
+) -> f64 {
+    let r_raw = rel_from_body.length();
+    if r_raw <= 1e-6 || r_s <= 1e-6 || c <= 1.0 {
+        return 1.0;
+    }
+    let r = r_raw.max(r_s * GP_CORE_CUTOFF_RS);
+    let r_hat = rel_from_body / r_raw;
+    let beta_r_loc = (v_loc.dot(r_hat) / c).clamp(-0.999_999, 0.999_999);
+    let sqrt_rs_r = (r_s / r).sqrt();
+    let g = (gamma_loc.max(1.0) * (1.0 + beta_r_loc)) / (1.0 + sqrt_rs_r);
+    g.clamp(0.05, 1_000.0)
+}
+
+/// Exact Jacobian `dT_GP / dt_Schw` converting distant-observer Schwarzschild coordinate time `dt`
+/// into Gullstrand–Painlevé time `dT` for an external dynamic entity outside a Black Hole horizon:
+///
+///   dT / dt = (1 - r_s / r) / (1 - r_s / r - sqrt(r_s / r) * (v_r_GP / c))
+///
+/// - For a circular orbit (`v_r_GP == 0`): identically `1.0` (zero orbital distortion).
+/// - For radial infall (`v_r_GP < 0`): vanishes smoothly as `(1 - r_s / r) -> 0` at `r -> r_s+`,
+///   causing distant observers to watch infalling probes freeze on the Event Horizon while reddening!
+#[inline]
+pub fn gp_dt_over_schwarzschild_dt(r_m: f64, r_s: f64, v_r_gp: f64, c: f64) -> f64 {
+    if r_s <= 1e-6 || c <= 1.0 || r_m <= 1e-6 {
+        return 1.0;
+    }
+    let f = 1.0 - r_s / r_m;
+    if f <= 1e-6 {
+        return 1e-6;
+    }
+    let denom = (f - (r_s / r_m).sqrt() * (v_r_gp / c)).max(1e-6);
+    (f / denom).clamp(1e-6, 4.0)
+}
+
+/// Converts a local inertial 4-velocity spatial vector `u_loc = γ_loc * v_loc` into local 3-velocity `v_loc` (`|v_loc| < c`).
+#[inline]
+pub fn u_loc_to_v_loc(u_loc: DVec3, c: f64) -> DVec3 {
+    let u2 = u_loc.length_squared();
+    if u2 <= 1e-24 || c <= 1.0 {
+        return DVec3::ZERO;
+    }
+    let inv_gamma = 1.0 / (1.0 + u2 / (c * c)).sqrt();
+    u_loc * inv_gamma
+}
+
+/// Converts local rapidity `ζ_loc` into local proper 4-velocity spatial vector `u_loc = c * sinh(‖ζ_loc‖) * ζ̂_loc`.
+#[inline]
+pub fn rapidity_to_u_loc(rapidity: DVec3, c: f64) -> DVec3 {
+    let mag = rapidity.length();
+    if mag <= 1e-12 || c <= 1.0 {
+        return DVec3::ZERO;
+    }
+    (rapidity / mag) * (c * mag.sinh())
+}
+
+/// Converts local proper 4-velocity spatial vector `u_loc` into local rapidity `ζ_loc = asinh(‖u_loc‖ / c) * û_loc`.
+#[inline]
+pub fn u_loc_to_rapidity(u_loc: DVec3, c: f64) -> DVec3 {
+    let mag = u_loc.length();
+    if mag <= 1e-12 || c <= 1.0 {
+        return DVec3::ZERO;
+    }
+    (u_loc / mag) * (mag / c).asinh()
+}
+
+/// Smoothly maps a Gullstrand–Painlevé river velocity vector into a strictly subluminal
+/// boost velocity (`< 0.995 c`) for 3D Lorentz rapidity composition:
+/// - Exact identity (`v_river_eff == v_river`) everywhere `|v_river| <= 0.95 c` (`r >= 1.11 r_s`),
+///   so static hovering cancels to exact `0.00 m/s` and entry/exit at `100 r_s` is seamless.
+/// - C1-smooth `tanh` saturation from `0.95 c` toward `0.995 c` right at and inside `r <= r_s`
+///   so crossing the horizon has ZERO discontinuity and NEVER snaps aberration/Doppler!
+#[inline]
+pub fn gp_smooth_subluminal_river_vel(v_river: DVec3, c: f64) -> DVec3 {
+    if c <= 1.0 {
+        return DVec3::ZERO;
+    }
+    let speed = v_river.length();
+    if speed <= 1e-12 {
+        return DVec3::ZERO;
+    }
+    let raw_beta = speed / c;
+    let knee = 0.95;
+    if raw_beta <= knee {
+        return v_river;
+    }
+    let ceiling = 0.995;
+    let span = ceiling - knee;
+    let eff_beta = knee + span * ((raw_beta - knee) / span).tanh();
+    v_river * ((eff_beta * c) / speed)
+}
+
+/// Composes a Gullstrand–Painlevé local raindrop-frame rapidity `ζ_loc` with the spacetime
+/// river velocity `v_river` (and parent body velocity `body_vel`) via exact 3D Lorentz boost
+/// composition (`ζ_obs = ζ_loc ⊕ v_river_eff ⊕ body_vel`):
+/// - Strictly `< c` ALWAYS (never spikes to fake `γ = 205×` when Galilean `v_loc + v_river`
+///   crosses `c` at `r = 22 r_s`, and never snaps suddenly down to `ζ_loc`!).
+/// - Cancels identically to `0` for a static hovering observer outside the horizon (`v_loc = -v_river`).
+/// - Remains smoothly `[CLOSING]` across and inside `r < r_s` with zero discontinuity.
+pub fn gp_compose_observed_rapidity(
+    gp_local_rapidity: DVec3,
+    v_river: DVec3,
+    body_vel: DVec3,
+    c: f64,
+) -> DVec3 {
+    if c <= 1.0 {
+        return gp_local_rapidity;
+    }
+    let v_river_eff = gp_smooth_subluminal_river_vel(v_river, c);
+    let rap_with_river = if v_river_eff.length_squared() > 1e-12 {
+        let neg_river_rap = -rapidity_from_velocity(v_river_eff, c);
+        compose_relative_lorentz_frame(gp_local_rapidity, neg_river_rap).rel_rapidity_obs
+    } else {
+        gp_local_rapidity
+    };
+    if body_vel.length_squared() > 1e-12 {
+        let neg_body_rap = -rapidity_from_velocity(subluminal_body_velocity(body_vel, c), c);
+        compose_relative_lorentz_frame(rap_with_river, neg_body_rap).rel_rapidity_obs
+    } else {
+        rap_with_river
+    }
+}
+
+/// Adaptive 4th-order Runge–Kutta (RK4) Gullstrand–Painlevé / Kerr-Schild geodesic integrator
+/// operating on body-relative 106-bit coordinates `(rel_hi, rel_lo)` and local raindrop-frame
+/// 4-velocity `u_loc = γ_loc * v_loc` over GP time step `dt_gp`.
+///
+/// Returns `(new_rel_hi, new_rel_lo, new_u_loc, hit_singularity_core)`.
+#[allow(clippy::too_many_arguments)]
+pub fn gp_step_rk4(
+    mut rel_hi: DVec3,
+    mut rel_lo: DVec3,
+    mut u_loc: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+    dt_gp: f64,
+    substeps: usize,
+    enforce_core_floor: bool,
+) -> (DVec3, DVec3, DVec3, bool) {
+    if dt_gp <= 0.0 || r_s <= 1e-6 || c <= 1.0 {
+        return (rel_hi, rel_lo, u_loc, false);
+    }
+    let n = substeps.clamp(1, 2048);
+    let h = dt_gp / (n as f64);
+    let core_r = (r_s * GP_CORE_CUTOFF_RS).max(1_000.0);
+    let mut hit_core = false;
+
+    for _ in 0..n {
+        let r0 = rel_hi + rel_lo;
+        if enforce_core_floor && r0.length() <= core_r {
+            hit_core = true;
+            let n_out = if r0.length_squared() > 1e-6 {
+                r0.normalize()
+            } else {
+                DVec3::Y
+            };
+            rel_hi = n_out * core_r;
+            rel_lo = DVec3::ZERO;
+            u_loc = DVec3::ZERO;
+            break;
+        }
+
+        // RK4 stage 1
+        let k1_r = u_loc_to_v_loc(u_loc, c) + gp_river_velocity(r0, r_s, kerr_spin, spin_axis, c);
+        let k1_u = gp_geodesic_u_accel(r0, u_loc, r_s, kerr_spin, spin_axis, c);
+
+        // RK4 stage 2
+        let r2 = r0 + k1_r * (0.5 * h);
+        let u2 = u_loc + k1_u * (0.5 * h);
+        let k2_r = u_loc_to_v_loc(u2, c) + gp_river_velocity(r2, r_s, kerr_spin, spin_axis, c);
+        let k2_u = gp_geodesic_u_accel(r2, u2, r_s, kerr_spin, spin_axis, c);
+
+        // RK4 stage 3
+        let r3 = r0 + k2_r * (0.5 * h);
+        let u3 = u_loc + k2_u * (0.5 * h);
+        let k3_r = u_loc_to_v_loc(u3, c) + gp_river_velocity(r3, r_s, kerr_spin, spin_axis, c);
+        let k3_u = gp_geodesic_u_accel(r3, u3, r_s, kerr_spin, spin_axis, c);
+
+        // RK4 stage 4
+        let r4 = r0 + k3_r * h;
+        let u4 = u_loc + k3_u * h;
+        let k4_r = u_loc_to_v_loc(u4, c) + gp_river_velocity(r4, r_s, kerr_spin, spin_axis, c);
+        let k4_u = gp_geodesic_u_accel(r4, u4, r_s, kerr_spin, spin_axis, c);
+
+        let dr = (k1_r + k2_r * 2.0 + k3_r * 2.0 + k4_r) * (h / 6.0);
+        let du = (k1_u + k2_u * 2.0 + k3_u * 2.0 + k4_u) * (h / 6.0);
+
+        crate::coords::add_compensated_dvec3(&mut rel_hi, &mut rel_lo, dr);
+        u_loc += du;
+
+        let r_after = rel_hi + rel_lo;
+        if enforce_core_floor && r_after.length() <= core_r {
+            hit_core = true;
+            let n_out = if r_after.length_squared() > 1e-6 {
+                r_after.normalize()
+            } else {
+                DVec3::Y
+            };
+            rel_hi = n_out * core_r;
+            rel_lo = DVec3::ZERO;
+            u_loc = DVec3::ZERO;
+            break;
+        }
+    }
+
+    (rel_hi, rel_lo, u_loc, hit_core)
+}
+
 /// Calculates relativistic light aberration for an incoming direction vector.
 /// Given an un-aberrated unit direction `dir_to_source` (from observer towards light source),
 /// and observer's velocity vector `beta_vec` (where beta = ||v||/c < 1.0),
@@ -2926,6 +3298,146 @@ mod tests {
         assert!(
             corona_wgsl.contains("bh_shadow_dir_and_cos"),
             "solar_corona.wgsl missing BH shadow eclipse"
+        );
+    }
+
+    #[test]
+    fn test_step21_gullstrand_painleve_river_model_kerr_and_horizon_physics() {
+        let c = REAL_C;
+        let sgra_mass = 4.30e6 * 1.988_47e30;
+        let r_s = 2.0 * GRAVITATIONAL_CONSTANT * sgra_mass / (c * c);
+
+        // 1. Exact Schwarzschild radial river velocity: |v_river(r_s)| == c, subluminal outside, superluminal inside!
+        let v_at_rs = gp_river_velocity(DVec3::new(r_s, 0.0, 0.0), r_s, 0.0, DVec3::Y, c);
+        assert!(
+            (v_at_rs.x + c).abs() / c < 1e-12,
+            "At Event Horizon r = r_s, radial river speed must equal -c exactly (got {:.3e})",
+            v_at_rs.x
+        );
+        let v_in = gp_river_velocity(DVec3::new(0.5 * r_s, 0.0, 0.0), r_s, 0.0, DVec3::Y, c);
+        assert!(
+            (-v_in.x / c - 2.0_f64.sqrt()).abs() < 1e-12,
+            "At r = 0.5 r_s, river speed must equal -sqrt(2) c"
+        );
+
+        // 2. Exact GP observer sky shift:
+        //    - Static hover at 1.5 r_s -> exact sqrt(3)
+        //    - Free-fall raindrop at r_s -> exact finite 0.50x (NOT 1000x!)
+        //    - Circular orbit at 3 r_s (ISCO) -> exact sqrt(2)
+        let r_15 = DVec3::new(1.5 * r_s, 0.0, 0.0);
+        let v_hover_15 = -gp_river_velocity(r_15, r_s, 0.0, DVec3::Y, c);
+        let g_hover_15 = 1.0 / (1.0 - v_hover_15.length_squared() / (c * c)).sqrt();
+        let sky_hover_15 = gp_observer_sky_blueshift(r_15, v_hover_15, g_hover_15, r_s, c);
+        assert!(
+            (sky_hover_15 - 3.0_f64.sqrt()).abs() < 1e-9,
+            "Static hover at 1.5 r_s must see exact sqrt(3) blueshift, got {:.6}",
+            sky_hover_15
+        );
+        let sky_rain_rs = gp_observer_sky_blueshift(DVec3::new(r_s, 0.0, 0.0), DVec3::ZERO, 1.0, r_s, c);
+        assert!(
+            (sky_rain_rs - 0.5).abs() < 1e-9,
+            "Free-falling raindrop at r = r_s must see exact finite 0.50x shift, got {:.6}",
+            sky_rain_rs
+        );
+        let r_isco = DVec3::new(3.0 * r_s, 0.0, 0.0);
+        let v_orb_isco = (GRAVITATIONAL_CONSTANT * sgra_mass / (3.0 * r_s)).sqrt();
+        let v_loc_isco = DVec3::new(c * (1.0 / 3.0_f64).sqrt(), 0.0, v_orb_isco);
+        let g_isco = 1.0 / (1.0 - v_loc_isco.length_squared() / (c * c)).sqrt();
+        let sky_isco = gp_observer_sky_blueshift(r_isco, v_loc_isco, g_isco, r_s, c);
+        assert!(
+            (sky_isco - 2.0_f64.sqrt()).abs() < 1e-9,
+            "Circular ISCO orbit at 3 r_s must see exact sqrt(2) shift, got {:.6}",
+            sky_isco
+        );
+
+        // 3. Exact Schwarzschild circular orbit stability at ISCO (r = 3 r_s) over 5 full orbits via gp_step_rk4!
+        let u_loc_isco = v_loc_isco * g_isco;
+        let period_isco = std::f64::consts::TAU * (3.0 * r_s) / v_orb_isco;
+        let (rel_hi, rel_lo, _, hit_core) = gp_step_rk4(
+            r_isco,
+            DVec3::ZERO,
+            u_loc_isco,
+            r_s,
+            0.0,
+            DVec3::Y,
+            c,
+            period_isco * 5.0,
+            2000,
+            true,
+        );
+        assert!(!hit_core);
+        let r_after = (rel_hi + rel_lo).length();
+        assert!(
+            (r_after - 3.0 * r_s).abs() / (3.0 * r_s) < 1e-5,
+            "5 full Schwarzschild ISCO orbits in GP RK4 must hold radius to < 0.001% (err={:.3e})",
+            (r_after - 3.0 * r_s).abs() / (3.0 * r_s)
+        );
+
+        // 4. Exact Kerr Lense–Thirring frame dragging (a* = 0.90 around +Y spin axis):
+        //    A raindrop dropped from rest (u_loc = 0) at (+3 r_s, 0, 0) must be dragged prograde
+        //    in the exact `+Y × +X = -Z` azimuthal direction!
+        let v_kerr = gp_river_velocity(DVec3::new(3.0 * r_s, 0.0, 0.0), r_s, 0.90, DVec3::Y, c);
+        assert!(
+            v_kerr.z < -0.02 * c,
+            "Spinning Kerr BH (a*=0.90, +Y axis) must exert strong prograde -Z frame dragging at +X (got v_z={:.4} c)",
+            v_kerr.z / c
+        );
+        // Check analytical gradient against central finite difference
+        let p_test = DVec3::new(2.2 * r_s, 1.1 * r_s, -0.7 * r_s);
+        let (_, grad_ana) = kerr_frame_dragging_omega_and_grad(p_test, r_s, 0.90, DVec3::Y, c);
+        let eps = 1e-5 * r_s;
+        let mut grad_num = DVec3::ZERO;
+        for axis in 0..3 {
+            let mut dp = DVec3::ZERO;
+            dp[axis] = eps;
+            let w_p = kerr_frame_dragging_omega_and_grad(p_test + dp, r_s, 0.90, DVec3::Y, c).0;
+            let w_m = kerr_frame_dragging_omega_and_grad(p_test - dp, r_s, 0.90, DVec3::Y, c).0;
+            grad_num[axis] = (w_p - w_m) / (2.0 * eps);
+        }
+        let rel_err = (grad_ana - grad_num).length() / grad_num.length().max(1e-30);
+        assert!(
+            rel_err < 1e-6,
+            "Analytical ∇ω_Kerr must match finite differences to < 1e-6 (got rel_err={:.3e})",
+            rel_err
+        );
+
+        // 5. Schwarzschild-to-Painlevé Jacobian: 1.0 for circular orbit, -> 0 for horizon infall
+        assert!((gp_dt_over_schwarzschild_dt(5.0 * r_s, r_s, 0.0, c) - 1.0).abs() < 1e-12);
+        let jac_infall = gp_dt_over_schwarzschild_dt(1.01 * r_s, r_s, -c * (1.0 / 1.01_f64).sqrt(), c);
+        assert!(
+            (jac_infall - (1.0 - 1.0 / 1.01)).abs() < 1e-6,
+            "Raindrop infall Jacobian at 1.01 r_s must equal 1 - r_s/r (~0.0099), got {:.6}",
+            jac_infall
+        );
+
+        // 6. Exact 3D Lorentz composition of GP local rapidity + river velocity:
+        //    Reproduces the exact 22.1 r_s Sagittarius A* inward boost scenario (v_loc = -0.7873 c,
+        //    v_river = -0.2127 c): Galilean sum crosses c and would spike γ -> 205x then snap down,
+        //    whereas exact Lorentz composition stays smooth & monotonic (~0.857 c, γ ~ 1.94)!
+        let v_river_22 = gp_river_velocity(DVec3::new(22.1 * r_s, 0.0, 0.0), r_s, 0.0, DVec3::Y, c);
+        let mut prev_beta = 0.0_f64;
+        for step in 0..=20 {
+            let b_loc = 0.70 + (step as f64) * 0.01; // 0.70 c -> 0.90 c inward (crosses Galilean 1.0 c at 0.787 c!)
+            let rap_loc = rapidity_from_velocity(DVec3::new(-b_loc * c, 0.0, 0.0), c);
+            let obs_rap = gp_compose_observed_rapidity(rap_loc, v_river_22, DVec3::ZERO, c);
+            let obs_beta = obs_rap.length().tanh();
+            let obs_gamma = obs_rap.length().cosh();
+            assert!(
+                obs_beta > prev_beta && obs_beta < 0.99,
+                "Observed β must rise smoothly & monotonically without snapping across Galilean c (step={step}, β={obs_beta:.6}, prev={prev_beta:.6})"
+            );
+            assert!(
+                obs_gamma < 10.0,
+                "Observed γ at 22.1 r_s must stay physical (< 10x, NOT 205x spike!), got {obs_gamma:.2}"
+            );
+            prev_beta = obs_beta;
+        }
+        // Static hover at 1.5 r_s cancels to exact 0.00 m/s!
+        let hover_rap = rapidity_from_velocity(v_hover_15, c);
+        let obs_hover = gp_compose_observed_rapidity(hover_rap, -v_hover_15, DVec3::ZERO, c);
+        assert!(
+            obs_hover.length() < 1e-10,
+            "Static hovering observer outside horizon must compose to exact zero observed rapidity"
         );
     }
 }

@@ -1185,13 +1185,22 @@ pub fn update_ui_system(
             }
 
             // Dual / Closest Object Altitude Meter logic:
+            let inside_bh_horizon = gr_ctx
+                .grav_field
+                .as_ref()
+                .map_or(false, |gf| gf.inside_event_horizon);
+            let zero_alt_tag = if inside_bh_horizon {
+                "INSIDE HORIZON"
+            } else {
+                "0 m [TOUCHDOWN]"
+            };
             if shuttle.landed_body.is_some() {
                 line.push_str("\nALT (SURF): 0 m [TOUCHDOWN]");
             } else if nav.target_entity.is_some() && nav.closest_body_entity == nav.target_entity {
                 // Target is also the closest body: show single unified altitude
                 if let Some(alt) = nav.altitude_m {
                     if alt < 1.0 {
-                        line.push_str("\nALT (SURF): 0 m [TOUCHDOWN]");
+                        line.push_str(&format!("\nALT (SURF): {}", zero_alt_tag));
                     } else {
                         line.push_str(&format!("\nALT (SURF): {}", crate::navigation::format_nav_distance(alt)));
                     }
@@ -1202,13 +1211,13 @@ pub fn update_ui_system(
                     line.push_str(&format!("\nALT (TGT):  {}", crate::navigation::format_nav_distance(tgt_alt)));
                 }
                 if c_alt < 1.0 {
-                    line.push_str(&format!("\nALT ({}): 0 m [TOUCHDOWN]", c_name.to_uppercase()));
+                    line.push_str(&format!("\nALT ({}): {}", c_name.to_uppercase(), zero_alt_tag));
                 } else {
                     line.push_str(&format!("\nALT ({}): {}", c_name.to_uppercase(), crate::navigation::format_nav_distance(c_alt)));
                 }
             } else if let Some(alt) = nav.altitude_m {
                 if alt < 1.0 {
-                    line.push_str("\nALT (SURF): 0 m [TOUCHDOWN]");
+                    line.push_str(&format!("\nALT (SURF): {}", zero_alt_tag));
                 } else {
                     line.push_str(&format!("\nALT (SURF): {}", crate::navigation::format_nav_distance(alt)));
                 }
@@ -1286,24 +1295,36 @@ pub fn update_ui_system(
             "0.00 m/s² [FREE-FALL]".to_string()
         };
         if let Some(ref gf) = gr_ctx.grav_field {
-            if gf.inside_event_horizon {
+            if shuttle.gp_singularity_warning {
                 grav_str.push_str(&format!(
-                    "\nGR FIELD:  r={:.2} r_s • EVENT HORIZON CROSSED [Shift+R Reset]",
+                    "\nGR FIELD:  r={:.2} r_s • SINGULARITY TIDAL LIMIT [Shift+R Reset]",
                     gf.nearest_r_over_rs
+                ));
+            } else if gf.inside_event_horizon {
+                grav_str.push_str(&format!(
+                    "\nGR FIELD:  r={:.2} r_s • EVENT HORIZON CROSSED (v_river={:.0}%c) [Shift+R]",
+                    gf.nearest_r_over_rs,
+                    gf.escape_vel_beta * 100.0
                 ));
             } else if gf.nearest_r_over_rs < 250.0 {
                 let v_esc_pct = gf.escape_vel_beta * 100.0;
+                let lt_tag = if gf.frame_dragging_beta >= 0.002 {
+                    format!(" • LT:{:.1}%c", gf.frame_dragging_beta * 100.0)
+                } else {
+                    String::new()
+                };
                 if gf.tidal_accel_m_s2 >= 0.05 {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c • TIDAL: {}",
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{} • TIDAL: {}",
                         gf.nearest_r_over_rs,
                         v_esc_pct,
+                        lt_tag,
                         format_compact_accel(gf.tidal_accel_m_s2),
                     ));
                 } else {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c",
-                        gf.nearest_r_over_rs, v_esc_pct
+                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}",
+                        gf.nearest_r_over_rs, v_esc_pct, lt_tag
                     ));
                 }
             }
@@ -1337,6 +1358,11 @@ pub fn update_ui_system(
             )
         } else if let Some(msg) = gr_ctx.wormhole_cd.as_ref().and_then(|cd| cd.last_portal_message.as_ref()) {
             (msg.clone(), Color::srgb(0.45, 0.92, 1.0))
+        } else if shuttle.gp_singularity_warning {
+            (
+                "⚠ SINGULARITY TIDAL LIMIT REACHED: SPACETIME CURVATURE DIVERGING (Press [Shift+R] to Reset to Terra)".to_string(),
+                Color::srgb(1.0, 0.15, 0.15),
+            )
         } else if gr_ctx.grav_field.as_ref().map_or(false, |gf| gf.inside_event_horizon) {
             (
                 "⚠ EVENT HORIZON CROSSED: INSIDE SCHWARZSCHILD RADIUS (Press [Shift+R] to Reset to Terra)".to_string(),
@@ -1530,13 +1556,25 @@ pub fn update_ui_system(
             format!("{} [FAST-FWD] (F6/F7/F8)", format_time_scale(config.time_scale))
         };
 
-        let grav_gamma = gr_ctx
+        let (grav_gamma, total_gamma, gp_active, inside_eh) = gr_ctx
             .grav_field
             .as_ref()
-            .map(|gf| gf.grav_gamma.max(1.0))
-            .unwrap_or(1.0);
-        let total_gamma = rel_state.gamma * grav_gamma;
-        let dilation_str = if grav_gamma > 1.0005 {
+            .map(|gf| {
+                (
+                    gf.grav_gamma.max(1.0),
+                    gf.total_time_dilation.max(1.0),
+                    gf.gp_active,
+                    gf.inside_event_horizon,
+                )
+            })
+            .unwrap_or((1.0, rel_state.gamma.max(1.0), false, false));
+        let dilation_str = if gp_active {
+            if inside_eh {
+                format!("{:>8.3} : 1 [GP • GR ∞]", total_gamma)
+            } else {
+                format!("{:>8.3} : 1 [GP • GR {:.2}×]", total_gamma, grav_gamma)
+            }
+        } else if grav_gamma > 1.0005 {
             format!(
                 "{:>8.3} : 1 [SR {:.2}× • GR {:.2}×]",
                 total_gamma, rel_state.gamma, grav_gamma
@@ -1570,6 +1608,10 @@ pub fn update_ui_system(
     }
 
     // 4. Update Targeting & Navigation Computer Text
+    let nav_inside_bh = gr_ctx
+        .grav_field
+        .as_ref()
+        .map_or(false, |gf| gf.inside_event_horizon);
     for mut text in nav_query.iter_mut() {
         if nav.target_entity.is_some() {
             let dist_str = crate::navigation::format_nav_distance(nav.distance_m);
@@ -1578,7 +1620,11 @@ pub fn update_ui_system(
             } else if nav.closest_body_entity == nav.target_entity {
                 if let Some(alt) = nav.altitude_m {
                     if alt < 1.0 {
-                        " | ALT: 0 m [TOUCHDOWN]".to_string()
+                        if nav_inside_bh {
+                            " | [INSIDE HORIZON]".to_string()
+                        } else {
+                            " | ALT: 0 m [TOUCHDOWN]".to_string()
+                        }
                     } else {
                         format!(" | ALT: {}", crate::navigation::format_nav_distance(alt))
                     }
@@ -1592,8 +1638,14 @@ pub fn update_ui_system(
                     String::new()
                 };
                 let closest_part = if let (Some(ref c_name), Some(c_alt)) = (&nav.closest_body_name, nav.closest_altitude_m) {
-                    if c_alt < 1.0 || shuttle.landed_body == nav.closest_body_entity {
+                    if shuttle.landed_body == nav.closest_body_entity {
                         format!("\nPROXIMITY: {} [0 m TOUCHDOWN]", c_name.to_uppercase())
+                    } else if c_alt < 1.0 {
+                        if nav_inside_bh {
+                            format!("\nPROXIMITY: {} [INSIDE HORIZON]", c_name.to_uppercase())
+                        } else {
+                            format!("\nPROXIMITY: {} [0 m TOUCHDOWN]", c_name.to_uppercase())
+                        }
                     } else {
                         format!("\nPROXIMITY: {} (ALT: {})", c_name.to_uppercase(), crate::navigation::format_nav_distance(c_alt))
                     }

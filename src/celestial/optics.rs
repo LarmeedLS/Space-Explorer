@@ -374,7 +374,7 @@ pub fn celestial_optics_system(
     let g_obs = queries
         .gr_field
         .as_ref()
-        .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0))
+        .map(|gf| gf.sky_blueshift_factor.clamp(0.15, 20.0))
         .unwrap_or(1.0);
 
     // Per-object exact General Relativistic frequency shift ratio `g_emit * g_obs` (1.0 when F5 OFF).

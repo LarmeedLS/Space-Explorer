@@ -100,13 +100,14 @@ impl Default for AutopilotFlightPlan {
     }
 }
 
-/// Computes the exact relativistic circular orbital speed (m/s) around a gravitating body
-/// matching `paczynski_wiita_gravity` and `integrate_relativistic_acceleration`
-/// (`d(γ v)/dt = γ v² / r = G M / (r - r_s)²`).
+/// Computes the exact relativistic circular orbital speed (m/s) around a gravitating body:
+/// - Inside strong-field compact-object zones (`r_s > 1 m` and `r < 100 r_s`): matches the exact
+///   Schwarzschild Gullstrand–Painlevé geodesic circular orbit speed `v_circ = sqrt(G M / r) = c * sqrt(r_s / (2r))`
+///   (exact photon sphere limit `r > 1.55 r_s`, `γ_loc = 1 / sqrt(1 - 3 r_s / (2r))`).
+/// - In weak-field / planetary zones (`r >= 100 r_s` or `r_s <= 1 m`): matches `paczynski_wiita_gravity`
+///   and `integrate_relativistic_acceleration` via the cancellation-free closed-form root.
 ///
-/// Uses the cancellation-free closed-form root `β² = 2q / (sqrt(q² + 4) + q)` where
-/// `q = r * a_grav / c²`, accurate from low-g moons (`q ~ 1e-12`) to tight black-hole orbits
-/// (`r ~ 2 r_s`). Returns `None` if mass is zero, inside/near the Photon Sphere (`r <= 1.55 r_s`),
+/// Returns `None` if mass is zero, inside/near the Photon Sphere (`r <= 1.55 r_s`),
 /// or skimming/inside a solid body (`r <= 1.02 R`).
 pub fn compute_relativistic_circular_orbit_speed(
     mass_kg: f64,
@@ -123,6 +124,14 @@ pub fn compute_relativistic_circular_orbit_speed(
     }
     if body_radius_m > r_s && r_m <= body_radius_m * 1.02 {
         return None;
+    }
+    // Strong-field compact-object zone: exact Gullstrand–Painlevé Schwarzschild circular orbit speed!
+    if r_s > 1.0 && r_m < crate::relativity::GP_STRONG_FIELD_RS_MULT * r_s {
+        let v_gp = (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg / r_m).sqrt();
+        if v_gp <= 0.0 || v_gp >= c {
+            return None;
+        }
+        return Some(v_gp);
     }
     let eff_r = (r_m - r_s).max(1.0);
     let a_grav = (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (eff_r * eff_r);

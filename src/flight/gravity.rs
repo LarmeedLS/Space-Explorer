@@ -9,13 +9,15 @@ use super::{
 };
 
 /// Lightweight stack-allocated snapshot of a gravitating celestial body for zero-allocation
-/// relativistic gravity & adaptive symplectic Leapfrog evaluation across arbitrary dynamic entities.
+/// relativistic gravity & adaptive symplectic Leapfrog / Gullstrand–Painlevé evaluation across arbitrary dynamic entities.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GravitatingSource {
     pub pos_hi: DVec3,
     pub vel: DVec3,
     pub mass_kg: f64,
     pub radius_m: f64,
+    pub kerr_spin: f64,
+    pub spin_axis: DVec3,
 }
 
 /// Instantaneous gravitational acceleration, Schwarzschild emission redshift `g_emit`, and
@@ -133,6 +135,147 @@ pub fn integrate_relativistic_kinematics_step(
         kin.apply_proper_acceleration(kin.proper_thrust_accel, d_tau_entity, c);
     }
 
+    // 2b. Strong-field Gullstrand–Painlevé / Kerr-Schild path for external dynamic entities
+    //     within `r < 100 r_s` of a compact object (`r_s > 1 m`):
+    //     - Circular orbits (`v_r_GP == 0`) evolve with exact Schwarzschild/Kerr GP geodesics (`dT = dt`).
+    //     - Radially infalling probes approaching a Black Hole horizon (`radius_m <= r_s`) apply the exact
+    //       Schwarzschild-to-Painlevé Jacobian `dT/dt = (1 - r_s/r) / (1 - r_s/r - sqrt(r_s/r) v_r/c)`
+    //       so distant observers watch them slow down, freeze on `r = r_s`, and fade ruby-red (`g_emit -> 0`)!
+    if kin.affected_by_gravity && !has_thrust && !sources.is_empty() {
+        let mut gp_source: Option<(GravitatingSource, f64, DVec3, f64)> = None;
+        for &s in sources {
+            if s.mass_kg <= 0.0 {
+                continue;
+            }
+            let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * s.mass_kg / (c * c);
+            if r_s <= 1.0 {
+                continue;
+            }
+            let body_pos_start = s.pos_hi - s.vel * dt_coordinate;
+            let rel_from_body = -crate::coords::relative_pos_compensated(body_pos_start, *pos_hi, *pos_lo);
+            let dist = rel_from_body.length();
+            if dist > 1.0
+                && dist < crate::relativity::GP_STRONG_FIELD_RS_MULT * r_s
+                && (s.radius_m <= r_s || dist > s.radius_m)
+            {
+                let ratio = dist / r_s;
+                if gp_source.as_ref().map_or(true, |prev| ratio < prev.3) {
+                    gp_source = Some((s, r_s, rel_from_body, ratio));
+                }
+            }
+        }
+
+        if let Some((src, r_s, rel_from_body, _)) = gp_source {
+            let spin_axis = if src.spin_axis.length_squared() > 0.5 {
+                src.spin_axis.normalize()
+            } else {
+                DVec3::Y
+            };
+            let v_river = crate::relativity::gp_river_velocity(
+                rel_from_body,
+                r_s,
+                src.kerr_spin,
+                spin_axis,
+                c,
+            );
+            let v_coord_rel = kin.velocity - src.vel;
+            let raw_v_loc = v_coord_rel - v_river;
+            let u_loc = if raw_v_loc.length() < 0.999_999 * c {
+                let rap_loc = crate::relativity::rapidity_from_velocity(raw_v_loc, c);
+                crate::relativity::rapidity_to_u_loc(rap_loc, c)
+            } else {
+                let rap_loc = crate::relativity::exact_relative_rapidity(
+                    kin.rapidity,
+                    kin.velocity,
+                    kin.beta,
+                    kin.gamma,
+                    src.vel + v_river,
+                    c,
+                );
+                crate::relativity::rapidity_to_u_loc(rap_loc, c)
+            };
+
+            let r_now = rel_from_body.length().max(r_s * crate::relativity::GP_CORE_CUTOFF_RS);
+            let r_hat = rel_from_body / r_now;
+            let v_r_gp = v_coord_rel.dot(r_hat);
+            let is_bh = src.radius_m <= r_s * 1.01;
+            let dt_gp = if is_bh && r_now > r_s {
+                dt_coordinate * crate::relativity::gp_dt_over_schwarzschild_dt(r_now, r_s, v_r_gp, c)
+            } else {
+                dt_coordinate
+            };
+
+            let omega_ang = (rel_from_body.cross(v_coord_rel).length() / (r_now * r_now))
+                .max((v_coord_rel.length() / r_now) * 0.5);
+            let dr_sub = (v_coord_rel.length() * dt_gp / (0.02 * r_now)).ceil();
+            let ang_sub = (omega_ang * dt_gp / 0.04).ceil();
+            let substeps = dr_sub.max(ang_sub).clamp(1.0, 2048.0) as usize;
+
+            // Body-relative 106-bit coordinates at start of step
+            let body_pos_start = src.pos_hi - src.vel * dt_coordinate;
+            let rel_hi = *pos_hi - body_pos_start;
+            let rel_lo = *pos_lo;
+            let (new_rel_hi, new_rel_lo, new_u_loc, _) = crate::relativity::gp_step_rk4(
+                rel_hi,
+                rel_lo,
+                u_loc,
+                r_s,
+                src.kerr_spin,
+                spin_axis,
+                c,
+                dt_gp,
+                substeps,
+                is_bh,
+            );
+
+            // Prevent distant-observer Schwarzschild coordinate step from overshooting inside `r_s`
+            let mut final_rel_hi = new_rel_hi;
+            let mut final_rel_lo = new_rel_lo;
+            let new_rel = final_rel_hi + final_rel_lo;
+            let mut new_r = new_rel.length().max(1.0);
+            if is_bh && r_now > r_s && new_r <= r_s * 1.000_1 {
+                let clamp_r = r_s * 1.000_1;
+                let dir_out = if new_r > 1e-3 { new_rel / new_r } else { r_hat };
+                final_rel_hi = dir_out * clamp_r;
+                final_rel_lo = DVec3::ZERO;
+                new_r = clamp_r;
+            }
+
+            // Reconstruct 106-bit universal position at end of step (src.pos_hi is already at t + dt_coordinate)
+            *pos_hi = src.pos_hi;
+            *pos_lo = DVec3::ZERO;
+            crate::coords::add_compensated_dvec3(pos_hi, pos_lo, final_rel_hi);
+            crate::coords::add_compensated_dvec3(pos_hi, pos_lo, final_rel_lo);
+
+            let v_river_new = crate::relativity::gp_river_velocity(
+                final_rel_hi + final_rel_lo,
+                r_s,
+                src.kerr_spin,
+                spin_axis,
+                c,
+            );
+            let v_loc_new = crate::relativity::u_loc_to_v_loc(new_u_loc, c);
+            let v_coord_new = v_loc_new + v_river_new;
+            let v_world_new = src.vel + v_coord_new;
+            if v_world_new.length() < 0.999_999 * c {
+                kin.rapidity = crate::relativity::rapidity_from_velocity(v_world_new, c);
+            } else {
+                kin.rapidity = crate::relativity::u_loc_to_rapidity(new_u_loc, c);
+            }
+            kin.update_from_rapidity(c);
+
+            let ratio = (r_s / new_r).min(1.0 - 1e-8);
+            let g_emit = (1.0 - ratio).max(1e-8).sqrt();
+            kin.grav_redshift_factor = g_emit.clamp(1e-4, 1.0);
+            kin.grav_time_dilation = 1.0 / kin.grav_redshift_factor;
+            kin.current_grav_accel =
+                (crate::relativity::GRAVITATIONAL_CONSTANT * src.mass_kg) / (new_r * new_r);
+            let gamma_loc_new = (1.0 + new_u_loc.length_squared() / (c * c)).sqrt();
+            kin.proper_time += dt_gp / gamma_loc_new.max(1.0);
+            return;
+        }
+    }
+
     // 3. Adaptive symplectic Drift-Kick-Drift Leapfrog (free-fall) or single-step integration (powered)
     let use_leapfrog = kin.affected_by_gravity && !has_thrust && !sources.is_empty();
     let substeps: usize = if use_leapfrog && start_g_mag > 1e-3 && start_sample.min_r < f64::MAX {
@@ -198,6 +341,8 @@ pub fn relativistic_kinematics_system(
             &UniversalPosition,
             &crate::celestial::CelestialBody,
             Option<&crate::celestial::BodyVelocity>,
+            Option<&crate::raytrace::GravitatingCompactObject>,
+            Option<&Transform>,
         ),
         Without<RelativisticKinematics>,
     >,
@@ -222,15 +367,22 @@ pub fn relativistic_kinematics_system(
     // Collect gravitating celestial sources once into a stack buffer (zero heap allocation!)
     let mut sources_buf = [GravitatingSource::default(); 64];
     let mut source_count = 0usize;
-    for (upos, body, vel_opt) in gravitating_query.iter() {
+    for (upos, body, vel_opt, compact_opt, tf_opt) in gravitating_query.iter() {
         if body.mass_kg <= 0.0 || source_count >= sources_buf.len() {
             continue;
         }
+        let kerr_spin = compact_opt.map(|co| co.kerr_spin).unwrap_or(0.0);
+        let spin_axis = tf_opt
+            .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+            .filter(|v| v.length_squared() > 0.5)
+            .unwrap_or(DVec3::Y);
         sources_buf[source_count] = GravitatingSource {
             pos_hi: upos.0,
             vel: vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
             mass_kg: body.mass_kg,
             radius_m: body.physical_radius,
+            kerr_spin,
+            spin_axis,
         };
         source_count += 1;
     }
@@ -259,9 +411,14 @@ pub fn relativistic_kinematics_system(
 /// The 3D model spans 27.9m in height, with landing skids positioned 13.95m below the center.
 pub const SHUTTLE_BELLY_CLEARANCE: f64 = 13.95;
 
-/// Integrates Paczyński–Wiita pseudo-Newtonian relativistic gravity, adaptive symplectic
-/// Drift-Kick-Drift Leapfrog substepping (up to 2048 substeps for tight compact-object orbits),
-/// OrbitInsert radial station-keeping, landed surface lock, and 106-bit Knuth TwoSum position updates.
+/// Integrates General Relativistic gravity & 106-bit Knuth TwoSum position updates:
+/// - Inside strong-field compact-object zones (`r < 100 r_s`, `r_s > 1 m`): exact horizon-penetrating
+///   **Gullstrand–Painlevé / Kerr-Schild ("River Model") RK4 integrator** with zero coordinate
+///   singularity at `r = r_s`, genuine Event Horizon trapping (`r < r_s`), and Kerr Lense–Thirring
+///   azimuthal frame dragging.
+/// - Outside strong-field zones (Solar System, planets, moons, interstellar space): Paczyński–Wiita
+///   pseudo-Newtonian gravity with adaptive 2nd-order symplectic Drift-Kick-Drift Leapfrog substepping.
+/// - Also handles `OrbitInsert` radial station-keeping and landed surface lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_gravity_and_position_integration(
     shuttle: &mut Shuttle,
@@ -273,9 +430,253 @@ pub(crate) fn step_gravity_and_position_integration(
     target_query: &TargetFlightQuery,
     celestial_query: &CelestialFlightQuery,
     user_active_thrust: bool,
+    d_tau: f64,
     dt_coordinate: f64,
     dt_real_wall: f32,
 ) {
+    let in_guided_autopilot = matches!(
+        shuttle.autopilot_mode,
+        AutopilotMode::Hyperdrive | AutopilotMode::Lorentz | AutopilotMode::OrbitInsert
+    );
+
+    // --- STRONG-FIELD GULLSTRAND–PAINLEVÉ / KERR–SCHILD RIVER MODEL (`r < 100 r_s`) ---
+    if shuttle.landed_body.is_none() && !in_guided_autopilot && dt_coordinate > 0.0 {
+        let mut gp_candidate: Option<(Entity, DVec3, DVec3, f64, f64, f64, f64, DVec3, bool, f64)> =
+            None;
+        for (b_ent, body_upos, body, body_vel_opt, _, b_tf_opt, _, _, compact_opt) in
+            celestial_query.iter()
+        {
+            if body.mass_kg <= 0.0 {
+                continue;
+            }
+            if compact_opt.map(|co| co.kind) == Some(crate::gr::CompactObjectKind::Wormhole) {
+                continue;
+            }
+            let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * body.mass_kg
+                / (config.c * config.c);
+            if r_s <= 1.0 {
+                continue;
+            }
+            let b_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+            let body_pos_start = body_upos.0 - b_vel * dt_coordinate;
+            let rel_from_body = -crate::coords::relative_pos_compensated(
+                body_pos_start,
+                upos.0,
+                shuttle.position_residual,
+            );
+            let dist = rel_from_body.length();
+            let eff_is_bh = compact_opt
+                .map(|co| co.kind == crate::gr::CompactObjectKind::BlackHole)
+                .unwrap_or(false)
+                || r_s >= body.physical_radius;
+            // Solid non-collapsed stars/planets keep normal crust collisions inside `physical_radius`
+            if !eff_is_bh && dist <= body.physical_radius {
+                continue;
+            }
+            let limit_mult = if shuttle.gp_active_body == Some(b_ent) {
+                crate::relativity::GP_HYSTERESIS_EXIT_RS_MULT
+            } else {
+                crate::relativity::GP_STRONG_FIELD_RS_MULT
+            };
+            let ratio = dist / r_s;
+            if ratio < limit_mult {
+                if gp_candidate.as_ref().map_or(true, |prev| ratio < prev.9) {
+                    let kerr_spin = compact_opt.map(|co| co.kerr_spin).unwrap_or(0.0);
+                    let spin_axis = b_tf_opt
+                        .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
+                        .filter(|v| v.length_squared() > 0.5)
+                        .unwrap_or(DVec3::Y);
+                    gp_candidate = Some((
+                        b_ent,
+                        body_upos.0,
+                        b_vel,
+                        body.mass_kg,
+                        body.physical_radius,
+                        r_s,
+                        kerr_spin,
+                        spin_axis,
+                        eff_is_bh,
+                        ratio,
+                    ));
+                }
+            }
+        }
+
+        if let Some((
+            gp_ent,
+            body_pos_end,
+            body_vel,
+            mass_kg,
+            _phys_r,
+            r_s,
+            kerr_spin,
+            spin_axis,
+            eff_is_bh,
+            _ratio,
+        )) = gp_candidate
+        {
+            let body_pos_start = body_pos_end - body_vel * dt_coordinate;
+            let rel_hi_start = upos.0 - body_pos_start;
+            let rel_lo_start = shuttle.position_residual;
+            let rel_start = rel_hi_start + rel_lo_start;
+            let r_start = rel_start.length().max(r_s * crate::relativity::GP_CORE_CUTOFF_RS);
+            let v_river_start = crate::relativity::gp_river_velocity(
+                rel_start, r_s, kerr_spin, spin_axis, config.c,
+            );
+
+            // Seamless entry into GP chart: convert current world coordinate velocity into exact
+            // local raindrop-frame rapidity with ZERO velocity jump!
+            if shuttle.gp_active_body != Some(gp_ent) {
+                let v_coord_rel = rel_state.velocity - body_vel;
+                let raw_v_loc = v_coord_rel - v_river_start;
+                shuttle.gp_local_rapidity = if raw_v_loc.length() < 0.999_999 * config.c {
+                    crate::relativity::rapidity_from_velocity(raw_v_loc, config.c)
+                } else {
+                    crate::relativity::exact_relative_rapidity(
+                        rel_state.rapidity,
+                        rel_state.velocity,
+                        rel_state.beta,
+                        rel_state.gamma,
+                        body_vel + v_river_start,
+                        config.c,
+                    )
+                };
+                shuttle.gp_active_body = Some(gp_ent);
+                shuttle.gp_singularity_warning = false;
+            }
+
+            let mut u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
+            let mut v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
+            let mut hovered_by_dampers = false;
+
+            // Physical river-aware Emergency Retro-Brake `[X]`:
+            // - Outside the horizon (`r > 1.005 r_s` and `|v_river| < 0.999 c`), dampers can fight
+            //   the river to hover (`v_coord -> 0`, i.e., `v_loc -> -v_river`).
+            // - Inside the Event Horizon (`r <= 1.005 r_s` or `|v_river| >= 0.999 c`), hovering is
+            //   physically impossible — dampers can only zero excess local motion while the superluminal
+            //   spacetime river continues sweeping the ship inexorably inward!
+            if shuttle.braking_active {
+                let brake_factor = (-4.0 * d_tau).exp();
+                let can_hover = r_start > r_s * 1.005 && v_river_start.length() < 0.999 * config.c;
+                if can_hover && !shuttle.brake_to_universal {
+                    let v_coord_now = v_loc + v_river_start;
+                    let v_coord_new = v_coord_now * brake_factor;
+                    let mut v_loc_new = v_coord_new - v_river_start;
+                    if v_loc_new.length() >= 0.999_999 * config.c {
+                        v_loc_new = v_loc_new.normalize() * (0.999_999 * config.c);
+                    }
+                    shuttle.gp_local_rapidity =
+                        crate::relativity::rapidity_from_velocity(v_loc_new, config.c);
+                    u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
+                    v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
+                    hovered_by_dampers = true;
+                } else {
+                    shuttle.gp_local_rapidity *= brake_factor;
+                    u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
+                    v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
+                }
+            }
+
+            let (new_rel_hi, new_rel_lo, new_u_loc, hit_core) = if hovered_by_dampers {
+                let v_coord_hover = v_loc + v_river_start;
+                let mut r_hi = rel_hi_start;
+                let mut r_lo = rel_lo_start;
+                crate::coords::add_compensated_dvec3(&mut r_hi, &mut r_lo, v_coord_hover * dt_coordinate);
+                (r_hi, r_lo, u_loc, false)
+            } else {
+                // Weak-field tidal perturbation from any secondary bodies (e.g., Star S2 near Sgr A*)
+                let mut ext_accel = DVec3::ZERO;
+                for (other_ent, o_upos, o_body, o_vel_opt, _, _, _, _, _) in celestial_query.iter() {
+                    if other_ent == gp_ent || o_body.mass_kg <= 0.0 {
+                        continue;
+                    }
+                    let o_vel = o_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+                    let o_pos = o_upos.0 - o_vel * (0.5 * dt_coordinate);
+                    let rel_o = crate::coords::relative_pos_compensated(
+                        o_pos,
+                        upos.0,
+                        shuttle.position_residual,
+                    );
+                    ext_accel += crate::relativity::paczynski_wiita_gravity(
+                        DVec3::ZERO,
+                        rel_o,
+                        o_body.mass_kg,
+                        o_body.physical_radius,
+                        config.c,
+                    );
+                }
+                if ext_accel.length_squared() > 1e-18 {
+                    u_loc += ext_accel * dt_coordinate;
+                }
+
+                let v_coord_start = v_loc + v_river_start;
+                let omega_ang = (rel_start.cross(v_coord_start).length() / (r_start * r_start))
+                    .max((v_coord_start.length() / r_start) * 0.5);
+                let dr_sub = (v_coord_start.length() * dt_coordinate / (0.02 * r_start)).ceil();
+                let ang_sub = (omega_ang * dt_coordinate / 0.04).ceil();
+                let substeps = dr_sub.max(ang_sub).clamp(1.0, 2048.0) as usize;
+
+                crate::relativity::gp_step_rk4(
+                    rel_hi_start,
+                    rel_lo_start,
+                    u_loc,
+                    r_s,
+                    kerr_spin,
+                    spin_axis,
+                    config.c,
+                    dt_coordinate,
+                    substeps,
+                    eff_is_bh,
+                )
+            };
+
+            // Reconstruct exact 106-bit universal position at end of step
+            upos.0 = body_pos_end;
+            shuttle.position_residual = DVec3::ZERO;
+            crate::coords::add_compensated_dvec3(&mut upos.0, &mut shuttle.position_residual, new_rel_hi);
+            crate::coords::add_compensated_dvec3(&mut upos.0, &mut shuttle.position_residual, new_rel_lo);
+
+            let new_rel = new_rel_hi + new_rel_lo;
+            let new_r = new_rel.length().max(r_s * crate::relativity::GP_CORE_CUTOFF_RS);
+            shuttle.gp_local_rapidity = crate::relativity::u_loc_to_rapidity(new_u_loc, config.c);
+            let v_loc_new = crate::relativity::u_loc_to_v_loc(new_u_loc, config.c);
+            let v_river_new = crate::relativity::gp_river_velocity(
+                new_rel, r_s, kerr_spin, spin_axis, config.c,
+            );
+            let v_coord_rel_new = v_loc_new + v_river_new;
+            shuttle.gp_coord_velocity = v_coord_rel_new;
+            shuttle.gp_singularity_warning = hit_core || (eff_is_bh && new_r <= r_s * 0.05);
+            shuttle.current_grav_accel =
+                (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (new_r * new_r);
+
+            // Synchronize `rel_state` using exact 3D Lorentz composition (`ζ_loc ⊕ v_river_eff ⊕ v_body`):
+            // - Strictly subluminal (`β < 1`) everywhere — NEVER spikes to fake `γ = 200+` when Galilean
+            //   `v_loc + v_river` crosses `c` at `r = 22 r_s`, and NEVER snaps abruptly back to `ζ_loc`!
+            // - Cancels identically to `0` when hovering statically outside the horizon (`v_loc = -v_river`).
+            // - At the singularity core floor (`hit_core == true`), locks cleanly to `0` (stationary at core).
+            if hit_core {
+                rel_state.rapidity = DVec3::ZERO;
+            } else {
+                rel_state.rapidity = crate::relativity::gp_compose_observed_rapidity(
+                    shuttle.gp_local_rapidity,
+                    v_river_new,
+                    body_vel,
+                    config.c,
+                );
+            }
+            rel_state.update_from_rapidity(config.c);
+            return;
+        }
+    }
+
+    // Left strong-field zone (or landed / in autopilot): clear GP chart cleanly with zero jump
+    if shuttle.gp_active_body.is_some() {
+        shuttle.gp_active_body = None;
+        shuttle.gp_local_rapidity = DVec3::ZERO;
+        shuttle.gp_coord_velocity = DVec3::ZERO;
+        shuttle.gp_singularity_warning = false;
+    }
+
     // During free-fall coasting (including AlignOnly `F`, which fires no main thrusters),
     // use exact 2nd-order symplectic Drift-Kick-Drift Leapfrog at midpoint `t + 0.5 * dt_coordinate`.
     // During powered thrust / braking / Hyperdrive / Lorentz, evaluate gravity at consistent
@@ -640,23 +1041,29 @@ pub(crate) fn resolve_surface_collisions(
         if body.physical_radius <= 0.0 {
             continue;
         }
-        // Event Horizons and Wormhole throats are NOT solid surfaces!
+        // Event Horizons (including Neutron Stars collapsed under low custom `c`) and Wormhole throats are NOT solid surfaces!
         if let Some(compact) = compact_opt {
             if compact.kind == crate::gr::CompactObjectKind::Wormhole {
                 continue;
             }
-            if compact.kind == crate::gr::CompactObjectKind::BlackHole {
+            let r_s_live = compact.schwarzschild_radius_m(config.c);
+            let eff_is_bh = compact.kind == crate::gr::CompactObjectKind::BlackHole
+                || (compact.kind == crate::gr::CompactObjectKind::NeutronStar
+                    && r_s_live >= body.physical_radius);
+            if eff_is_bh {
                 let rel_bh = -crate::coords::relative_pos_compensated(
                     body_upos.0,
                     upos.0,
                     shuttle.position_residual,
                 );
                 let dist_bh = rel_bh.length();
-                let sing_core_r = (body.physical_radius * 0.04).max(1_000.0);
+                let sing_core_r = (r_s_live * crate::relativity::GP_CORE_CUTOFF_RS).max(1_000.0);
                 if dist_bh < sing_core_r {
                     let out_n = if dist_bh > 1e-3 { rel_bh / dist_bh } else { DVec3::Y };
                     upos.0 = body_upos.0 + out_n * sing_core_r;
                     shuttle.position_residual = DVec3::ZERO;
+                    shuttle.gp_local_rapidity = DVec3::ZERO;
+                    shuttle.gp_singularity_warning = true;
                     rel_state.rapidity = DVec3::ZERO;
                     rel_state.update_from_rapidity(config.c);
                 }

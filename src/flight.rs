@@ -313,11 +313,16 @@ pub fn shuttle_time_system(
         }
 
         rel_state.proper_time += d_tau;
-        let grav_gamma = grav_field
-            .as_ref()
-            .map(|gf| gf.grav_gamma.max(1.0))
-            .unwrap_or(1.0);
-        let dt_coordinate = rel_state.gamma * grav_gamma * d_tau;
+        let dt_coordinate = if shuttle.gp_active_body.is_some() {
+            // Exact Gullstrand–Painlevé time relation: dT_GP = γ_loc * dτ (finite & smooth across r = r_s!)
+            shuttle.gp_local_rapidity.length().cosh().max(1.0) * d_tau
+        } else {
+            let grav_gamma = grav_field
+                .as_ref()
+                .map(|gf| gf.grav_gamma.max(1.0))
+                .unwrap_or(1.0);
+            rel_state.gamma * grav_gamma * d_tau
+        };
         rel_state.coordinate_time += dt_coordinate;
 
         if let Some(ref mut st) = step_state {
@@ -502,6 +507,16 @@ pub struct Shuttle {
     /// 106-bit double-double position accuracy at kilolight-year coordinates (eliminates f64 ULP
     /// freezing during slow-motion near RX J1856.5-3754 and Gaia BH1).
     pub position_residual: DVec3,
+    /// Active strong-field compact body (`r < 100 r_s`) currently integrated via the exact
+    /// horizon-penetrating Gullstrand–Painlevé / Kerr-Schild "River Model" integrator.
+    pub gp_active_body: Option<Entity>,
+    /// Local inertial raindrop-frame rapidity `ζ_loc` (`|v_loc| = c tanh(‖ζ_loc‖) < c` everywhere,
+    /// even inside `r < r_s` where the spacetime river exceeds `c`).
+    pub gp_local_rapidity: DVec3,
+    /// Body-relative Gullstrand–Painlevé coordinate velocity `v_coord = v_loc + v_river` (m/s).
+    pub gp_coord_velocity: DVec3,
+    /// True when the ship has reached the tidal singularity core floor (`r <= 0.05 r_s`) inside a Black Hole.
+    pub gp_singularity_warning: bool,
 }
 
 impl Default for Shuttle {
@@ -536,6 +551,10 @@ impl Default for Shuttle {
             prev_manual_brake: false,
             flight_plan: AutopilotFlightPlan::default(),
             position_residual: DVec3::ZERO,
+            gp_active_body: None,
+            gp_local_rapidity: DVec3::ZERO,
+            gp_coord_velocity: DVec3::ZERO,
+            gp_singularity_warning: false,
             thruster_forward: 0.0,
             thruster_strafe: 0.0,
             thruster_vertical: 0.0,
@@ -1376,6 +1395,10 @@ pub fn shuttle_input_system(
             };
             upos.0 = spawn_pos;
             shuttle.position_residual = DVec3::ZERO;
+            shuttle.gp_active_body = None;
+            shuttle.gp_local_rapidity = DVec3::ZERO;
+            shuttle.gp_coord_velocity = DVec3::ZERO;
+            shuttle.gp_singularity_warning = false;
             transform.rotation = spawn_rot;
             transform.translation = Vec3::ZERO;
             rel_state.rapidity = crate::relativity::rapidity_from_velocity(spawn_vel, config.c);
@@ -2806,68 +2829,88 @@ pub fn shuttle_input_system(
                 delta_rapidity = delta_rapidity.min(max_orbit_drap);
             }
 
-            rel_state.rapidity += thrust_dir * delta_rapidity;
+            let gp_manual_active = shuttle.gp_active_body.is_some()
+                && !matches!(
+                    shuttle.autopilot_mode,
+                    AutopilotMode::Hyperdrive | AutopilotMode::Lorentz | AutopilotMode::OrbitInsert
+                );
+            if gp_manual_active {
+                // Exact GR proper rocket thrust in the local Gullstrand–Painlevé inertial raindrop frame!
+                shuttle.gp_local_rapidity += thrust_dir * delta_rapidity;
+            } else {
+                rel_state.rapidity += thrust_dir * delta_rapidity;
+            }
             shuttle.current_proper_accel = proper_accel;
         } else {
             shuttle.current_proper_accel = 0.0;
         }
 
         // Active Emergency Retro-Brake (holding X), PreBraking, or Hyperdrive Warp Drop:
-        // Decelerates relative to local reference frame (target body if locked, closest body if within 10x radius, or deep space)
+        // Decelerates relative to local reference frame (target body if locked, closest body if within 10x radius, or deep space).
+        // When inside a Gullstrand–Painlevé strong-field river zone (`gp_active_body.is_some()`),
+        // linear braking is handled physically inside `step_gravity_and_position_integration` so
+        // dampers can hover outside `r > r_s` but CANNOT magically stop superluminal infall inside `r < r_s`!
+        let gp_handles_brake = shuttle.gp_active_body.is_some()
+            && !matches!(
+                shuttle.autopilot_mode,
+                AutopilotMode::Hyperdrive | AutopilotMode::Lorentz | AutopilotMode::OrbitInsert
+            );
         if shuttle.braking_active {
             let decay_k = 4.0; // Emergency dampers (identical across physical 'X', PreBraking, and Hyperdrive)
             let brake_factor = (-decay_k * d_tau).exp();
             shuttle.angular_velocity *= brake_factor as f32;
 
-            let is_close_station_prebrake = shuttle.autopilot_phase == AutopilotPhase::PreBraking
-                && nav.distance_m < 0.25 * config.c
-                && nav.target_entity.map_or(false, |te| {
-                    target_query
-                        .get(te)
-                        .ok()
-                        .and_then(|(_, b, _, _)| b)
-                        .map_or(false, |b| b.physical_radius < 1_000.0)
-                });
-            let ref_vel = if shuttle.brake_to_universal {
-                // Shift + X: Brake relative to the Sun (Universal Rest Frame)
-                DVec3::ZERO
-            } else if shuttle.autopilot_phase == AutopilotPhase::EmergencyBraking
-                || shuttle.autopilot_phase == AutopilotPhase::TerminalApproach
-                || shuttle.autopilot_phase == AutopilotPhase::Decelerating
-                || is_close_station_prebrake
-            {
-                // Destination arrival braking: decelerate relative to the locked target
-                if let Some(target_ent) = nav.target_entity {
-                    if let Ok((_, _, bv_opt, _)) = target_query.get(target_ent) {
-                        bv_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO)
+            if !gp_handles_brake {
+                let is_close_station_prebrake = shuttle.autopilot_phase == AutopilotPhase::PreBraking
+                    && nav.distance_m < 0.25 * config.c
+                    && nav.target_entity.map_or(false, |te| {
+                        target_query
+                            .get(te)
+                            .ok()
+                            .and_then(|(_, b, _, _)| b)
+                            .map_or(false, |b| b.physical_radius < 1_000.0)
+                    });
+                let ref_vel = if shuttle.brake_to_universal {
+                    // Shift + X: Brake relative to the Sun (Universal Rest Frame)
+                    DVec3::ZERO
+                } else if shuttle.autopilot_phase == AutopilotPhase::EmergencyBraking
+                    || shuttle.autopilot_phase == AutopilotPhase::TerminalApproach
+                    || shuttle.autopilot_phase == AutopilotPhase::Decelerating
+                    || is_close_station_prebrake
+                {
+                    // Destination arrival braking: decelerate relative to the locked target
+                    if let Some(target_ent) = nav.target_entity {
+                        if let Ok((_, _, bv_opt, _)) = target_query.get(target_ent) {
+                            bv_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO)
+                        } else {
+                            DVec3::ZERO
+                        }
                     } else {
                         DVec3::ZERO
                     }
                 } else {
-                    DVec3::ZERO
-                }
-            } else {
-                // Manual holding 'X' and PreBraking: brake relative to the dominant nearby celestial body
-                // (co-rotating with surface below 0.5 R ONLY during manual 'X', never during PreBraking).
-                resolve_local_reference_velocity(
-                    &upos,
-                    &shuttle,
-                    nav.target_entity,
-                    &celestial_query,
-                    shuttle.autopilot_phase != AutopilotPhase::PreBraking,
-                )
-            };
+                    // Manual holding 'X' and PreBraking: brake relative to the dominant nearby celestial body
+                    // (co-rotating with surface below 0.5 R ONLY during manual 'X', never during PreBraking).
+                    resolve_local_reference_velocity(
+                        &upos,
+                        &shuttle,
+                        nav.target_entity,
+                        &celestial_query,
+                        shuttle.autopilot_phase != AutopilotPhase::PreBraking,
+                    )
+                };
 
-            let v_rel = rel_state.velocity - ref_vel;
-            let new_v_rel = v_rel * brake_factor;
-            let new_v_shuttle = ref_vel + new_v_rel;
-            rel_state.rapidity = crate::relativity::rapidity_from_velocity(new_v_shuttle, config.c);
+                let v_rel = rel_state.velocity - ref_vel;
+                let new_v_rel = v_rel * brake_factor;
+                let new_v_shuttle = ref_vel + new_v_rel;
+                rel_state.rapidity = crate::relativity::rapidity_from_velocity(new_v_shuttle, config.c);
+            }
         }
 
         // Dual Spacetime Integration: dt = γ * dτ (synchronized with shuttle_time_system)
         let dt_coordinate = dt_coord_sync;
 
-        // --- RELATIVISTIC PSEUDO-NEWTONIAN GRAVITY & POSITION INTEGRATION ---
+        // --- RELATIVISTIC GRAVITY (GULLSTRAND–PAINLEVÉ / KERR–SCHILD & WEAK-FIELD) + POSITION INTEGRATION ---
         step_gravity_and_position_integration(
             &mut shuttle,
             &mut rel_state,
@@ -2878,6 +2921,7 @@ pub fn shuttle_input_system(
             &target_query,
             &celestial_query,
             user_active_thrust,
+            d_tau,
             dt_coordinate,
             dt_real_wall,
         );

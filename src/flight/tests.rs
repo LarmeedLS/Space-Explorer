@@ -6616,10 +6616,11 @@ fn test_step12_shared_relativistic_kinematics_freefall_probe_and_npc_ship() {
         "10 r_s probe g_emit must match sqrt(0.9) ≈ 0.9487, got {:.5}",
         orb_k.grav_redshift_factor
     );
-    let expected_orb_tau = 100.0 * expected_g_emit_10 / orb_k.gamma;
+    // Exact Schwarzschild GR circular-orbit proper time: dτ/dt = sqrt(1 - 3 r_s / (2 r)) = sqrt(0.85) ≈ 0.921954!
+    let expected_orb_tau = 100.0 * (1.0 - 1.5 * r_s / r_orb).sqrt();
     assert!(
-        (orb_k.proper_time - expected_orb_tau).abs() < 0.15,
-        "Orbiting probe proper time must combine SR + GR dilation: got {:.4}, expected {:.4}",
+        (orb_k.proper_time - expected_orb_tau).abs() < 0.05,
+        "Orbiting probe proper time must match exact Schwarzschild sqrt(1 - 3 r_s / (2r)): got {:.4}, expected {:.4}",
         orb_k.proper_time,
         expected_orb_tau
     );
@@ -6937,5 +6938,208 @@ fn test_lorentz_autopilot_to_star_s2_no_flip_stall_or_target_swap() {
         max_flip_tau > 0.5 && max_flip_tau < 4.4,
         "Midcourse 180° flip must complete well inside 4.5 s d_flip budget (took {:.2} s proper time)",
         max_flip_tau
+    );
+}
+
+#[test]
+fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezing() {
+    // End-to-end Phase 2 Step 2.1 verification:
+    // 1. Ship drifting slowly into Sagittarius A* crosses r = 1.0 r_s smoothly with ZERO bounce
+    //    and finite sky blueshift (~0.5x instead of 1,000x!).
+    // 2. Inside r < 1.0 r_s, even firing full outward boost (`25 Mm/s²`) cannot escape back outside r_s!
+    // 3. Spinning Sagittarius A* (`a* = 0.90`, +Y axis) visibly swirls the falling ship prograde (-Z).
+    // 4. Distant-observer `RelativisticKinematics` probe dropped from 2.5 r_s smoothly slows down
+    //    and freezes right outside r = r_s while its `grav_redshift_factor` drops toward 0!
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(crate::gr::GravitationalFieldState::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_millis(50));
+    app.insert_resource(time);
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn(win);
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let sgra_mass = 4.30e6 * crate::gr::SOLAR_MASS_KG;
+    let r_s = crate::gr::schwarzschild_radius_m(sgra_mass, c);
+    app.world_mut().spawn((
+        UniversalPosition(DVec3::ZERO),
+        crate::celestial::CelestialBody {
+            physical_radius: r_s,
+            mass_kg: sgra_mass,
+        },
+        crate::celestial::BodyVelocity(DVec3::ZERO),
+        crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
+            mass_kg: sgra_mass,
+            kerr_spin: 0.90,
+            accretion_inner_m: r_s * 1.25,
+            accretion_outer_m: r_s * 14.0,
+        },
+        crate::celestial::NavTarget {
+            name: "Sagittarius A*",
+            classification: "Supermassive Black Hole",
+            radius_m: r_s,
+        },
+        Transform::IDENTITY,
+    ));
+
+    // Spawn shuttle at r = 2.0 r_s along +X falling freely from rest at infinity (zero angular momentum
+    // L_z = 0 -> radial raindrop v_river), nose pointed +X (outward) for the post-crossing escape test.
+    let v_drop = crate::relativity::gp_river_velocity(DVec3::new(2.0 * r_s, 0.0, 0.0), r_s, 0.90, DVec3::Y, c);
+    let mut init_rel = RelativisticState::default();
+    init_rel.rapidity = crate::relativity::rapidity_from_velocity(v_drop, c);
+    init_rel.update_from_rapidity(c);
+    let outward_rot = target_rotation_facing(Vec3::X, Vec3::Y, Vec3::Z);
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            init_rel,
+            UniversalPosition(DVec3::new(2.0 * r_s, 0.0, 0.0)),
+            Transform::from_rotation(outward_rot),
+        ))
+        .id();
+
+    // Spawn external ballistic probe at r = 2.0 r_s falling inward at -0.50 c
+    let probe_ent = app
+        .world_mut()
+        .spawn((
+            crate::relativity::RelativisticKinematics::from_velocity(
+                DVec3::new(-0.50 * c, 0.0, 0.0),
+                c,
+            ),
+            UniversalPosition(DVec3::new(2.0 * r_s, 0.0, 0.0)),
+            crate::coords::UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::new(-0.50 * c, 0.0, 0.0)),
+        ))
+        .id();
+
+    app.add_systems(
+        Update,
+        (
+            crate::gr::gravitational_field_system,
+            shuttle_time_system,
+            shuttle_input_system,
+            relativistic_kinematics_system,
+        )
+            .chain(),
+    );
+
+    // Phase A: Free-fall across r = 1.0 r_s — radius must decrease monotonically (ZERO bounce!)
+    let mut prev_r = 2.0 * r_s;
+    let mut crossed_horizon = false;
+    let mut sky_shift_at_crossing = 0.0_f64;
+
+    for _ in 0..2500 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+
+        let p = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0
+            + app.world().get::<Shuttle>(shuttle_ent).unwrap().position_residual;
+        let r = p.length();
+        assert!(
+            r <= prev_r + 1.0,
+            "Paczyński-Wiita bounce detected! Radius jumped outward from {:.4} r_s to {:.4} r_s",
+            prev_r / r_s,
+            r / r_s
+        );
+        prev_r = r;
+
+        if r < 0.85 * r_s {
+            crossed_horizon = true;
+            let gf = app.world().resource::<crate::gr::GravitationalFieldState>();
+            sky_shift_at_crossing = gf.sky_blueshift_factor;
+            assert!(gf.inside_event_horizon, "HUD must flag inside_event_horizon at r < r_s");
+            assert!(gf.gp_active, "Gullstrand–Painlevé river mode must be active inside 100 r_s");
+            // Verify Lense–Thirring frame dragging swirled the zero-angular-momentum ship prograde into -Z!
+            assert!(
+                p.z < -0.05 * r_s,
+                "Spinning Sagittarius A* (a*=0.90) must drag falling ship prograde into -Z (got z={:.5} r_s)",
+                p.z / r_s
+            );
+            break;
+        }
+    }
+    assert!(crossed_horizon, "Ship must smoothly cross Event Horizon r = 1.0 r_s in free fall");
+    assert!(
+        sky_shift_at_crossing > 0.1 && sky_shift_at_crossing < 5.0,
+        "Free-falling sky frequency shift across r = r_s must remain finite (~0.5x–2x, NOT 1000x!), got {:.3}",
+        sky_shift_at_crossing
+    );
+
+    // Phase B: Inside Event Horizon (r ~ 0.85 r_s), engage FULL OUTWARD BOOST (`W + Shift`, 25 Mm/s²):
+    // Even at full rocket thrust outward, superluminal river (`|v_river| > c`) MUST prevent escape!
+    let r_before_boost = prev_r;
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.press(KeyCode::KeyW);
+        kb.press(KeyCode::ShiftLeft);
+    }
+    for _ in 0..40 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+    let r_after_boost = (app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0
+        + app.world().get::<Shuttle>(shuttle_ent).unwrap().position_residual)
+        .length();
+    assert!(
+        r_after_boost < r_before_boost,
+        "Inside Event Horizon, even full outward boost MUST NOT escape (before={:.4} r_s, after={:.4} r_s)",
+        r_before_boost / r_s,
+        r_after_boost / r_s
+    );
+
+    // Phase C: Advance additional distant-observer coordinate time so the external probe plunges
+    // close to r = r_s — verify it asymptotically freezes strictly outside r = r_s and strongly redshifts!
+    app.world_mut()
+        .resource_mut::<RelativisticConfig>()
+        .time_scale = 10.0;
+    for _ in 0..800 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+    let probe_p = app.world().get::<UniversalPosition>(probe_ent).unwrap().0
+        + app
+            .world()
+            .get::<crate::coords::UniversalPositionResidual>(probe_ent)
+            .unwrap()
+            .0;
+    let probe_k = app
+        .world()
+        .get::<crate::relativity::RelativisticKinematics>(probe_ent)
+        .unwrap();
+    let probe_r = probe_p.length();
+    assert!(
+        probe_r >= r_s && probe_r < 1.15 * r_s,
+        "Distant-observer infalling probe must asymptotically approach and freeze outside r = r_s (got {:.4} r_s)",
+        probe_r / r_s
+    );
+    assert!(
+        probe_k.grav_redshift_factor < 0.40,
+        "Distant-observer infalling probe must strongly redshift near horizon (got g_emit={:.4})",
+        probe_k.grav_redshift_factor
     );
 }

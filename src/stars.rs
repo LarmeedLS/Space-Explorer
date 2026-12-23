@@ -2020,7 +2020,7 @@ pub fn starfield_optics_system(
 
     let grav_blueshift = grav_field
         .as_ref()
-        .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
+        .map(|gf| gf.sky_blueshift_factor.clamp(0.15, 20.0) as f32)
         .unwrap_or(1.0);
     let ship_pos_ly = shuttle_upos_opt
         .map(|u| (u.0 / crate::gr::LIGHT_YEAR_METERS).as_vec3())
@@ -2426,7 +2426,7 @@ pub fn unified_sky_update_system(
         params
             .grav_field
             .as_ref()
-            .map(|gf| gf.sky_blueshift_factor.clamp(1.0, 20.0) as f32)
+            .map(|gf| gf.sky_blueshift_factor.clamp(0.15, 20.0) as f32)
             .unwrap_or(1.0)
     } else {
         1.0
