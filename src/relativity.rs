@@ -2009,24 +2009,52 @@ impl FromWorld for PlanckSpectralLut {
     }
 }
 
-impl PlanckSpectralLut {
-    /// Precomputes the `256 × 1` `Rgba32Float` exact CIE 1931 Planckian LUT (`4 KB` VRAM) in `< 0.2 ms`.
-    pub fn build(images: &mut Assets<Image>) -> Self {
+/// Cached 256-entry CPU mirror of the exact CIE 1931 Planckian Spectral LUT (`300 K .. 200,000 K`),
+/// initialized once on first use so CPU stellar lighting matches `assets/shaders/spectral.wgsl` bit-for-bit.
+fn cpu_planck_lut() -> &'static [Vec4; PLANCK_LUT_SIZE] {
+    static LUT: std::sync::OnceLock<[Vec4; PLANCK_LUT_SIZE]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
         let (_, ln_y_sol) = integrate_planck_cie1931_f64(5778.0);
         let t_min = PLANCK_LUT_T_MIN as f64;
         let t_max = PLANCK_LUT_T_MAX as f64;
         let ratio = t_max / t_min;
-
-        let mut entries = Vec::with_capacity(PLANCK_LUT_SIZE);
-        let mut bytes = Vec::with_capacity(PLANCK_LUT_SIZE * 16);
-
-        for i in 0..PLANCK_LUT_SIZE {
+        let mut table = [Vec4::ZERO; PLANCK_LUT_SIZE];
+        for (i, slot) in table.iter_mut().enumerate() {
             let u = (i as f64) / ((PLANCK_LUT_SIZE - 1) as f64);
             let temp_k = t_min * ratio.powf(u);
             let (rgb, ln_y_abs) = integrate_planck_cie1931_f64(temp_k);
             let ln_y_rel = (ln_y_abs - ln_y_sol) as f32;
-            let v = Vec4::new(rgb.x, rgb.y, rgb.z, ln_y_rel);
-            entries.push(v);
+            *slot = Vec4::new(rgb.x, rgb.y, rgb.z, ln_y_rel);
+        }
+        table
+    })
+}
+
+/// Samples `(peak_norm_r, peak_norm_g, peak_norm_b, ln_y_vis_rel_sol)` on the CPU identically to
+/// `assets/shaders/spectral.wgsl::spectral_sample_planck_lut`.
+pub fn sample_planck_lut_cpu(temp_k: f32) -> Vec4 {
+    let entries = cpu_planck_lut();
+    let t = temp_k.clamp(PLANCK_LUT_T_MIN, 1.0e12);
+    if t >= PLANCK_LUT_T_MAX {
+        let last = entries[PLANCK_LUT_SIZE - 1];
+        let f = PLANCK_LUT_T_MAX / t;
+        let rgb = PLANCK_RJ_PEAK_RGB.lerp(last.truncate(), f);
+        let ln_y = last.w + (t / PLANCK_LUT_T_MAX).ln();
+        return rgb.extend(ln_y);
+    }
+    let pos = ((t.log2() - PLANCK_LUT_LOG2_MIN) * PLANCK_LUT_INV_LOG2_SPAN)
+        .clamp(0.0, (PLANCK_LUT_SIZE - 1) as f32 - 1e-4);
+    let idx = pos as usize;
+    let frac = pos - (idx as f32);
+    entries[idx].lerp(entries[idx + 1], frac)
+}
+
+impl PlanckSpectralLut {
+    /// Precomputes the `256 × 1` `Rgba32Float` exact CIE 1931 Planckian LUT (`4 KB` VRAM) in `< 0.2 ms`.
+    pub fn build(images: &mut Assets<Image>) -> Self {
+        let entries = cpu_planck_lut().to_vec();
+        let mut bytes = Vec::with_capacity(PLANCK_LUT_SIZE * 16);
+        for v in &entries {
             bytes.extend_from_slice(&v.x.to_le_bytes());
             bytes.extend_from_slice(&v.y.to_le_bytes());
             bytes.extend_from_slice(&v.z.to_le_bytes());
@@ -2192,54 +2220,44 @@ pub fn spectral_reflected_sunlight_rgb(albedo_rgb: Vec3, total_doppler: f32) -> 
 /// Computes the Doppler-shifted blackbody color and relativistic radiance amplification
 /// for a primary star or blackbody emitter of resting temperature T_0 (e.g. Sol or background stars).
 ///
-/// Chromatic adaptation: In the observer's rest frame (doppler = 1.0), the star's rest temperature
-/// establishes the observer's white reference point, returning pure brilliant white (1.0, 1.0, 1.0).
-/// When blueshifted (doppler > 1.0), it shifts smoothly into diamond blue-white and electric sapphire blue.
-/// When redshifted (doppler < 1.0), it shifts smoothly into golden, orange, deep ruby red, and smoothly fades to black.
-pub fn blackbody_star_doppler(rest_temp_kelvin: f32, doppler: f32) -> (LinearRgba, f32) {
+/// Computes exact CIE 1931 Planckian Doppler chromaticity and Liouville visible-band
+/// specific-intensity scaling (`Y_vis(D * T_0) / Y_vis(T_0)`) for directional starlight,
+/// matching `assets/shaders/sun.wgsl` (`spectral_star_hdr_from_lut`) 1:1.
+///
+/// - At rest (`doppler = 1.0`): returns `rest_tint` and `1.0`.
+/// - When blueshifted (`doppler > 1.0`): shifts smoothly to hot blue-white and brightens.
+/// - When redshifted (`doppler < 1.0`): shifts smoothly through orange/deep red and applies
+///   the exact Wien exponential visible-band extinction so hull reflections fade to black
+///   in lockstep with the visible stellar photosphere.
+pub fn blackbody_star_doppler_tinted(
+    rest_tint: LinearRgba,
+    rest_temp_kelvin: f32,
+    doppler: f32,
+) -> (LinearRgba, f32) {
     let d = doppler.max(0.0);
-    let shifted_temp = d * rest_temp_kelvin;
+    let t_eff = d * rest_temp_kelvin;
+    if t_eff <= PLANCK_LUT_T_MIN {
+        return (LinearRgba::new(0.0, 0.0, 0.0, 1.0), 0.0);
+    }
 
-    // Relativistic beaming factor I' / I = D^3
-    let beaming = d * d * d;
+    let s_rest = sample_planck_lut_cpu(rest_temp_kelvin);
+    let s_eff = sample_planck_lut_cpu(t_eff);
 
-    // Continuous infrared extinction: as temperature drops into the infrared (< 1,800 K),
-    // visible radiance smoothly decays to zero without any sudden cliff edges.
-    let infrared_fade = if shifted_temp < 1800.0 {
-        let x = (shifted_temp / 1800.0).clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
-    } else {
-        1.0
-    };
+    let rest_v = Vec3::new(rest_tint.red, rest_tint.green, rest_tint.blue);
+    let shift_blend = (d.max(1e-4).ln().abs() * 3.5).clamp(0.0, 1.0);
+    let chroma = rest_v.lerp(s_eff.truncate(), shift_blend);
+    let liouville_ratio = (s_eff.w - s_rest.w).clamp(-45.0, 20.0).exp();
 
-    let base_color = blackbody_temperature_to_linear_rgb(rest_temp_kelvin);
-    let shifted_color = blackbody_temperature_to_linear_rgb(shifted_temp.max(300.0));
+    (
+        LinearRgba::new(chroma.x, chroma.y, chroma.z, 1.0),
+        liouville_ratio.min(180.0),
+    )
+}
 
-    let r_ratio = if base_color.red > 1e-4 {
-        shifted_color.red / base_color.red
-    } else {
-        1.0
-    };
-    let g_ratio = if base_color.green > 1e-4 {
-        shifted_color.green / base_color.green
-    } else {
-        1.0
-    };
-    let b_ratio = if base_color.blue > 1e-4 {
-        shifted_color.blue / base_color.blue
-    } else {
-        1.0
-    };
-
-    let peak = r_ratio.max(g_ratio).max(b_ratio).max(1e-4);
-    let normalized_color = LinearRgba::new(
-        (r_ratio / peak) * infrared_fade,
-        (g_ratio / peak) * infrared_fade,
-        (b_ratio / peak) * infrared_fade,
-        1.0,
-    );
-
-    (normalized_color, beaming.min(180.0))
+/// Chromatic-adapted stellar Doppler shift using white `(1, 1, 1)` as the observer's rest reference
+/// (matches Sol's rest white point in `sun.wgsl`).
+pub fn blackbody_star_doppler(rest_temp_kelvin: f32, doppler: f32) -> (LinearRgba, f32) {
+    blackbody_star_doppler_tinted(LinearRgba::WHITE, rest_temp_kelvin, doppler)
 }
 
 /// Computes the continuous spectral color modulation, radiance amplification, and reflectance scale
@@ -2703,17 +2721,39 @@ mod tests {
         assert!(col_red.green > col_red.blue);
         assert!(beaming_red < 0.5);
 
-        // Extreme redshift (D = 0.104, gamma ≈ 4.85 receding from Sol):
-        // Sol radiance must smoothly decay into infrared without cliff-edge step functions
-        let (col_gamma_485, beaming_gamma_485) = blackbody_star_doppler(5778.0, 0.104);
-        assert!(col_gamma_485.red < 0.35, "At gamma ≈ 4.85, red must be faded into infrared");
-        assert!(col_gamma_485.red > 0.15, "At gamma ≈ 4.85, red must still be continuously visible ember");
-        assert!(beaming_gamma_485 < 0.002);
+        // Receding from Sol at 75% c (D ≈ 0.378, T ≈ 2,184 K) and 87% c (D ≈ 0.264, T ≈ 1,528 K):
+        // Exact Planck visible-band Wien extinction must dim hull light in lockstep with `sun.wgsl`
+        // so an invisible redshifted Sol never casts a bright orange reflection on the hull.
+        let (col_75c, beaming_75c) = blackbody_star_doppler(5778.0, 0.378);
+        assert!(col_75c.red > col_75c.green && col_75c.green > col_75c.blue);
+        assert!(
+            beaming_75c < 0.002,
+            "At 75% c receding (2,184 K), Planck visible-band luminance must be < 0.2% of rest, got {}",
+            beaming_75c
+        );
 
-        // Near-complete infrared extinction (D = 0.01):
+        let (_col_87c, beaming_87c) = blackbody_star_doppler(5778.0, 0.264);
+        assert!(
+            beaming_87c < 5e-5,
+            "At 87% c receding (1,528 K), Sol is visually dark and hull reflection must be < 0.005%, got {}",
+            beaming_87c
+        );
+
+        // Near-complete infrared extinction (D = 0.01 -> T = 57.8 K <= 300 K cutoff):
         let (col_dark, beaming_dark) = blackbody_star_doppler(5778.0, 0.01);
-        assert!(col_dark.red < 0.001);
-        assert!(beaming_dark < 0.0001);
+        assert_eq!(col_dark.red, 0.0);
+        assert_eq!(beaming_dark, 0.0);
+
+        // Hot B0V Star S2 (28,500 K, sapphire-blue at rest) receding at D = 0.15 (T_eff = 4,275 K):
+        // Must shift cleanly to warm golden-orange instead of multiplying blue * orange into grey.
+        let s2_rest = blackbody_temperature_to_linear_rgb(28_500.0);
+        let (s2_red, s2_beam) = blackbody_star_doppler_tinted(s2_rest, 28_500.0, 0.15);
+        assert!(
+            s2_red.red > s2_red.green && s2_red.green > s2_red.blue && s2_beam < 0.01,
+            "Redshifted Star S2 (4,275 K) must shift cleanly to warm golden-orange, got {:?} (beam={})",
+            s2_red,
+            s2_beam
+        );
     }
 
     #[test]

@@ -1546,12 +1546,10 @@ pub fn sun_light_tracking_system(
                     } else {
                         1.0_f32
                     };
-                    let (shift_c, b) = crate::relativity::blackbody_star_doppler(star_temp_k, d);
-                    let tinted = LinearRgba::new(
-                        star_rest_col.red * shift_c.red,
-                        star_rest_col.green * shift_c.green,
-                        star_rest_col.blue * shift_c.blue,
-                        1.0,
+                    let (tinted, b) = crate::relativity::blackbody_star_doppler_tinted(
+                        star_rest_col,
+                        star_temp_k,
+                        d,
                     );
                     (tinted, b.clamp(0.0, 4.0))
                 } else {
