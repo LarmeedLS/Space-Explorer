@@ -528,7 +528,7 @@ fn star_relativistic_beaming_ex(
     return low_beam * high_boost * ultra_uv_ease;
 }
 
-// Standard catalog-star beaming envelope shared by `starfield.wgsl` and `gr_compact.wgsl`.
+// Standard catalog-star beaming envelope shared by `starfield.wgsl` and `unified_sky_common.wgsl`.
 fn star_relativistic_beaming(raw_doppler: f32) -> f32 {
     return star_relativistic_beaming_ex(raw_doppler, 12.0, 1.45, 50.0, 1200.0, 2500.0);
 }

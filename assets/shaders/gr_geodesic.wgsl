@@ -384,7 +384,7 @@ fn sample_sphere_star_layer(
 
 /// Evaluates the SINGLE unified, 100% seamless ray-traced celestial starfield along a rest-frame
 /// unit direction `dir` with frequency shift `d_total` and pixel rest-frame angular footprint `px_rest_rad`.
-/// Identical across open space (`starfield.wgsl`) and curved GR spacetime (`gr_compact.wgsl`)!
+/// Identical across open space (`starfield.wgsl`) and curved GR spacetime (`unified_sky_curved.wgsl`)!
 fn sample_unified_starfield(dir: vec3<f32>, theme: f32, d_total: f32, px_rest_rad: f32) -> vec3<f32> {
     let d = normalize(dir);
     let seed_off = vec3<f32>(theme * 101.0, theme * 37.0, 0.0);

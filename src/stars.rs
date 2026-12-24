@@ -220,93 +220,8 @@ pub const GALACTIC_CENTER_DIR: Vec3 = Vec3::new(-0.054876, -0.096477, 0.993821);
 /// Exact J2000 Galactic East / rotation direction (`l = 90°, b = 0°`, toward Cygnus; `GALACTIC_NORTH × GALACTIC_CENTER_DIR`).
 pub const GALACTIC_EAST_DIR: Vec3 = Vec3::new(0.494109, 0.862286, 0.110991);
 
-/// Tag component for the true Cosmic Microwave Background (CMB) thermal blackbody dome.
-/// In the cosmic rest frame, the CMB is isotropic 2.7255 K microwave radiation (invisible).
-/// At extreme relativistic Lorentz factors (gamma > 90), Doppler boosting shifts the forward apex
-/// into near-infrared and visible red ember (T >= 500 K) -> fiery orange -> solar incandescent white -> sapphire blue.
-#[derive(Component)]
-pub struct RealCmbDome;
-
-/// Custom GPU Material for the Relativistic Cosmic Microwave Background (CMB) thermal blackbody sky sphere.
-/// Evaluates per-pixel relativistic Doppler temperature and solar-calibrated HDR blackbody radiance in WGSL,
-/// pinned to the infinite Reversed-Z far plane so planets and spacecraft naturally occlude the CMB.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-pub struct RealCmbMaterial {
-    #[uniform(0)]
-    pub uniform_data: CmbUniformData,
-}
-
-/// 80-byte 16-byte-aligned uniform buffer for the unified Diffuse Milky Way & Cosmic Continuum sky dome
-#[derive(ShaderType, Debug, Clone, Copy, Default, PartialEq)]
-pub struct CmbUniformData {
-    pub flight_dir: Vec3,
-    pub beta: f32,
-    pub gamma: f32,
-    pub d_apex: f32,
-    pub visor_scale: f32,
-    pub aberration_enabled: u32,
-    /// XYZ = precomputed forward-apex cosmic continuum HDR (`eval_cosmic_continuum(flight_dir, d_apex, visor_scale)`),
-    /// W = smooth glare blend factor `comp_t` (`0.0` for `gamma <= 120`, `1.0` for `gamma >= 3000`).
-    pub apex_hdr_and_comp_t: Vec4,
-    /// XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor `[0, 1]`.
-    pub mw_center_and_bulge: Vec4,
-    /// X = diffuse Milky Way exposure visibility (`star_vis * mw_visor_tint * height_atten`),
-    /// Y = observer gravitational sky blueshift (`>= 1.0`),
-    /// Z = apparent galactic plane vertical tilt `sin(b_offset)` from Z height above disk,
-    /// W = `1.0` if relativistic Doppler shift is enabled, `0.0` otherwise.
-    pub mw_exposure_and_flags: Vec4,
-}
-
-impl Material for RealCmbMaterial {
-    fn vertex_shader() -> ShaderRef {
-        "shaders/cmb.wgsl".into()
-    }
-
-    fn fragment_shader() -> ShaderRef {
-        "shaders/cmb.wgsl".into()
-    }
-
-    fn alpha_mode(&self) -> AlphaMode {
-        // Render in the Opaque pass (same as RelativisticStarMaterial) BEFORE transparent GR lensing
-        // halos and planetary rings! Specialize() keeps additive (One, One) blending + depth_write=false
-        // + GreaterEqual depth test at Z=0 so opaque foreground planets occlude it while GR lensing
-        // halos cleanly replace the unbent Milky Way via premultiplied alpha with zero double-add seam!
-        AlphaMode::Opaque
-    }
-
-    fn specialize(
-        _pipeline: &MaterialPipeline<Self>,
-        descriptor: &mut RenderPipelineDescriptor,
-        _layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialPipelineKey<Self>,
-    ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
-        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
-            if let Some(target) = target {
-                target.blend = Some(BlendState {
-                    color: BlendComponent {
-                        src_factor: BlendFactor::One,
-                        dst_factor: BlendFactor::One,
-                        operation: BlendOperation::Add,
-                    },
-                    alpha: BlendComponent {
-                        src_factor: BlendFactor::One,
-                        dst_factor: BlendFactor::One,
-                        operation: BlendOperation::Add,
-                    },
-                });
-            }
-        }
-        if let Some(ds) = descriptor.depth_stencil.as_mut() {
-            ds.depth_write_enabled = false;
-            ds.depth_compare = CompareFunction::GreaterEqual;
-        }
-        Ok(())
-    }
-}
-
 /// Solar-calibrated HDR radiance multiplier for a CMB blackbody temperature T (in Kelvin).
-/// Mirrors `cmb_blackbody_hdr_radiance` in `assets/shaders/cmb.wgsl`:
+/// Mirrors the CMB blackbody brightness ramp in `assets/shaders/cosmic_sky.wgsl`:
 /// - Below 500 K: 0.0 (invisible microwave / far-infrared)
 /// - 500 K..1,600 K: deep crimson / ruby ember emerging smoothly from infrared
 /// - ~1,800 K+: crosses camera Bloom prefilter threshold (1.8), producing warm incandescent glow
@@ -334,8 +249,8 @@ pub fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
 }
 
 /// CPU counterpart of `cosmic_sky.wgsl::eval_cosmic_continuum` used to precompute the per-frame
-/// constant forward-apex HDR radiance once on the CPU (instead of re-evaluating 16-band Planck
-/// blackbody integration on every glare pixel of `cmb.wgsl` at `gamma > 120`).
+/// constant forward-apex HDR radiance once on the CPU (instead of re-evaluating Planck
+/// blackbody integration on every glare pixel of `unified_sky_common.wgsl` at `gamma > 120`).
 pub fn eval_cosmic_continuum_cpu(rest_dir: Vec3, d_local: f32, visor_scale: f32) -> Vec3 {
     if d_local <= 24.0 || visor_scale <= 0.0 {
         return Vec3::ZERO;
@@ -390,7 +305,7 @@ pub fn eval_cosmic_continuum_cpu(rest_dir: Vec3, d_local: f32, visor_scale: f32)
 }
 
 /// Computes the exact relativistic CMB Doppler factor D(theta) for a viewing direction `dir`
-/// relative to `flight_dir`. Mirrors the per-pixel Einstein math in `assets/shaders/cmb.wgsl`:
+/// relative to `flight_dir`. Mirrors the per-pixel Einstein math in `assets/shaders/unified_sky_common.wgsl`:
 /// - Aberration ON:  D(theta') = 1 / [1 / (gamma*(1+beta)) + 2 * gamma * beta * sin^2(theta'/2)]
 /// - Aberration OFF: D(theta0) = gamma * (1 + beta * cos(theta0))
 pub fn cmb_local_doppler_factor(
@@ -472,10 +387,9 @@ impl Material for RelativisticStarMaterial {
     }
 
     fn alpha_mode(&self) -> AlphaMode {
-        // Queue the 12,000-star skybox in `Opaque3d` (with additive BlendState & `depth_write = false`
-        // below!) so it ALWAYS renders BEFORE `Transparent3d` (`GrCompactObjectMaterial`). That allows
-        // Black Hole & Neutron Star gravitational lenses (`One, OneMinusSrcAlpha`) to cross-fade
-        // smoothly over the real background starfield with ZERO hard depth-buffer cutout!
+        // Queue the 24,000-star pinpoint skybox in `Opaque3d` (with additive BlendState & `depth_write = false`
+        // below!) so it commutes order-independently with `UnifiedSkyFlatDome` and hides atomically when
+        // `UnifiedSkyCurvedDome` takes over inside compact-object lensing wells!
         AlphaMode::Opaque
     }
 
@@ -643,7 +557,7 @@ pub const TOTAL_GALAXY_STAR_COUNT: usize = 24_000;
 
 /// Single star in the unified 24,000-star 3D Milky Way catalog shared 1:1 between the open-sky
 /// billboard mesh (`starfield.wgsl`), ship reflections (`ship_sky_ibl.wgsl`), and curved-spacetime
-/// GR gravitational lensing (`gr_compact.wgsl`).
+/// GR gravitational lensing (`unified_sky_curved.wgsl`).
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogStar {
     /// Unit rest direction as seen from Sol (origin)
@@ -658,7 +572,7 @@ pub struct CatalogStar {
     pub brightness: f32,
 }
 
-/// GPU spatial bucket header (`8 bytes`, read-only storage buffer for `gr_compact.wgsl`)
+/// GPU spatial bucket header (`8 bytes`, read-only storage buffer for `unified_sky_curved.wgsl` & `ship_sky_ibl.wgsl`)
 #[derive(ShaderType, Clone, Copy, Debug, Default)]
 pub struct GpuStarCell {
     pub start: u32,
@@ -731,7 +645,7 @@ pub struct StarCatalogLensingState {
 }
 
 /// Maps any unit sky direction to its exact `(face, ix, iy)` cube-map spatial cell (`6 x 32 x 32`).
-/// Mirrors `star_dir_to_cube_cell_idx` in `assets/shaders/gr_compact.wgsl` bit-for-bit!
+/// Mirrors `star_dir_to_cube_cell_idx` in `assets/shaders/unified_sky_common.wgsl` bit-for-bit!
 #[inline]
 pub fn star_dir_to_cube_cell(d: Vec3) -> (usize, usize, usize) {
     let ax = d.x.abs();
@@ -1594,7 +1508,7 @@ pub fn spawn_unified_sky(
     let gpu_buffers = build_star_catalog_gpu_buffers(&catalog, storage_buffers);
     commands.insert_resource(gpu_buffers.clone());
 
-    let sky_mesh = generate_real_cmb_dome_mesh(meshes);
+    let sky_mesh = generate_unified_sky_dome_mesh(meshes);
     let default_u = UnifiedSkyUniformData {
         flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
         ship_offset_and_exposure: Vec4::new(0.0, 0.0, 0.0, 1.0),
@@ -1793,10 +1707,10 @@ fn build_star_billboard_mesh(stars: &[CatalogStar]) -> Mesh {
 }
 
 /// Constructs a 3D full-sky celestial sphere mesh (16 latitudinal rings x 64 sectors) for the
-/// Cosmic Microwave Background (CMB) GPU shader (`assets/shaders/cmb.wgsl`).
+/// unified celestial sky dome (`unified_sky_flat.wgsl` & `unified_sky_curved.wgsl`).
 /// Covering the full 180-degree polar span ensures seamless rendering both when aberration compresses
-/// the CMB into a blazing forward sun-like orb and when aberration is disabled across the forward hemisphere.
-fn generate_real_cmb_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+/// the CMB into a blazing forward sun-like orb and across full-sky curved GR lensing.
+fn generate_unified_sky_dome_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
     let rings = 16;
     let sectors = 64;
     let vertex_count = (rings + 1) * (sectors + 1);
@@ -1863,7 +1777,6 @@ pub fn starfield_tracking_system(
                 With<UnifiedSkyFlatDome>,
                 With<UnifiedSkyCurvedDome>,
                 With<ProceduralStarfield>,
-                With<RealCmbDome>,
                 With<NuclearStarCluster>,
             )>,
             Without<crate::camera::SpaceCamera>,
@@ -2005,145 +1918,6 @@ pub fn compute_daytime_sky_star_visibility(
     eval_directional_atmo_star_visibility(p.up, p.up, p.sun_dir, p.air_scale, 3.0)
 }
 
-/// Completely eliminates CPU per-vertex mutation and GPU buffer churn (zero memory leaks, flat 1.1GB VRAM).
-pub fn starfield_optics_system(
-    shuttle_query: Query<
-        (&crate::relativity::RelativisticState, Option<&crate::coords::UniversalPosition>),
-        With<crate::flight::Shuttle>,
-    >,
-    terra_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::EarthSurfaceBody>>,
-    atmo_shells_query: Query<(&Parent, &crate::celestial::PlanetaryAtmosphere)>,
-    body_pos_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::CelestialBody>>,
-    grav_field: Option<Res<crate::gr::GravitationalFieldState>>,
-    optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    visor: Res<crate::celestial::CanopyVisorState>,
-    starfield_query: Query<&MeshMaterial3d<RelativisticStarMaterial>, With<ProceduralStarfield>>,
-    cluster_query: Query<
-        (
-            Entity,
-            &NuclearStarCluster,
-            &Visibility,
-            &MeshMaterial3d<RelativisticStarMaterial>,
-        ),
-        Without<ProceduralStarfield>,
-    >,
-    mut star_materials: ResMut<Assets<RelativisticStarMaterial>>,
-    mut commands: Commands,
-) {
-    let Ok((rel_state, shuttle_upos_opt)) = shuttle_query.get_single() else {
-        return;
-    };
-    let Ok(mat_handle) = starfield_query.get_single() else {
-        return;
-    };
-
-    let rapidity = if optics.aberration_enabled || optics.doppler_enabled {
-        rel_state.rapidity.as_vec3()
-    } else {
-        Vec3::ZERO
-    };
-
-    let visor_mode = match visor.mode {
-        crate::celestial::CanopyVisorMode::Clear => 0,
-        crate::celestial::CanopyVisorMode::Polarized => 1,
-        crate::celestial::CanopyVisorMode::SolarFilter => 2,
-    };
-
-    // Physical daytime sky exposure adaptation: fade stars out naturally inside bright sunlit atmospheres
-    let mut star_vis = 1.0_f32;
-    if let Some(shuttle_upos) = shuttle_upos_opt {
-        let ship_pos = shuttle_upos.0;
-        let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
-        for terra_upos in terra_query.iter() {
-            star_vis = star_vis.min(compute_daytime_sky_star_visibility(
-                ship_pos,
-                terra_upos.0,
-                &terra_profile,
-            ));
-        }
-        for (parent, atmo) in atmo_shells_query.iter() {
-            if let Ok(planet_upos) = body_pos_query.get(parent.get()) {
-                star_vis = star_vis.min(compute_daytime_sky_star_visibility(
-                    ship_pos,
-                    planet_upos.0,
-                    &atmo.profile,
-                ));
-            }
-        }
-    }
-
-    let grav_blueshift = grav_field
-        .as_ref()
-        .map(|gf| gf.sky_blueshift_factor.clamp(0.15, 20.0) as f32)
-        .unwrap_or(1.0);
-    let ship_pos_ly = shuttle_upos_opt
-        .map(|u| (u.0 / crate::gr::LIGHT_YEAR_METERS).as_vec3())
-        .unwrap_or(Vec3::ZERO);
-
-    let new_u = StarfieldUniformData {
-        rapidity,
-        beta: rel_state.beta as f32,
-        beta_vec: rel_state.beta_vec.as_vec3(),
-        gamma: rel_state.gamma as f32,
-        sphere_radius: 400_000.0,
-        aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
-        doppler_enabled: if optics.doppler_enabled { 1 } else { 0 },
-        visor_mode,
-        sky_exposure: Vec4::new(star_vis, grav_blueshift, 0.0, 0.0),
-        ship_pos_ly: ship_pos_ly.extend(0.0),
-        atmo_up_and_air: Vec4::ZERO,
-        atmo_sun_and_pad: Vec4::ZERO,
-    };
-    crate::raytrace::update_material_uniform_if_changed(
-        &mut star_materials,
-        &mat_handle.0,
-        new_u,
-        |m| &m.uniform_data,
-        |m, u| m.uniform_data = u,
-    );
-
-    // Update Sagittarius A*'s 4,000-star Nuclear Star Cluster (hidden > 600 ly -> 0.00 ms GPU cost!)
-    if let Some(shuttle_upos) = shuttle_upos_opt {
-        for (cluster_ent, cluster, vis, cluster_mat) in cluster_query.iter() {
-            let rel_ly = (shuttle_upos.0 - cluster.center_pos_m) / crate::gr::LIGHT_YEAR_METERS;
-            let dist_ly = rel_ly.length();
-            if dist_ly > 600.0 {
-                if *vis != Visibility::Hidden {
-                    commands.entity(cluster_ent).insert(Visibility::Hidden);
-                }
-                continue;
-            }
-            if *vis != Visibility::Inherited {
-                commands.entity(cluster_ent).insert(Visibility::Inherited);
-            }
-            // Smooth fade-in from 600 ly -> 280 ly as you descend into the Galactic Core
-            let t_in = ((600.0 - dist_ly) / 320.0).clamp(0.0, 1.0) as f32;
-            let cluster_fade = t_in * t_in * (3.0 - 2.0 * t_in);
-            let mut cluster_u = new_u;
-            cluster_u.sky_exposure.x = star_vis * cluster_fade;
-            cluster_u.ship_pos_ly = rel_ly.as_vec3().extend(1.0);
-            crate::raytrace::update_material_uniform_if_changed(
-                &mut star_materials,
-                &cluster_mat.0,
-                cluster_u,
-                |m| &m.uniform_data,
-                |m, u| m.uniform_data = u,
-            );
-        }
-    }
-}
-
-/// Dynamically updates the true Cosmic Microwave Background (CMB) thermal blackbody dome.
-///
-/// In the cosmic rest frame, the 2.7255 K isotropic CMB is shifted by relativistic Doppler boosting:
-/// T(theta) = T_0 / [gamma * (1 - beta * cos theta)].
-/// Directly forward (theta = 0): T_apex = gamma * (1 + beta) * 2.7255 K.
-///
-/// Spectrum progression:
-/// - gamma < 90 (T_apex < 500 K): Peak in microwave/far-infrared -> completely invisible.
-/// - 90 <= gamma < 250 (500 K <= T_apex < 1,360 K): Faint deep red / ruby ember forward dome.
-/// - 250 <= gamma < 600 (1,360 K <= T_apex < 3,270 K): Warm fiery incandescent orange/yellow dome.
-/// - gamma >= 600 (T_apex >= 3,270 K): Brilliant stellar white and sapphire blue thermal cap.
 /// Computes 3D Galactocentric viewing parameters for the diffuse Milky Way band from the ship's
 /// heliocentric J2000 Ecliptic position `ship_pos_ly` (in light-years):
 /// Returns `(gc_dir_from_ship, bulge_wrap_0_to_1, plane_tilt_sin, height_attenuation)`.
@@ -2174,133 +1948,6 @@ pub fn compute_milky_way_3d_view(ship_pos_ly: bevy::math::DVec3) -> (Vec3, f32, 
     let height_atten = (z_atten * r_atten).clamp(0.18, 1.0);
 
     (gc_dir, bulge_wrap, plane_tilt_sin, height_atten)
-}
-
-/// Dynamically updates the unified Diffuse Milky Way Band & Cosmic Microwave Background (CMB) sky dome.
-///
-/// Always renders the subtle 3D-aware diffuse Milky Way band + Great Rift dust lane whenever space is
-/// visible (fading smoothly to zero in sunlit planetary atmospheres), and layers on the relativistic
-/// 20 K CIB Dust -> 2.7255 K CMB -> Synchrotron Radio continuum above gamma ~ 12.
-pub fn real_cmb_system(
-    shuttle_query: Query<
-        (
-            &crate::relativity::RelativisticState,
-            &Transform,
-            Option<&crate::coords::UniversalPosition>,
-        ),
-        With<crate::flight::Shuttle>,
-    >,
-    optics: Res<crate::relativity::RelativisticOpticsConfig>,
-    visor: Res<crate::celestial::CanopyVisorState>,
-    starfield_query: Query<&MeshMaterial3d<RelativisticStarMaterial>, With<ProceduralStarfield>>,
-    star_materials: Res<Assets<RelativisticStarMaterial>>,
-    cmb_query: Query<
-        (Entity, &Visibility, &MeshMaterial3d<RealCmbMaterial>),
-        With<RealCmbDome>,
-    >,
-    mut cmb_materials: ResMut<Assets<RealCmbMaterial>>,
-    mut commands: Commands,
-) {
-    let Ok((rel_state, shuttle_tf, shuttle_upos_opt)) = shuttle_query.get_single() else {
-        return;
-    };
-    let Ok((cmb_ent, visibility, mat_handle)) = cmb_query.get_single() else {
-        return;
-    };
-
-    // Reuse exact daytime atmospheric sky exposure & gravitational sky blueshift from starfield_optics_system
-    let (star_vis, grav_blueshift) = starfield_query
-        .get_single()
-        .ok()
-        .and_then(|h| star_materials.get(&h.0))
-        .map(|m| (m.uniform_data.sky_exposure.x, m.uniform_data.sky_exposure.y.max(1.0)))
-        .unwrap_or((1.0, 1.0));
-
-    let ship_pos_ly = shuttle_upos_opt
-        .map(|u| u.0 / crate::gr::LIGHT_YEAR_METERS)
-        .unwrap_or(bevy::math::DVec3::ZERO);
-    let (gc_dir, bulge_wrap, plane_tilt_sin, height_atten) = compute_milky_way_3d_view(ship_pos_ly);
-
-    let mw_visor_tint = match visor.mode {
-        crate::celestial::CanopyVisorMode::Clear => 1.0,
-        crate::celestial::CanopyVisorMode::Polarized => 0.85,
-        crate::celestial::CanopyVisorMode::SolarFilter => 0.25,
-    };
-    let mw_vis = (star_vis * mw_visor_tint * height_atten).clamp(0.0, 1.0);
-
-    // Forward peak Doppler factor: D_apex = gamma * (1 + beta)
-    let d_apex = (rel_state.gamma * (1.0 + rel_state.beta)) as f32;
-    let cmb_active = optics.doppler_enabled
-        && rel_state.beta >= 0.1
-        && rel_state.gamma >= 1.0
-        && (d_apex * grav_blueshift * 20.0 >= 480.0);
-
-    // Hide the dome completely inside bright daytime planetary skies when neither Milky Way nor CMB is visible
-    if !cmb_active && mw_vis <= 1e-4 {
-        if *visibility != Visibility::Hidden {
-            commands.entity(cmb_ent).insert(Visibility::Hidden);
-        }
-        return;
-    }
-
-    if *visibility != Visibility::Inherited {
-        commands.entity(cmb_ent).insert(Visibility::Inherited);
-    }
-
-    // Physical direction of flight in world space
-    let flight_dir = if rel_state.velocity.length_squared() > 1e-4 {
-        rel_state.velocity.normalize().as_vec3()
-    } else {
-        shuttle_tf.forward().as_vec3()
-    };
-
-    let visor_scale = match visor.mode {
-        crate::celestial::CanopyVisorMode::Clear => 1.0,
-        crate::celestial::CanopyVisorMode::Polarized => 0.25,
-        crate::celestial::CanopyVisorMode::SolarFilter => 0.04,
-    };
-
-    let flight_dir_n = flight_dir.normalize_or_zero();
-    let gamma_f32 = rel_state.gamma as f32;
-    let safe_gamma = gamma_f32.clamp(1.0, 1.0e12);
-    let safe_d_apex = d_apex.clamp(1.0, 2.0e12);
-    let apex_hdr_and_comp_t = if optics.doppler_enabled && optics.aberration_enabled && safe_gamma > 120.0 {
-        let t = ((safe_gamma.ln() - 120.0_f32.ln()) / (3000.0_f32.ln() - 120.0_f32.ln()))
-            .clamp(0.0, 1.0);
-        let comp_t = t * t * (3.0 - 2.0 * t);
-        if comp_t > 1e-4 {
-            let apex_hdr = eval_cosmic_continuum_cpu(flight_dir_n, safe_d_apex * grav_blueshift, visor_scale);
-            Vec4::new(apex_hdr.x, apex_hdr.y, apex_hdr.z, comp_t)
-        } else {
-            Vec4::ZERO
-        }
-    } else {
-        Vec4::ZERO
-    };
-
-    let new_u = CmbUniformData {
-        flight_dir: flight_dir_n,
-        beta: rel_state.beta as f32,
-        gamma: gamma_f32,
-        d_apex,
-        visor_scale,
-        aberration_enabled: if optics.aberration_enabled { 1 } else { 0 },
-        apex_hdr_and_comp_t,
-        mw_center_and_bulge: Vec4::new(gc_dir.x, gc_dir.y, gc_dir.z, bulge_wrap),
-        mw_exposure_and_flags: Vec4::new(
-            mw_vis,
-            grav_blueshift,
-            plane_tilt_sin,
-            if optics.doppler_enabled { 1.0 } else { 0.0 },
-        ),
-    };
-    crate::raytrace::update_material_uniform_if_changed(
-        &mut cmb_materials,
-        &mat_handle.0,
-        new_u,
-        |m| &m.uniform_data,
-        |m, u| m.uniform_data = u,
-    );
 }
 
 /// Bundled writable material assets for `unified_sky_update_system` (keeps parameter count <= 16).
@@ -3053,10 +2700,10 @@ mod tests {
     }
 
     #[test]
-    fn test_real_cmb_dome_mesh_topology() {
+    fn test_unified_sky_dome_mesh_topology() {
         let mut meshes = Assets::<Mesh>::default();
-        let handle = generate_real_cmb_dome_mesh(&mut meshes);
-        let mesh = meshes.get(&handle).expect("CMB dome mesh must exist");
+        let handle = generate_unified_sky_dome_mesh(&mut meshes);
+        let mesh = meshes.get(&handle).expect("Unified sky dome mesh must exist");
 
         let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).expect("Mesh must have positions");
         let colors = mesh.attribute(Mesh::ATTRIBUTE_COLOR).expect("Mesh must have colors");
@@ -3415,15 +3062,17 @@ mod tests {
         assert!(tilt_halo < -0.4, "High above disk must tilt equator downward, got {tilt_halo}");
         assert!(atten_halo < 0.85 && atten_halo > 0.18, "Halo height attenuation expected in (0.18, 0.85), got {atten_halo}");
 
-        // 5. Verify WGSL shader contracts for unified Milky Way band across cosmic_sky, cmb, and gr_compact
+        // 5. Verify WGSL shader contracts for unified Milky Way band across cosmic_sky and unified_sky_*
         let cosmic_wgsl = include_str!("../assets/shaders/cosmic_sky.wgsl");
-        let cmb_wgsl = include_str!("../assets/shaders/cmb.wgsl");
-        let gr_wgsl = include_str!("../assets/shaders/gr_compact.wgsl");
+        let unified_common_wgsl = include_str!("../assets/shaders/unified_sky_common.wgsl");
+        let unified_flat_wgsl = include_str!("../assets/shaders/unified_sky_flat.wgsl");
+        let unified_curved_wgsl = include_str!("../assets/shaders/unified_sky_curved.wgsl");
         assert!(cosmic_wgsl.contains("fn eval_diffuse_milky_way("));
         assert!(cosmic_wgsl.contains("GALACTIC_EAST_DIR"));
-        assert!(cmb_wgsl.contains("eval_diffuse_milky_way("));
-        assert!(cmb_wgsl.contains("mw_center_and_bulge"));
-        assert!(gr_wgsl.contains("eval_diffuse_milky_way("));
+        assert!(unified_common_wgsl.contains("eval_diffuse_milky_way("));
+        assert!(unified_common_wgsl.contains("mw_center_and_bulge"));
+        assert!(unified_flat_wgsl.contains("space_explorer::unified_sky_common"));
+        assert!(unified_curved_wgsl.contains("space_explorer::unified_sky_common"));
     }
 
     #[test]

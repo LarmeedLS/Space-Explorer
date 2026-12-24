@@ -8,8 +8,8 @@
 // =============================================================================
 // SPACE-EXPLORER — UNIFIED COSMIC ELECTROMAGNETIC SKY CONTINUUM (STEP 4 & 5)
 // =============================================================================
-// Shared between the full-sky dome (`cmb.wgsl`) AND Step 5's curved-spacetime
-// General Relativity geodesic ray-marcher (Black Holes, Neutron Stars, Wormholes).
+// Shared across the unified flat & curved celestial sky shaders (`unified_sky_common.wgsl`,
+// `unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`) and ship hull sky reflections (`ship_sky_ibl.wgsl`).
 //
 // Evaluates three real physical cosmological/galactic radiation bands shifted by
 // any local relativistic Doppler + gravitational redshift factor `d_local`:

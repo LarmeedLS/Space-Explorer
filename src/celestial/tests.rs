@@ -2208,8 +2208,15 @@ fn test_step4_bvh_mesh_raytracing_and_cosmic_sky_continuum() {
     assert!(bvh_wgsl.contains("trace_bvh_closest") && bvh_wgsl.contains("trace_bvh_shadow_any"));
     let sky_wgsl = std::fs::read_to_string("assets/shaders/cosmic_sky.wgsl").unwrap();
     assert!(sky_wgsl.contains("space_explorer::cosmic_sky") && sky_wgsl.contains("eval_cosmic_continuum"));
-    let cmb_wgsl = std::fs::read_to_string("assets/shaders/cmb.wgsl").unwrap();
-    assert!(cmb_wgsl.contains("space_explorer::cosmic_sky"));
+    let unified_common_wgsl =
+        std::fs::read_to_string("assets/shaders/unified_sky_common.wgsl").unwrap();
+    let unified_flat_wgsl =
+        std::fs::read_to_string("assets/shaders/unified_sky_flat.wgsl").unwrap();
+    let unified_curved_wgsl =
+        std::fs::read_to_string("assets/shaders/unified_sky_curved.wgsl").unwrap();
+    assert!(unified_common_wgsl.contains("space_explorer::cosmic_sky"));
+    assert!(unified_flat_wgsl.contains("space_explorer::unified_sky_common"));
+    assert!(unified_curved_wgsl.contains("space_explorer::unified_sky_common"));
 }
 
 #[test]

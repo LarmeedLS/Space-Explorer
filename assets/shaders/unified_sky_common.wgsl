@@ -286,7 +286,7 @@ fn sample_unified_sky(
         acc += eval_cosmic_continuum(d, raw_doppler, cmb_visor_scale);
     }
 
-    // 2b. Extreme-gamma (> 120) forward optical diffraction glare matching `cmb.wgsl`
+    // 2b. Extreme-gamma (> 120) forward optical diffraction glare for the relativistic CMB apex
     if include_apex_glare && doppler_on {
         let comp_t = sky.visor_grav_and_comp_t.w;
         if comp_t > 1e-4 {
