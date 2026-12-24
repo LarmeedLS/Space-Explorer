@@ -108,10 +108,14 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let right_vec = normalize(cross(obs_dir, up_hint));
     let up_vec = cross(right_vec, obs_dir);
 
-    // Gently tighten quad radius at extreme Lorentz factors (gamma > 10) so compressed star
-    // clusters stay dazzling pinpoint diamond fields instead of merging into a solid blob!
+    // Gently tighten quad radius at extreme Lorentz factors (gamma > 10) ONLY when aberration is ON,
+    // so aberration-compressed star clusters stay crisp pinpoint diamonds without dimming un-aberrated stars!
     let gamma_safe = max(uniforms.gamma, 1.0);
-    let size_comp = clamp(1.0 / (1.0 + 0.085 * log(gamma_safe)), 0.58, 1.0);
+    let size_comp = select(
+        1.0,
+        clamp(1.0 / (1.0 + 0.085 * log(gamma_safe)), 0.58, 1.0),
+        uniforms.aberration_enabled != 0u,
+    );
 
     // Nyquist-safe screen-space anti-aliasing: enforce a minimum 1.40-pixel Gaussian radius
     // (`2.8 px` quad diameter) and conserve integrated flux via `aa_flux` so sub-pixel stars

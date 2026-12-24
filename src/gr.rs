@@ -274,6 +274,94 @@ pub fn effective_compact_geometry(
     }
 }
 
+/// Shared visibility/activation gate deciding whether a compact object activates
+/// `UnifiedSkyCurvedDome` (`unified_sky_curved.wgsl`). Shared by both `unified_sky_update_system`
+/// and `celestial_optics_system` so curved foreground-star lensing and flat-space suppression
+/// flip atomically on the exact same frame with zero race or blink.
+pub fn is_compact_object_sky_active(
+    raw_dist: f64,
+    compact: &GravitatingCompactObject,
+    geom: &EffectiveCompactGeometry,
+) -> bool {
+    match geom.effective_kind {
+        CompactObjectKind::NeutronStar => {
+            raw_dist <= 5.2e12 || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
+        }
+        CompactObjectKind::BlackHole => {
+            let has_luminous_disk = compact.accretion_outer_m > compact.accretion_inner_m
+                && compact.accretion_outer_m > 1.0;
+            if has_luminous_disk {
+                raw_dist <= 5.5 * LIGHT_YEAR_METERS
+                    || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
+            } else {
+                raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
+            }
+        }
+        CompactObjectKind::Wormhole => {
+            raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
+        }
+    }
+}
+
+/// Shared deterministic gate (Phase 3 — Step 3.1) deciding whether a foreground luminous star
+/// (`Star S2`, `Sol`, etc.) should be rendered directly along the curved RK4 / weak-field
+/// null geodesics inside `unified_sky_curved.wgsl` instead of flat-space `sun.wgsl` / `solar_corona.wgsl`.
+///
+/// Guarantees:
+/// - Star S2 orbiting Sagittarius A* bends authentically into sapphire Einstein arcs & double images
+///   behind Sgr A* and is 100% occluded by the Kerr D-shadow & Event Horizon (even inside `r < 1.0 r_s`!).
+/// - Hovering close to Star S2 (`< 35 R_star` with Sgr A* far away) preserves its high-resolution
+///   textured granulation & 3D volumetric corona in `sun.wgsl` / `solar_corona.wgsl`.
+/// - Local 1 AU Sol inside an expanded custom-`c` horizon preserves f32 precision without cancellation.
+pub fn should_lens_foreground_star(
+    cam_to_bh: DVec3,
+    bh_metric_r: f64,
+    bh_kind: CompactObjectKind,
+    cam_to_star: DVec3,
+    star_radius_m: f64,
+    star_temp_k: f32,
+) -> bool {
+    let dist_bh = cam_to_bh.length();
+    let dist_star = cam_to_star.length();
+    if dist_star <= 1.0 || bh_metric_r <= 0.0 || star_radius_m <= 0.0 {
+        return false;
+    }
+
+    // Only stars bright enough to be visible from the camera (`eq_dist_ly < 75 ly`, matching `sun.wgsl`).
+    let r_ratio = star_radius_m / crate::lighting::SOLAR_RADIUS_M;
+    let t_k = (star_temp_k.max(1_000.0)) as f64;
+    let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
+    let planck_ratio = sol_planck_denom / ((26_160.0 / t_k).exp() - 1.0).max(1e-6);
+    let lum_dist_scale = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8).sqrt();
+    let eq_dist_ly = (dist_star / LIGHT_YEAR_METERS) / lum_dist_scale;
+    if eq_dist_ly >= 75.0 {
+        return false;
+    }
+
+    let bh_in_front = dist_bh < dist_star * 0.98
+        && dist_bh > 1.0
+        && (cam_to_bh / dist_bh).dot(cam_to_star / dist_star) > 0.35;
+    let inside_or_near_horizon =
+        bh_kind == CompactObjectKind::BlackHole && dist_bh <= 2.5 * bh_metric_r;
+
+    // Preserve full high-resolution photosphere granulation & 3D corona when hovering right next to the star
+    // unless the compact object is directly in front of the star or camera is at/inside the horizon.
+    if dist_star < 35.0 * star_radius_m && !bh_in_front && !inside_or_near_horizon {
+        return false;
+    }
+
+    // Keep f32 `star_pos_u - cam_pos_u` well-conditioned if custom `c` expands `r_s` to thousands of ly
+    // while camera & local star (e.g. Terra & Sol) are only 1 AU apart.
+    if dist_star < 1.0e-3 * bh_metric_r && !bh_in_front {
+        return false;
+    }
+
+    let dist_star_bh = (cam_to_star - cam_to_bh).length();
+    let in_bh_well = dist_bh <= 0.75 * dist_star || inside_or_near_horizon;
+    let bound_to_compact = dist_star_bh <= 50_000.0 * bh_metric_r && dist_star >= 0.35 * dist_bh;
+    in_bh_well || bh_in_front || bound_to_compact
+}
+
 /// Exact Newtonian/GR radial tidal stretching acceleration across an object of length `L`:
 /// `a_tidal = 2 G M L / r^3` (m/s²).
 #[inline]
@@ -1585,5 +1673,128 @@ mod tests {
             "Gravity-gradient yaw torque must pull nose (-Z) toward radial alignment (alpha_y < 0), got {:?}",
             alpha_yaw
         );
+    }
+
+    #[test]
+    fn test_step31_curved_geodesic_foreground_star_lensing() {
+        let sgr_rs = 1.27e10_f64;
+        let s2_radius = 7.0 * crate::lighting::SOLAR_RADIUS_M;
+        let au = 1.495_978_707e11_f64;
+
+        // 1. Star S2 directly behind Sagittarius A* (camera 10 AU in front, Star S2 1,056 AU behind):
+        //    MUST activate curved-geodesic lensing so S2 splits into Einstein arcs / double image!
+        let cam_to_bh = DVec3::new(0.0, 0.0, -10.0 * au);
+        let cam_to_s2_behind = DVec3::new(0.0, 0.0, -1_066.0 * au);
+        assert!(
+            should_lens_foreground_star(
+                cam_to_bh,
+                sgr_rs,
+                CompactObjectKind::BlackHole,
+                cam_to_s2_behind,
+                s2_radius,
+                28_500.0,
+            ),
+            "Star S2 directly behind Sagittarius A* must be lensed in unified_sky_curved.wgsl"
+        );
+
+        // 2. Camera INSIDE Sagittarius A*'s Event Horizon (r = 0.5 r_s) looking at Star S2 (1,056 AU away):
+        //    MUST stay in unified_sky_curved.wgsl so Star S2 NEVER bleeds through the black shadow!
+        let cam_inside_bh = DVec3::new(0.0, 0.0, -0.5 * sgr_rs);
+        assert!(
+            should_lens_foreground_star(
+                cam_inside_bh,
+                sgr_rs,
+                CompactObjectKind::BlackHole,
+                DVec3::new(0.0, 0.0, -1_056.0 * au),
+                s2_radius,
+                28_500.0,
+            ),
+            "Star S2 viewed from inside r < 1.0 r_s must be lensed/eclipsed by curved geodesics"
+        );
+
+        // 3. Hovering right next to Star S2 (0.1 AU from S2, 1,056 AU from Sgr A*):
+        //    MUST stay false so sun.wgsl + solar_corona.wgsl render full high-res granulation & 3D corona!
+        assert!(
+            !should_lens_foreground_star(
+                DVec3::new(0.0, 0.0, -1_056.0 * au),
+                sgr_rs,
+                CompactObjectKind::BlackHole,
+                DVec3::new(0.1 * au, 0.0, 0.0),
+                s2_radius,
+                28_500.0,
+            ),
+            "Hovering 0.1 AU from Star S2 must preserve high-res sun.wgsl granulation & 3D corona"
+        );
+
+        // 4. Local Sol (1 AU away) while Sgr A* is 26.7 kly away even under lowered custom c (r_s = 30 kly):
+        //    Precision guard keeps local 1 AU Sol crisp without f32 cancellation!
+        assert!(
+            !should_lens_foreground_star(
+                DVec3::new(0.0, 0.0, -26_700.0 * LIGHT_YEAR_METERS),
+                30_000.0 * LIGHT_YEAR_METERS,
+                CompactObjectKind::BlackHole,
+                DVec3::new(au, 0.0, 0.0),
+                crate::lighting::SOLAR_RADIUS_M,
+                5_778.0,
+            ),
+            "Local 1 AU Sol inside 30 kly custom-c horizon must avoid f32 cancellation"
+        );
+
+        // 5. Distant invisible Sol (26.7 kly from Sgr A*, eq_dist_ly >> 75 ly): MUST stay false!
+        assert!(
+            !should_lens_foreground_star(
+                DVec3::new(0.0, 0.0, -2.0 * au),
+                sgr_rs,
+                CompactObjectKind::BlackHole,
+                DVec3::new(0.0, 0.0, -26_700.0 * LIGHT_YEAR_METERS),
+                crate::lighting::SOLAR_RADIUS_M,
+                5_778.0,
+            ),
+            "Sol 26.7 kly away from Sgr A* is invisible and must not occupy a foreground lensing slot"
+        );
+
+        // 6. Exact finite-distance Einstein ring & double-image convergence test (mirrors WGSL weak-field + post-lens ray):
+        //    Camera at (0, 0, +D_L), BH at origin, Star S2 at (0, 0, -D_LS) -> Einstein impact parameter
+        //    b_E = sqrt(2 * D_L * D_LS / (D_L + D_LS)). Rays launched at BOTH +b_E and -b_E deflect
+        //    through the lens plane `p_ca` straight onto Star S2 (`psi < 0.005 rad`)!
+        let d_l = 100.0_f64;
+        let d_ls = 1_500.0_f64;
+        let b_e = (2.0 * d_l * d_ls / (d_l + d_ls)).sqrt();
+        let star_pos = DVec3::new(0.0, 0.0, -d_ls);
+        for sign in [-1.0_f64, 1.0_f64] {
+            let theta = (b_e / d_l).asin();
+            let rd = DVec3::new(sign * theta.sin(), 0.0, -theta.cos()).normalize();
+            let c_unit = DVec3::NEG_Z;
+            let t_ca = c_unit.dot(rd) * d_l;
+            let p_ca = (rd * c_unit.dot(rd) - c_unit) * d_l;
+            let b = p_ca.length();
+            let cos_cam = (t_ca / d_l).clamp(-1.0, 1.0);
+            let alpha = 0.5 * (1.0 + cos_cam).powi(2) * (2.0 - cos_cam) / b;
+            let inward = -p_ca / b;
+            let escaped = (rd * alpha.cos() + inward * alpha.sin()).normalize();
+            let to_star = star_pos - p_ca;
+            let proj = to_star.dot(escaped);
+            let perp = (to_star - escaped * proj).length();
+            let psi = perp.atan2(proj);
+            assert!(
+                proj > 0.0 && psi < 0.005,
+                "Einstein ring ray (sign={}) at b_E={:.2} r_s must converge directly onto Star S2 (psi={:.5} rad)",
+                sign,
+                b_e,
+                psi
+            );
+        }
+
+        // 7. WGSL shader contracts for Step 3.1
+        let sky_wgsl = std::fs::read_to_string("assets/shaders/unified_sky_common.wgsl").unwrap();
+        assert!(sky_wgsl.contains("fg_star0_pos_and_r"));
+        assert!(sky_wgsl.contains("fn eval_curved_fg_star_on_ray"));
+        assert!(sky_wgsl.contains("fn eval_curved_fg_star_in_rk4_seg"));
+
+        let sun_wgsl = std::fs::read_to_string("assets/shaders/sun.wgsl").unwrap();
+        assert!(sun_wgsl.contains("uniforms.rel_gr_params.w > 0.5"));
+
+        let corona_wgsl = std::fs::read_to_string("assets/shaders/solar_corona.wgsl").unwrap();
+        assert!(corona_wgsl.contains("uniforms.doppler_params.w > 0.5"));
     }
 }

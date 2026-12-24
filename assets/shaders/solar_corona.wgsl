@@ -53,7 +53,7 @@ struct CoronaFragOut {
 fn fragment(
     in: VertexOutput,
 ) -> CoronaFragOut {
-    if uniforms.hdr_color.a <= 0.001 {
+    if uniforms.hdr_color.a <= 0.001 || uniforms.doppler_params.w > 0.5 {
         discard;
     }
 

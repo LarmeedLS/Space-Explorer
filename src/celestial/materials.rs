@@ -40,6 +40,111 @@ pub fn sol_corona_visor_base_hdr(mode: CanopyVisorMode) -> LinearRgba {
     }
 }
 
+/// Shared calibrated apparent HDR photosphere tint, CIE optical diffraction glare, and corona fade
+/// for luminous stars (`Sol`, `Star S2`, etc.). Used by BOTH `celestial_optics_system` (`sun.wgsl`)
+/// and `unified_sky_update_system` (`unified_sky_curved.wgsl`) so curved-lensing handoffs are
+/// pixel-for-pixel identical with zero brightness or color pop.
+#[derive(Clone, Copy, Debug)]
+pub struct StarApparentHdr {
+    pub effective_base: LinearRgba,
+    pub far_glare_strength: f32,
+    pub corona_strength: f32,
+    pub eq_dist_ly: f64,
+}
+
+pub fn compute_star_apparent_hdr(
+    star_radius_m: f64,
+    rest_temperature_k: f32,
+    cam_dist_m: f64,
+    visor_mode: CanopyVisorMode,
+) -> StarApparentHdr {
+    let base_sol = sol_visor_base_hdr(visor_mode);
+    let base_sol_corona = sol_corona_visor_base_hdr(visor_mode);
+
+    // Exact Planck visible-band (550 nm) luminosity relative to Sol (`1.0` for Sol;
+    // `~2,982 L_V,sol` for 7 R_sol, 28,500 K B0V Star S2 -> V = -19.0 from 1,056 AU).
+    let r_ratio = star_radius_m.max(1.0) / crate::lighting::SOLAR_RADIUS_M;
+    let t_star_k = (rest_temperature_k.max(1_000.0)) as f64;
+    let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
+    let planck_ratio = sol_planck_denom / ((26_160.0 / t_star_k).exp() - 1.0).max(1e-6);
+    let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8);
+    let lum_dist_scale = l_vis_sol.sqrt();
+
+    let eq_dist_ly = (cam_dist_m / crate::gr::LIGHT_YEAR_METERS) / lum_dist_scale;
+    let this_interstellar_vis = if eq_dist_ly <= 5.0 {
+        1.0_f32
+    } else if eq_dist_ly >= 75.0 {
+        0.0_f32
+    } else {
+        let t = ((75.0 - eq_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let eq_dist_au = ((cam_dist_m / super::ASTRONOMICAL_UNIT) / lum_dist_scale).max(0.1);
+    let this_lum_scale = if eq_dist_au > 1.0 {
+        (1.0 / eq_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * this_interstellar_vis
+    } else {
+        1.0
+    };
+
+    let is_hot_luminous = rest_temperature_k > 8_000.0 && l_vis_sol > 10.0;
+    let s2_beacon_boost = if is_hot_luminous && visor_mode != CanopyVisorMode::SolarFilter {
+        (1.0 + 1.55 * ((50.0 / eq_dist_au.max(1.0)).clamp(0.0, 1.5) as f32)).min(2.55)
+    } else {
+        1.0_f32
+    };
+
+    let far_glare_strength = if visor_mode == CanopyVisorMode::SolarFilter {
+        0.0_f32
+    } else {
+        let visor_mul = if visor_mode == CanopyVisorMode::Polarized {
+            0.35_f32
+        } else {
+            1.0_f32
+        };
+        let raw = (24.0 / eq_dist_au.max(2.0)).powf(0.62) as f32;
+        let df = ((250.0 - eq_dist_au) / 180.0).clamp(0.0, 1.0) as f32;
+        (raw * df * df * (3.0 - 2.0 * df) * visor_mul).clamp(0.0, 1.45)
+    };
+
+    let effective_base = if rest_temperature_k > 8_000.0 && visor_mode != CanopyVisorMode::SolarFilter {
+        let bb = crate::relativity::blackbody_temperature_to_linear_rgb(rest_temperature_k);
+        let peak = base_sol.red.max(base_sol.green).max(base_sol.blue);
+        LinearRgba::new(
+            bb.red * peak * this_lum_scale * s2_beacon_boost,
+            bb.green * peak * this_lum_scale * s2_beacon_boost,
+            bb.blue * peak * this_lum_scale * s2_beacon_boost,
+            1.0,
+        )
+    } else {
+        LinearRgba::new(
+            base_sol.red * this_lum_scale,
+            base_sol.green * this_lum_scale,
+            base_sol.blue * this_lum_scale,
+            1.0,
+        )
+    };
+
+    let this_corona_dist_fade = if eq_dist_au < 4.0 {
+        1.0_f32
+    } else if eq_dist_au <= 8.0 {
+        let t = (8.0 - eq_dist_au) / 4.0;
+        let smooth_t = (t * t * (3.0 - 2.0 * t)) as f32;
+        0.35 + 0.65 * smooth_t
+    } else {
+        let outer_ratio = (eq_dist_au / 8.0).max(1.0);
+        (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35) * this_interstellar_vis
+    };
+    let corona_strength = base_sol_corona.alpha * this_corona_dist_fade;
+
+    StarApparentHdr {
+        effective_base,
+        far_glare_strength,
+        corona_strength,
+        eq_dist_ly,
+    }
+}
+
 /// Computes Sol's ACES-preserving relativistic Doppler color & radiance multiplier for a given
 /// base HDR tint, rest temperature, Doppler factor, and visor mode.
 /// - At rest (`doppler == 1.0`): exact identity (`effective_base`).

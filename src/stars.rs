@@ -67,6 +67,18 @@ pub struct UnifiedSkyUniformData {
     pub atmo_sun_and_pad: Vec4,
     /// XYZ = Gullstrand–Painlevé local raindrop-frame rapidity (world space), W = GP tetrad active (`1.0`/`0.0`)
     pub gp_local_rapidity_and_active: Vec4,
+    /// Phase 3 / Step 3.1: Foreground lensed star slot 0 (`Star S2` / `Sol`):
+    /// XYZ = star position in compact-object local `r_s = 1` coordinates, W = physical radius in `r_s = 1` (`0.0` = inactive)
+    pub fg_star0_pos_and_r: Vec4,
+    /// Foreground lensed star slot 0: RGB = calibrated rest-frame linear HDR tint, A = rest effective temperature (K)
+    pub fg_star0_col_and_temp: Vec4,
+    /// Foreground lensed star slot 0: X = CIE far glare strength, Y = camera-to-star dist in `r_s = 1`,
+    /// Z = gravitational redshift at star `g_emit`, W = corona strength (when resolved)
+    pub fg_star0_params: Vec4,
+    /// Foreground lensed star slot 1 (same layout as slot 0; `w == 0.0` when inactive)
+    pub fg_star1_pos_and_r: Vec4,
+    pub fg_star1_col_and_temp: Vec4,
+    pub fg_star1_params: Vec4,
 }
 
 /// Flat-space Unified Sky Material (`assets/shaders/unified_sky_flat.wgsl`, no `frag_depth`, `Z = 0.0` far plane).
@@ -1023,11 +1035,11 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
         let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
 
         let (r_ly, flatten_z, is_inner_cusp) = if u_zone < 0.12 {
-            // 12% (~480 stars): Outer S-Star & IRS 16 Cusp (0.04..0.8 ly ~ 2,530..50,000 AU, right
-            // outside real physical Star S2's 112..1,820 AU orbit — matches real Galactic Center S-star
-            // density AND keeps close-orbit parallax < 0.7 px vs Sgr A* so stars never double!)
+            // 12% (~480 stars): Outer S-Star & IRS 16 Cusp (0.65..0.99 ly ~ 41,000..62,600 AU, matching
+            // the real IRS 16 Galactic Center cusp while guaranteeing `d_ship / d_star < 0.046 rad < base_pad`
+            // across 0..1,900 AU before seamless async rebucketing takes over — zero star pop-in/out!).
             let t = rand_f32().powf(1.25);
-            let r = 0.04 * (0.8_f32 / 0.04).powf(t);
+            let r = 0.65 * (0.99_f32 / 0.65).powf(t);
             (r, 0.92, true)
         } else if u_zone < 0.65 {
             // 53% (~2,120 stars): Bahcall-Wolf Nuclear Core (0.8..30 ly, steep r^-1.8 cusp)
@@ -1045,7 +1057,7 @@ pub fn build_sgra_nuclear_star_cluster() -> Vec<CatalogStar> {
         let ly = r_ly * sin_th * phi.sin();
         let lz = r_ly * cos_th * flatten_z;
         let local_pos_ly = g_x * lx + g_y * ly + g_z * lz;
-        let dist_ly = local_pos_ly.length().max(0.04);
+        let dist_ly = local_pos_ly.length().max(0.65);
         let dir = local_pos_ly / dist_ly;
 
         // Authentic Galactic Center stellar populations:
@@ -1176,23 +1188,44 @@ pub fn pack_star_catalog_buckets_for_origin(
         };
         let t1 = dir.cross(up_hint).normalize();
         let t2 = dir.cross(t1).normalize();
-        // Border-safe padding (0.0155 rad < min cube-cell width 0.0208 rad; slightly wider 0.022 rad
-        // for nearby stars < 50 ly so fast sub-light flybys never clip across cell borders!).
-        let base_pad = if dist_ly < 50.0 { 0.022 } else { 0.0155 };
+        // Border-safe padding (0.0155 rad < min cube-cell width 0.0208 rad; wider 0.055 rad for
+        // close nuclear-cusp stars < 3.0 ly so flying 0..1,900 AU around Sgr A* / Star S2 NEVER
+        // clips cube-cell borders before seamless background async rebucketing fires at 1,900 AU!).
+        let base_pad = if dist_ly < 3.0 {
+            0.055
+        } else if dist_ly < 50.0 {
+            0.022
+        } else {
+            0.0155
+        };
         let pad = (ang_rad * 4.2).max(base_pad);
 
-        let mut touched: [usize; 9] = [0; 9];
+        let mut touched: [usize; 16] = [0; 16];
         let mut touched_len = 0usize;
         touched[touched_len] = center_idx;
         touched_len += 1;
 
-        for k in 0..8 {
-            let a = (k as f32) * (std::f32::consts::TAU / 8.0);
+        let ring_samples: usize = if pad > 0.03 { 12 } else { 8 };
+        for k in 0..ring_samples {
+            let a = (k as f32) * (std::f32::consts::TAU / (ring_samples as f32));
             let sample_dir = (dir + (t1 * a.cos() + t2 * a.sin()) * pad).normalize();
             let idx = star_dir_to_cube_cell_idx(sample_dir);
-            if !touched[..touched_len].contains(&idx) {
+            if touched_len < touched.len() && !touched[..touched_len].contains(&idx) {
                 touched[touched_len] = idx;
                 touched_len += 1;
+            }
+        }
+        // For wide inner-cusp padding (> 1 cube cell), also populate the mid-radius ring (`0.5 * pad`)
+        // so intermediate cells between center and outer ring are never skipped!
+        if pad > 0.03 {
+            for k in 0..8 {
+                let a = (k as f32) * (std::f32::consts::TAU / 8.0);
+                let sample_dir = (dir + (t1 * a.cos() + t2 * a.sin()) * (0.5 * pad)).normalize();
+                let idx = star_dir_to_cube_cell_idx(sample_dir);
+                if touched_len < touched.len() && !touched[..touched_len].contains(&idx) {
+                    touched[touched_len] = idx;
+                    touched_len += 1;
+                }
             }
         }
         for &cell_idx in &touched[..touched_len] {
@@ -1330,8 +1363,16 @@ pub fn should_rebucket_star_catalog(
     }
 
     if let Some(target_origin) = near_target {
-        if (target_origin - last_origin_ly).length() > 0.25 {
+        // Initial arrival lock onto compact object's center when coming from > 0.25 ly away
+        if (target_origin - last_origin_ly).length() > 0.25 && (ship_pos_ly - target_origin).length() <= 0.25 {
             return Some(target_origin);
+        }
+        // Once roaming > 0.030 ly (~1,900 AU) away from the active bucket origin inside a compact
+        // object's 5.5 ly zone (e.g. flying out past Star S2 to 2,400–4,500 AU from Sgr A*),
+        // seamlessly async-rebucket onto `ship_pos_ly` BEFORE any 0.65 ly inner-cusp star can
+        // drift past its 0.055 rad border pad (`0.030 / 0.65 = 0.046 < 0.055 rad`)!
+        if (ship_pos_ly - last_origin_ly).length() > 0.030 {
+            return Some(ship_pos_ly);
         }
         return None;
     }
@@ -2304,6 +2345,15 @@ pub fn unified_sky_update_system(
         Option<&crate::celestial::AxialRotation>,
         Option<&crate::gr::WormholePortal>,
     )>,
+    fg_star_query: Query<
+        (
+            &crate::coords::UniversalPosition,
+            Option<&crate::coords::UniversalPositionResidual>,
+            &crate::celestial::CelestialBody,
+            &crate::celestial::RelativisticOpticsBody,
+        ),
+        With<MeshMaterial3d<crate::celestial::SolarPhotosphereMaterial>>,
+    >,
     mut flat_dome_query: Query<
         (&mut Visibility, &MeshMaterial3d<UnifiedSkyFlatMaterial>),
         (
@@ -2474,25 +2524,7 @@ pub fn unified_sky_update_system(
         );
         let raw_dist = raw_rel.length();
         let geom = crate::gr::effective_compact_geometry(compact, body.physical_radius, wormhole_opt, c);
-        let active = match geom.effective_kind {
-            crate::gr::CompactObjectKind::NeutronStar => {
-                raw_dist <= 5.2e12 || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
-            }
-            crate::gr::CompactObjectKind::BlackHole => {
-                let has_luminous_disk = compact.accretion_outer_m > compact.accretion_inner_m
-                    && compact.accretion_outer_m > 1.0;
-                if has_luminous_disk {
-                    raw_dist <= 5.5 * crate::gr::LIGHT_YEAR_METERS
-                        || (geom.bound_r / raw_dist.max(1.0)) >= 0.0002
-                } else {
-                    raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
-                }
-            }
-            crate::gr::CompactObjectKind::Wormhole => {
-                raw_dist <= 1.0 || (geom.bound_r / raw_dist) >= 0.0001
-            }
-        };
-        if !active {
+        if !crate::gr::is_compact_object_sky_active(raw_dist, compact, &geom) {
             continue;
         }
         let score = raw_dist / geom.bound_r.max(1.0);
@@ -2676,6 +2708,91 @@ pub fn unified_sky_update_system(
         )
     };
 
+    // Phase 3 / Step 3.1: Pack up to 2 foreground luminous stars (Star S2, Sol, etc.) that lie in the
+    // active compact object's curved lensing zone so `unified_sky_curved.wgsl` traces them directly along
+    // the exact Kerr/Schwarzschild geodesics (producing sapphire Einstein arcs, double images & exact horizon eclipse).
+    let mut fg_slots = [(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO); 2];
+    if let Some(ref ac) = best_compact {
+        let cam_to_bh = -ac.ro_f64;
+        let inv_rot_d = ac.inv_rot_q.as_dquat().normalize();
+        let inv_metric_r = 1.0 / ac.metric_r.max(1.0);
+        let mut candidates: Vec<(f64, Vec4, Vec4, Vec4)> = Vec::new();
+        for (star_upos, star_res_opt, star_body, star_optics) in fg_star_query.iter() {
+            let star_lo = star_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+            let raw_rel_star = crate::coords::relative_pos_compensated(
+                star_upos.0,
+                shuttle_upos.0,
+                shuttle.position_residual - star_lo,
+            );
+            let cam_to_star = raw_rel_star - cam_pos.as_dvec3();
+            let star_r_m = star_body.physical_radius.max(1.0);
+            if !crate::gr::should_lens_foreground_star(
+                cam_to_bh,
+                ac.metric_r,
+                ac.effective_kind,
+                cam_to_star,
+                star_r_m,
+                star_optics.rest_temperature_k,
+            ) {
+                continue;
+            }
+            let cam_dist_star = cam_to_star.length().max(1.0);
+            let apparent = crate::celestial::compute_star_apparent_hdr(
+                star_r_m,
+                star_optics.rest_temperature_k,
+                cam_dist_star,
+                params.visor.mode,
+            );
+            let star_rel_bh = cam_to_star - cam_to_bh;
+            let star_pos_local_u = (inv_rot_d * star_rel_bh) * inv_metric_r;
+            let star_r_u = (star_r_m * inv_metric_r).max(1.0e-6) as f32;
+            let star_cam_dist_u = (cam_dist_star * inv_metric_r).max(1.0e-4) as f32;
+            let g_emit = if params.optics.doppler_enabled
+                && ac.effective_kind != crate::gr::CompactObjectKind::Wormhole
+            {
+                let r_star_bh = star_rel_bh.length();
+                if r_star_bh > ac.metric_r * 1.0001 {
+                    (1.0 - ac.metric_r / r_star_bh).max(1e-8).sqrt() as f32
+                } else {
+                    1.0e-4_f32
+                }
+            } else {
+                1.0_f32
+            };
+            candidates.push((
+                apparent.eq_dist_ly,
+                Vec4::new(
+                    star_pos_local_u.x as f32,
+                    star_pos_local_u.y as f32,
+                    star_pos_local_u.z as f32,
+                    star_r_u,
+                ),
+                Vec4::new(
+                    apparent.effective_base.red,
+                    apparent.effective_base.green,
+                    apparent.effective_base.blue,
+                    star_optics.rest_temperature_k,
+                ),
+                Vec4::new(
+                    apparent.far_glare_strength,
+                    star_cam_dist_u,
+                    g_emit,
+                    apparent.corona_strength,
+                ),
+            ));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (slot_idx, (_, pos_r, col_t, prm)) in candidates.into_iter().take(2).enumerate() {
+            fg_slots[slot_idx] = (pos_r, col_t, prm);
+        }
+    }
+
+    let visor_mode_f32 = match params.visor.mode {
+        crate::celestial::CanopyVisorMode::Clear => 0.0_f32,
+        crate::celestial::CanopyVisorMode::Polarized => 1.0_f32,
+        crate::celestial::CanopyVisorMode::SolarFilter => 2.0_f32,
+    };
+
     let new_u = UnifiedSkyUniformData {
         aber_rapidity_and_beta: aber_rapidity.extend(doppler_beta),
         flight_dir_and_gamma: flight_dir_n.extend(doppler_gamma),
@@ -2700,11 +2817,17 @@ pub fn unified_sky_update_system(
             (rel_state.coordinate_time % 100_000.0) as f32,
             spin_rad_s,
             if params.optics.aberration_enabled { 1.0 } else { 0.0 },
-            0.0,
+            visor_mode_f32,
         ),
         atmo_up_and_air,
         atmo_sun_and_pad,
         gp_local_rapidity_and_active,
+        fg_star0_pos_and_r: fg_slots[0].0,
+        fg_star0_col_and_temp: fg_slots[0].1,
+        fg_star0_params: fg_slots[0].2,
+        fg_star1_pos_and_r: fg_slots[1].0,
+        fg_star1_col_and_temp: fg_slots[1].1,
+        fg_star1_params: fg_slots[1].2,
     };
 
     let use_curved = best_compact.is_some();

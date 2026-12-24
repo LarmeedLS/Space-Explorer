@@ -149,6 +149,17 @@ pub(crate) fn step_angular_dynamics(
     d_tau: f64,
     grav_field: Option<&crate::gr::GravitationalFieldState>,
 ) -> f64 {
+    // At the Black Hole singularity tidal limit (r <= 0.02 r_s), lock ship hull attitude cleanly
+    // until `[Shift+R]` respawn (camera free-look / pause orbit still remains usable).
+    if shuttle.gp_singularity_warning {
+        shuttle.angular_velocity = Vec3::ZERO;
+        shuttle.mouse_accum = Vec2::ZERO;
+        shuttle.align_to_target = false;
+        shuttle.force_align = false;
+        shuttle.align_locked = false;
+        return dt_f32 as f64;
+    }
+
     let has_manual_rot = mouse_yaw.abs() > 0.0001
         || mouse_pitch.abs() > 0.0001
         || key_pitch != 0.0

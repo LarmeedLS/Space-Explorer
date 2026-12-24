@@ -101,6 +101,11 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
 fn fragment(
     in: VertexOutput,
 ) -> SunFragOut {
+    // Phase 3 / Step 3.1: Suppress flat-space rendering atomically when `unified_sky_curved.wgsl`
+    // renders this star along the exact curved Kerr/Schwarzschild geodesics (uniform scalar -> 0 cost!).
+    if uniforms.rel_gr_params.w > 0.5 {
+        discard;
+    }
     // 1. Per-pixel camera ray un-aberration + Thomas-Wigner rotation into star's proper rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);

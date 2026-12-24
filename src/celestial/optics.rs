@@ -10,7 +10,7 @@ use super::{
     PrimaryStar, RelativisticOpticsBody, RelativisticPlanetMaterial, RelativisticRingMaterial,
     SolarCorona, SolarCoronaMaterial, SolarCoronaUniformData, SolarPhotosphereMaterial,
     SolarUniformData, ASTRONOMICAL_UNIT, SOLAR_CORONA_SCALE,
-    sol_corona_visor_base_hdr, sol_visor_base_hdr, surface_thermal_profile_for_body,
+    compute_star_apparent_hdr, sol_corona_visor_base_hdr, surface_thermal_profile_for_body,
 };
 
 /// Frame-exact aggregated ship bow & ventral belly spotlight uniforms for ray-traced planetary shaders
@@ -253,6 +253,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             &'static crate::raytrace::GravitatingCompactObject,
             Option<&'static CelestialBody>,
             Option<&'static Transform>,
+            Option<&'static crate::gr::WormholePortal>,
         ),
     >,
     pub gr_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
@@ -352,16 +353,37 @@ pub fn celestial_optics_system(
 
     // Collect active compact-object Schwarzschild wells once per frame (<= 3 objects, < 0.0001 ms)
     // and observer-frame gravitational sky blueshift `g_obs = 1 / sqrt(1 - r_s / r_obs)`.
+    // Also identify the exact same dominant active compact object as `unified_sky_update_system`
+    // so curved-geodesic foreground star lensing & flat-space suppression flip atomically on the same frame.
     // Tuple: `(pos, r_s_m, is_black_hole, kerr_spin, has_disk, spin_axis)`
+    let mut active_curved_compact: Option<(f64, DVec3, f64, crate::gr::CompactObjectKind)> = None;
     let compact_wells: Vec<(DVec3, f64, bool, f64, bool, DVec3)> = queries
         .compact_sources
         .iter()
-        .filter_map(|(u, co, body_opt, tf_opt)| {
+        .filter_map(|(u, co, body_opt, tf_opt, wh_opt)| {
+            let solid_r = body_opt.map(|b| b.physical_radius).unwrap_or(0.0);
+            let raw_rel = crate::coords::relative_pos_compensated(
+                u.0,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
+            let raw_dist = raw_rel.length();
+            let geom = crate::gr::effective_compact_geometry(co, solid_r, wh_opt, c);
+            if crate::gr::is_compact_object_sky_active(raw_dist, co, &geom) {
+                let score = raw_dist / geom.bound_r.max(1.0);
+                if active_curved_compact.as_ref().map_or(true, |b| score < b.0) {
+                    active_curved_compact = Some((
+                        score,
+                        raw_rel - cam_pos.as_dvec3(),
+                        geom.metric_r,
+                        geom.effective_kind,
+                    ));
+                }
+            }
             let r_s = co.schwarzschild_radius_m(c);
             if r_s <= 0.0 {
                 return None;
             }
-            let solid_r = body_opt.map(|b| b.physical_radius).unwrap_or(0.0);
             let is_bh = co.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= solid_r;
             let has_disk = co.accretion_outer_m > co.accretion_inner_m && co.accretion_inner_m > 0.0;
             let spin_axis = tf_opt
@@ -371,6 +393,44 @@ pub fn celestial_optics_system(
             Some((u.0, r_s, is_bh, co.kerr_spin, has_disk, spin_axis))
         })
         .collect();
+    // Phase 3 / Step 3.1: Deterministically match `unified_sky_update_system`'s top-2 curved-lensed
+    // foreground stars so `sun.wgsl` and `solar_corona.wgsl` suppress double rendering on the exact same frame.
+    let mut curved_lensed_stars: [Option<Entity>; 2] = [None; 2];
+    if let Some((_, cam_to_bh, bh_metric_r, bh_kind)) = active_curved_compact {
+        let mut lensed_candidates: Vec<(f64, Entity)> = Vec::new();
+        for (sol_ent, _, _, body_optics, body, upos_opt, body_res_opt, _, _) in queries.sun.iter() {
+            let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
+            let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+            let raw_rel = crate::coords::relative_pos_compensated(
+                body_pos,
+                shuttle_upos.0,
+                shuttle.position_residual - body_lo,
+            );
+            let cam_to_star = raw_rel - cam_pos.as_dvec3();
+            let r_star_m = body.physical_radius.max(1.0);
+            if crate::gr::should_lens_foreground_star(
+                cam_to_bh,
+                bh_metric_r,
+                bh_kind,
+                cam_to_star,
+                r_star_m,
+                body_optics.rest_temperature_k,
+            ) {
+                let eq_ly = compute_star_apparent_hdr(
+                    r_star_m,
+                    body_optics.rest_temperature_k,
+                    cam_to_star.length().max(1.0),
+                    visor.mode,
+                )
+                .eq_dist_ly;
+                lensed_candidates.push((eq_ly, sol_ent));
+            }
+        }
+        lensed_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (idx, (_, ent)) in lensed_candidates.into_iter().take(2).enumerate() {
+            curved_lensed_stars[idx] = Some(ent);
+        }
+    }
     let g_obs = queries
         .gr_field
         .as_ref()
@@ -527,8 +587,6 @@ pub fn celestial_optics_system(
 
     let has_doppler = optics.doppler_enabled && rel_state.rapidity.length_squared() > 1e-10;
 
-    const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
-
     let visor_mode_f32 = match visor.mode {
         CanopyVisorMode::Clear => 0.0_f32,
         CanopyVisorMode::Polarized => 1.0_f32,
@@ -603,7 +661,6 @@ pub fn celestial_optics_system(
 
     // 1. Update Star Photospheres (Sol & Star S2) per-pixel relativistic ray-traced GPU shader (`sun.wgsl`)
     if let Some(ref mut sun_mats) = mats.sun {
-        let base_sol = sol_visor_base_hdr(visor.mode);
         for (
             sol_ent,
             sol_tf_opt,
@@ -619,6 +676,7 @@ pub fn celestial_optics_system(
             if sun_mats.get(&mat_handle.0).is_none() {
                 continue;
             }
+            let is_curved_lensed = curved_lensed_stars.contains(&Some(sol_ent));
             let sol_tf = sol_tf_opt.copied().unwrap_or(Transform::IDENTITY);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(DVec3::ZERO);
             let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
@@ -652,80 +710,15 @@ pub fn celestial_optics_system(
             let c_unit_f64 = (-ro_body_f64) / cam_dist_body_f64;
             let grav_freq_ratio = body_grav_freq_ratio(body_pos, kin_opt);
 
-            // Exact Planck visible-band (550 nm) luminosity relative to Sol (`1.0` for Sol;
-            // `~2,982 L_V,sol` for 7 R_sol, 28,500 K B0V Star S2 -> V = -19.0 from 1,056 AU,
-            // ~300x brighter than Earth's Full Moon and far brighter than surrounding Nuclear Cluster stars!).
-            let r_ratio = r_sol_f64 / crate::lighting::SOLAR_RADIUS_M;
-            let t_star_k = (body_optics.rest_temperature_k.max(1_000.0)) as f64;
-            let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
-            let planck_ratio = sol_planck_denom / ((26_160.0 / t_star_k).exp() - 1.0).max(1e-6);
-            let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8);
-            let lum_dist_scale = l_vis_sol.sqrt();
-
-            // Per-star distance luminosity scaling using exact equivalent solar distance (`d / sqrt(L_V/L_V,sol)`)
-            // so Sol stays bit-for-bit identical while B0V Star S2 shines as the blazing beacon of Sgr A*!
-            let eq_dist_ly = (cam_dist_f64 / LIGHT_YEAR_M) / lum_dist_scale;
-            let this_interstellar_vis = if eq_dist_ly <= 5.0 {
-                1.0_f32
-            } else if eq_dist_ly >= 75.0 {
-                0.0_f32
-            } else {
-                let t = ((75.0 - eq_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
-                t * t * (3.0 - 2.0 * t)
-            };
-            let eq_dist_au = ((cam_dist_f64 / ASTRONOMICAL_UNIT) / lum_dist_scale).max(0.1);
-            let this_lum_scale = if eq_dist_au > 1.0 {
-                (1.0 / eq_dist_au.powf(0.14) as f32).clamp(0.26, 1.0) * this_interstellar_vis
-            } else {
-                1.0
-            };
-            // Keep the pinpoint core tight (0.00145 rad — never a fat round ball!) and radiate a
-            // real physical CIE 1/(theta^2 + theta_0^2) corneal/lens optical glare halo whenever
-            // the star is blazing bright (eq_dist_au < 250 AU, e.g. Star S2 at V = -19 from Sgr A*
-            // or Sol from Uranus/Pluto!), suppressed cleanly under [K] Solar Filter.
-            let is_hot_luminous = body_optics.rest_temperature_k > 8_000.0 && l_vis_sol > 10.0;
-            let s2_beacon_boost = if is_hot_luminous && visor.mode != CanopyVisorMode::SolarFilter {
-                (1.0 + 1.55 * ((50.0 / eq_dist_au.max(1.0)).clamp(0.0, 1.5) as f32)).min(2.55)
-            } else {
-                1.0_f32
-            };
+            let apparent = compute_star_apparent_hdr(
+                r_sol_f64,
+                body_optics.rest_temperature_k,
+                cam_dist_f64,
+                visor.mode,
+            );
             let star_psf_rad = 0.00145_f32;
-            let far_glare_strength = if visor.mode == CanopyVisorMode::SolarFilter {
-                0.0_f32
-            } else {
-                let visor_mul = if visor.mode == CanopyVisorMode::Polarized {
-                    0.35_f32
-                } else {
-                    1.0_f32
-                };
-                let raw = (24.0 / eq_dist_au.max(2.0)).powf(0.62) as f32;
-                let df = ((250.0 - eq_dist_au) / 180.0).clamp(0.0, 1.0) as f32;
-                (raw * df * df * (3.0 - 2.0 * df) * visor_mul).clamp(0.0, 1.45)
-            };
-
-            // Preserve exact calibrated Sol tint at 5,778 K; tint hot B/O stars (e.g. Star S2 at 28,500 K)
-            // with their real CIE 1931 Planckian sapphire-blue-white photosphere!
-            let effective_base = if body_optics.rest_temperature_k > 8_000.0
-                && visor.mode != CanopyVisorMode::SolarFilter
-            {
-                let bb = crate::relativity::blackbody_temperature_to_linear_rgb(
-                    body_optics.rest_temperature_k,
-                );
-                let peak = base_sol.red.max(base_sol.green).max(base_sol.blue);
-                LinearRgba::new(
-                    bb.red * peak * this_lum_scale * s2_beacon_boost,
-                    bb.green * peak * this_lum_scale * s2_beacon_boost,
-                    bb.blue * peak * this_lum_scale * s2_beacon_boost,
-                    1.0,
-                )
-            } else {
-                LinearRgba::new(
-                    base_sol.red * this_lum_scale,
-                    base_sol.green * this_lum_scale,
-                    base_sol.blue * this_lum_scale,
-                    1.0,
-                )
-            };
+            let far_glare_strength = apparent.far_glare_strength;
+            let effective_base = apparent.effective_base;
 
             let c_unit_pre_wigner = (wigner_rot.inverse() * c_unit_f64).normalize_or_zero();
             let (obs_center_dir, alpha_prime_sol) =
@@ -807,7 +800,12 @@ pub fn celestial_optics_system(
                     eff_body_beta.z as f32,
                     eff_body_gamma as f32,
                 ),
-                rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
+                rel_gr_params: Vec4::new(
+                    grav_freq_ratio,
+                    0.0,
+                    0.0,
+                    if is_curved_lensed { 1.0 } else { 0.0 },
+                ),
                 bh_shadow_dir_and_cos: foreground_bh_shadow_cone(cam_dist_f64, obs_center_dir),
             };
             if let Some(ref lut_h) = sol_atmo_lut_handle {
@@ -853,52 +851,35 @@ pub fn celestial_optics_system(
             let ro_f64 = cam_pos.as_dvec3() - raw_rel;
             let cam_dist_f64 = ro_f64.length().max(1.0);
 
-            // Exact Planck visible-band luminosity scaling per star (Sol = 1.0x, Star S2 B0V ~ 2,982x)
-            let r_ratio = r_sol_f64 / crate::lighting::SOLAR_RADIUS_M;
-            let t_star_k = (body_optics.rest_temperature_k.max(1_000.0)) as f64;
-            let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
-            let planck_ratio = sol_planck_denom / ((26_160.0 / t_star_k).exp() - 1.0).max(1e-6);
-            let l_vis_sol = (r_ratio * r_ratio * planck_ratio).clamp(1e-4, 1.0e8);
-            let lum_dist_scale = l_vis_sol.sqrt();
-
-            let eq_dist_ly = (cam_dist_f64 / LIGHT_YEAR_M) / lum_dist_scale;
-            let this_interstellar_vis = if eq_dist_ly <= 5.0 {
-                1.0_f32
-            } else if eq_dist_ly >= 75.0 {
+            let is_curved_lensed =
+                parent_ent.is_some() && curved_lensed_stars.contains(&parent_ent);
+            let apparent = compute_star_apparent_hdr(
+                r_sol_f64,
+                body_optics.rest_temperature_k,
+                cam_dist_f64,
+                visor.mode,
+            );
+            let corona_strength = if is_curved_lensed {
                 0.0_f32
             } else {
-                let t = ((75.0 - eq_dist_ly) / 70.0).clamp(0.0, 1.0) as f32;
-                t * t * (3.0 - 2.0 * t)
+                apparent.corona_strength
             };
-            let eq_dist_au = ((cam_dist_f64 / ASTRONOMICAL_UNIT) / lum_dist_scale).max(0.1);
-            let this_corona_dist_fade = if eq_dist_au < 4.0 {
-                1.0_f32
-            } else if eq_dist_au <= 8.0 {
-                let t = (8.0 - eq_dist_au) / 4.0;
-                let smooth_t = (t * t * (3.0 - 2.0 * t)) as f32;
-                0.35 + 0.65 * smooth_t
-            } else {
-                let outer_ratio = (eq_dist_au / 8.0).max(1.0);
-                (0.35 / outer_ratio.powf(0.32) as f32).clamp(0.04, 0.35) * this_interstellar_vis
-            };
-
-            let corona_strength = base_sol_corona.alpha * this_corona_dist_fade;
             if corona_strength <= 0.001 {
+                crate::raytrace::update_material_uniform_if_changed(
+                    corona_mats,
+                    &mat_handle.0,
+                    SolarCoronaUniformData {
+                        hdr_color: Vec4::ZERO,
+                        doppler_params: Vec4::new(1.0, visor_mode_f32, 1.0, if is_curved_lensed { 1.0 } else { 0.0 }),
+                        ..default()
+                    },
+                    |m| &m.uniform_data,
+                    |m, u| m.uniform_data = u,
+                );
                 if let Some(vis) = vis_opt {
                     if *vis != Visibility::Hidden {
                         commands.entity(corona_ent).insert(Visibility::Hidden);
                     }
-                } else {
-                    crate::raytrace::update_material_uniform_if_changed(
-                        corona_mats,
-                        &mat_handle.0,
-                        SolarCoronaUniformData {
-                            hdr_color: Vec4::ZERO,
-                            ..default()
-                        },
-                        |m| &m.uniform_data,
-                        |m, u| m.uniform_data = u,
-                    );
                 }
                 continue;
             }

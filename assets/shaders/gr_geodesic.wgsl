@@ -218,15 +218,17 @@ fn gr_gp_kerr_deriv(pos: vec3<f32>, q_hat_in: vec3<f32>, spin: f32) -> GpGeodesi
     var dq_ds = (1.5 * v_r * inv_r * q_dot_r) * (r_hat - q_hat * q_dot_r);
 
     // Exact Kerr Boyer–Lindquist gravitomagnetic frame-dragging coupling (produces authentic D-shadow!)
-    // Skipped for r > 8.94 r_s (r2 > 80) where omega_Kerr < 0.0006 (negligible deflection, big GPU win!)
-    if abs(spin) > 1e-4 && r2 < 80.0 {
+    // Smoothly tapered across r = 10..16 r_s (r2 = 100..256) so there is ZERO step discontinuity
+    // at r = 8.94 r_s and seamless C1 handoff to Schwarzschild weak-field outside b = 15 r_s!
+    if abs(spin) > 1e-4 && r2 < 256.0 {
+        let kerr_fade = smoothstep(256.0, 100.0, r2);
         let og = gr_kerr_omega_and_grad(pos, r, r_hat, spin);
         let grad_omega = og.xyz;
         let omega = og.w;
         let w = vec3<f32>(pos.z, 0.0, -pos.x);
-        dr_ds -= w * omega;
+        dr_ds -= w * (omega * kerr_fade);
         let y_cross_q = vec3<f32>(q_hat.z, 0.0, -q_hat.x);
-        let a_kerr = grad_omega * dot(q_hat, w) - y_cross_q * omega;
+        let a_kerr = (grad_omega * dot(q_hat, w) - y_cross_q * omega) * kerr_fade;
         dq_ds += a_kerr - q_hat * dot(q_hat, a_kerr);
     }
 
