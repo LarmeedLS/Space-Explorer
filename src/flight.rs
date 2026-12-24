@@ -60,6 +60,7 @@ pub(crate) type CelestialFlightQuery<'w, 's> = Query<
         Option<&'static crate::celestial::KeplerOrbit>,
         Option<&'static crate::raytrace::GravitatingCompactObject>,
         Option<&'static crate::celestial::GravityHarmonics>,
+        Option<&'static crate::coords::UniversalPositionResidual>,
     ),
     Without<Shuttle>,
 >;
@@ -886,7 +887,7 @@ pub fn shuttle_input_system(
 
             // If resting / landed on a celestial body, solidly maintain surface lock even while paused
             if let Some(landed_ent) = shuttle.landed_body {
-                for (b_ent, b_upos, b_body, _b_vel_opt, _b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _) in celestial_query.iter() {
+                for (b_ent, b_upos, b_body, _b_vel_opt, _b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _, b_res_opt) in celestial_query.iter() {
                     if b_ent == landed_ent {
                         let effective_r = if let (Some(ellipsoid), Some(_b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
                             ellipsoid.surface_radius_in_local_dir(shuttle.landed_local_normal)
@@ -894,16 +895,27 @@ pub fn shuttle_input_system(
                             b_body.physical_radius
                         };
 
+                        let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
                         let body_rot = b_tf_opt.map(|tf| tf.rotation.as_dquat()).unwrap_or(DQuat::IDENTITY);
                         let world_normal = if shuttle.landed_local_normal.length_squared() > 0.5 {
                             (body_rot * shuttle.landed_local_normal).normalize()
                         } else {
-                            let rel = upos.0 - b_upos.0;
+                            let rel = -crate::coords::relative_pos_compensated_pair(
+                                b_upos.0,
+                                b_lo,
+                                upos.0,
+                                shuttle.position_residual,
+                            );
                             if rel.length_squared() > 1e-6 { rel.normalize() } else { DVec3::Y }
                         };
 
-                        upos.0 = b_upos.0 + world_normal * effective_r;
-                        shuttle.position_residual = DVec3::ZERO;
+                        upos.0 = b_upos.0;
+                        shuttle.position_residual = b_lo;
+                        crate::coords::add_compensated_dvec3(
+                            &mut upos.0,
+                            &mut shuttle.position_residual,
+                            world_normal * effective_r,
+                        );
                         break;
                     }
                 }
@@ -1075,8 +1087,15 @@ pub fn shuttle_input_system(
                     } else {
                         let mut closest_dist = f64::MAX;
                         let mut closest_vel = DVec3::ZERO;
-                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _, _) in celestial_query.iter() {
-                            let d = (upos.0 - b_upos.0).length();
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _, _, b_res_opt) in celestial_query.iter() {
+                            let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                            let d = crate::coords::relative_pos_compensated_pair(
+                                b_upos.0,
+                                b_lo,
+                                upos.0,
+                                shuttle.position_residual,
+                            )
+                            .length();
                             if d < closest_dist {
                                 closest_dist = d;
                                 closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
@@ -1103,7 +1122,7 @@ pub fn shuttle_input_system(
                             celestial_query
                                 .get(ent)
                                 .ok()
-                                .map(|(_, p, _, v, _, _, _, orb, _, _)| {
+                                .map(|(_, p, _, v, _, _, _, orb, _, _, _)| {
                                     (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                                 })
                         };
@@ -1182,8 +1201,15 @@ pub fn shuttle_input_system(
                     } else {
                         let mut closest_dist = f64::MAX;
                         let mut closest_vel = DVec3::ZERO;
-                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _, _) in celestial_query.iter() {
-                            let d = (upos.0 - b_upos.0).length();
+                        for (_, b_upos, _, b_vel_opt, _, _, _, _, _, _, b_res_opt) in celestial_query.iter() {
+                            let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                            let d = crate::coords::relative_pos_compensated_pair(
+                                b_upos.0,
+                                b_lo,
+                                upos.0,
+                                shuttle.position_residual,
+                            )
+                            .length();
                             if d < closest_dist {
                                 closest_dist = d;
                                 closest_vel = b_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
@@ -1210,7 +1236,7 @@ pub fn shuttle_input_system(
                             celestial_query
                                 .get(ent)
                                 .ok()
-                                .map(|(_, p, _, v, _, _, _, orb, _, _)| {
+                                .map(|(_, p, _, v, _, _, _, orb, _, _, _)| {
                                     (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                                 })
                         };
@@ -1304,7 +1330,7 @@ pub fn shuttle_input_system(
                         let body_spin_axis = celestial_query
                             .get(target_ent)
                             .ok()
-                            .map(|(_, _, _, _, axial_opt, tf_opt, _, _, _, _)| {
+                            .map(|(_, _, _, _, axial_opt, tf_opt, _, _, _, _, _)| {
                                 let base_axis = tf_opt
                                     .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
                                     .filter(|v| v.length_squared() > 0.5)
@@ -1517,7 +1543,7 @@ pub fn shuttle_input_system(
                         celestial_query
                             .get(ent)
                             .ok()
-                            .map(|(_, p, _, v, _, _, _, orb, _, _)| {
+                            .map(|(_, p, _, v, _, _, _, orb, _, _, _)| {
                                 (p.0, v.map(|bv| bv.0).unwrap_or(DVec3::ZERO), orb.copied())
                             })
                     };
@@ -2690,7 +2716,7 @@ pub fn shuttle_input_system(
         } else {
             // Check closest celestial body altitude for fine landing RCS throttle
             let mut min_surface_alt = f64::MAX;
-            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _) in celestial_query.iter() {
+            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _, b_res_opt) in celestial_query.iter() {
                 if b_body.physical_radius <= 0.0
                     || matches!(
                         compact_opt.map(|co| co.kind),
@@ -2699,8 +2725,10 @@ pub fn shuttle_input_system(
                 {
                     continue;
                 }
-                    let rel = -crate::coords::relative_pos_compensated(
+                    let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                    let rel = -crate::coords::relative_pos_compensated_pair(
                         b_upos.0,
+                        b_lo,
                         upos.0,
                         shuttle.position_residual,
                     );
@@ -2779,7 +2807,7 @@ pub fn shuttle_input_system(
         // - W (forward thruster) when launching from the surface adds a gentle VTOL takeoff lift
         //   along the surface normal so either Space or W lifts off cleanly without requiring Shift.
         if vertical_input > 0.0 || (forward_input > 0.0 && was_landed) || forward_input > 0.0 {
-            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _) in celestial_query.iter() {
+            for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _, b_res_opt) in celestial_query.iter() {
                 if b_body.physical_radius <= 0.0
                     || matches!(
                         compact_opt.map(|co| co.kind),
@@ -2788,8 +2816,10 @@ pub fn shuttle_input_system(
                 {
                     continue;
                 }
-                let rel = -crate::coords::relative_pos_compensated(
+                let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                let rel = -crate::coords::relative_pos_compensated_pair(
                     b_upos.0,
+                    b_lo,
                     upos.0,
                     shuttle.position_residual,
                 );
@@ -2937,6 +2967,12 @@ pub fn shuttle_input_system(
 
         // Dual Spacetime Integration: dt = γ * dτ (synchronized with shuttle_time_system)
         let dt_coordinate = dt_coord_sync;
+        let orbit_t_end = rel_state.coordinate_time
+            + opt_res
+                .epoch
+                .as_ref()
+                .map(|e| e.orbit_epoch_offset_secs)
+                .unwrap_or(0.0);
 
         // --- RELATIVISTIC GRAVITY (GULLSTRAND–PAINLEVÉ / KERR–SCHILD & WEAK-FIELD) + POSITION INTEGRATION ---
         step_gravity_and_position_integration(
@@ -2951,6 +2987,7 @@ pub fn shuttle_input_system(
             user_active_thrust,
             d_tau,
             dt_coordinate,
+            orbit_t_end,
             dt_real_wall,
         );
 

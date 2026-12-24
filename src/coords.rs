@@ -64,6 +64,46 @@ pub fn relative_pos_compensated(target_hi: DVec3, origin_hi: DVec3, origin_lo: D
     (target_hi - origin_hi) - origin_lo
 }
 
+/// Computes the exact 106-bit relative vector `(target_hi + target_lo) - (origin_hi + origin_lo)`
+/// when BOTH endpoints carry Knuth TwoSum sub-ULP residuals (e.g., Shuttle near Star S2 or a moon
+/// orbiting an exoplanet at 26.7 kly where raw `f64` ULP is ~56 km).
+#[inline]
+pub fn relative_pos_compensated_pair(
+    target_hi: DVec3,
+    target_lo: DVec3,
+    origin_hi: DVec3,
+    origin_lo: DVec3,
+) -> DVec3 {
+    (target_hi - origin_hi) + (target_lo - origin_lo)
+}
+
+/// Distance threshold (`1.0 ly ≈ 9.4607e15 m`) beyond which raw `f64` ULP exceeds 2 meters
+/// and every non-Shuttle entity automatically receives a 106-bit `UniversalPositionResidual`.
+pub const DEEP_SPACE_RESIDUAL_THRESHOLD_M: f64 = crate::navigation::LIGHT_YEAR_METERS;
+
+/// Automatically attaches `UniversalPositionResidual(DVec3::ZERO)` (106-bit Knuth TwoSum) to any
+/// non-Shuttle entity with `UniversalPosition` that spawns or travels beyond `1 ly` from Sol
+/// (e.g., interstellar compact objects, exoplanets, moons, NPC ships, or deep-space probes).
+/// (The player Shuttle always carries its dedicated `shuttle.position_residual` field.)
+///
+/// Zero-cost steady-state scan: once attached, entities are filtered out by `Without<UniversalPositionResidual>`.
+pub fn auto_attach_deep_space_residuals_system(
+    mut commands: Commands,
+    query: Query<
+        (Entity, &UniversalPosition),
+        (Without<UniversalPositionResidual>, Without<Shuttle>),
+    >,
+) {
+    let threshold_sq = DEEP_SPACE_RESIDUAL_THRESHOLD_M * DEEP_SPACE_RESIDUAL_THRESHOLD_M;
+    for (entity, upos) in query.iter() {
+        if upos.0.length_squared() >= threshold_sq {
+            commands
+                .entity(entity)
+                .insert(UniversalPositionResidual(DVec3::ZERO));
+        }
+    }
+}
+
 /// Number of latitude stacks and longitude sectors for equirectangular celestial UV spheres.
 pub const UV_SPHERE_SUBDIVISIONS: usize = 512;
 
@@ -1059,6 +1099,143 @@ mod tests {
             err_m < 1e-6,
             "After 1,000 sub-ULP steps at 1,558 ly, position error must be < 1 micrometer, got {} m",
             err_m
+        );
+    }
+
+    #[test]
+    fn test_step34_auto_attach_deep_space_residuals_and_106bit_satellite_orbits() {
+        use crate::celestial::{
+            planet_orbit_system, satellite_orbit_system, BodyVelocity, CelestialBody, KeplerOrbit,
+            SatelliteOrbit,
+        };
+        use crate::relativity::RelativisticState;
+
+        let mut app = App::new();
+        app.add_systems(
+            Update,
+            (
+                auto_attach_deep_space_residuals_system,
+                planet_orbit_system,
+                satellite_orbit_system,
+            )
+                .chain(),
+        );
+
+        // 1. Spawn Shuttle beyond 1 ly (must NOT receive UniversalPositionResidual — uses shuttle.position_residual)
+        let sgra_pos = DVec3::new(-1.38e19, -2.47e19, 2.51e20); // ~26.7 kly (raw f64 ULP ~ 56 km!)
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                Shuttle::default(),
+                RelativisticState {
+                    coordinate_time: 100.0,
+                    ..default()
+                },
+                UniversalPosition(sgra_pos + DVec3::new(0.0, 0.0, 1.0e9)),
+            ))
+            .id();
+
+        // 2. Spawn a local Solar System entity (< 1 ly) — must NOT auto-attach residual
+        let local_probe = app
+            .world_mut()
+            .spawn(UniversalPosition(DVec3::new(1.5e11, 0.0, 0.0)))
+            .id();
+
+        // 3. Spawn a deep-space host star + exoplanet + exomoon at 26.7 kly WITHOUT pre-attaching UniversalPositionResidual
+        let host_ent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(sgra_pos),
+                CelestialBody {
+                    physical_radius: 1.0e9,
+                    mass_kg: 1.0e30,
+                },
+                BodyVelocity(DVec3::ZERO),
+            ))
+            .id();
+        let planet_orbit = KeplerOrbit::circular(
+            Some(host_ent),
+            1.0e11,
+            0.0,
+            10_000_000.0,
+            0.0,
+        );
+        let planet_ent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(sgra_pos + DVec3::new(1.0e11, 0.0, 0.0)),
+                CelestialBody {
+                    physical_radius: 6_000_000.0,
+                    mass_kg: 6.0e24,
+                },
+                BodyVelocity(DVec3::ZERO),
+                planet_orbit,
+            ))
+            .id();
+        let moon_orbit = KeplerOrbit::circular(
+            Some(planet_ent),
+            10_000_000.0, // 10,000 km orbit — smaller than raw 56 km ULP if uncompensated!
+            0.0,
+            50_000.0,
+            0.0,
+        );
+        let moon_ent = app
+            .world_mut()
+            .spawn((
+                UniversalPosition(sgra_pos + DVec3::new(1.0e11 + 10_000_000.0, 0.0, 0.0)),
+                CelestialBody {
+                    physical_radius: 100_000.0,
+                    mass_kg: 1.0e20,
+                },
+                BodyVelocity(DVec3::ZERO),
+                moon_orbit,
+                SatelliteOrbit,
+            ))
+            .id();
+
+        // Frame 1 inserts UniversalPositionResidual via Commands; Frame 2 populates exact 106-bit residuals!
+        app.update();
+        app.update();
+
+        assert!(
+            app.world().get::<UniversalPositionResidual>(shuttle_ent).is_none(),
+            "Shuttle must not receive duplicate UniversalPositionResidual"
+        );
+        assert!(
+            app.world().get::<UniversalPositionResidual>(local_probe).is_none(),
+            "Entities within 1 ly must not receive unnecessary UniversalPositionResidual"
+        );
+        assert!(
+            app.world().get::<UniversalPositionResidual>(host_ent).is_some()
+                && app.world().get::<UniversalPositionResidual>(planet_ent).is_some()
+                && app.world().get::<UniversalPositionResidual>(moon_ent).is_some(),
+            "Every non-Shuttle entity >= 1 ly must automatically receive UniversalPositionResidual"
+        );
+
+        // Verify 106-bit relative vector between exomoon and exoplanet at 26.7 kly matches exact
+        // analytical Kepler offset to < 1 mm despite raw f64 ULP being ~56,000 meters!
+        let p_hi = app.world().get::<UniversalPosition>(planet_ent).unwrap().0;
+        let p_lo = app.world().get::<UniversalPositionResidual>(planet_ent).unwrap().0;
+        let m_hi = app.world().get::<UniversalPosition>(moon_ent).unwrap().0;
+        let m_lo = app.world().get::<UniversalPositionResidual>(moon_ent).unwrap().0;
+        let rel_106 = relative_pos_compensated_pair(m_hi, m_lo, p_hi, p_lo);
+        let expected_rel = moon_orbit.evaluate_position_at_time(100.0);
+        let err_m = (rel_106 - expected_rel).length();
+        assert!(
+            err_m < 1e-3,
+            "106-bit satellite_orbit_system at 26.7 kly must match analytical orbit to < 1 mm (raw ULP is 56 km!), got {:.6} m",
+            err_m
+        );
+
+        // Now move local_probe past 1 ly and verify it auto-attaches on the very next update!
+        app.world_mut()
+            .get_mut::<UniversalPosition>(local_probe)
+            .unwrap()
+            .0 = DVec3::new(DEEP_SPACE_RESIDUAL_THRESHOLD_M * 1.01, 0.0, 0.0);
+        app.update();
+        assert!(
+            app.world().get::<UniversalPositionResidual>(local_probe).is_some(),
+            "Entity crossing 1 ly boundary must automatically receive UniversalPositionResidual"
         );
     }
 }

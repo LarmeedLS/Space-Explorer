@@ -470,6 +470,7 @@ fn main() {
             (
                 pause_toggle_system,
                 relativistic_config_system,
+                coords::auto_attach_deep_space_residuals_system,
                 crate::gr::gravitational_field_system,
                 shuttle_time_system,
             )

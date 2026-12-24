@@ -834,11 +834,13 @@ pub(crate) fn resolve_local_reference_velocity(
     let mut fallback_alt = f64::MAX;
     let mut fallback_v = DVec3::ZERO;
 
-    for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _) in
+    for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _, b_res_opt) in
         celestial_query.iter()
     {
-        let rel = -crate::coords::relative_pos_compensated(
+        let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+        let rel = -crate::coords::relative_pos_compensated_pair(
             b_upos.0,
+            b_lo,
             upos.0,
             shuttle.position_residual,
         );

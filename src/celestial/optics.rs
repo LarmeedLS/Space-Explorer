@@ -166,6 +166,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
         (
             Entity,
             &'static UniversalPosition,
+            Option<&'static crate::coords::UniversalPositionResidual>,
             Option<&'static Transform>,
             &'static CelestialBody,
             Option<&'static BodyVelocity>,
@@ -184,6 +185,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
         (
             Entity,
             &'static UniversalPosition,
+            Option<&'static crate::coords::UniversalPositionResidual>,
             Option<&'static Transform>,
             &'static CelestialBody,
             Option<&'static BodyVelocity>,
@@ -315,10 +317,11 @@ pub fn celestial_optics_system(
     let shuttle_rot = shuttle_tf_opt.map(|tf| tf.rotation).unwrap_or(Quat::IDENTITY);
     let ship_spots = spotlights.collect(shuttle_rot);
 
-    // Resolve ancestor physical body (position, proxy Transform, CelestialBody, BodyVelocity, EllipsoidRadii)
+    // Resolve ancestor physical body (entity, pos_hi, pos_lo, proxy Transform, CelestialBody radius, BodyVelocity, EllipsoidRadii)
     let parent_body_q = &queries.parent_body;
     let resolve_ancestor_body = |start_parent: Option<&Parent>| -> (
         Option<Entity>,
+        DVec3,
         DVec3,
         Transform,
         Option<f64>,
@@ -330,13 +333,14 @@ pub fn celestial_optics_system(
             let Some(ent) = cursor else {
                 break;
             };
-            if let Ok((u_opt, _res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p, _kin_opt)) =
+            if let Ok((u_opt, res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p, _kin_opt)) =
                 parent_body_q.get(ent)
             {
                 if let Some(u) = u_opt {
                     return (
                         Some(ent),
                         u.0,
+                        res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO),
                         tf_opt.copied().unwrap_or(Transform::IDENTITY),
                         body_opt.map(|b| b.physical_radius),
                         vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
@@ -348,7 +352,7 @@ pub fn celestial_optics_system(
                 break;
             }
         }
-        (None, DVec3::ZERO, Transform::IDENTITY, None, DVec3::ZERO, None)
+        (None, DVec3::ZERO, DVec3::ZERO, Transform::IDENTITY, None, DVec3::ZERO, None)
     };
 
     // Collect active compact-object Schwarzschild wells once per frame (<= 3 objects, < 0.0001 ms)
@@ -832,21 +836,17 @@ pub fn celestial_optics_system(
             if corona_mats.get(&mat_handle.0).is_none() {
                 continue;
             }
-            let (parent_ent, ancestor_pos, parent_tf, parent_r_opt, parent_vel, _) =
+            let (parent_ent, ancestor_pos, parent_lo, parent_tf, parent_r_opt, parent_vel, _) =
                 resolve_ancestor_body(parent_opt);
-            let parent_lo = parent_ent
-                .and_then(|e| parent_body_q.get(e).ok())
-                .and_then(|t| t.1)
-                .map(|r| r.0)
-                .unwrap_or(DVec3::ZERO);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
             let r_sol_f64 = parent_r_opt.unwrap_or(696_340_000.0).max(1.0);
             let r_corona_f64 = r_sol_f64 * (SOLAR_CORONA_SCALE as f64);
 
-            let raw_rel = crate::coords::relative_pos_compensated(
+            let raw_rel = crate::coords::relative_pos_compensated_pair(
                 body_pos,
+                parent_lo,
                 shuttle_upos.0,
-                shuttle.position_residual - parent_lo,
+                shuttle.position_residual,
             );
             let ro_f64 = cam_pos.as_dvec3() - raw_rel;
             let cam_dist_f64 = ro_f64.length().max(1.0);
@@ -1029,6 +1029,7 @@ pub fn celestial_optics_system(
         for (
             entity,
             upos,
+            res_opt,
             tf_opt,
             body,
             vel_opt,
@@ -1058,12 +1059,18 @@ pub fn celestial_optics_system(
             let mut ring_shadow_params = existing.uniform_data.ring_shadow_params;
 
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let use_full_body_frame = kin_opt.is_some();
             let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
-            let raw_rel = upos.0 - shuttle_upos.0;
+            let raw_rel = crate::coords::relative_pos_compensated_pair(
+                upos.0,
+                body_lo,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1248,6 +1255,7 @@ pub fn celestial_optics_system(
         for (
             entity,
             upos,
+            res_opt,
             tf_opt,
             body,
             vel_opt,
@@ -1278,12 +1286,18 @@ pub fn celestial_optics_system(
             let shadow_strength = existing.uniform_data.retarded_and_flags.w;
 
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+            let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let use_full_body_frame = kin_opt.is_some();
             let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
-            let raw_rel = upos.0 - shuttle_upos.0;
+            let raw_rel = crate::coords::relative_pos_compensated_pair(
+                upos.0,
+                body_lo,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1442,7 +1456,7 @@ pub fn celestial_optics_system(
                 continue;
             };
             let ring_style = existing.uniform_data.doppler_params.z;
-            let (parent_ent, p_upos, p_tf, p_r_opt, p_vel, p_ell_opt) =
+            let (parent_ent, p_upos, p_lo, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
             if crate::raytrace::is_proxy_strictly_offscreen(
                 has_camera,
@@ -1465,7 +1479,12 @@ pub fn celestial_optics_system(
             let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(parent_ent, p_vel, use_full_body_frame);
 
-            let raw_rel = p_upos - shuttle_upos.0;
+            let raw_rel = crate::coords::relative_pos_compensated_pair(
+                p_upos,
+                p_lo,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1596,14 +1615,20 @@ pub fn celestial_optics_system(
             if atmo_mats.get(&mat_handle.0).is_none() {
                 continue;
             }
-            let (parent_ent, ancestor_pos, p_tf, p_r_opt, p_vel, p_ell_opt) =
+            let (parent_ent, ancestor_pos, ancestor_lo, p_tf, p_r_opt, p_vel, p_ell_opt) =
                 resolve_ancestor_body(parent_opt);
             let body_pos = upos_opt.map(|u| u.0).unwrap_or(ancestor_pos);
+            let body_lo = if upos_opt.is_some() { DVec3::ZERO } else { ancestor_lo };
             let r_planet_f64 = p_r_opt.unwrap_or(atmo_cfg.profile.planet_radius_m).max(1.0);
             let r_atmo_f64 = r_planet_f64 + atmo_cfg.profile.atmosphere_height_m;
 
             let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
-            let raw_rel = body_pos - shuttle_upos.0;
+            let raw_rel = crate::coords::relative_pos_compensated_pair(
+                body_pos,
+                body_lo,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1791,12 +1816,18 @@ pub fn celestial_optics_system(
         );
 
         let (new_base, new_emissive, new_reflectance) = if has_doppler {
-            let body_pos = if let Some(upos) = upos_opt {
-                upos.0
+            let (body_pos, body_lo) = if let Some(upos) = upos_opt {
+                (upos.0, DVec3::ZERO)
             } else {
-                resolve_ancestor_body(parent_opt).1
+                let anc = resolve_ancestor_body(parent_opt);
+                (anc.1, anc.2)
             };
-            let rest_rel = body_pos - shuttle_upos.0;
+            let rest_rel = crate::coords::relative_pos_compensated_pair(
+                body_pos,
+                body_lo,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            );
             let rest_dir = rest_rel.normalize_or_zero();
             if rest_dir.length_squared() < 1e-12 {
                 continue;

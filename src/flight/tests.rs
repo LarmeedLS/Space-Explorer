@@ -7433,6 +7433,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
         body_rot: DQuat::IDENTITY,
         spin_rad_s: 0.0,
         harmonics: GravityHarmonics::oblate(sat_j2, sat_r),
+        ..default()
     };
 
     let a_sat = 1.45 * sat_r;
@@ -7515,6 +7516,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
                 body_rot: DQuat::from_rotation_y(haumea_spin * t_end),
                 spin_rad_s: haumea_spin,
                 harmonics: harm,
+                ..default()
             };
             integrate_relativistic_kinematics_step(&mut k, &mut ph, &mut pl, &[src], dt_h, REAL_C);
             let r_now = (ph + pl).length();
@@ -7531,5 +7533,255 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
         "Spinning triaxial Haumea inside its 2,287 km ring must strongly perturb orbit (dr_triaxial={:.1} km vs dr_spherical={:.2} km)",
         dr_triaxial / 1000.0,
         dr_spherical / 1000.0
+    );
+}
+
+#[test]
+fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
+    use crate::celestial::{
+        planet_orbit_system, satellite_orbit_system, BodyVelocity, CelestialBody, GravityHarmonics,
+        KeplerOrbit,
+    };
+    use crate::coords::{
+        auto_attach_deep_space_residuals_system, relative_pos_compensated_pair,
+        UniversalPositionResidual,
+    };
+    use crate::flight::gravity::{integrate_relativistic_kinematics_step, GravitatingSource};
+    use crate::relativity::{RelativisticKinematics, GRAVITATIONAL_CONSTANT, REAL_C};
+
+    // 1. Two-level moon hierarchy (Phobos orbiting Mars orbiting Sol) at 1000x fast-forward (dt = 50 s):
+    //    Linear extrapolation `pos - vel * back_dt` incurs > 600 m curvature error over 50 s,
+    //    whereas exact `GravitatingSource::position_at_back_dt` matches analytical Mars+Phobos to < 1 mm!
+    let mars_orbit = KeplerOrbit::circular(None, 2.279_4e11, 0.0, 59_355_072.0, 0.35);
+    let phobos_orbit = KeplerOrbit::circular(None, 9_376_000.0, 0.0, 27_553.0, 1.1);
+    let t_end = 500.0_f64;
+    let dt_ff = 50.0_f64; // ~1000x fast-forward @ 20 Hz
+    let (mars_p_end, mars_v_end) = mars_orbit.evaluate_state_at_time(t_end);
+    let (ph_rel_end, ph_v_rel_end) = phobos_orbit.evaluate_state_at_time(t_end);
+    let (ph_hi_end, ph_lo_end) = crate::coords::two_sum_dvec3(mars_p_end, ph_rel_end);
+    let ph_vel_end = mars_v_end + ph_v_rel_end;
+
+    let phobos_src = GravitatingSource::with_kepler_state(
+        ph_hi_end,
+        ph_lo_end,
+        ph_vel_end,
+        1.0659e16,
+        11_267.0,
+        0.0,
+        DVec3::Y,
+        DQuat::IDENTITY,
+        0.0,
+        GravityHarmonics::default(),
+        Some(phobos_orbit),
+        t_end,
+        Some(mars_orbit),
+        mars_v_end,
+    );
+
+    let (sub_hi, sub_lo) = phobos_src.position_at_back_dt(dt_ff);
+    let exact_start = mars_orbit.evaluate_position_at_time(t_end - dt_ff)
+        + phobos_orbit.evaluate_position_at_time(t_end - dt_ff);
+    let linear_start = ph_hi_end - ph_vel_end * dt_ff;
+    let kepler_err = ((sub_hi + sub_lo) - exact_start).length();
+    let linear_err = (linear_start - exact_start).length();
+    assert!(
+        kepler_err < 1e-3 && linear_err > 500.0,
+        "Exact Kepler substep must eliminate >500m linear curvature error on Phobos @ 1000x (kepler_err={:.6}m, linear_err={:.1}m)",
+        kepler_err,
+        linear_err
+    );
+
+    // 2. Tight circular orbit around fast-moving Io (orbiting Jupiter!) at huge fast-forward steps:
+    //    both Jupiter and Io pull on the probe; with exact curved Kepler substep synchronization,
+    //    Io's curved arc around Jupiter is tracked at every substep midpoint instead of drifting along
+    //    a linear chord (linear chord is off by >30 km over dt = 300 s, destabilizing the tight orbit!).
+    let jup_mass = 1.898_13e27_f64;
+    let jup_r = 69_911_000.0_f64;
+    let a_io = 421_700_000.0_f64;
+    let t_io = std::f64::consts::TAU * (a_io.powi(3) / (GRAVITATIONAL_CONSTANT * jup_mass)).sqrt();
+    let io_orbit = KeplerOrbit::circular(None, a_io, 0.0, t_io, 0.2);
+    let io_mass = 8.9319e22_f64;
+    let io_r = 1_821_600.0_f64;
+    let r_probe0 = 2_400_000.0_f64; // tight 578 km altitude orbit around Io (well inside Io's 10,600 km Hill sphere)
+    let v_probe_circ = ((GRAVITATIONAL_CONSTANT * io_mass) / r_probe0).sqrt();
+
+    let jup_src = GravitatingSource {
+        pos_hi: DVec3::ZERO,
+        mass_kg: jup_mass,
+        radius_m: jup_r,
+        spin_axis: DVec3::Y,
+        body_rot: DQuat::IDENTITY,
+        ..default()
+    };
+
+    let run_io_probe = |use_kepler: bool, dt_step: f64, total_t: f64| -> (DVec3, f64) {
+        let (io_p0, io_v0) = io_orbit.evaluate_state_at_time(0.0);
+        let mut p_hi = io_p0 + DVec3::new(0.0, r_probe0, 0.0);
+        let mut p_lo = DVec3::ZERO;
+        let mut kin = RelativisticKinematics::from_velocity(
+            io_v0 + DVec3::new(v_probe_circ, 0.0, 0.0),
+            REAL_C,
+        );
+        let steps = (total_t / dt_step).round() as usize;
+        let mut max_dr = 0.0_f64;
+        let mut last_rel = DVec3::new(0.0, r_probe0, 0.0);
+        for step in 0..steps {
+            let t_step_end = ((step + 1) as f64) * dt_step;
+            let (io_pe, io_ve) = io_orbit.evaluate_state_at_time(t_step_end);
+            let io_src = GravitatingSource::with_kepler_state(
+                io_pe,
+                DVec3::ZERO,
+                io_ve,
+                io_mass,
+                io_r,
+                0.0,
+                DVec3::Y,
+                DQuat::IDENTITY,
+                0.0,
+                GravityHarmonics::default(),
+                if use_kepler { Some(io_orbit) } else { None },
+                t_step_end,
+                None,
+                DVec3::ZERO,
+            );
+            integrate_relativistic_kinematics_step(
+                &mut kin,
+                &mut p_hi,
+                &mut p_lo,
+                &[jup_src, io_src],
+                dt_step,
+                REAL_C,
+            );
+            last_rel = relative_pos_compensated_pair(p_hi, p_lo, io_pe, DVec3::ZERO);
+            max_dr = max_dr.max((last_rel.length() - r_probe0).abs());
+        }
+        (last_rel, max_dr)
+    };
+
+    let total_io_t = 6_400.0_f64;
+    let (rel_truth, _) = run_io_probe(true, 10.0, total_io_t);
+    let (rel_kepler, max_dr_kepler) = run_io_probe(true, 800.0, total_io_t);
+    let (rel_linear, _) = run_io_probe(false, 800.0, total_io_t);
+    let err_kepler = (rel_kepler - rel_truth).length();
+    let err_linear = (rel_linear - rel_truth).length();
+    assert!(
+        max_dr_kepler < 100_000.0 && err_kepler < 8_000.0 && err_kepler * 5.0 < err_linear,
+        "Exact Kepler substep sync around fast-moving Io must remain frame-dt invariant and >5x closer to 3-body truth than linear (err_kepler={:.2} km vs err_linear={:.2} km, max_dr={:.1} km)",
+        err_kepler / 1000.0,
+        err_linear / 1000.0,
+        max_dr_kepler / 1000.0
+    );
+
+    // 3. Full ECS deep-space test at 26.7 kly (Sagittarius A* + eccentric Star S2 + orbiting probe):
+    //    auto_attach_deep_space_residuals_system + planet_orbit_system + relativistic_kinematics_system
+    //    preserve sub-kilometer orbit stability despite 56 km raw f64 ULP!
+    let mut app = App::new();
+    app.insert_resource(SimulationPause(false))
+        .insert_resource(RelativisticConfig::default())
+        .insert_resource(SimulationStepState {
+            d_tau: 20.0,
+            dt_coordinate: 20.0,
+            throttled_for_autopilot: false,
+        });
+    app.add_systems(
+        Update,
+        (
+            auto_attach_deep_space_residuals_system,
+            planet_orbit_system,
+            satellite_orbit_system,
+            crate::flight::relativistic_kinematics_system,
+        )
+            .chain(),
+    );
+
+    let sgra_pos = DVec3::new(-1.38e19, -2.47e19, 2.51e20); // ~26.7 kly
+    let sgra_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(sgra_pos),
+            CelestialBody {
+                physical_radius: 1.27e10,
+                mass_kg: 0.0, // isolate Star S2 + probe 2-body accuracy at 26.7 kly
+            },
+            BodyVelocity(DVec3::ZERO),
+        ))
+        .id();
+    let s2_orbit = KeplerOrbit::eccentric(
+        Some(sgra_ent),
+        1.53e14,
+        0.885,
+        0.0,
+        0.0,
+        0.0,
+        5.06e8,
+        0.05, // near periapsis (fastest curvature!)
+    );
+    let (s2_rel0, s2_v0) = s2_orbit.evaluate_state_at_time(0.0);
+    let (s2_hi0, s2_lo0) = crate::coords::two_sum_dvec3(sgra_pos, s2_rel0);
+    let s2_mass = 2.98e31_f64; // ~15 M_sol
+    let s2_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(s2_hi0),
+            CelestialBody {
+                physical_radius: 4.87e9,
+                mass_kg: s2_mass,
+            },
+            BodyVelocity(s2_v0),
+            s2_orbit,
+        ))
+        .id();
+
+    let r_s2_probe = 1.2e10_f64;
+    let v_s2_probe = ((GRAVITATIONAL_CONSTANT * s2_mass) / r_s2_probe).sqrt();
+    let mut pr_hi = s2_hi0;
+    let mut pr_lo = s2_lo0;
+    crate::coords::add_compensated_dvec3(&mut pr_hi, &mut pr_lo, DVec3::new(r_s2_probe, 0.0, 0.0));
+    let probe_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(pr_hi),
+            UniversalPositionResidual(pr_lo),
+            BodyVelocity(s2_v0 + DVec3::new(0.0, 0.0, -v_s2_probe)),
+            RelativisticKinematics::from_velocity(
+                s2_v0 + DVec3::new(0.0, 0.0, -v_s2_probe),
+                REAL_C,
+            ),
+        ))
+        .id();
+    let shuttle_clock_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState {
+                coordinate_time: 0.0,
+                ..default()
+            },
+            UniversalPosition(sgra_pos),
+        ))
+        .id();
+
+    // Advance 10 frames (200 s total) near Star S2 periapsis at 26.7 kly
+    for step in 1..=10 {
+        app.world_mut()
+            .get_mut::<RelativisticState>(shuttle_clock_ent)
+            .unwrap()
+            .coordinate_time = (step as f64) * 20.0;
+        app.update();
+    }
+    assert!(
+        app.world().get::<UniversalPositionResidual>(s2_ent).is_some(),
+        "Star S2 at 26.7 kly must auto-attach UniversalPositionResidual"
+    );
+    let s2_hi = app.world().get::<UniversalPosition>(s2_ent).unwrap().0;
+    let s2_lo = app.world().get::<UniversalPositionResidual>(s2_ent).unwrap().0;
+    let pr_hi_f = app.world().get::<UniversalPosition>(probe_ent).unwrap().0;
+    let pr_lo_f = app.world().get::<UniversalPositionResidual>(probe_ent).unwrap().0;
+    let r_final = relative_pos_compensated_pair(pr_hi_f, pr_lo_f, s2_hi, s2_lo).length();
+    assert!(
+        (r_final - r_s2_probe).abs() / r_s2_probe < 0.005,
+        "Probe orbiting eccentric Star S2 near periapsis at 26.7 kly must hold radius within 0.5%, got {:.0} km vs {:.0} km",
+        r_final / 1000.0,
+        r_s2_probe / 1000.0
     );
 }

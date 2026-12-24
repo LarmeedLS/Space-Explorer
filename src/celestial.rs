@@ -699,6 +699,19 @@ impl KeplerOrbit {
         self.position_at_eccentric_anomaly_and_omega(e_anom, self.argument_of_periapsis_rad)
     }
 
+    /// Fast position-only Keplerian evaluation at coordinate time `t` (seconds), including exact
+    /// 1PN Schwarzschild pericenter precession `ω(t) = ω₀ + ω̇_GR * t`.
+    /// Used inside multi-substep Leapfrog gravity loops to evaluate exact curved parent/moon positions
+    /// at every substep midpoint with zero velocity-projection overhead.
+    #[inline]
+    pub fn evaluate_position_at_time(&self, t: f64) -> DVec3 {
+        let mean_motion = (2.0 * PI) / self.orbital_period_seconds;
+        let mean_anomaly = self.initial_mean_anomaly + mean_motion * t;
+        let e_anom = self.solve_eccentric_anomaly(mean_anomaly);
+        let omega_t = self.argument_of_periapsis_at_time(t);
+        self.position_at_eccentric_anomaly_and_omega(e_anom, omega_t)
+    }
+
     /// Computes the parent-relative position and exact analytical velocity `v(t) = dr(t)/dt` at coordinate
     /// time `t` (seconds), including exact 1PN Schwarzschild pericenter precession `ω(t) = ω₀ + ω̇_GR * t`.
     pub fn evaluate_state_at_time(&self, t: f64) -> (DVec3, DVec3) {
@@ -898,7 +911,14 @@ pub fn axial_rotation_system(
 pub fn planet_orbit_system(
     epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
-    parent_query: Query<(&UniversalPosition, Option<&BodyVelocity>), (With<CelestialBody>, Without<KeplerOrbit>)>,
+    parent_query: Query<
+        (
+            &UniversalPosition,
+            Option<&crate::coords::UniversalPositionResidual>,
+            Option<&BodyVelocity>,
+        ),
+        (With<CelestialBody>, Without<KeplerOrbit>),
+    >,
     mut orbiting_query: Query<
         (
             Entity,
@@ -918,18 +938,24 @@ pub fn planet_orbit_system(
     };
 
     for (_entity, orbit, mut upos, mut upos_res, mut body_vel) in orbiting_query.iter_mut() {
-        let (parent_pos, parent_vel) = if let Some(parent_ent) = orbit.parent {
-            if let Ok((p_pos, p_vel)) = parent_query.get(parent_ent) {
-                (p_pos.0, p_vel.map(|v| v.0).unwrap_or(DVec3::ZERO))
+        let (parent_pos, parent_lo, parent_vel) = if let Some(parent_ent) = orbit.parent {
+            if let Ok((p_pos, p_res, p_vel)) = parent_query.get(parent_ent) {
+                (
+                    p_pos.0,
+                    p_res.map(|r| r.0).unwrap_or(DVec3::ZERO),
+                    p_vel.map(|v| v.0).unwrap_or(DVec3::ZERO),
+                )
             } else {
-                (DVec3::ZERO, DVec3::ZERO)
+                (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO)
             }
         } else {
-            (DVec3::ZERO, DVec3::ZERO)
+            (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO)
         };
 
         let (rel_pos, rel_vel) = orbit.evaluate_state_at_time(t);
-        let (hi, lo) = crate::coords::two_sum_dvec3(parent_pos, rel_pos);
+        let mut hi = parent_pos;
+        let mut lo = parent_lo;
+        crate::coords::add_compensated_dvec3(&mut hi, &mut lo, rel_pos);
         upos.0 = hi;
         if let Some(ref mut res) = upos_res {
             res.0 = lo;
@@ -942,11 +968,28 @@ pub fn planet_orbit_system(
 }
 
 /// Updates secondary moon orbits around their host planet (bodies with KeplerOrbit and With<SatelliteOrbit>)
+/// with full 106-bit Knuth TwoSum precision so future exomoons beyond `1 ly` stay jitter-free.
 pub fn satellite_orbit_system(
     epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
     shuttle_query: Query<&RelativisticState, With<crate::flight::Shuttle>>,
-    host_planet_query: Query<(&UniversalPosition, Option<&BodyVelocity>), (With<KeplerOrbit>, Without<SatelliteOrbit>)>,
-    mut moon_query: Query<(Entity, &KeplerOrbit, &mut UniversalPosition, Option<&mut BodyVelocity>), With<SatelliteOrbit>>,
+    host_planet_query: Query<
+        (
+            &UniversalPosition,
+            Option<&crate::coords::UniversalPositionResidual>,
+            Option<&BodyVelocity>,
+        ),
+        (With<KeplerOrbit>, Without<SatelliteOrbit>),
+    >,
+    mut moon_query: Query<
+        (
+            Entity,
+            &KeplerOrbit,
+            &mut UniversalPosition,
+            Option<&mut crate::coords::UniversalPositionResidual>,
+            Option<&mut BodyVelocity>,
+        ),
+        With<SatelliteOrbit>,
+    >,
 ) {
     let epoch_offset = epoch.as_ref().map(|e| e.orbit_epoch_offset_secs).unwrap_or(0.0);
     let t = if let Ok(rel) = shuttle_query.get_single() {
@@ -955,19 +998,29 @@ pub fn satellite_orbit_system(
         epoch_offset
     };
 
-    for (_entity, orbit, mut upos, mut body_vel) in moon_query.iter_mut() {
-        let (parent_pos, parent_vel) = if let Some(parent_ent) = orbit.parent {
-            if let Ok((p_pos, p_vel)) = host_planet_query.get(parent_ent) {
-                (p_pos.0, p_vel.map(|v| v.0).unwrap_or(DVec3::ZERO))
+    for (_entity, orbit, mut upos, mut upos_res, mut body_vel) in moon_query.iter_mut() {
+        let (parent_pos, parent_lo, parent_vel) = if let Some(parent_ent) = orbit.parent {
+            if let Ok((p_pos, p_res, p_vel)) = host_planet_query.get(parent_ent) {
+                (
+                    p_pos.0,
+                    p_res.map(|r| r.0).unwrap_or(DVec3::ZERO),
+                    p_vel.map(|v| v.0).unwrap_or(DVec3::ZERO),
+                )
             } else {
-                (DVec3::ZERO, DVec3::ZERO)
+                (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO)
             }
         } else {
-            (DVec3::ZERO, DVec3::ZERO)
+            (DVec3::ZERO, DVec3::ZERO, DVec3::ZERO)
         };
 
         let (rel_pos, rel_vel) = orbit.evaluate_state_at_time(t);
-        upos.0 = parent_pos + rel_pos;
+        let mut hi = parent_pos;
+        let mut lo = parent_lo;
+        crate::coords::add_compensated_dvec3(&mut hi, &mut lo, rel_pos);
+        upos.0 = hi;
+        if let Some(ref mut res) = upos_res {
+            res.0 = lo;
+        }
 
         if let Some(ref mut bv) = body_vel {
             bv.0 = parent_vel + rel_vel;
