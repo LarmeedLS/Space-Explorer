@@ -6,7 +6,7 @@
 }
 
 // =============================================================================
-// SPACE-EXPLORER — UNIFIED COSMIC ELECTROMAGNETIC SKY CONTINUUM (STEP 4 & 5)
+// SPACE-EXPLORER — UNIFIED COSMIC ELECTROMAGNETIC SKY CONTINUUM
 // =============================================================================
 // Shared across the unified flat & curved celestial sky shaders (`unified_sky_common.wgsl`,
 // `unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`) and ship hull sky reflections (`ship_sky_ibl.wgsl`).
@@ -14,13 +14,13 @@
 // Evaluates three real physical cosmological/galactic radiation bands shifted by
 // any local relativistic Doppler + gravitational redshift factor `d_local`:
 //   1. ~20 K Warm Galactic Dust (Cosmic Infrared Background — CIB), concentrated
-//      along the Milky Way galactic plane: emerges first at gamma ~ 15..120!
+//      along the Milky Way galactic plane: emerges first at gamma ~ 15.120.
 //   2. 2.7255 K Cosmic Microwave Background (CMB) exact Planckian blackbody:
-//      ignites at gamma ~ 150..2,000 into crimson -> orange -> solar white -> blue!
+//      ignites at gamma ~ 150.2,000 into crimson -> orange -> solar white -> blue.
 //   3. Milky Way Synchrotron Radio Continuum (free relativistic electrons spiraling
 //      in the galactic magnetic field, power-law I(nu) ~ nu^-0.7, lambda ~ 10cm..10m):
 //      emerges at gamma ~ 10,000..1,000,000+ after the CMB shrinks to an X-ray
-//      pinpoint, producing an authentic glowing relativistic disk/halo dead ahead!
+//      pinpoint, producing an authentic glowing relativistic disk/halo dead ahead.
 // =============================================================================
 
 // Exact J2000 Galactic North Pole (`b = +90 deg`), Galactic Center (`l = 0, b = 0`, Sgr A*),
@@ -33,7 +33,7 @@ const GALACTIC_EAST_DIR: vec3<f32> = vec3<f32>(0.494109, 0.862286, 0.110991);
 // True 16-band CIE 1931 Planck blackbody color for the CMB:
 // Naturally progresses from ruby crimson (800 K) -> fiery orange -> solar white (5,778 K) ->
 // icy blue-white Rayleigh-Jeans limit (~(0.29, 0.43, 1.0) above 20,000 K), matching Sol and
-// real O/B-type stars (white-hot center with sky-blue halo, never artificial #0000FF cobalt!).
+// real O/B-type stars (white-hot center with sky-blue halo, never artificial #0000FF cobalt).
 fn cmb_spectral_linear_rgb(temp_kelvin: f32) -> vec3<f32> {
     return spectral_blackbody_rgb(temp_kelvin);
 }
@@ -89,7 +89,7 @@ fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) ->
     // 2. 2.7255 K Cosmic Microwave Background (CMB, lambda ~ 1.06 mm)
     //    Optically thick isotropic blackbody — dominates at gamma ~ 100..5,000 (crimson -> white -> blue).
     //    Above T > 40,000 K its peak enters EUV/X-ray, while its real Rayleigh-Jeans tail (I_nu ~ nu^2 T)
-    //    keeps contributing a luminous sapphire-blue visible component (overflow-safe up to gamma = 10^12!).
+    //    keeps contributing a luminous sapphire-blue visible component (overflow-safe up to gamma = 10^12).
     let safe_d = min(max(d_local, 1e-6), 2.0e12);
     let cmb_temp_k = safe_d * 2.7255;
     if (cmb_temp_k > 500.0) {
@@ -100,14 +100,14 @@ fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) ->
     }
 
     // 3. Milky Way Synchrotron Radio Continuum (free relativistic electrons spiraling in galactic B-field):
-    //    Broadband power-law spectrum `I_nu ~ nu^-0.7` spanning 10+ decades of radio (100 kHz .. 100 GHz)!
+    //    Broadband power-law spectrum `I_nu ~ nu^-0.7` spanning 10+ decades of radio (100 kHz . 100 GHz).
     //    Unlike a single-temperature blackbody, a flat power-law shifted across visible wavelengths stays
-    //    brilliant broadband INCANDESCENT WHITE all the way from gamma ~ 3,000 to gamma = 10^10+!
+    //    brilliant broadband INCANDESCENT WHITE all the way from gamma ~ 3,000 to gamma = 10^10+.
     let synch_onset_k = safe_d * 0.08;
     if (synch_onset_k > 450.0) {
         let synch_on = smoothstep(log(450.0), log(4500.0), log(max(synch_onset_k, 1.0)));
         let warm_to_white = smoothstep(log(450.0), log(8000.0), log(max(synch_onset_k, 1.0)));
-        // Transitions from deep warm amber onset into true flat-spectrum broadband diamond white!
+        // Transitions from deep warm amber onset into true flat-spectrum broadband diamond white.
         let synch_rgb = mix(vec3<f32>(1.0, 0.52, 0.18), vec3<f32>(1.0, 0.97, 0.93), warm_to_white);
         let synch_rad = 18.0 * synch_on * (0.45 + 0.55 * gal_plane) * visor_scale;
         total_hdr += synch_rgb * synch_rad;
@@ -117,7 +117,7 @@ fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) ->
 }
 
 // Fast seam-free 3D value noise for procedural Milky Way star clouds and dark Great Rift dust lanes
-// (zero textures, zero VRAM; only evaluated inside the narrow |b| < 26 deg galactic ribbon!).
+// (zero textures, zero VRAM; only evaluated inside the narrow |b| < 26 deg galactic ribbon).
 fn mw_hash31(p: vec3<f32>) -> f32 {
     var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973) + vec3<f32>(0.19, 0.37, 0.71));
     q += dot(q, q.yxz + 33.33);
@@ -159,8 +159,8 @@ fn mw_fbm3(p: vec3<f32>) -> f32 {
     return val;
 }
 
-// Subtle 3D-aware diffuse Milky Way stellar band + dark Great Rift dust lane (Step 2.3):
-// - Zero extra VRAM; ~60% of high-latitude sky pixels early-out in 4 ALU ops before any noise!
+// Subtle 3D-aware diffuse Milky Way stellar band + dark Great Rift dust lane:
+// - Zero extra VRAM; ~60% of high-latitude sky pixels early-out in 4 ALU ops before any noise.
 // - Aligned to exact J2000 Galactic coordinates (tilted 60.19 deg from ecliptic +Y).
 // - Warm golden-cream Bulge toward Sagittarius A*, cooler pale blue-silver outer arms,
 //   and an organic dark interstellar dust lane (Great Rift: Cygnus -> Aquila -> Sagittarius).
@@ -184,7 +184,7 @@ fn eval_diffuse_milky_way(
     let sin_b = clamp(sin_b_raw - plane_tilt_sin * (1.0 - sin_b_raw * sin_b_raw), -1.0, 1.0);
     let abs_b = abs(sin_b);
 
-    // Fast high-latitude early-out: skips all procedural fBm noise outside |b| < 26 deg when not inside the core!
+    // Fast high-latitude early-out: skips all procedural fBm noise outside |b| < 26 deg when not inside the core.
     if (bulge_wrap < 0.01 && abs_b > 0.44) {
         return vec3<f32>(0.0);
     }
@@ -199,7 +199,7 @@ fn eval_diffuse_milky_way(
     let g_vec = vec3<f32>(cos_gc, sin_l_proj, sin_b);
     let l_rad = atan2(sin_l_proj, cos_gc);
 
-    // 2 compact 3-octave 3D fBm samples on the galactic sphere (seam-free across all 360 deg!):
+    // 2 compact 3-octave 3D fBm samples on the galactic sphere (seam-free across all 360 deg):
     // Stretch `dust_n` tighter in galactic latitude than longitude so the Great Rift forms realistic
     // elongated wispy dust lanes rather than round dark blobs.
     let cloud_n = mw_fbm3(g_vec * 3.9);
@@ -220,7 +220,7 @@ fn eval_diffuse_milky_way(
     let bulge_energy = bulge_shape * (0.68 + 0.58 * cloud_n) * (0.052 * bulge_boost);
 
     // 3. Dark Great Rift dust lane (Cygnus -> Aquila -> Sagittarius -> Scorpius + Coalsack wisps)
-    //    Naturally clears as you fly inside the central bulge (`bulge_wrap -> 1`) past foreground dust!
+    //    Naturally clears as you fly inside the central bulge (`bulge_wrap -> 1`) past foreground dust.
     let dust_open = 1.0 - 0.76 * bulge_wrap;
     let b_rift = 0.016 * sin(l_rad * 2.4 + 0.45) + 0.024 * (cloud_n - 0.5);
     let rift_lat = exp(-pow((sin_b - b_rift) / 0.044, 2.0));
@@ -229,7 +229,7 @@ fn eval_diffuse_milky_way(
     let outer_dust = exp(-abs_b * abs_b * 135.0) * smoothstep(0.48, 0.88, dust_n) * 0.36 * dust_open;
     let dust_trans = clamp(1.0 - 0.76 * rift_mask - outer_dust, 0.24, 1.0);
 
-    // 4. C1-continuous CIE 1931 Planckian color & relativistic beaming (ZERO threshold step at d = 1.0!):
+    // 4. C1-continuous CIE 1931 Planckian color & relativistic beaming (ZERO threshold step at d = 1.0):
     //    Disk ~7,400 K cool silver-white, Bulge ~4,600 K warm ivory-gold, with subtle dust reddening.
     let d_eff = select(1.0, max(d_local, 0.001), doppler_enabled);
     let disk_col = spectral_blackbody_rgb(clamp(7400.0 * d_eff, 300.0, 1.0e8));
@@ -242,7 +242,7 @@ fn eval_diffuse_milky_way(
 }
 
 // Maps real-time apparent visual magnitude V = M_V + 5*log10(d_pc / 10) to HDR (brightness, ang_rad).
-// Matches `src/stars.rs::apparent_mag_to_brightness_and_ang_rad` bit-for-bit across the entire galaxy!
+// Matches `src/stars.rs::apparent_mag_to_brightness_and_ang_rad` bit-for-bit across the entire galaxy.
 fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> vec2<f32> {
     if (v_mag <= 6.8) {
         // Exact Pogson flux^0.38: (10^(-0.4*(V-4.0)))^0.38 = 2^(-0.5049331*(V-4.0))
@@ -264,7 +264,7 @@ fn apparent_mag_to_brightness_and_ang_rad(v_mag: f32) -> vec2<f32> {
 }
 
 // Maps any unit sky direction `d` to cube-map `(face_f32 [0..5], u [0..1], v [0..1])`.
-// Matches `src/stars.rs::star_dir_to_cube_cell` bit-for-bit!
+// Matches `src/stars.rs::star_dir_to_cube_cell` bit-for-bit.
 fn star_dir_to_cube_face_uv(d: vec3<f32>) -> vec3<f32> {
     let ax = abs(d.x);
     let ay = abs(d.y);

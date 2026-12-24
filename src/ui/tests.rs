@@ -56,7 +56,7 @@ fn test_aberration_cone_aperture_math() {
     // At β = 0.99, cone is narrow searchlight beam (< 20°)
     assert!(exact_aberration_cone_deg(0.99_f64.atanh()) < 20.0);
 
-    // Extreme relativistic Lorentz factors must shrink far below the old 0.2° floor!
+    // Extreme relativistic Lorentz factors must shrink far below the old 0.2° floor.
     let deg_1k = exact_aberration_cone_deg(1_000.0_f64.acosh());
     let deg_10k = exact_aberration_cone_deg(10_000.0_f64.acosh());
     let deg_17m = exact_aberration_cone_deg(17_670_947.0_f64.acosh());
@@ -592,7 +592,7 @@ fn test_autopilot_banner_full_minimal_and_hidden_modes() {
     );
 
     // 6. Full HUD occlusion alert -> middle banners stay hidden (left panel shows warning),
-    // while the Full HUD top-center targeting panel border automatically turns warning orange!
+    // while the Full HUD top-center targeting panel border automatically turns warning orange.
     app.world_mut().resource_mut::<HudDisplayState>().mode = HudDisplayMode::Full;
     app.world_mut().resource_mut::<crate::navigation::NavigationComputer>().target_entity = Some(Entity::from_raw(99));
     app.update();

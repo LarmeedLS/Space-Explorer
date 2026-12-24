@@ -18,15 +18,15 @@ use super::{
     CanopyVisorMode,
 };
 
-/// Configures materials, exact surface collision heightmaps, AND Step 4 software SAH BVH2
+/// Configures materials, exact surface collision heightmaps, and software SAH BVH2
 /// ray-tracing storage buffers on loaded 3D celestial models (such as NASA's Phobos & Deimos `.glb`):
 /// - Builds a 256x128 `IrregularSurfaceGrid` from the actual mesh triangles and binds it to the parent body's
 ///   `EllipsoidRadii` so ship collision & landing skids touch real crater floors and ridges flush
 /// - Builds a flat Jacco Bikker SAH BVH2 (`MeshBvh`), uploads nodes & precomputed Möller–Trumbore
-///   triangles to GPU `ShaderStorageBuffer`s (~3.7 MB VRAM, zero RTX required!), attaches a 320-triangle
+///   triangles to GPU `ShaderStorageBuffer`s (~3.7 MB VRAM, zero RTX required), attaches a 320-triangle
 ///   Penrose bounding proxy with `BvhMeshRaytraceMaterial` to the parent body, and hides the legacy
 ///   rasterized child mesh so Phobos & Deimos render with full per-pixel relativistic ray-tracing,
-///   crater self-shadowing, CIE 1931 spectral Doppler, and D² ship spotlights!
+///   crater self-shadowing, CIE 1931 spectral Doppler, and D² ship spotlights.
 pub fn configure_celestial_model_materials_system(
     mut commands: Commands,
     model_roots: Query<(Entity, &CelestialModelScene, Option<&Parent>)>,
@@ -78,7 +78,7 @@ pub fn configure_celestial_model_materials_system(
                             }
                         }
 
-                        // Step 4: Build flat SAH BVH2 on CPU and attach GPU software-BVH ray-tracer!
+                        // Build flat SAH BVH2 on CPU and attach GPU software-BVH ray-tracer.
                         if let (Some(ref mut bvh_mats), Some(ref mut bufs)) =
                             (bvh_materials.as_mut(), storage_buffers.as_mut())
                         {
@@ -148,7 +148,7 @@ pub fn configure_celestial_model_materials_system(
                                         rest_temperature_k: scene_cfg.rest_temperature_k,
                                     },
                                 ));
-                                // Hide raw rasterized glTF mesh now that the BVH ray-tracer renders it!
+                                // Hide raw rasterized glTF mesh now that the BVH ray-tracer renders it.
                                 commands.entity(mesh_entity).insert(Visibility::Hidden);
                                 built_bvh_raytraced = true;
                             }
@@ -212,7 +212,7 @@ pub(crate) fn generate_planet_sphere_mesh(meshes: &mut Assets<Mesh>) -> Handle<M
 /// relativistic ray-traced celestial bodies (Sol, Terra, planets, moons, rings, atmospheres).
 /// - Radius `1.035` ensures every flat triangle face sits strictly outside the unit sphere
 ///   (`inradius = 1.035 * cos(9.5 deg) = 1.020 > 1.0`) so ZERO silhouette pixels are ever clipped.
-/// - Replaces the legacy 512x512 UV sphere (524,288 triangles per body = 25M triangles/frame!)
+/// - Replaces the legacy 512x512 UV sphere (524,288 triangles per body = 25M triangles/frame)
 ///   with 320 triangles per body (15,040 triangles across the entire Solar System — a 1,638x
 ///   reduction in geometry & GPU 2x2 quad-helper overshading with 100% identical ray-traced visuals).
 pub(crate) fn generate_raytrace_proxy_mesh(meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
@@ -315,7 +315,7 @@ pub fn realistic_earth_orbital_spawn_at_epoch(j2000_days: f64) -> (DVec3, Quat, 
 }
 
 /// Evaluates Terra's orbital spawn at `startup_j2000_days` advanced by `offset_secs`, matching Terra's
-/// live `KeplerOrbit` component to 0.000 mm after a real-time `[Shift+R]` respawn!
+/// live `KeplerOrbit` component to 0.000 mm after a real-time `[Shift+R]` respawn.
 pub fn realistic_earth_orbital_spawn_at_epoch_with_offset(
     startup_j2000_days: f64,
     offset_secs: f64,
@@ -600,7 +600,7 @@ pub fn spawn_realistic_solar_system(
         })
         .id();
 
-    // 2. MERCURY (with exact Einstein 1915 1PN Schwarzschild perihelion precession: +42.98"/century!)
+    // 2. MERCURY (with exact Einstein 1915 1PN Schwarzschild perihelion precession: +42.98"/century)
     let sol_mass_kg = 1.9885e30;
     let mercury_radius = 2_439_700.0;
     let mercury_mat = make_raytraced_planet_mat(&mut celestial_mats.planet, mercury_texture, 0.90, None);
@@ -820,7 +820,7 @@ pub fn spawn_realistic_solar_system(
             MeshMaterial3d(earth_clouds_mat),
             Transform::IDENTITY,
         ));
-        // Volumetric Rayleigh + Mie atmosphere (~100 km Kármán line, works from orbit & surface sky!)
+        // Volumetric Rayleigh + Mie atmosphere (~100 km Kármán line, works from orbit & surface sky)
         // Uses unified `AtmosphereShellMaterial` (`assets/shaders/atmosphere.wgsl`) + `PlanetaryAtmosphere`
         // so `celestial_optics_system` updates Terra's atmosphere alongside Mars/Venus/Titan/Uranus/Neptune.
         parent.spawn((
@@ -981,7 +981,7 @@ pub fn spawn_realistic_solar_system(
         0.01908, // 1.093 deg to Mars equator
         0.85,
         2.62,
-        27_553.84, // 7h 39m 12s (faster than Mars rotation!)
+        27_553.84, // 7h 39m 12s (faster than Mars rotation)
         0.80,
     );
     let (phobos_rel_pos, phobos_rel_vel) = phobos_orbit.evaluate_state_at_time(0.0);
@@ -1404,7 +1404,7 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(callisto_radius as f32)),
     ));
 
-    // 7. SATURN (Ringed Giant — Per-Pixel Ray-Traced Globe + Analytical Relativistic Rings + Ring Shadow!)
+    // 7. SATURN (Ringed Giant — Per-Pixel Ray-Traced Globe + Analytical Relativistic Rings + Ring Shadow)
     let saturn_radius = 58_232_000.0;
     let ring_mat = celestial_mats.ring.add(RelativisticRingMaterial {
         uniform_data: PlanetRingUniformData {
@@ -2389,7 +2389,7 @@ pub fn spawn_realistic_solar_system(
     let nereid_orbit = KeplerOrbit::eccentric(
         Some(neptune_entity),
         nereid_semi_major,
-        0.7507, // Highly eccentric outer moon (e = 0.75)!
+        0.7507, // Highly eccentric outer moon (e = 0.75).
         nereid_inc,
         0.0,
         0.0,
@@ -2528,8 +2528,8 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(charon_radius as f32)),
     ));
 
-    // Phase 3 / Step 3.3: Attach exact NASA/JPL zonal J2 oblateness harmonics to oblate planets
-    // (evaluated analytically within 10 R_ref -> authentic nodal precession in low planetary orbits!)
+    // Attach NASA/JPL zonal J2 oblateness harmonics to oblate planets
+    // (evaluated analytically within 10 R_ref -> authentic nodal precession in low planetary orbits)
     commands
         .entity(earth_entity)
         .insert(GravityHarmonics::oblate(1.082_626_7e-3, 6_378_137.0));
@@ -2549,10 +2549,10 @@ pub fn spawn_realistic_solar_system(
         .entity(neptune_entity)
         .insert(GravityHarmonics::oblate(3.536e-3, 24_764_000.0));
 
-    // 11. HAUMEA (Fast-Spinning Ringed Triaxial Ellipsoid Dwarf Planet — Ortiz et al. 2017 ring at 2,287 km!)
+    // 11. HAUMEA (Fast-Spinning Ringed Triaxial Ellipsoid Dwarf Planet — Ortiz et al. 2017 ring at 2,287 km)
     let haumea_mean_r = 816_000.0;
     let haumea_ellipsoid = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
-    // Exact uniform-ellipsoid quadrupole harmonics: J2 ~ 0.2324, C22 ~ 0.04671 (Ortiz et al. 2017 / Winter et al. 2019!)
+    // Exact uniform-ellipsoid quadrupole harmonics: J2 ~ 0.2324, C22 ~ 0.04671 (Ortiz et al. 2017 / Winter et al. 2019)
     let haumea_harmonics = GravityHarmonics::from_ellipsoid(&haumea_ellipsoid, haumea_mean_r);
     let haumea_scale = haumea_ellipsoid.shape_scale(haumea_mean_r) * (haumea_mean_r as f32);
     let haumea_semi_major = 6_465_300_000_000.0; // 43.218 AU
@@ -2825,7 +2825,7 @@ pub fn spawn_realistic_solar_system(
     let sedna_orbit = KeplerOrbit::eccentric(
         Some(sol_entity),
         sedna_semi_major,
-        0.8550, // Ultra-high eccentricity (perihelion 73.37 AU, aphelion 938.63 AU!)
+        0.8550, // Ultra-high eccentricity (perihelion 73.37 AU, aphelion 938.63 AU)
         sedna_inc,
         2.5220, // Longitude of ascending node (144.50 deg)
         5.4350, // Argument of periapsis (311.40 deg)
@@ -2979,7 +2979,7 @@ pub fn spawn_realistic_solar_system(
     // 18. RX J1856.5-3754 — Closest Confirmed Neutron Star (~401.2 ly / 123 pc, Corona Australis)
     //     ICRS J2000: RA 18h 56m 35.41s (284.14754°), Dec -37° 54' 35.8" (-37.90994°)
     //     Walter et al. (2010) HST parallax; Tiengo & Mereghetti (2007) XMM-Newton period P = 7.055 s
-    //     Mass ~1.40 M_sun (r_s = 4.13 km), R = 11.5 km (r_s/R = 0.360 -> >210° bent crust visibility!)
+    //     Mass ~1.40 M_sun (r_s = 4.13 km), R = 11.5 km (r_s/R = 0.360 -> >210° bent crust visibility)
     //     Rendered seamlessly inside the Single Unified Relativistic Sky & Geodesic Pass (`UnifiedSkyCurvedDome`).
     let rxj_pos = crate::ephemeris::icrs_j2000_to_bevy_position(284.14754, -37.90994, 401.17 * ly);
     let rxj_mass = 1.40 * crate::gr::SOLAR_MASS_KG;
@@ -3017,8 +3017,8 @@ pub fn spawn_realistic_solar_system(
     //     ICRS J2000: RA 17h 28m 41.09s (262.17121°), Dec -00° 34' 51.5" (-0.58097°)
     //     El-Badry et al. (2023) Gaia DR3 astrometry: M = 9.62 M_sun -> r_s = 28.41 km, shadow = 73.8 km.
     //     Truly dormant stellar-mass black hole (no luminous accretion disk): pure Event Horizon shadow,
-    //     Einstein gravitational lensing ring, extreme tidal gradient, & real horizon crossing!
-    //     Rendered seamlessly inside `UnifiedSkyCurvedDome` (zero two-layer boundary!).
+    //     Einstein gravitational lensing ring, extreme tidal gradient, & real horizon crossing.
+    //     Rendered seamlessly inside `UnifiedSkyCurvedDome` (zero two-layer boundary).
     let gaia_bh1_pos = crate::ephemeris::icrs_j2000_to_bevy_position(262.17121, -0.58097, 1_558.0 * ly);
     let gaia_bh1_mass = 9.62 * crate::gr::SOLAR_MASS_KG;
     let gaia_bh1_rs = crate::gr::schwarzschild_radius_m(gaia_bh1_mass, REAL_C); // 28.41 km
@@ -3053,7 +3053,7 @@ pub fn spawn_realistic_solar_system(
     //     GRAVITY Collaboration (2022): M = 4.297 × 10^6 M_sun -> r_s = 12.69 million km (~18.2 R_sun),
     //     shadow diameter ~66 million km (~0.44 AU). EHT (2022) favored high prograde Kerr spin (a* ~ 0.90)
     //     with a warm golden-amber Advection-Dominated Accretion Flow (ADAF) 3D torus, surrounded by our
-    //     4,000-star Bahcall-Wolf Nuclear Star Cluster — all rendered in ONE unified curved-sky pass!
+    //     4,000-star Bahcall-Wolf Nuclear Star Cluster — all rendered in ONE unified curved-sky pass.
     let sgra_pos = crate::stars::sgra_universal_position_m();
     let sgra_mass = 4.297e6 * crate::gr::SOLAR_MASS_KG;
     let sgra_rs = crate::gr::schwarzschild_radius_m(sgra_mass, REAL_C); // ~12.69M km
@@ -3072,10 +3072,10 @@ pub fn spawn_realistic_solar_system(
                 kind: crate::gr::CompactObjectKind::BlackHole,
                 mass_kg: sgra_mass,
                 kerr_spin: 0.90,
-                // Exact Bardeen-Press-Teukolsky (1972) Kerr prograde ISCO for a* = 0.90 (~1.1604 r_s)!
+                // Exact Bardeen-Press-Teukolsky (1972) Kerr prograde ISCO for a* = 0.90 (~1.1604 r_s).
                 accretion_inner_m: sgra_rs * crate::gr::kerr_prograde_isco_rs(0.90),
                 // Authentic EHT (2022) & VLT GRAVITY luminous RIAF/ADAF plasma zone (~2.3..24 r_g = 1.16..12 r_s):
-                // inner glowing torus peaks near the Kerr ISCO and fades smoothly by ~12 r_s (1.02 AU)!
+                // inner glowing torus peaks near the Kerr ISCO and fades smoothly by ~12 r_s (1.02 AU).
                 accretion_outer_m: sgra_rs * 12.0,
             },
             RayTracedCelestialBody {
@@ -3090,9 +3090,9 @@ pub fn spawn_realistic_solar_system(
         ))
         .id();
 
-    // 21. STAR S2 (S0-2) — Famous Relativistic B0-2V Star Orbiting Sagittarius A*!
+    // 21. STAR S2 (S0-2) — Famous Relativistic B0-2V Star Orbiting Sagittarius A*.
     //     GRAVITY Collaboration (2018/2020): P = 16.0518 yr, a = 970 AU, e = 0.8846 (pericenter ~112 AU
-    //     at ~7,650 km/s = 2.55% c!), M ≈ 14 M_sun, R ≈ 7.0 R_sun (4.87M km), T_eff ≈ 28,500 K.
+    //     at ~7,650 km/s = 2.55% c), M ≈ 14 M_sun, R ≈ 7.0 R_sun (4.87M km), T_eff ≈ 28,500 K.
     let s2_radius = 7.0 * sol_radius; // ~4.87 million km B0V blue-white supergiant
     let s2_mass = 14.0 * crate::gr::SOLAR_MASS_KG;
     let s2_orbit = KeplerOrbit::eccentric(
@@ -3106,7 +3106,7 @@ pub fn spawn_realistic_solar_system(
         // Start near inbound leg (~18% past apocenter, heading toward dramatic 2.55% c pericenter plunge)
         2.35,
     )
-    // Exact 1PN Schwarzschild GR pericenter advance around Sagittarius A* (~13.0'/orbit, GRAVITY 2020 rosette!)
+    // Exact 1PN Schwarzschild GR pericenter advance around Sagittarius A* (~13.0'/orbit, GRAVITY 2020 rosette)
     .with_1pn_gr_precession(sgra_mass);
     let (s2_rel_pos, s2_rel_vel) = s2_orbit.evaluate_state_at_time(0.0);
     let (s2_pos_hi, s2_pos_lo) = crate::coords::two_sum_dvec3(sgra_pos, s2_rel_pos);

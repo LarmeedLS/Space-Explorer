@@ -1,5 +1,5 @@
 //! Software Flat BVH2 Engine for Per-Pixel Relativistic Ray-Tracing of Irregular 3D Meshes
-//! (Step 4 — Zero RTX hardware required, runs on any Vulkan / WebGPU / Metal / DX12 iGPU).
+//! (Zero hardware ray-tracing required; runs on any Vulkan / WebGPU / Metal / DX12 iGPU).
 //!
 //! Builds a cache-friendly Jacco Bikker 32-byte flat BVH2 using 8-bin Surface Area Heuristic (SAH)
 //! on the CPU when irregular `.glb` models (such as NASA's 32,040-triangle Phobos and
@@ -665,7 +665,7 @@ mod tests {
         assert!(bvh.trace_ray(Vec3::new(5_000.0, 0.0, 10_000.0), Vec3::NEG_Z).is_none());
 
         // 2. Build a software BVH2 for a 320-triangle Icosphere (`ico(3)` = 20 * 4^2 = 320 tris, radius 10 km)
-        //    and verify BVH ray-hits agree with analytical sphere hits across 64 directions!
+        //    and verify BVH ray-hits agree with analytical sphere hits across 64 directions.
         let ico = Sphere::new(10.0).mesh().ico(3).expect("ico3");
         let ico_bvh = MeshBvh::from_bevy_mesh(&ico, 1_000.0).expect("Icosphere BVH must build");
         assert_eq!(ico_bvh.tris.len(), 320);

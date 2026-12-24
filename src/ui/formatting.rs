@@ -124,7 +124,7 @@ pub fn format_time_scale(scale: f64) -> String {
         return format!("{:.2}×", scale);
     }
     // Automatically compute the exact number of decimals needed so the leading non-zero digit
-    // (and any second significant digit like 0.00025) is always visible for any slow-mo preset!
+    // (and any second significant digit like 0.00025) is always visible for any slow-mo preset.
     let leading_decimals = (-scale.log10()).ceil().max(2.0) as usize;
     if leading_decimals <= 9 {
         let scaled = scale * 10_f64.powi(leading_decimals as i32);

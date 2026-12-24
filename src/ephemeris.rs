@@ -463,7 +463,7 @@ pub fn luna_tidal_lock_state_at_epoch(luna_rel_pos_from_earth: DVec3) -> (DQuat,
     // Geocentric ecliptic longitude of Luna in Bevy coords: pos = (r cos L, y, -r sin L)
     let ecl_lon = (-luna_rel_pos_from_earth.z).atan2(luna_rel_pos_from_earth.x).rem_euclid(TAU);
     // Moon's polar axis has 1.54° obliquity to the ecliptic; keep near side (-X local) facing Terra (-cos L, 0, +sin L)
-    // Since R_y(+L) * (-1, 0, 0) = (-cos L, 0, +sin L), spin_angle_rad = ecl_lon!
+    // Since R_y(+L) * (-1, 0, 0) = (-cos L, 0, +sin L), spin_angle_rad = ecl_lon.
     let base_rotation = DQuat::from_rotation_x(-1.54_f64.to_radians()).normalize();
     (base_rotation, ecl_lon)
 }

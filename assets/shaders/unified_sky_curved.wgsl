@@ -22,7 +22,7 @@ fn vertex(in: SkyVertexInput) -> SkyVertexOutput {
     out.clip_position = position_world_to_clip(world_pos.xyz);
     // Pin strictly to Reversed-Z infinite far plane in vertex shader (no custom depth write ->
     // keeps hardware Early-Z active behind foreground planets/ship and eliminates divergent 8x8 Z-cull
-    // depth corruption along black-hole photon rings!).
+    // depth corruption along black-hole photon rings).
     out.clip_position.z = 0.0;
     out.local_dir = normalize(in.position);
     return out;

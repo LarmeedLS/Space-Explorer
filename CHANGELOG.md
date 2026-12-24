@@ -3,11 +3,46 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.5] - 2026-12-24
+
+> [!IMPORTANT]
+> Merry Christmas if you celebrate it. Wanted to make a release before the end of the year.
+> (I actually do not care about christmas and new year, which are not special to me. But lots of people celebrate them, so I had to blend in)
+>
+> There are a lot of changes in physics, which can impact negatively in performance.
+
+### Features
+- **Horizon-Penetrating General Relativity & Spinning Kerr Spacetime (`relativity.rs`, `flight/gravity.rs`, `gr.rs`, `unified_sky_common.wgsl`, `gr_geodesic.wgsl`)**:
+  - Replaced the weak-field strong-gravity cutoff with an exact **Gullstrand–Painlevé / Kerr–Schild "River Model" RK4 integrator** inside `100 r_s`, enabling smooth Event Horizon crossings with zero bounce at `r = r_s`, genuine interior trapping (`r < r_s`), Kerr Lense–Thirring azimuthal frame dragging, river-aware retro-braking (`[X]`), and singularity core handling.
+  - Upgraded curved-spacetime null geodesics with exact Boyer–Lindquist Kerr frame dragging (`ω_Kerr`), asymmetric Kerr D-shadows, prograde/retrograde ISCO scaling, and continuous horizon-penetrating interior optics down to `r = 0.02 r_s`.
+  - Added **Lense–Thirring & Geodetic (Schiff) gyroscopic precession** and **gravity-gradient tidal torque** (`gr.rs`, `flight/attitude.rs`), plus directional/prograde tangent selection for **Circular Orbit Insertion (`[J]`)**.
+  - Added **curved-geodesic gravitational lensing of foreground stars** inside `unified_sky_curved.wgsl`, bending **Star S2** into genuine double images and Einstein arcs behind **Sagittarius A\*** while suppressing flat-space double rendering.
+- **Exact Special Relativity, Shared Kinematics & High-Precision Orbits (`relativity.rs`, `celestial.rs`, `coords.rs`, `bvh_mesh_raytrace.wgsl`)**:
+  - Implemented exact **3D Lorentz boost composition & Thomas–Wigner rotation**, ensuring relative velocities, Doppler shifts, aberration, and autopilots stay physically exact at arbitrary velocities and lowered custom `c`.
+  - Added a shared **`RelativisticKinematics` component** unifying proper time, rapidity, 106-bit TwoSum coordinates, and GR/Leapfrog dynamics for arbitrary dynamic entities (future NPC ships and probes).
+  - Added per-pixel **Lorentz contraction, retarded-time emission, Terrell–Penrose rotation, and gravitational emission redshift (`g_emit`)** on 3D BVH meshes (`bvh_mesh_raytrace.wgsl`).
+  - Added **1PN General Relativistic perihelion precession** to `KeplerOrbit` (producing Star S2's `0.20°/orbit` and Mercury's `43"/century` rosette orbits).
+  - Added **non-spherical gravity harmonics**: NASA/JPL $J_2$ oblateness on Terra, Mars, Jupiter, Saturn, Uranus, and Neptune, plus rotating triaxial $C_{22}$ quadrupole gravity on **Haumea**.
+  - Upgraded multi-substep Leapfrog integration with **exact curved `KeplerOrbit` midpoint evaluation** (1-level and 2-level moon hierarchies such as Phobos/Io) and **automatic 106-bit Knuth TwoSum residual attachment** (`auto_attach_deep_space_residuals_system`) for all entities beyond `1 ly` from Sol.
+- **Unified Spectral LUT, Radar Centering & Automated Self-Test (`spectral.wgsl`, `radar.rs`, `self_test.rs`)**:
+  - Replaced per-pixel 16-band Planck loops with a startup-baked `256×1` `Rgba32Float` (`4 KB` VRAM) **CIE 1931 Planckian Spectral LUT** and exact $D^3$ Liouville beaming across stars, coronas, planets, and sky continua.
+  - Added **Right-Click target centering** on the Orbital Radar (toggleable back to Sol) to zoom cleanly into distant orbits such as Star S2 around Sagittarius A\*.
+  - Added a windowless real-GPU **self-test runner** (`./run.sh self-test`, `--self-test`) and full Naga WGSL shader validation suite (`./run.sh test`).
+
+### Bug Fixes
+- **Haumea Triaxial Landing & Spotlights**: Fixed a dimensional underflow (`1/r² < 1e-12`, `1/r⁴ < 1e-24`) in `EllipsoidRadii` (`celestial.rs`) that returned a flat `1,161 km` fallback sphere anywhere `r > 1,000 km` and caused ships to float above Haumea's `±X` tips; fixed polar spotlight altitude gating and waist floodlight glare (`celestial/optics.rs`, `world.rs`).
+- **Autopilots, Custom `c` & Extreme-`γ` Stability**: Fixed Hyperdrive and Lorentz autopilot acceleration/standoff scaling under lowered custom `c`, fixed Lorentz flip stalls on interstellar trips to Star S2, prevented HUD relative speed from exceeding `c`, fixed high-velocity respawn offsets, fixed receding Sol radial slicing at extreme `γ`, and ensured accretion disk Doppler honors `[F5]`.
+- **Orbital Radar, Lensing Transitions & Reflections**: Fixed FPS drops when zooming into planets with moons on the radar (`radar.rs`), eliminated outer lensing transition jumps and near-horizon star flickering, and smoothed galactic center star reflections on the ship hull (`ship_sky_ibl.wgsl`).
+
+### Codebase & Architecture
+- Retired legacy duplicate sky/GR shaders and dead code paths (`gr_compact.wgsl`, `cmb.wgsl`, `GrCompactObjectMaterial`, `RealCmbMaterial`, `starfield_optics_system`) so all flat and curved relativistic sky rendering runs on one unified codebase.
+- Cleaned inline and doc comments across Rust modules and WGSL shaders to remove sprint/phase notes, hardware-specific references, and informal punctuation.
+
 ## [v0.7.4] - 2026-12-18
 
 ### Features
 - **Single Unified Relativistic Sky & Geodesic Pass (`unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`, `unified_sky_common.wgsl`)**:
-  - Unified background stars, diffuse Milky Way, 3-band cosmic continuum (20 K CIB dust, 2.7255 K CMB, synchrotron radio), and curved-spacetime gravitational lensing into a single sky architecture: hardware Early-Z diffuse continuum + crisp `starfield.wgsl` pinpoint stars in flat space, switching atomically to ONE seamless curved-spacetime pass near compact objects with zero two-layer `r_bound` seams, live 165 Hz 3D parallax, non-blocking background spatial re-bucketing (`AsyncComputeTaskPool`), and startup shader pre-warming behind the loading screen.
+  - Unified background stars, diffuse Milky Way, 3-band cosmic continuum (20 K CIB dust, 2.7255 K CMB, synchrotron radio), and curved-spacetime gravitational lensing into a single sky architecture: hardware Early-Z diffuse continuum + crisp `starfield.wgsl` pinpoint stars in flat space, switching atomically to ONE seamless curved-spacetime pass near compact objects with zero two-layer `r_bound` seams, live per-frame 3D parallax, non-blocking background spatial re-bucketing (`AsyncComputeTaskPool`), and startup shader pre-warming behind the loading screen.
 - **3D Volumetric Flared Relativistic Accretion Torus**:
   - Upgraded Sagittarius A\*'s flat accretion ring into a geometrically thick 3D flared RIAF/ADAF plasma torus (`H(r)` scale height, 3D sheared Keplerian turbulent clumps, cooler self-absorbing midplane knots, interleaved gradient noise jittering, and Beer–Lambert radiative transfer integrated directly along curved RK4 geodesics — zero extra VRAM, iGPU-friendly).
 - **3D Constellation Lines & Famous Star Labels (`[U]` / `[Shift+U]`, `src/constellations.rs`)**:

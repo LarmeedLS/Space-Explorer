@@ -27,7 +27,7 @@ const LAMBDA_MAX_NM: f32 = 755.0;
 
 // Precomputed 16-band CIE 1931 2° Standard Observer XYZ (xyz) + 5,778 K rest solar Planck relative
 // spectrum (w) at 380..=755 nm (Δλ = 25 nm). Bit-for-bit identical to evaluating cie1931_xyz() and
-// planck_relative_spectrum(lambda, 5778 K) inside the loop, while eliminating 144 exp() calls/pixel!
+// planck_relative_spectrum(lambda, 5778 K) inside the loop, while eliminating 144 exp() calls/pixel.
 const CIE_SOLAR_LUT: array<vec4<f32>, 16> = array<vec4<f32>, 16>(
     vec4<f32>(0.000204, 0.000253, 0.006685, 0.245470), // 380 nm
     vec4<f32>(0.025189, 0.001867, 0.109896, 0.267684), // 405 nm
@@ -51,7 +51,7 @@ const REST_SOLAR_WHITE_XYZ: vec3<f32> = vec3<f32>(1.2060204, 1.2420359, 1.259234
 // Precomputed 16-band rest reflectance uplifting weights at 380..=755 nm (Δλ = 25 nm):
 // xyz = normalized visible Gaussian weights (wr, wg, wb) / (wr + wg + wb),
 // w   = +nir_blend (> 0 for 680..=755 nm) or -uv_blend (< 0 for 380..=405 nm).
-// Bit-for-bit identical to uplift_albedo_spectrum(albedo_rgb, lambda_obs), eliminating 64 exp()/call!
+// Bit-for-bit identical to uplift_albedo_spectrum(albedo_rgb, lambda_obs), eliminating 64 exp()/call.
 const REST_UPLIFT_LUT: array<vec4<f32>, 16> = array<vec4<f32>, 16>(
     vec4<f32>(0.002778, 0.053243, 0.943979, -0.259259), // 380 nm
     vec4<f32>(0.005727, 0.090964, 0.903310, -0.008916), // 405 nm
@@ -93,11 +93,11 @@ const PLANCK_BAND_LUT: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
 
 // Precomputed 65-entry log2(T) CIE 1931 Planckian sum-normalized chromaticity table (r, g; b = 1 - r - g)
 // spanning 300 K .. 200,000 K (with analytic Rayleigh-Jeans limit to 10^8 K). Max error < 0.73 / 255
-// across the entire 6-decade spectrum while replacing 32 exp() calls with 1 log2() + 1 mix()!
+// across the entire 6-decade spectrum while replacing 32 exp() calls with 1 log2() + 1 mix().
 const BB_LOG2_MIN: f32 = 8.22881869;
 const BB_LOG2_INV_SPAN: f32 = 6.82243000;
 const BB_RJ_CHROM_RG: vec2<f32> = vec2<f32>(0.167998, 0.250832);
-// Phase 3 / Step 3.2: 256 x 1 Rgba32Float (4 KB VRAM) CIE 1931 Planckian Chromaticity + Log Visible Luminance LUT
+// 256 x 1 Rgba32Float (4 KB VRAM) CIE 1931 Planckian Chromaticity + Log Visible Luminance LUT
 const PLANCK_LUT_T_MIN: f32 = 300.0;
 const PLANCK_LUT_T_MAX: f32 = 200000.0;
 const PLANCK_LUT_LOG2_MIN: f32 = 8.22881869;
@@ -144,7 +144,7 @@ fn planck_band_radiance(band: vec2<f32>, inv_temp: f32, x_ref: f32) -> f32 {
     }
     let e_dx = exp(-dx) * band.y;
     if (x > 16.0) {
-        // Wien limit: 1 - exp(-x) == 1.0 to full f32 precision -> saves 1 exp()!
+        // Wien limit: 1 - exp(-x) == 1.0 to full f32 precision -> saves 1 exp().
         return e_dx;
     }
     let denom = max(1.0 - exp(-x), 1e-7);
@@ -152,7 +152,7 @@ fn planck_band_radiance(band: vec2<f32>, inv_temp: f32, x_ref: f32) -> f32 {
 }
 
 // True 16-band CIE 1931 Planck blackbody chromaticity in Linear sRGB (peak normalized to 1.0),
-// evaluated via our 65-entry log2(T) CIE 1931 Planckian LUT (< 0.73 / 255 max error, 0 exp() calls!),
+// evaluated via our 65-entry log2(T) CIE 1931 Planckian LUT (< 0.73 / 255 max error, 0 exp() calls),
 // with smooth continuous Wien extinction below 1,800 K (0.0 at <= 300 K).
 // Works smoothly from 300 K infrared embers to 10^8 K Rayleigh-Jeans UV/X-ray blueshift.
 fn spectral_blackbody_rgb(temp_k: f32) -> vec3<f32> {
@@ -272,7 +272,7 @@ fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) ->
     var xyz_shift_white = vec3<f32>(0.0);
 
     // Fast neutral-gray / pure-white path (accelerates vec3(1.0) ocean/cloud/specular Doppler calls
-    // by skipping all 112 visible-Gaussian exp() calls with 0.0 mathematical error!).
+    // by skipping all 112 visible-Gaussian exp() calls with 0.0 mathematical error).
     let is_neutral = (albedo_rgb.r == albedo_rgb.g) && (albedo_rgb.g == albedo_rgb.b)
         && (albedo_rgb.r >= 0.01) && (albedo_rgb.r <= 1.0);
     if (is_neutral) {
@@ -452,7 +452,7 @@ fn eval_local_planet_temperature(
 
     if style > 1.5 && style < 2.5 {
         // Io: tidal-heated dark silicate volcanic calderas/paterae (Loki Patera, Pele, Tvashtar, Pillan)
-        // reach ~1,380 K molten silicate crust temperatures! Taper polar dust caps (|lat| > ~65 deg).
+        // reach ~1,380 K molten silicate crust temperatures. Taper polar dust caps (|lat| > ~65 deg).
         let lat_gate = smoothstep(0.92, 0.78, lat_abs);
         let caldera_mask = smoothstep(0.355, 0.255, luma_srgb) * lat_gate;
         t_local = mix(t_local, 1380.0, caldera_mask);
@@ -536,7 +536,7 @@ fn star_relativistic_beaming(raw_doppler: f32) -> f32 {
 // Shared CIE 1931 Planck blackbody chromaticity for Sol/Star S2 photosphere (`sun.wgsl`) and corona (`solar_corona.wgsl`):
 // Returns normalized chromaticity `chroma` (peak channel = 1.0), strictly C1-continuous across D = 1.0
 // (anchoring identically to `rest_tint` at D = 1.0 for ANY stellar temperature — including 28,500 K Star S2
-// under the H-Alpha Solar Filter — so the transverse Doppler D = 1.0 locus NEVER draws a seam line!).
+// under the H-Alpha Solar Filter — so the transverse Doppler D = 1.0 locus NEVER draws a seam line).
 fn spectral_solar_blackbody_chroma(
     rest_tint: vec3<f32>,
     t_eff: f32,
@@ -563,13 +563,13 @@ fn spectral_solar_blackbody_chroma(
 }
 
 // =============================================================================
-// PHASE 3 / STEP 3.2: UNIFIED 4 KB CIE 1931 PLANCKIAN LUT & EXACT LIOUVILLE LAW
+// UNIFIED 4 KB CIE 1931 PLANCKIAN LUT & EXACT LIOUVILLE LAW
 // =============================================================================
 
 /// Smooth C∞, strictly monotonic, hue-preserving highlight shoulder mapping unbounded physical
 /// Liouville HDR radiance into ACES/Bloom display range (matches `relativity.rs::spectral_highlight_shoulder`).
 /// - Below `knee`: 100% linear (`y = x`).
-/// - Above `knee`: rational asymptotic rolloff approaching `ceiling` (never dims on stronger blueshift!).
+/// - Above `knee`: rational asymptotic rolloff approaching `ceiling` (never dims on stronger blueshift).
 fn spectral_highlight_shoulder(raw_peak: f32, knee: f32, ceiling: f32) -> f32 {
     if raw_peak <= knee {
         return max(raw_peak, 0.0);
@@ -621,7 +621,7 @@ fn spectral_lut_star_rgb_from_sample(s_eff: vec4<f32>, temp_k: f32, sat_boost: f
 
 /// Unified exact Liouville specific-intensity scaling (`I_nu^obs(nu) = D^3 * I_nu^emit(nu / D) = B_nu(nu, D * T_0)`)
 /// and hue-preserving highlight shoulder shared 1:1 by `sun.wgsl`, `solar_corona.wgsl`, and curved foreground stars
-/// in `unified_sky_common.wgsl`. Pure `vec4` math (zero `OpTypeImage` parameter forwarding!).
+/// in `unified_sky_common.wgsl`. Pure `vec4` math (zero `OpTypeImage` parameter forwarding).
 fn spectral_star_hdr_from_lut(
     base_hdr: vec3<f32>,
     visor_mode: f32,
@@ -667,7 +667,7 @@ fn spectral_star_hdr_from_lut(
 
 /// Unified exact CIE 1931 Planckian LUT + temperature-aware Liouville beaming for catalog stars
 /// shared 1:1 by `starfield.wgsl` and `unified_sky_common.wgsl`.
-/// Returns `vec4(shifted_rgb, beaming_multiplier)` — exact identity `(rest_rgb, 1.0)` at D = 1.0!
+/// Returns `vec4(shifted_rgb, beaming_multiplier)` — exact identity `(rest_rgb, 1.0)` at D = 1.0.
 fn spectral_catalog_star_hdr_from_lut(
     rest_rgb: vec3<f32>,
     rest_temp_k: f32,
@@ -691,7 +691,7 @@ fn spectral_catalog_star_hdr_from_lut(
     let shifted_rgb = mix(rest_rgb, sat_rgb / peak_sat, smoothstep(0.0, 0.12, abs_ln_d));
 
     // Exact Liouville visible-band ratio: red dwarfs brighten steeply on approach & vanish fast aft,
-    // while hot O/B supergiants stay visible longer aft and brighten linearly in Rayleigh-Jeans!
+    // while hot O/B supergiants stay visible longer aft and brighten linearly in Rayleigh-Jeans.
     let liouville = exp(clamp(s_eff.a - s_rest.a, -45.0, 20.0));
     let shouldered = spectral_highlight_shoulder(liouville, 6.0, 28.0);
     let ultra_uv_ease = 1.0 / (1.0 + pow(max(d_safe - 1200.0, 0.0) / 2500.0, 1.2));

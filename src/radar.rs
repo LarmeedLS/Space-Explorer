@@ -305,7 +305,7 @@ fn put_pixel(buf: &mut [u8], x: i32, y: i32, color: [u8; 4]) {
 }
 
 /// Liang-Barsky clip of a 2D line segment against `[0, RADAR_PIXEL_SIZE - 1]^2` so zooming tightly
-/// onto a planet (where outer solar-system orbits span millions of pixels) never stalls Bresenham!
+/// onto a planet (where outer solar-system orbits span millions of pixels) never stalls Bresenham.
 fn clip_line_to_radar(x0: f64, y0: f64, x1: f64, y1: f64) -> Option<(i32, i32, i32, i32)> {
     let min_b = 0.0_f64;
     let max_b = (RADAR_PIXEL_SIZE - 1) as f64;
@@ -609,7 +609,7 @@ pub fn update_orbital_radar_system(
 
     let hud_is_visible = hud_state.as_ref().map_or(true, |h| h.mode != crate::ui::HudDisplayMode::Hidden);
 
-    // Apply visibility to UI container ONLY when display actually changes (prevents per-frame Taffy layout churn!)
+    // Apply visibility to UI container ONLY when display actually changes (prevents per-frame Taffy layout churn)
     let show_radar = radar.visible && hud_is_visible;
     let desired_display = if show_radar {
         Display::Flex
@@ -642,7 +642,7 @@ pub fn update_orbital_radar_system(
     if cursor_unlocked && scroll_delta.abs() > 0.0 {
         radar.zoom_mode = RadarZoomMode::Manual;
         // Smooth logarithmic scroll zoom: brisker steps past 1,000 AU so zooming out to interstellar
-        // targets (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly) takes only a few scroll ticks!
+        // targets (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly) takes only a few scroll ticks.
         let step_base = if radar.target_radius_m > 1_000.0 * ASTRONOMICAL_UNIT {
             1.48f64
         } else {
@@ -741,7 +741,7 @@ pub fn update_orbital_radar_system(
                 }
                 if frame_r_m <= 0.0 {
                     if let Ok((_, _, _, own_orb, _)) = orbiting_bodies_query.get(c_ent) {
-                        // Centered on an orbiting body (e.g. Star S2): frame its entire orbit + parent!
+                        // Centered on an orbiting body (e.g. Star S2): frame its entire orbit + parent.
                         let span = own_orb.semi_major_axis * (1.0 + own_orb.eccentricity) * 1.35;
                         frame_r_m = span;
                     } else if let Some(t_pos) = targeted_pos {
@@ -767,7 +767,7 @@ pub fn update_orbital_radar_system(
                 let dist_target_sol = (t_pos.x * t_pos.x + t_pos.z * t_pos.z).sqrt();
                 let tgt_au = dist_target_sol / ASTRONOMICAL_UNIT;
 
-                // Scale strictly to target's orbital zone (independent of ship position!)
+                // Scale strictly to target's orbital zone (independent of ship position)
                 let (target_r_au, _) = if tgt_au <= 1.8 {
                     (2.2, "INNER / TERRESTRIAL")
                 } else if tgt_au <= 3.8 {
@@ -881,7 +881,7 @@ pub fn update_orbital_radar_system(
                     }
 
                     // Right-click on the radar map: center map on hovered body (or locked target if on empty space);
-                    // right-clicking again on the already-centered body (or empty space when centered on target) resets to Sol!
+                    // right-clicking again on the already-centered body (or empty space when centered on target) resets to Sol.
                     if mouse_buttons.just_pressed(MouseButton::Right) {
                         let desired_center = if let Some((h_ent, ref h_name, _, _)) = candidate {
                             if h_name.eq_ignore_ascii_case("Sol") || radar.center_entity == Some(h_ent) {
@@ -943,7 +943,7 @@ pub fn update_orbital_radar_system(
     }
 
     // If right-click changed `radar.center_entity` this frame, snap `map_center_pos` & framing radius
-    // immediately so the scope centers cleanly on the very same frame!
+    // immediately so the scope centers cleanly on the very same frame.
     if center_changed {
         if let Some(c_ent) = radar.center_entity {
             if let Ok((_, c_target, c_pos)) = all_targets_query.get(c_ent) {
@@ -1069,7 +1069,7 @@ pub fn update_orbital_radar_system(
     radar.last_rendered_heading = heading_rad;
     radar.was_visible = true;
 
-    // 4b. Update Text Telemetry Readout ONLY when string actually changed (prevents CosmicText churn!)
+    // 4b. Update Text Telemetry Readout ONLY when string actually changed (prevents CosmicText churn)
     for mut text in radar_telemetry_query.iter_mut() {
         let line2 = if let Some(ref h_name) = radar.hovered_body_name {
             if in_autonomous_flight {
@@ -1138,7 +1138,7 @@ pub fn update_orbital_radar_system(
         }
     }
 
-    // 5. Software Rasterization onto Radar Image Buffer (using pre-rendered static & orbit caches!)
+    // 5. Software Rasterization onto Radar Image Buffer (using pre-rendered static & orbit caches)
     let targeted_entity = nav.target_entity;
     let expected_len = RADAR_PIXEL_SIZE * RADAR_PIXEL_SIZE * 4;
     if radar.static_bg.len() != expected_len {
@@ -1228,7 +1228,7 @@ pub fn update_orbital_radar_system(
             }
         }
 
-        // 5.5 Sol Golden Glow (only when Sol is within the radar scope!)
+        // 5.5 Sol Golden Glow (only when Sol is within the radar scope)
         let sol_rel = DVec3::ZERO - map_center_pos;
         let sol_px_f = RADAR_CX as f64 + (sol_rel.x / view_radius_m) * (RADAR_MAX_R as f64);
         let sol_py_f = RADAR_CY as f64 + (sol_rel.z / view_radius_m) * (RADAR_MAX_R as f64);
@@ -1462,7 +1462,7 @@ mod tests {
             tgt_au * 1.35
         };
 
-        // Target focus must zoom in to terrestrial scale (2.2 AU) regardless of ship at 40 AU!
+        // Target focus must zoom in to terrestrial scale (2.2 AU) regardless of ship at 40 AU.
         assert_eq!(target_r_au, 2.2);
     }
 
@@ -1783,7 +1783,7 @@ mod tests {
 
         app.add_systems(Update, update_orbital_radar_system);
 
-        // 1. Right-click empty radar space -> centers on locked target (Sagittarius A*) and frames S2's orbit!
+        // 1. Right-click empty radar space -> centers on locked target (Sagittarius A*) and frames S2's orbit.
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);
@@ -1812,7 +1812,7 @@ mod tests {
             "Orbit cache center must match Sagittarius A* world position"
         );
 
-        // 2. Right-click again -> toggles center back to Sol!
+        // 2. Right-click again -> toggles center back to Sol.
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Right);
@@ -1830,7 +1830,7 @@ mod tests {
     fn test_radar_line_clipping_handles_huge_zoomed_orbits_in_o1() {
         // When zoomed tightly onto Terra/Jupiter (e.g. 0.002 AU), outer planetary orbits span
         // tens of millions of pixels. Liang-Barsky clipping must reject off-screen segments
-        // and clip crossing chords cleanly in O(RADAR_PIXEL_SIZE) without ever stalling!
+        // and clip crossing chords cleanly in O(RADAR_PIXEL_SIZE) without ever stalling.
         let mut buf = vec![0u8; RADAR_PIXEL_SIZE * RADAR_PIXEL_SIZE * 4];
         let start = std::time::Instant::now();
         for _ in 0..240 {

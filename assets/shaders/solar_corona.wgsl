@@ -134,7 +134,7 @@ fn fragment(
         discard;
     }
 
-    // 3. Per-pixel 4 KB CIE 1931 Planckian LUT + exact Liouville specific-intensity scaling (matching sun.wgsl 1:1!)
+    // 3. Per-pixel 4 KB CIE 1931 Planckian LUT + exact Liouville specific-intensity scaling (matching sun.wgsl 1:1)
     let d_sr = doppler_from_rest_dir(
         rest_dir,
         uniforms.flight_dir_and_beta.xyz,
@@ -172,7 +172,7 @@ fn fragment(
         corona_hdr = corona_hdr * (chroma_t * atmo_t.w);
     }
 
-    // 4. Read-only Reversed-Z depth test so foreground planets/moons cleanly eclipse Sol's corona!
+    // 4. Read-only Reversed-Z depth test so foreground planets/moons cleanly eclipse Sol's corona.
     let t_depth_raw = select(t_end * 0.995, t_start, h_corona >= 0.0);
     let t_depth_univ = body_rest_t_to_univ_depth(t_depth_raw, rd, uniforms.body_beta_and_gamma);
     var out: CoronaFragOut;

@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-green.svg)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-lightgrey.svg)](LICENSE)
 
-**Space-Explorer** is an interactive, physically grounded space simulator built in **Rust** with **Bevy**. It combines 6-DOF Newtonian flight, planetary surface landings, and **Einstein's Special & General Relativity** — letting you fly across a real-time 1:1 Solar System all the way to the Galactic Center (**Sagittarius A\***) while experiencing time dilation, relativistic light aberration, 16-band spectral Doppler shifts, precomputed planetary atmospheres, cosmic background radiation, real 3D stellar parallax, and curved-spacetime gravitational lensing.
+**Space-Explorer** is an interactive, physically grounded space simulator built in **Rust** with **Bevy**. It combines 6-DOF Newtonian flight, planetary surface landings, and **Einstein's Special & General Relativity** — letting you fly across a real-time 1:1 Solar System all the way to the Galactic Center (**Sagittarius A\***) while experiencing time dilation, exact 3D Lorentz boost composition & Thomas–Wigner rotation, relativistic light aberration, CIE 1931 Planckian spectral Doppler shifts, precomputed planetary atmospheres, cosmic background radiation, real 3D stellar parallax, horizon-penetrating Kerr/Schwarzschild gravity, and curved-spacetime gravitational lensing.
 
 > [!NOTE]
 > This project is developed with AI coding assistance (Antigravity-cli with models Gemini 3.8 and 4 Neon).
@@ -17,13 +17,13 @@
 ## Key Highlights
 
 - **Special & General Relativity Kinematics and Optics**:
-  - **Proper Acceleration & Rapidity**: Velocity is integrated via rapidity $\boldsymbol{\zeta}$ so $\boldsymbol{\beta} = \mathbf{v}/c = \tanh(\boldsymbol{\zeta}) < 1$, strictly preventing superluminal speed.
-  - **Dual Relativistic Time Dilation**: Tracks Ship Proper Time ($\tau$) vs. Universe Coordinate Time ($t$) combining kinematic Lorentz dilation ($\gamma = \cosh(\|\boldsymbol{\zeta}\|)$) and gravitational time dilation ($\gamma_{\text{grav}} = 1/\sqrt{1 - r_s/r}$).
-  - **16-Band Wavelength-Spectral Optics & Thermal Maps**: Per-pixel CIE 1931 spectral Doppler color shifting & beaming, localized per-pixel planetary surface temperatures (polar ice vs. deserts, Mercury/Luna thermal gradients, Jupiter bands, Io lava hotspots), exact relativistic light aberration, Penrose apparent geometry, and a unified 3-band cosmic continuum (**20 K Galactic Dust**, **2.7255 K CMB**, and broadband **Milky Way Synchrotron Radio** up to $\gamma = 10^{12}$).
-  - **Single Unified Relativistic Sky & Curved-Spacetime GR (`unified_sky_curved.wgsl`)**: Seamless boundary-free per-pixel 4th-order Runge-Kutta (RK4) Schwarzschild & Kerr geodesic ray-marching around **RX J1856.5-3754** (closest confirmed Neutron Star, `401 ly`), **Gaia BH1** (closest confirmed Black Hole, `1,558 ly`), and **Sagittarius A\*** (Milky Way Supermassive Black Hole, `4.30M M☉`, `26,670 ly`, with a 3D volumetric flared ADAF accretion torus and orbiting **Star S2**) at real **ICRS J2000** coordinates — complete with Event Horizon shadows, photon rings, sweeping tilted pulsar beams, and tidal spaghettification telemetry.
+  - **Proper Acceleration, Rapidity & Exact 3D Lorentz Boosts**: Velocity integrates via rapidity $\boldsymbol{\zeta}$ so $\boldsymbol{\beta} = \mathbf{v}/c = \tanh(\boldsymbol{\zeta}) < 1$, with exact 3D Lorentz boost composition, Thomas–Wigner spatial rotation, and a shared `RelativisticKinematics` component for arbitrary dynamic entities.
+  - **Dual Relativistic Time Dilation**: Tracks Ship Proper Time ($\tau$) vs. Universe Coordinate Time ($t$) combining kinematic Lorentz dilation ($\gamma = \cosh(\|\boldsymbol{\zeta}\|)$) and gravitational time dilation ($\gamma_{\text{grav}} = 1/\sqrt{1 - r_s/r}$), transitioning smoothly into Gullstrand–Painlevé proper time across Black Hole Event Horizons.
+  - **Unified CIE 1931 Planckian Spectral LUT & Exact $D^3$ Liouville Beaming**: Startup-baked `256×1` (`4 KB` VRAM) Planckian chromaticity & visible-band radiance LUT, localized per-pixel planetary surface temperatures (polar ice vs. deserts, Mercury/Luna thermal gradients, Jupiter bands, Io lava hotspots), exact relativistic light aberration, per-pixel Lorentz contraction & Terrell–Penrose rotation on 3D BVH meshes, and a unified 3-band cosmic continuum (**20 K Galactic Dust**, **2.7255 K CMB**, and broadband **Milky Way Synchrotron Radio** up to $\gamma = 10^{12}$).
+  - **Horizon-Penetrating Kerr/Schwarzschild GR & Unified Curved Sky (`unified_sky_curved.wgsl`)**: Gullstrand–Painlevé / Kerr–Schild "River Model" RK4 gravity with smooth Event Horizon crossing, genuine interior trapping (`r < r_s`), Lense–Thirring & geodetic (Schiff) gyroscopic precession, gravity-gradient tidal torque, and boundary-free RK4 Kerr null-geodesic ray-marching around **RX J1856.5-3754** (`401 ly`), **Gaia BH1** (`1,558 ly`), and **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, with a 3D volumetric flared ADAF accretion torus and gravitationally lensed **Star S2** bending into double images / Einstein arcs) at real **ICRS J2000** coordinates.
 
 - **Per-Pixel Relativistic Ray-Tracing & 1:1 Floating-Origin Engine**:
-  - 64-bit double-precision universal coordinates (`UniversalPosition(DVec3)`) with 106-bit Knuth TwoSum residual compensation across true 1:1 astronomical and kilolight-year scales (168 m spacecraft against real planetary radii, AU distances, and `26.7 kly` Galactic Center orbits).
+  - 64-bit double-precision universal coordinates (`UniversalPosition(DVec3)`) with automatic 106-bit Knuth TwoSum residual compensation for all entities beyond `1 ly` from Sol, 1PN General Relativistic perihelion precession in `KeplerOrbit` (Star S2 & Mercury), non-spherical $J_2$ oblateness & Haumea triaxial $C_{22}$ gravity harmonics, and exact curved `KeplerOrbit` substep midpoint synchronization across Leapfrog substeps.
   - Unified physical solar/stellar ray-tracing (`lighting.rs`) with analytical finite-disk eclipses, Bruneton–Hillaire atmospheric sunset/sunrise RGB reddening, planetary ring shadows, multi-star hull illumination (Sol, Star S2, Neutron Stars, accreting BH disks), and per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`).
   - Per-pixel analytical ray-tracing for **Sol** & **Star S2**, **Terra** (16K day/night city lights, clouds, ocean glint, mountain relief), all planets, moons, rings, and GPU software-BVH ray-tracing for irregular 3D moon meshes (**Phobos** & **Deimos**).
   - Physically precomputed 2D transmittance & multi-scattering Rayleigh/Mie atmospheric LUTs (`atmosphere.rs`) for **Terra**, **Venus**, **Mars**, **Titan**, **Uranus**, and **Neptune**, with directional twilight/daytime-sky star visibility masking and smooth surface touchdown/liftoff.
@@ -71,8 +71,11 @@ sudo pacman -Syu --needed rust clang mold sccache
 # Fast development build
 ./run.sh dev
 
-# Run unit & physics test suite
+# Run unit, physics, asset & Naga WGSL shader tests
 ./run.sh test
+
+# Run windowless real-GPU startup & frame-rendering self-test
+./run.sh self-test
 
 # Register Linux desktop entry (titlebar/taskbar icon on Wayland & launcher shortcut)
 ./run.sh desktop
@@ -121,7 +124,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Forward / Reverse Cruise Lock** | `Ctrl + W/S` (`Ctrl + Z/S`) or `Ctrl + Click` | Locks continuous thrust (add `Shift` for boosted cruise) |
 | **Target Focus / Release** | `F` / `Shift + F` | Smoothly aligns nose to target (`Shift + F` preserves orbital spin on release) |
 | **Force-Focus (Free Roll)** | `Ctrl + F` | Keeps pitch/yaw locked dead-center while allowing unbraked `Q`/`E` (`A`/`E`) roll |
-| **Circular Orbit Insertion** | `J` | Physically slews & burns into a stable relativistic circular orbit at current altitude |
+| **Circular Orbit Insertion** | `J` | Physically slews & burns into a circular orbit (prograde when facing center, directional otherwise) |
 | **Hyperdrive Warp Autopilot** | `H` | Predictive high-speed warp autopilot with arrival braking |
 | **Lorentz Brachistochrone** | `L` | Predictive relativistic accelerate → flip → retro-burn trajectory |
 | **Toggle Flight Assist (SAS)** | `Z` (`W` on AZERTY) | Toggles smooth attitude damping vs raw Newtonian tumble |
@@ -132,7 +135,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Cycle Target** | `T` / `Shift + T` | Cycles celestial bodies & compact objects in astronomical order |
 | **Target Nearest Body** | `Y` | Locks the closest celestial body |
 | **Point & Select / Clear Target** | `G` / `Middle Click` (`Shift + G` to clear) | Locks the body under the reticle or clears lock |
-| **Orbital Radar** | `N` / `Shift + N` | Toggles radar map / cycles zoom mode (scroll in `Tab` Free Mouse up to `40 kly`) |
+| **Orbital Radar** | `N` / `Shift + N` / `Right-Click` | Toggles radar / cycles zoom (scroll up to `40 kly`) / right-click centers map on target or Sol |
 
 ### 4. Camera & View Modes
 | Action | Key / Input | Notes |
@@ -164,9 +167,9 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 
 ## Relativistic Physics Summary
 
-- **Rapidity & Speed Limit:** Proper acceleration $\boldsymbol{\alpha}$ integrates into rapidity $\boldsymbol{\zeta}(t) = \int_0^t \frac{\boldsymbol{\alpha}(\tau)}{c}\,d\tau$, giving velocity $\mathbf{v} = c\tanh(\|\boldsymbol{\zeta}\|)\hat{\boldsymbol{\zeta}}$ strictly bounded below $c$.
-- **Kinematic & Gravitational Time Dilation:** $\gamma = \cosh(\|\boldsymbol{\zeta}\|) = \frac{1}{\sqrt{1 - \beta^2}}$ and $\gamma_{\text{grav}} = \frac{1}{\sqrt{1 - r_s/r}}$, advancing coordinate time as $dt = \gamma\,\gamma_{\text{grav}}\,d\tau$.
-- **Strong-Field Gravity & Curved Geodesics:** Paczyński–Wiita effective gravity $\mathbf{a} = -\frac{GM}{(r - r_s)^2}\hat{\mathbf{r}}$ with symplectic Leapfrog substepping, paired with per-pixel RK4 Schwarzschild/Kerr null-geodesic ray-marching for gravitational lensing around compact objects.
+- **Rapidity, Speed Limit & Boost Composition:** Proper acceleration $\boldsymbol{\alpha}$ integrates into rapidity $\boldsymbol{\zeta}(t) = \int_0^t \frac{\boldsymbol{\alpha}(\tau)}{c}\,d\tau$, giving velocity $\mathbf{v} = c\tanh(\|\boldsymbol{\zeta}\|)\hat{\boldsymbol{\zeta}}$ strictly bounded below $c$, with exact 3D Lorentz boost composition and Thomas–Wigner rotation between moving frames.
+- **Kinematic & Gravitational Time Dilation:** $\gamma = \cosh(\|\boldsymbol{\zeta}\|) = \frac{1}{\sqrt{1 - \beta^2}}$ and $\gamma_{\text{grav}} = \frac{1}{\sqrt{1 - r_s/r}}$, advancing coordinate time as $dt = \gamma\,\gamma_{\text{grav}}\,d\tau$ outside strong fields and seamlessly switching to Gullstrand–Painlevé proper time $dT_{\text{GP}} = \gamma_{\text{loc}}\,d\tau$ across Event Horizons.
+- **Strong-Field Gravity, Harmonics & Curved Geodesics:** Gullstrand–Painlevé / Kerr–Schild RK4 integration inside $100\,r_s$ (with Schiff gyroscopic precession and gravity-gradient tidal torque), Paczyński–Wiita + $J_2 / C_{22}$ non-spherical harmonics + 1PN perihelion precession with Kepler-synchronized symplectic Leapfrog substepping in weak fields, and per-pixel RK4 Kerr null-geodesic ray-marching for gravitational lensing around compact objects.
 
 ---
 
@@ -187,22 +190,23 @@ Space-Explorer/
 ├── src/
 │   ├── main.rs              # App entry, parallel Update/PostUpdate DAGs, Reversed-Z HDR camera
 │   ├── flight.rs            # 6-DOF flight root module, time-stepping, FPS/VSync & engine plumes
-│   ├── flight/              # autopilot.rs (H/L/J), attitude.rs (SAS/F), gravity.rs (Leapfrog/landing), tests.rs
-│   ├── relativity.rs        # Rapidity integration, Lorentz factor, aberration, Doppler & gravity math
-│   ├── gr.rs                # General Relativity telemetry, RK4 compact-object materials & wormholes
+│   ├── flight/              # autopilot.rs (H/L/J), attitude.rs (SAS/F/Schiff/tidal), gravity.rs (GP-RK4/Leapfrog/J2-C22/landing), tests.rs
+│   ├── relativity.rs        # Rapidity, 3D Lorentz boosts, Planckian LUT, GP/Kerr-Schild river gravity & J2/C22 math
+│   ├── gr.rs                # General Relativity telemetry, Schiff precession, tidal torque, foreground lensing & wormholes
 │   ├── raytrace.rs          # Shared ray-proxy culling, offscreen/uniform helpers & compact-object metadata
 │   ├── bvh.rs               # Software BVH builder & GPU storage buffers for irregular 3D moons
 │   ├── atmosphere.rs        # Precomputed 2D Rayleigh + Mie transmittance & multi-scattering LUTs
 │   ├── lighting.rs          # Unified physical solar/stellar ray engine, eclipses, ring shadows & ship sky IBL
 │   ├── ephemeris.rs         # Offline J2000 planetary ephemeris & ICRS coordinate transforms
-│   ├── coords.rs            # 64-bit UniversalPosition, 106-bit TwoSum residuals & 1:1 floating origin
-│   ├── celestial.rs         # Celestial root module, Kepler orbits, axial rotation & visor input
+│   ├── coords.rs            # 64-bit UniversalPosition, universal 106-bit TwoSum residuals & 1:1 floating origin
+│   ├── celestial.rs         # Celestial root module, 1PN Kepler orbits, J2/C22 harmonics, ellipsoid geometry & axial rotation
 │   ├── celestial/           # materials.rs, optics.rs, solar_system.rs, textures.rs, tests.rs
 │   ├── constellations.rs    # 3D IAU constellation stick figures & famous star labels ([U] / [Shift+U])
 │   ├── camera.rs            # Cockpit & Chase cameras with landed surface elevation clamp
 │   ├── navigation.rs        # Targeting computer, local reference selection & HUD reticle
-│   ├── radar.rs             # Cached, throttled 2D Solar System & galactic orbital radar (up to 40 kly)
+│   ├── radar.rs             # Cached, throttled 2D Solar System & galactic orbital radar (up to 40 kly, R-Click center)
 │   ├── stars.rs             # Unified Relativistic Sky & Geodesic Pass, 24k+4k 3D Hipparcos/Milky Way catalog & async re-bucketing
+│   ├── self_test.rs         # Windowless real-GPU self-test runner (`--self-test`) & Naga WGSL / headless boot tests
 │   ├── ui.rs                # UI root module, HUD state/markers & change-gated mutation helpers
 │   ├── ui/                  # hud_full.rs, hud_minimal.rs, settings_overlay.rs, update_prompt.rs, loading.rs, formatting.rs, tests.rs
 │   ├── updater.rs           # Background GitHub Release update checker & detached updater handoff

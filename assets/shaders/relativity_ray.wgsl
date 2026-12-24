@@ -12,7 +12,7 @@
 // Forward Relativistic Aberration (rest photon source direction -> observed sky direction):
 // - Below 15 km/s (`zeta < 5e-5`, < 0.08 px shift): identity fast-out.
 // - For `zeta < 6.0` (gamma < 201, 99.9988% c): exact zero-trig Lorentz algebraic formulation
-//   using `k = exp(-zeta)` and `1 + cos(theta) = 0.5 * |d + beta_hat|^2` (1 exp, 0 trig!).
+//   using `k = exp(-zeta)` and `1 + cos(theta) = 0.5 * |d + beta_hat|^2` (1 exp, 0 trig).
 // - For extreme `zeta >= 6.0` (gamma >= 201): exact rapidity half-angle formulation
 //   `tan(theta' / 2) = exp(-||zeta||) * tan(theta / 2)` for cancellation-free ultra-gamma precision.
 fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<f32> {
@@ -60,7 +60,7 @@ fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<
 // Exact Inverse Relativistic Aberration (observed camera screen ray -> rest-frame direction):
 // - Below 15 km/s (`zeta < 5e-5`, < 0.08 px shift): identity fast-out.
 // - For `zeta < 6.0` (gamma < 201): exact zero-trig Lorentz algebraic inverse using `k = exp(-zeta)`
-//   and `1 - cos(theta') = 0.5 * |d - beta_hat|^2` (1 exp, 0 trig!).
+//   and `1 - cos(theta') = 0.5 * |d - beta_hat|^2` (1 exp, 0 trig).
 // - For `zeta >= 6.0`: exact rapidity half-angle cotangent inverse `theta = 2 * atan2(tan(theta'/2), exp(-zeta))`
 //   (stable even at gamma > 30,000 without f32 `1 - beta*cos` cancellation).
 // Guarantee: unaberrate_ray_from_rapidity(aberrate_dir_from_rapidity(d, r), r) == d.
@@ -94,7 +94,7 @@ fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3
     }
 
     // Cancellation-free Weierstrass half-angle algebra for large zeta (zero `pi - theta` f32 ULP
-    // quantization at extreme gamma > 10^6, eliminating blocky radial slices on receding Sol!):
+    // quantization at extreme gamma > 10^6, eliminating blocky radial slices on receding Sol):
     //   tan(theta / 2) = sin(theta'/2) / (exp(-zeta) * cos(theta'/2)) = b / a
     //   => cos(theta) = (a^2 - b^2) / (a^2 + b^2), sin(theta) = (2 * a * b) / (a^2 + b^2)
     let half_p = theta_p * 0.5;
@@ -138,7 +138,7 @@ fn doppler_from_rest_dir(
 // Cancellation-free relativistic Doppler factor from OBSERVED camera ray `obs_dir`:
 //   D(theta') = 1 / [gamma * (1 - beta * cos(theta'))]
 //             = 1 / [1 / (gamma * (1 + beta)) + 2 * gamma * beta * sin^2(theta' / 2)]
-// Preserves full f32 precision even at gamma > 10^7!
+// Preserves full f32 precision even at gamma > 10^7.
 fn doppler_from_obs_dir(
     obs_dir: vec3<f32>,
     flight_dir: vec3<f32>,
@@ -316,7 +316,7 @@ fn intersect_ray_ring_plane(
 // closest-surface reference `t_ref` by `dt_ret = (t_hit - t_ref) / c`, lagging in longitude
 // by `d_phi = -(omega_rad_s / c) * (t_hit - t_ref)` around the body-local +Y polar axis.
 // Zero cost when `abs(omega_over_c) < 1e-18` (slow rotators at real c); dramatic physical
-// meridian warping on ultra-fast rotators (Haumea, Jupiter at low c, Step 5 millisecond pulsars!).
+// meridian warping on ultra-fast rotators (Haumea, Jupiter at low c, millisecond pulsars).
 fn apply_retarded_spin_twist(v_local: vec3<f32>, omega_over_c: f32, dt_dist_m: f32) -> vec3<f32> {
     let d_phi = clamp(-omega_over_c * max(dt_dist_m, 0.0), -6.2831853, 6.2831853);
     if abs(d_phi) < 1e-6 {
@@ -332,7 +332,7 @@ fn apply_retarded_spin_twist(v_local: vec3<f32>, omega_over_c: f32, dt_dist_m: f
 }
 
 // Equirectangular UV + antimeridian-seam-free screen-space derivatives.
-// IMPORTANT: Must be invoked in 100% uniform fragment control flow BEFORE any `discard`!
+// IMPORTANT: Must be invoked in 100% uniform fragment control flow BEFORE any `discard`.
 struct SphereUvGrads {
     uv: vec2<f32>,
     grad_x: vec2<f32>,
@@ -353,7 +353,7 @@ fn sphere_uv_and_grads(n_local: vec3<f32>) -> SphereUvGrads {
     return SphereUvGrads(uv, vec2<f32>(du_x, dv_x), vec2<f32>(du_y, dv_y));
 }
 
-// Phase 1 ship spotlight test (surfaces): pure cheap range/normal/cone check (zero spectral work outside cone!).
+// Phase 1 ship spotlight test (surfaces): pure cheap range/normal/cone check (zero spectral work outside cone).
 // Returns `vec4(irradiance.rgb, ndotl)` when lit, or `vec4(0.0)` when outside range/cone/facing away.
 // `cal_div` maps Bevy candela-equivalent lux into ACES display radiance (2800.0 Earth, 2400.0 regolith).
 fn eval_ship_spotlight_geom(
@@ -457,7 +457,7 @@ fn project_obs_depth(
 
 // Applies exact Thomas-Wigner spatial rotation quaternion (`wigner_quat`) from observer-frame
 // un-aberrated axes into the body's proper rest-frame axes, safely defaulting to identity if zero.
-// Never thresholds near `w == 1` (since `acos(0.9999995) * 2 = 0.002 rad ~ 3.5 px` would snap!).
+// Never thresholds near `w == 1` (since `acos(0.9999995) * 2 = 0.002 rad ~ 3.5 px` would snap).
 fn apply_wigner_quat(rest_dir: vec3<f32>, wigner_quat: vec4<f32>) -> vec3<f32> {
     if dot(wigner_quat, wigner_quat) < 0.5 {
         return rest_dir;
@@ -514,7 +514,7 @@ fn eval_solar_disk_visibility_wgsl(alpha: f32, r_occ: f32, r_sun: f32) -> f32 {
 
 // Per-pixel analytical celestial eclipse shadow (returns RGB solar transmission).
 // Handles exact finite-disk umbra/penumbra (e.g. Luna on Terra, Io on Jupiter, Mars on Phobos)
-// AND physical Snell-refracted copper-red "Blood Moon" umbra glow when the occluder has an atmosphere!
+// AND physical Snell-refracted copper-red "Blood Moon" umbra glow when the occluder has an atmosphere.
 // `occ_rel_and_r`: xyz = occluder_center - body_center (m), w = occluder_radius (m; <= 0 disables)
 // `occ_params`:    x = solar angular radius (rad), y = occluder atmosphere height (m; 0 = airless)
 fn eval_celestial_eclipse_rgb(

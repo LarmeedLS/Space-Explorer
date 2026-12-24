@@ -164,7 +164,7 @@ pub fn shuttle_time_system(
                 }
                 (AutopilotMode::Hyperdrive | AutopilotMode::Lorentz, AutopilotPhase::Calculating) => {
                     // Calculating runs on a 0.55 s wall-clock display timer; cap coordinate step so
-                    // 100x-1000x fast-forward never accumulates minutes of drift before launch!
+                    // 100x-1000x fast-forward never accumulates minutes of drift before launch.
                     let max_d_tau = 0.015;
                     if d_tau > max_d_tau {
                         d_tau = max_d_tau;
@@ -237,7 +237,7 @@ pub fn shuttle_time_system(
                 }
                 (AutopilotMode::Lorentz, AutopilotPhase::Accelerating) => {
                     // Match `shuttle_input_system`'s exact moving-target stopping distance & flip distance
-                    // bit-for-bit so `shuttle_time_system` never prematurely freezes time before flip!
+                    // bit-for-bit so `shuttle_time_system` never prematurely freezes time before flip.
                     let target_vel_est = nav
                         .as_ref()
                         .map(|n| rel_state.velocity - n.relative_velocity)
@@ -300,7 +300,7 @@ pub fn shuttle_time_system(
                 (AutopilotMode::OrbitInsert, _) => {
                     // Keep orbital angular turn <= 0.006 rad (~0.34 deg) per frame during physical
                     // insertion burns so the ship's 65 deg/s attitude thrusters (~1.0 deg/frame)
-                    // effortlessly stay locked onto the orbital burn vector even at 12 r_s around Gaia BH1!
+                    // effortlessly stay locked onto the orbital burn vector even at 12 r_s around Gaia BH1.
                     let v_orb = shuttle.orbit_target_speed_m_s.max(eff_speed).max(100.0);
                     let r_orb = nav_dist.max(1_000.0);
                     let ang_cap = (0.006 * r_orb) / (gamma * v_orb);
@@ -316,7 +316,7 @@ pub fn shuttle_time_system(
 
         rel_state.proper_time += d_tau;
         let dt_coordinate = if shuttle.gp_active_body.is_some() {
-            // Exact Gullstrand–Painlevé time relation: dT_GP = γ_loc * dτ (finite & smooth across r = r_s!)
+            // Exact Gullstrand–Painlevé time relation: dT_GP = γ_loc * dτ (finite & smooth across r = r_s)
             shuttle.gp_local_rapidity.length().cosh().max(1.0) * d_tau
         } else {
             let grav_gamma = grav_field
@@ -401,7 +401,7 @@ pub fn vsync_toggle_system(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
-    // F2 toggles between VSync (synced to monitor refresh rate) and Uncapped (raw RTX 5070 performance)
+    // F2 toggles between VSync (synced to monitor refresh rate) and uncapped framerate
     if keyboard.just_pressed(KeyCode::F2) {
         if let Ok(mut window) = windows.get_single_mut() {
             let is_vsync = matches!(
@@ -480,10 +480,10 @@ pub struct Shuttle {
     /// Diagnostic reason when `[J]` orbit insertion cannot engage (e.g. inside photon sphere)
     pub orbit_warning_msg: String,
     /// Locked orbital radius (meters from body center) captured when `[J]` is pressed so
-    /// circular orbit insertion holds the exact altitude chosen by the pilot!
+    /// circular orbit insertion holds the exact altitude chosen by the pilot.
     pub orbit_target_radius_m: f64,
     /// Last target entity tracked by `align_to_target`, so switching targets (`T`/`Y`/`G`)
-    /// smoothly slews the ship at 30°/s instead of snapping instantaneously!
+    /// smoothly slews the ship at 30°/s instead of snapping instantaneously.
     pub last_aligned_target: Option<Entity>,
     /// Live target circular orbital speed (m/s) during `AutopilotMode::OrbitInsert`
     pub orbit_target_speed_m_s: f64,
@@ -665,7 +665,7 @@ pub fn shuttle_input_system(
         .map(|s| s.d_tau)
         .unwrap_or(dt_frame * config.time_scale);
     // In slow-motion, manual steering scales smoothly with simulation speed; autonomous autopilot
-    // slewing uses exact `d_tau` so rotation and linear motion never desync at 5x fast-forward!
+    // slewing uses exact `d_tau` so rotation and linear motion never desync at 5x fast-forward.
     let sim_time_factor = (config.time_scale as f32).clamp(0.0001, 5.0);
     let dt_f32 = (time.delta_secs() * sim_time_factor).min(0.05);
     let ap_rot_dt_f32 = (d_tau as f32).clamp(1e-5, 0.25);
@@ -755,7 +755,7 @@ pub fn shuttle_input_system(
     }
 
     // Continuous manual boost acceleration tuning (operates in both active flight and pause modes):
-    // Hold '1' ('&' on AZERTY) to smoothly decrease boost acceleration; hold '2' ('é' on AZERTY) to increase!
+    // Hold '1' ('&' on AZERTY) to smoothly decrease boost acceleration; hold '2' ('é' on AZERTY) to increase.
     let boost_rate = 2.5_f64;
     let boost_dt = dt_real_wall as f64;
     if keyboard.pressed(KeyCode::Digit1) {
@@ -878,7 +878,7 @@ pub fn shuttle_input_system(
         }
     }
 
-    // 4. If PAUSED: Freeze entire spaceship completely! No rotation, no movement, no physics!
+    // 4. While paused, freeze spacecraft state (no rotation, movement, or physics)
     if pause.0 {
         for (mut shuttle, _rel_state, _kin_opt, mut upos, mut transform) in query.iter_mut() {
             transform.translation = Vec3::ZERO;
@@ -942,7 +942,7 @@ pub fn shuttle_input_system(
         //    - `Ctrl + F`: Force-focuses locked target even behind obstacles, survives `A`/`E` roll
         //      and maneuvering; released by pressing `F`, `Shift + F`, `T`, `Y`, `G`, or clearing target.
         //    - `Shift + F`: Releases active focus lock while transferring instantaneous orbital rotation
-        //      velocity into `angular_velocity` (keeps ship spinning with angular momentum!).
+        //      velocity into `angular_velocity` (keeps ship spinning with angular momentum).
         //    - `F` (alone): Toggles normal target alignment (respects occlusion) or cancels focus cleanly.
         if shuttle.force_align
             && (keyboard.just_pressed(KeyCode::KeyT)
@@ -1004,8 +1004,8 @@ pub fn shuttle_input_system(
                 if shift_pressed {
                     let mut release_omega = shuttle.last_align_ang_vel_local;
                     // Subtract local Schiff gyroscopic precession (already baked into world-frame
-                    // `last_align_ang_vel_local` while Focus-locked!) so `[Shift+F]` never adds an
-                    // extra +Ω_Schiff jump (+276 deg/s around Gaia BH1) on the release frame!
+                    // `last_align_ang_vel_local` while Focus-locked) so `[Shift+F]` never adds an
+                    // extra +Ω_Schiff jump (+276 deg/s around Gaia BH1) on the release frame.
                     if let Some(ref gf) = opt_res.grav_field {
                         let schiff_world = gf.schiff_total_omega.as_vec3();
                         if schiff_world.length_squared() > 1e-12 {
@@ -1414,7 +1414,7 @@ pub fn shuttle_input_system(
         }
 
         // Respawn / Return to Origin (Numpad . or Shift+R): requires Shift modifier on R so brushing
-        // R next to T (Cycle Target) never accidentally teleports you 400-1,558 ly back to Terra!
+        // R next to T (Cycle Target) never accidentally teleports you 400-1,558 ly back to Terra.
         if keyboard.just_pressed(KeyCode::NumpadDecimal)
             || (shift_pressed && keyboard.just_pressed(KeyCode::KeyR))
         {
@@ -1467,7 +1467,7 @@ pub fn shuttle_input_system(
             }
             // Skip position/gravity integration on the respawn frame so a stale high-gamma
             // `step_state.dt_coordinate = gamma_old * d_tau` computed earlier this frame NEVER
-            // displaces the freshly respawned ship away from Terra!
+            // displaces the freshly respawned ship away from Terra.
             continue;
         }
 
@@ -1485,7 +1485,7 @@ pub fn shuttle_input_system(
         // If `[J]` OrbitInsert was JUST engaged on this frame while running at high fast-forward
         // (e.g. 100x-1000x), `shuttle_time_system` ran before input while `autopilot_mode` was
         // still `Off`. Apply the exact same angular-step Δτ cap immediately on the engagement frame
-        // so one unthrottled 1.6 s frame of `g_cent` never flings the ship 478,000 km away!
+        // so one unthrottled 1.6 s frame of `g_cent` never flings the ship 478,000 km away.
         if shuttle.autopilot_mode == AutopilotMode::OrbitInsert && d_tau > 1e-6 {
             let r_orb = shuttle.orbit_target_radius_m.max(nav.distance_m).max(1_000.0);
             let v_orb = shuttle
@@ -1604,7 +1604,7 @@ pub fn shuttle_input_system(
                     let cos_retro = forward.dot(retro_dir).clamp(-1.0, 1.0);
                     let angle_to_retro_deg = cos_retro.acos().to_degrees() as f32;
 
-                    // True velocity-vector overshoot check (immune to nose rotation tracking the target behind us!)
+                    // True velocity-vector overshoot check (immune to nose rotation tracking the target behind us)
                     let vel_to_target_cos = if nav.relative_velocity.length_squared() > 1.0 {
                         nav.relative_velocity
                             .normalize_or_zero()
@@ -1613,10 +1613,10 @@ pub fn shuttle_input_system(
                     } else {
                         1.0
                     };
-                    // True velocity-vector overshoot check (immune to nose rotation tracking the target behind us!).
+                    // True velocity-vector overshoot check (immune to nose rotation tracking the target behind us).
                     // Gate by approach zone OR relativistic speed (> 0.10 c) so launching out of a nearby
                     // compact object's strong gravity well (e.g. RX J1856 pulling 110 km/s sideways at 1.29 kly
-                    // from Gaia BH1!) NEVER false-triggers overshoot braking on frame 1 of warp acceleration!
+                    // from Gaia BH1) NEVER false-triggers overshoot braking on frame 1 of warp acceleration.
                     let overshoot_zone = (target_arrival_dist * 25.0).max(5.0 * config.c);
                     let is_velocity_overshot = !nav.closing
                         && nav.radial_velocity > 500.0
@@ -1626,13 +1626,13 @@ pub fn shuttle_input_system(
                             || nav.relative_speed > 100_000.0
                             || remaining_dist <= target_arrival_dist * 4.0);
 
-                    // Phase 0: Pre-Flight Braking (runs FIRST when moving > 15 m/s so flight plan is calculated at full stop!)
+                    // Phase 0: Pre-Flight Braking (runs FIRST when moving > 15 m/s so flight plan is calculated at full stop)
                     if shuttle.autopilot_phase == AutopilotPhase::PreBraking {
                         ap_forward_input = 0.0;
                         ap_boost = false;
                         ap_braking = true;
                         shuttle.brake_to_universal = false;
-                        shuttle.align_to_target = true; // Allow Phase 1 RCS tracking_braking to decelerate spin smoothly!
+                        shuttle.align_to_target = true; // Allow Phase 1 RCS tracking_braking to decelerate spin smoothly.
 
                         let ref_vel = if close_station_hop {
                             target_vel_now
@@ -1657,7 +1657,7 @@ pub fn shuttle_input_system(
                             shuttle.braking_active = false;
                             shuttle.brake_to_universal = false;
                             shuttle.landed_body = None;
-                            // Compute the exact flight plan ONCE from the stationary launch point!
+                            // Compute the exact flight plan ONCE from the stationary launch point.
                             let plan = compute_autopilot_flight_plan(
                                 shuttle.autopilot_mode,
                                 ship_pos_sync,
@@ -1721,7 +1721,7 @@ pub fn shuttle_input_system(
                         AutopilotMode::Hyperdrive => {
                             // HYPERDRIVE: Uses exact same brake dampers as physical 'X' (k = 4.0),
                             // evaluated in the target's rest frame via exact 3D Lorentz composition
-                            // (accurate even when custom `c` makes planetary orbital speed relativistic!).
+                            // (accurate even when custom `c` makes planetary orbital speed relativistic).
                             let rel_rapidity = exact_rel_rapidity;
                             // Evaluate s_brake using the actual EmergencyBraking step size so sublight stops
                             // (e.g. Station Alpha at 100 km) match discrete braking to < 5 km in ONE single shot,
@@ -1786,7 +1786,7 @@ pub fn shuttle_input_system(
                                         * step_mult
                                         + safety_margin;
 
-                                    // True velocity-vector overshoot detection (works even if nose keeps tracking target!)
+                                    // True velocity-vector overshoot detection (works even if nose keeps tracking target)
                                     let live_cos = forward.dot(target_dir).clamp(-1.0, 1.0);
                                     let is_overshot = is_velocity_overshot
                                         || (live_cos < -0.2 && nav.relative_speed >= 250.0)
@@ -1829,7 +1829,7 @@ pub fn shuttle_input_system(
                                             // Precision zero-thrust cross-track RCS trim during interstellar coasting:
                                             // preserves exact `|rapidity|` (`γ == Peak γ`, engines OFF) while aligning
                                             // the velocity vector onto the exact `f64` intercept line-of-sight `los_int`
-                                            // (never the 3x thrust-bias `live_steer_dir`, which would overdrive `v_perp`!).
+                                            // (never the 3x thrust-bias `live_steer_dir`, which would overdrive `v_perp`).
                                             let rap_mag = rel_state.rapidity.length();
                                             if remaining_dist > s_brake * 1.2 && rap_mag > 1e-4 {
                                                 let t_go_c = (remaining_dist
@@ -1884,7 +1884,7 @@ pub fn shuttle_input_system(
                                 AutopilotPhase::EmergencyBraking => {
                                     shuttle.align_to_target = true;
                                     ap_braking = true; // Engage exact 'X' dampers (k = 4.0)
-                                    shuttle.brake_to_universal = false; // Brake relative to target body!
+                                    shuttle.brake_to_universal = false; // Brake relative to target body.
 
                                     // One-shot full stop at target arrival distance (100 km for stations, 0.1–3.2 ls for bodies)
                                     if nav.relative_speed < 15.0 || (current_rapidity < 1e-4 && current_speed < 15.0) {
@@ -1893,7 +1893,7 @@ pub fn shuttle_input_system(
                                                 shuttle.autopilot_phase = AutopilotPhase::Arrived;
                                             }
                                         } else {
-                                            // Overshot or deflected: refresh flight plan from current range & re-align!
+                                            // Overshot or deflected: refresh flight plan from current range & re-align.
                                             let mut refreshed = compute_autopilot_flight_plan(
                                                 shuttle.autopilot_mode,
                                                 ship_pos_sync,
@@ -2009,7 +2009,7 @@ pub fn shuttle_input_system(
                             //     `Δx_close = (c² / (a * γ_target)) * (γ_rel - 1)`.
                             //   - At relativistic speeds (`γ_ship >= 1.5`), evaluate the target's EXACT
                             //     future Keplerian position `predict_target(t_now + Δt_stop)` so even
-                            //     multi-week curved planetary orbits under low custom `c` hit dead-center!
+                            //     multi-week curved planetary orbits under low custom `c` hit dead-center.
                             let rel_gamma = exact_rel_rapidity.cosh();
                             let rel_beta_phys = exact_rel_rapidity.tanh();
                             let t_flip_proper = 4.5;
@@ -2031,7 +2031,7 @@ pub fn shuttle_input_system(
                             let d_ship_stop = (config.c * config.c / proper_accel)
                                 * (rel_state.gamma - rap_along.cosh()).max(0.0);
 
-                            // Effective remaining distance to where the target will ACTUALLY be at stop time!
+                            // Effective remaining distance to where the target will ACTUALLY be at stop time.
                             let (d_stop, d_flip, eff_rem_flip, eff_rem_dec) = if rel_state.gamma >= 1.5 {
                                 let dt_flip_coord = rel_state.gamma * t_flip_proper;
                                 let d_ship_flip = dt_flip_coord * ship_speed_now;
@@ -2048,7 +2048,7 @@ pub fn shuttle_input_system(
                                 (d_s, d_f, remaining_dist, remaining_dist)
                             };
 
-                            // Exact relativistic 1-step lead buffer with ship coordinate time `dt_coord = γ_ship * dτ`!
+                            // Exact relativistic 1-step lead buffer with ship coordinate time `dt_coord = γ_ship * dτ`.
                             let frame_lead = rel_state.gamma * rel_speed * d_tau * 1.25;
                             let lead_hi = (0.08 * config.c).max(body_radius * 0.4);
                             let lead_margin = if is_small_station {
@@ -2140,7 +2140,7 @@ pub fn shuttle_input_system(
 
                                     // CLOSED-LOOP ROCKET BRAKING CONTROLLER WITH HYSTERESIS:
                                     // Compare against exact Keplerian future-stop distance `eff_rem_dec` so
-                                    // curved planetary orbits never cause multi-million-km undershoot or overshoot!
+                                    // curved planetary orbits never cause multi-million-km undershoot or overshoot.
                                     let release_trigger = retro_trigger + lead_margin * 0.25;
                                     let need_burn = if shuttle.last_need_burn {
                                         eff_rem_dec <= release_trigger || is_overshot
@@ -2169,7 +2169,7 @@ pub fn shuttle_input_system(
                                             }
                                         }
                                     } else {
-                                        // Ahead of schedule: coast in free fall facing retrograde towards target!
+                                        // Ahead of schedule: coast in free fall facing retrograde towards target.
                                         ap_forward_input = 0.0;
                                         ap_boost = false;
                                         ap_braking = false;
@@ -2209,7 +2209,7 @@ pub fn shuttle_input_system(
                                         );
                                     } else if (remaining_dist > approach_window || is_overshot) && nav.relative_speed < 500.0 {
                                         // Stopped outside approach window or finished stopping after overshoot:
-                                        // refresh flight plan from current range so Aligning never points at a stale intercept!
+                                        // refresh flight plan from current range so Aligning never points at a stale intercept.
                                         let mut refreshed = compute_autopilot_flight_plan(
                                             shuttle.autopilot_mode,
                                             ship_pos_sync,
@@ -2334,7 +2334,7 @@ pub fn shuttle_input_system(
                             let mass_kg = target_body.map(|b| b.mass_kg).unwrap_or(0.0);
                             // Evaluate exact instantaneous radial vector at current compensated position
                             // (without `sync_disp` lead) so `t_hat` is strictly orthogonal to `r_hat` at
-                            // handoff into free-fall Leapfrog (gives <0.02% circular eccentricity!).
+                            // handoff into free-fall Leapfrog (gives <0.02% circular eccentricity).
                             let rel_from_body = -crate::coords::relative_pos_compensated(
                                 target_upos.0,
                                 upos.0,
@@ -2408,7 +2408,7 @@ pub fn shuttle_input_system(
                                         forward.dot(burn_dir).clamp(-1.0, 1.0).acos().to_degrees()
                                             as f32;
                                     // Hysteresis prevents tight compact-object orbits from kicking back
-                                    // from Accelerating -> Aligning mid-burn and flinging outward!
+                                    // from Accelerating -> Aligning mid-burn and flinging outward.
                                     let burn_thresh = if shuttle.autopilot_phase == AutopilotPhase::Accelerating {
                                         45.0
                                     } else {
@@ -2455,7 +2455,7 @@ pub fn shuttle_input_system(
 
                     // If autopilot phase transitioned on this frame (e.g. Accelerating -> Flipping),
                     // refresh ap_steer_dir immediately so attitude slewing NEVER checks alignment against
-                    // the previous phase's vector (fixes 1-frame Flipping skip bug!).
+                    // the previous phase's vector (fixes 1-frame Flipping skip bug).
                     if shuttle.autopilot_phase != phase_before_mode
                         && matches!(
                             shuttle.autopilot_mode,
@@ -2849,7 +2849,7 @@ pub fn shuttle_input_system(
             let mut delta_rapidity = (proper_accel / config.c) * d_tau;
 
             // In Lorentz deceleration: if thrusters oppose velocity, clamp delta_rapidity
-            // to exact target-relative rapidity so deceleration can NEVER overshoot into reverse velocity!
+            // to exact target-relative rapidity so deceleration can NEVER overshoot into reverse velocity.
             let is_retro_burn = shuttle.autopilot_mode == AutopilotMode::Lorentz
                 && shuttle.autopilot_phase == AutopilotPhase::Decelerating;
             let is_hyperdrive_accel = shuttle.autopilot_mode == AutopilotMode::Hyperdrive
@@ -2893,7 +2893,7 @@ pub fn shuttle_input_system(
                     AutopilotMode::Hyperdrive | AutopilotMode::Lorentz | AutopilotMode::OrbitInsert
                 );
             if gp_manual_active {
-                // Exact GR proper rocket thrust in the local Gullstrand–Painlevé inertial raindrop frame!
+                // Exact GR proper rocket thrust in the local Gullstrand–Painlevé inertial raindrop frame.
                 shuttle.gp_local_rapidity += thrust_dir * delta_rapidity;
             } else {
                 rel_state.rapidity += thrust_dir * delta_rapidity;
@@ -2907,7 +2907,7 @@ pub fn shuttle_input_system(
         // Decelerates relative to local reference frame (target body if locked, closest body if within 10x radius, or deep space).
         // When inside a Gullstrand–Painlevé strong-field river zone (`gp_active_body.is_some()`),
         // linear braking is handled physically inside `step_gravity_and_position_integration` so
-        // dampers can hover outside `r > r_s` but CANNOT magically stop superluminal infall inside `r < r_s`!
+        // dampers can hover outside `r > r_s` but CANNOT magically stop superluminal infall inside `r < r_s`.
         let gp_handles_brake = shuttle.gp_active_body.is_some()
             && !matches!(
                 shuttle.autopilot_mode,

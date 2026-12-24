@@ -37,7 +37,7 @@ struct ShipSkyReflectionUniform {
     // Second-nearest celestial occluder #1
     occ1_dir_and_sin_r: vec4<f32>,
     occ1_albedo_and_lit: vec4<f32>,
-    // xyz = ship 3D offset in light-years relative to active star-catalog bucket origin (live 165 Hz parallax!)
+    // xyz = ship 3D offset in light-years relative to active star-catalog bucket origin (live per-frame parallax)
     ship_offset_ly: vec4<f32>,
 }
 
@@ -116,7 +116,7 @@ fn sample_reflected_catalog_stars(
     doppler_active: bool,
 ) -> vec3<f32> {
     let beaming = select(1.0, star_relativistic_beaming(d_refl), doppler_active);
-    // Fast-path early-out for heavily redshifted backward hemisphere during ultra-relativistic warp!
+    // Fast-path early-out for heavily redshifted backward hemisphere during ultra-relativistic warp.
     if beaming < 1e-4 {
         return vec3<f32>(0.0);
     }
@@ -247,7 +247,7 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
         // 2a. Individual stars from the shared GPU 12k star catalog
         let star_glints = sample_reflected_catalog_stars(r_rest, d_refl, roughness, doppler_active);
 
-        // 2b. Roughness-convolved relativistic Milky Way star-cone sheen (smooth, noise-free on satin titanium!)
+        // 2b. Roughness-convolved relativistic Milky Way star-cone sheen (smooth, noise-free on satin titanium)
         var cone_glow = vec3<f32>(0.0);
         if doppler_active && beta > 0.35 {
             let u_beta = clamp((beta - 0.35) / 0.65, 0.0, 1.0);
@@ -289,7 +289,7 @@ fn fragment(
         let raw_lit = out.color.rgb + refl_rgb;
         // Soft-shoulder non-emissive hull specular highlights right below Bevy's Bloom threshold (1.8)
         // so bright solar reflections on the metallic nose stay crisp white without spawning a giant
-        // 500px grey Bloom halo/visor smudge over background stars! Emissive LEDs/HUDs stay untouched.
+        // 500px grey Bloom halo/visor smudge over background stars. Emissive LEDs/HUDs stay untouched.
         let peak_lit = max(raw_lit.r, max(raw_lit.g, raw_lit.b));
         let emissive_peak = max(
             pbr_input.material.emissive.r,

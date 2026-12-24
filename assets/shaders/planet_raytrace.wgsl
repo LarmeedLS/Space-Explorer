@@ -88,7 +88,7 @@ fn fragment(
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, planet.aber_rapidity_and_inside.xyz);
     let body_world_dir = apply_wigner_quat(rest_dir, planet.wigner_quat);
 
-    // Transform rest ray into body-local scaled sphere space (handles spheres AND triaxial ellipsoids!)
+    // Transform rest ray into body-local scaled sphere space (handles spheres AND triaxial ellipsoids)
     let rd_local = normalize(quat_rotate(planet.inv_rot_quat, body_world_dir));
     let r_ref = planet.radii_ref_and_inv_scale.x;
     let inv_scale = planet.radii_ref_and_inv_scale.yzw;
@@ -124,7 +124,7 @@ fn fragment(
     let P = view.world_position.xyz + body_world_dir * t_hit;
     let V = -body_world_dir;
 
-    // Exact geometric surface normal (accounts for true triaxial ellipsoid slope on Haumea/Methone/Proteus!)
+    // Exact geometric surface normal (accounts for true triaxial ellipsoid slope on Haumea/Methone/Proteus)
     let n_local_geom = normalize(u_hit * inv_scale);
     let N_world = normalize(quat_rotate(planet.rot_quat, n_local_geom));
 
@@ -133,7 +133,7 @@ fn fragment(
     let roughness = planet.base_color_and_roughness.a;
     let visor_tint = planet.doppler_params.z;
 
-    // Sample planetary surface map with explicit seam-free mipmap gradients (compatible with 2K-16K streaming!)
+    // Sample planetary surface map with explicit seam-free mipmap gradients (compatible with 2K-16K streaming)
     let tex_rgb = textureSampleGrad(albedo_tex, albedo_sampler, uv, grad_x, grad_y).rgb;
     let albedo = tex_rgb * planet.base_color_and_roughness.rgb;
 
@@ -191,7 +191,7 @@ fn fragment(
     }
 
     // Per-pixel physical thermal emission (diurnal Stefan-Boltzmann, gas-giant belts/zones, volcanic Io calderas,
-    // dense greenhouses) — gated so rest-frame overhead is 0 ms except Io's scorching dark volcanic paterae!
+    // dense greenhouses) — gated so rest-frame overhead is 0 ms except Io's scorching dark volcanic paterae.
     var thermal_pixel = vec3<f32>(0.0);
     let is_volcanic = planet.thermal_profile.w > 1.5 && planet.thermal_profile.w < 2.5;
     let t_max_est = select(planet.thermal_profile.y * 1.12, 1400.0, is_volcanic);
@@ -232,7 +232,7 @@ fn fragment(
     let day_contrib = albedo_shifted * eclipse_rgb * (diffuse_lit * 1.12 * sun_scale * visor_tint) + spec_lit + ambient;
 
     // 5. Ship bow & ventral belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
-    //    Check range/cone geometry FIRST so spectral_reflected_sunlight_rgb only runs inside the beam!
+    //    Check range/cone geometry FIRST so spectral_reflected_sunlight_rgb only runs inside the beam.
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
     let has_bow = dot(planet.bow_spot_power_cos_inner.rgb, planet.bow_spot_power_cos_inner.rgb) > 1e-8;

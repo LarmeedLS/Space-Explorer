@@ -281,7 +281,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
 ///    relative rapidity into Sol, Corona, all ~38 planets/moons/ellipsoids, Saturn's Rings, and all
 ///    5 planetary atmosphere shells
 /// 2. Preserves legacy `StandardMaterial` Doppler updates for irregular `.glb` meshes (Phobos/Deimos)
-///    and Station Alpha until Step 4's software BVH mesh ray-tracer
+///    and Station Alpha when not rendered by the software BVH mesh ray-tracer
 pub fn celestial_optics_system(
     shuttle_query: Query<
         (
@@ -397,7 +397,7 @@ pub fn celestial_optics_system(
             Some((u.0, r_s, is_bh, co.kerr_spin, has_disk, spin_axis))
         })
         .collect();
-    // Phase 3 / Step 3.1: Deterministically match `unified_sky_update_system`'s top-2 curved-lensed
+    // Deterministically match `unified_sky_update_system`'s top-2 curved-lensed
     // foreground stars so `sun.wgsl` and `solar_corona.wgsl` suppress double rendering on the exact same frame.
     let mut curved_lensed_stars: [Option<Entity>; 2] = [None; 2];
     if let Some((_, cam_to_bh, bh_metric_r, bh_kind)) = active_curved_compact {
@@ -938,7 +938,7 @@ pub fn celestial_optics_system(
             };
 
             // Preserve calibrated warm-white corona for Sol; tint hot B0V stars (Star S2, 28,500 K)
-            // with their real CIE 1931 Planckian sapphire-blue-white corona glow!
+            // with their real CIE 1931 Planckian sapphire-blue-white corona glow.
             let base = if body_optics.rest_temperature_k > 8_000.0
                 && visor.mode != CanopyVisorMode::SolarFilter
             {
@@ -1134,7 +1134,7 @@ pub fn celestial_optics_system(
             };
 
             // Preserve per-planet roughness, starlight ambient floor, and optional host-planet ring shadow,
-            // and feed exact Terrell-Penrose retarded-time spin rate `omega / c` into ring_shadow_params.w!
+            // and feed exact Terrell-Penrose retarded-time spin rate `omega / c` into ring_shadow_params.w.
             let omega_over_c = axial_opt
                 .map(|a| (a.speed_rad_per_sec as f64 / c.max(1.0)) as f32)
                 .unwrap_or(0.0);
@@ -1144,7 +1144,7 @@ pub fn celestial_optics_system(
             // 8,000+ km orbital High Beam on Luna, up to 2.5M km on gas giants) while skipping
             // out-of-range worlds cleanly with zero f32 overflow at interstellar distances.
             // Use true unscaled geometric altitude (NOT ellipsoid-stretched `h_s_f64`, which inflates
-            // altitude by 2.26x over Haumea's flattened 513 km poles!).
+            // altitude by 2.26x over Haumea's flattened 513 km poles).
             let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
             let true_spot_alt_f64 = if let Some(ell) = ellipsoid_opt {
                 let ro_len = ro_body_f64.length();
@@ -1647,7 +1647,7 @@ pub fn celestial_optics_system(
             let cam_dist_f64 = ro_f64.length().max(1.0);
 
             // Hide far-field atmosphere shells whose total outer radius is < 2 px (~0.0018 rad),
-            // where the thin atmospheric limb is strictly sub-pixel (< 0.05 px) and adds zero visual detail!
+            // where the thin atmospheric limb is strictly sub-pixel (< 0.05 px) and adds zero visual detail.
             if p_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018 {
                 if let Some(vis) = vis_opt {
                     if *vis != Visibility::Hidden {
@@ -1706,7 +1706,7 @@ pub fn celestial_optics_system(
             };
 
             // Feed bow spotlight into dark planetary atmospheres using altitude above the OUTER
-            // atmosphere (`h_atmo_f64`) so beams never pop on while already inside the atmosphere!
+            // atmosphere (`h_atmo_f64`) so beams never pop on while already inside the atmosphere.
             let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
             let spots = if ship_spots.max_range_m > 0.0 && h_atmo_f64 < max_spot_alt {
                 ship_spots
@@ -1719,7 +1719,7 @@ pub fn celestial_optics_system(
             );
             let gpu_profile = crate::atmosphere::AtmosphereGpuProfile::from(atmo_cfg.profile);
 
-            // Rest-frame physical SI profile + LUTs — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler!
+            // Rest-frame physical SI profile + LUTs — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler.
             let new_u = AtmosphereUniformData {
                 color_and_alpha: Vec4::new(
                     body_optics.base_color.red * planet_visor_tint,
@@ -1789,7 +1789,7 @@ pub fn celestial_optics_system(
         }
     }
 
-    // 6. StandardMaterial Doppler loop (Station Alpha / fallback meshes — change-gated!)
+    // 6. StandardMaterial Doppler loop (Station Alpha / fallback meshes — change-gated)
     //    Sol photosphere, corona, planets, Terra, rings, and Phobos/Deimos are all ray-traced above.
     let Some(ref mut materials) = mats.standard else {
         return;
@@ -1957,7 +1957,7 @@ pub fn earth_optics_system(
     };
 
     // Relative rapidity between shuttle and Terra (Keplerian planet: exact `rel_rapidity_obs`,
-    // identity Wigner & unstretched `ro_univ` so lowered custom `c` stays C^inf smooth and flush!)
+    // identity Wigner & unstretched `ro_univ` so lowered custom `c` stays C^inf smooth and flush)
     let (rel_rapidity, earth_wigner_rot) = if is_landed_on_terra {
         (DVec3::ZERO, bevy::math::DQuat::IDENTITY)
     } else {
@@ -1989,7 +1989,7 @@ pub fn earth_optics_system(
 
     // Direction FROM Earth TOWARDS Sol (universal origin DVec3::ZERO):
     // Earth's day/night terminator, twilight zone, and night city lights depend ONLY on the physical
-    // Sun–Earth geometry (Lorentz-invariant), never on the observing shuttle's speed or heading!
+    // Sun–Earth geometry (Lorentz-invariant), never on the observing shuttle's speed or heading.
     let to_sol_rest = (-earth_upos.0).normalize_or_zero();
     let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
         Vec3::NEG_X
@@ -1998,7 +1998,7 @@ pub fn earth_optics_system(
     };
 
     // True physical Terra geometry in f64 (with smooth -13.95 m belly skid clearance below 50 km,
-    // and ZERO UV-sphere polygon sagitta since Terra is analytically ray-traced per pixel!)
+    // and ZERO UV-sphere polygon sagitta since Terra is analytically ray-traced per pixel)
     let r_earth_f64 = celestial_opt
         .map(|cb| cb.physical_radius)
         .unwrap_or_else(|| (earth_tf.scale.x as f64).max(1.0));
@@ -2048,14 +2048,14 @@ pub fn earth_optics_system(
     let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
     // Proxy inside/outside flags matching `floating_origin_system`'s exact Penrose proxy spheres
-    // (All Earth layers share Terra's 1.03 enclosing proxy cage via Transform::IDENTITY!)
+    // (All Earth layers share Terra's 1.03 enclosing proxy cage via Transform::IDENTITY)
     let cam_dist_to_proxy = (cam_pos - earth_tf.translation).length();
     let proxy_r = earth_tf.scale.x.max(1.0);
     let surface_inside_proxy = if cam_dist_to_proxy < proxy_r { 1.0_f32 } else { 0.0_f32 };
     let clouds_inside_proxy = surface_inside_proxy;
 
     // Legacy/center-line Doppler fallback values (used for HUD/tests & scalar visor tint;
-    // the shaders compute exact per-pixel CIE 1931 wavelength-shifted Doppler directly!)
+    // the shaders compute exact per-pixel CIE 1931 wavelength-shifted Doppler directly)
     let mut doppler_rgb = Vec3::splat(visor_tint);
     let mut thermal_rgb = Vec3::ZERO;
     if doppler_beta > 1e-6 {
@@ -2149,7 +2149,7 @@ pub fn earth_optics_system(
     let c_unit_f32 = c_unit_f64.as_vec3();
     let cam_dist_f32 = cam_dist_f64 as f32;
 
-    // Detect active celestial eclipse occluders on Terra (e.g. Luna casting a real total solar eclipse!)
+    // Detect active celestial eclipse occluders on Terra (e.g. Luna casting a real total solar eclipse)
     let earth_occ_bodies: Vec<crate::lighting::SolarOccluderBody<'_>> = eclipse_occluders
         .iter()
         .map(|(ent, upos, body)| crate::lighting::SolarOccluderBody {

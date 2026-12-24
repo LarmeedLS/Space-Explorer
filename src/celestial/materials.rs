@@ -261,7 +261,7 @@ mod solar_materials {
     }
 
     /// Custom GPU Material for per-pixel relativistic ray-traced Sol photosphere (`assets/shaders/sun.wgsl`):
-    /// - Un-aberrates every pixel ray and intersects true 1:1 696,340 km Sol (expands unboundedly when receding!)
+    /// - Un-aberrates every pixel ray and intersects true 1:1 696,340 km Sol (expands unboundedly when receding)
     /// - Extracts monochrome granulation & sunspot detail from `sun.ktx2` with per-pixel CIE 1931 Planck Doppler
     /// - Evaluates exact per-pixel Bruneton/Hillaire RGB atmospheric transmittance for physical red/orange sunsets
     /// - Smoothly transitions into an anti-aliased Gaussian star PSF far away, eliminating sub-pixel blinking

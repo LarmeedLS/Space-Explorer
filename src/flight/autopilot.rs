@@ -125,7 +125,7 @@ pub fn compute_relativistic_circular_orbit_speed(
     if body_radius_m > r_s && r_m <= body_radius_m * 1.02 {
         return None;
     }
-    // Strong-field compact-object zone: exact Gullstrand–Painlevé Schwarzschild circular orbit speed!
+    // Strong-field compact-object zone: exact Gullstrand–Painlevé Schwarzschild circular orbit speed.
     if r_s > 1.0 && r_m < crate::relativity::GP_STRONG_FIELD_RS_MULT * r_s {
         let v_gp = (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg / r_m).sqrt();
         if v_gp <= 0.0 || v_gp >= c {
@@ -151,10 +151,10 @@ pub const ORBIT_DIRECTION_DEADZONE_DEG: f64 = 12.0;
 /// when the pilot engages `[J]` Orbit Insertion:
 /// - **Off-center aim (`angle(ship_fwd, -r_hat) > 12°` and `< 168°`):** orbits in the exact direction
 ///   the pilot's nose is pointing projected onto the orbital tangent plane (enabling prograde,
-///   retrograde, inclined, or polar orbits from any latitude — including directly over the poles!).
+///   retrograde, inclined, or polar orbits from any latitude — including directly over the poles).
 /// - **Centered aim (within `12°` of center or anti-center):** automatically selects **prograde**
 ///   along the target body's true tilted spin axis (`body_spin_axis × r_hat`, matching Kerr spin &
-///   accretion disk rotation!).
+///   accretion disk rotation).
 /// - **Directly over a pole while aiming straight at center (`|spin_axis × r_hat| <= 0.15`):**
 ///   preserves existing tangential drift (`> 5 m/s`) if moving, otherwise orbits along the ship's
 ///   projected local right axis so ship roll selects any polar plane cleanly.
@@ -178,7 +178,7 @@ pub fn choose_orbit_insertion_tangent(
     let fwd_perp = fwd_n - r_n * fwd_n.dot(r_n);
     let deadzone_sin = ORBIT_DIRECTION_DEADZONE_DEG.to_radians().sin();
 
-    // 1. Pilot explicitly pointed off-center (> 12 deg): orbit toward the direction the nose aims!
+    // 1. Pilot explicitly pointed off-center (> 12 deg): orbit toward the direction the nose aims.
     if fwd_perp.length() > deadzone_sin {
         return (fwd_perp.normalize(), "PILOT-AIMED");
     }
@@ -290,7 +290,7 @@ pub fn calculate_exponential_brake_stopping_distance(c: f64, theta: f64, k: f64,
 /// maintain the exact same ~12 s rapidity ramp time (`c / a_max`) even when `c` is lowered via `KeyO`.
 /// - At `REAL_C`: short hops (< 2 ls) scale `dist / 20` in `[100 km/s², 25 Mm/s²]`; long hops use `25 Mm/s²`.
 /// - At lowered custom `c`: both bounds scale linearly by `c / REAL_C` so autopilot never rockets to `γ >> 1000`
-///   in a single frame!
+///   in a single frame.
 pub fn select_autopilot_proper_accel(dist_m: f64, _body_radius_m: f64, c: f64) -> f64 {
     let c_scale = (c / crate::relativity::REAL_C).clamp(1e-6, 1.0);
     let max_accel = 25_000_000.0 * c_scale;
@@ -485,7 +485,7 @@ where
         predicted_vel = v_fut;
         // Exact relativistic unforced coasting displacement of starting velocity over proper time Δτ:
         // Δx_coast = γ_0 * v_0 * Δτ. For close-range orbital hops (e.g. Station Alpha around Terra),
-        // Δτ ≈ Δt so Terra's 29.8 km/s heliocentric motion cancels out instead of being double-counted!
+        // Δτ ≈ Δt so Terra's 29.8 km/s heliocentric motion cancels out instead of being double-counted.
         let eff_target = p_fut - ship_vel * (gamma0 * proper_dur);
         let travel_dist = ((eff_target - ship_pos).length() - arrival_dist).max(0.0);
 
@@ -586,7 +586,7 @@ where
 
     // Lorentz Flipping / Decelerating: face exact momentum-space retrograde (`target_rap - ship_rap`)
     // so when custom `c` makes planetary orbital speed relativistic (e.g. Terra at 0.48 c), braking
-    // stays 99.9% longitudinal at high γ instead of tilting 25° sideways and drifting millions of km!
+    // stays 99.9% longitudinal at high γ instead of tilting 25° sideways and drifting millions of km.
     if mode == AutopilotMode::Lorentz
         && matches!(phase, AutopilotPhase::Flipping | AutopilotPhase::Decelerating)
     {
@@ -608,7 +608,7 @@ where
         };
         if phase == AutopilotPhase::Decelerating && vel_dir.dot(live_dir) > 0.3 && rel_speed_live > 100.0 {
             // Predict target across the FULL remaining braking coordinate time (never capped at 120 s,
-            // since low-c interplanetary deceleration burns span days of coordinate time!).
+            // since low-c interplanetary deceleration burns span days of coordinate time).
             let max_brake_t = plan.planned_coord_duration_s.max(120.0);
             let mut t_brake_rem = (remaining_dist / rel_speed_live.max(1.0)).min(max_brake_t);
             let mut p_int = target_pos_now;
@@ -628,7 +628,7 @@ where
             };
             // Component of future intercept line-of-sight perpendicular to current travel axis `ship_dir`:
             // tilting the retro-burn nose toward `+target_perp` pulls `ship_vel` dead-center onto `p_int`
-            // (and vanishes identically to 0 once `ship_dir == int_dir`!).
+            // (and vanishes identically to 0 once `ship_dir == int_dir`).
             let ship_dir = if ship_vel.length_squared() > 1e-6 {
                 ship_vel.normalize()
             } else {
@@ -707,7 +707,7 @@ where
     };
 
     // Regime A: Close-range sublight local orbital hop (e.g. Station Alpha around Terra, γ ≈ 1).
-    // Uses constant feedforward `plan.launch_vel` (NEVER live `ship_vel * ship_gamma`!) so shared
+    // Uses constant feedforward `plan.launch_vel` (NEVER live `ship_vel * ship_gamma`) so shared
     // host-planet orbital motion (37 km/s) cancels to 0 m with zero closed-loop oscillation.
     let local_sublight_hop = is_small_station || (ship_gamma < 1.15 && remaining_dist < 0.5 * c);
     if local_sublight_hop {
@@ -739,7 +739,7 @@ where
     // Regime B: Relativistic / interplanetary / interstellar cruise (up to γ = 30,000+ and beyond).
     // Solve fixed-point coordinate intercept `t_go` using exact closed-form relativistic acceleration
     // + cruise kinematics from current `(γ_now, v_now)` so even 0.47 AU curved Keplerian drifts across
-    // multi-week low-c flights converge to sub-kilometer accuracy from launch all the way to drop!
+    // multi-week low-c flights converge to sub-kilometer accuracy from launch all the way to drop.
     let c2_over_a = (c * c) / accel;
     let c_over_a = c / accel;
     let g_now = ship_gamma.max(1.0);

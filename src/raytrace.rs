@@ -20,12 +20,12 @@ pub const GRAVITATIONAL_CONSTANT: f64 = 6.67430e-11;
 /// - Because only ONE `RenderPipeline` variant exists per material (compiled once at startup),
 ///   approaching Terra, Mars, Saturn (+ rings), Sol, or compact objects NEVER triggers mid-flight
 ///   async `PipelineCache` specialization (zero black/missing frames) while keeping 100% of the ~2x
-///   hardware face-culling overdraw reduction!
+///   hardware face-culling overdraw reduction.
 pub const RAY_PROXY_CULL_MODE: Option<bevy::render::render_resource::Face> =
     Some(bevy::render::render_resource::Face::Front);
 
 /// Returns `true` ONLY when a ray-traced proxy sphere `(proxy_pos, proxy_r)` is strictly outside
-/// this exact frame's camera view cone (`> 77°` off-axis — wider than 32:9 ultrawide FOV!).
+/// this exact frame's camera view cone (`> 77°` off-axis — wider than 32:9 ultrawide FOV).
 /// - Because `camera_follow_system` already rotated the camera BEFORE optics systems run, pressing
 ///   `Numpad 0` (instant rear-view) or panning updates any newly visible body on that EXACT frame.
 /// - Returns `false` for `proxy_r <= 2.0` so headless unit tests without `floating_origin_system`
@@ -49,12 +49,12 @@ pub fn is_proxy_strictly_offscreen(
     let dist = dist_sq.sqrt();
     let dir_dot = to_proxy.dot(cam_fwd) / dist;
     let sin_alpha = (proxy_r / dist).min(1.0);
-    // cos(77°) ≈ 0.225 -> strictly outside a 154° full diagonal view cone!
+    // cos(77°) ≈ 0.225 -> strictly outside a 154° full diagonal view cone.
     dir_dot + sin_alpha < 0.22
 }
 
 /// Updates a material's GPU uniform ONLY when it actually changed, avoiding Bevy's
-/// `Assets::get_mut()` -> `AssetEvent::Modified` -> Vulkan buffer + BindGroup recreation churn!
+/// `Assets::get_mut()` -> `AssetEvent::Modified` -> Vulkan buffer + BindGroup recreation churn.
 #[inline]
 pub fn update_material_uniform_if_changed<M, U>(
     assets: &mut Assets<M>,
@@ -78,7 +78,7 @@ where
     false
 }
 
-/// Marker & physical metric parameters for Step 5 General Relativity compact objects
+/// Marker & physical metric parameters for General Relativity compact objects
 /// (Schwarzschild / Kerr Black Holes, Neutron Stars, Ellis Wormholes).
 #[derive(Component, Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -133,7 +133,7 @@ mod tests {
         );
 
         // 2. Verify differential Terrell-Penrose retarded-time spin twist on a millisecond pulsar
-        //    (omega = 2000 rad/s, R = 12 km -> limb lags center by 80 mrad = ~4.6 deg!)
+        //    (omega = 2000 rad/s, R = 12 km -> limb lags center by 80 mrad = ~4.6 deg)
         let lag = retarded_spin_lag_rad(2_000.0, REAL_C, 112_000.0, 100_000.0);
         assert!(
             (lag + 0.080055).abs() < 1e-3,

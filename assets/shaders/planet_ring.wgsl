@@ -105,7 +105,7 @@ fn fragment(
     let visor_tint = ring.doppler_params.y;
 
     // 2. Exact analytical host-planet umbra/penumbra shadow across the rings (supports BOTH spheres
-    //    like Saturn and rapidly rotating triaxial ellipsoids like Haumea!)
+    //    like Saturn and rapidly rotating triaxial ellipsoids like Haumea)
     let is_far = dist_m >= 50.0 * r_outer;
     let safe_rdy = select(rd_local.y, 1e-6, abs(rd_local.y) < 1e-6);
     let p_local = select(
@@ -125,7 +125,7 @@ fn fragment(
         shadow = mix(0.06, 1.0, smoothstep(r_planet * 0.985, r_planet * 1.015, d_axis));
     }
 
-    // Two-sided ice-particle forward/backscatter lighting (Saturn rings glow brightly both from above & below!)
+    // Two-sided ice-particle forward/backscatter lighting (Saturn rings glow brightly both from above & below)
     let sun_elev = abs(sun_local.y);
     let scatter_lit = (0.58 + 0.42 * smoothstep(0.0, 0.35, sun_elev)) * shadow;
 
@@ -147,7 +147,7 @@ fn fragment(
     let final_rgb = albedo_shifted * (scatter_lit * 1.15 * sun_scale * visor_tint) + thermal_pixel;
 
     // 4. Read-only Reversed-Z depth test so Saturn's globe cleanly occludes the back half of the rings
-    //    while the front half passes over Saturn (and icy moons pass cleanly in front/behind rings!)
+    //    while the front half passes over Saturn (and icy moons pass cleanly in front/behind rings)
     let t_depth_univ = body_rest_t_to_univ_depth(t_hit, body_world_dir, ring.body_beta_and_gamma);
     var out: RingFragOut;
     out.color = vec4<f32>(final_rgb, alpha);

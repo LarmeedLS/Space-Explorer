@@ -38,7 +38,7 @@ impl GravitatingSource {
     /// `t_sub = orbit_t_end - back_dt`:
     /// - When a `KeplerOrbit` is attached and orbital phase advance across `back_dt` is non-negligible
     ///   (or eccentricity is high, e.g., Star S2 `e = 0.885`), evaluates the exact curved Keplerian
-    ///   displacement (including parent-planet curvature for 2-level moon hierarchies like Phobos/Io!)
+    ///   displacement (including parent-planet curvature for 2-level moon hierarchies like Phobos/Io)
     ///   and applies it via 106-bit Knuth TwoSum (`add_compensated_dvec3`).
     /// - Otherwise uses 106-bit compensated linear velocity extrapolation (`pos - vel * back_dt`).
     #[inline]
@@ -222,7 +222,7 @@ pub fn evaluate_gravitational_field_at(
             let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * s.mass_kg * inv_c2;
             if r_s > 0.0 {
                 // Local Schwarzschild gravitational redshift factor g_emit = sqrt(1 - r_s / r)
-                // Clamped at 1e-4 (γ_grav = 10,000) right at/inside r_s until Phase 2.1 Gullstrand-Painlevé.
+                // Clamped at 1e-4 (γ_grav = 10,000) near r_s for weak-field fallback outside GP zones.
                 let ratio = (r_s / r).min(1.0 - 1e-8);
                 let g_emit = (1.0 - ratio).max(1e-8).sqrt();
                 min_g_emit = min_g_emit.min(g_emit);
@@ -286,7 +286,7 @@ pub fn integrate_relativistic_kinematics_step(
     //     - Circular orbits (`v_r_GP == 0`) evolve with exact Schwarzschild/Kerr GP geodesics (`dT = dt`).
     //     - Radially infalling probes approaching a Black Hole horizon (`radius_m <= r_s`) apply the exact
     //       Schwarzschild-to-Painlevé Jacobian `dT/dt = (1 - r_s/r) / (1 - r_s/r - sqrt(r_s/r) v_r/c)`
-    //       so distant observers watch them slow down, freeze on `r = r_s`, and fade ruby-red (`g_emit -> 0`)!
+    //       so distant observers watch them slow down, freeze on `r = r_s`, and fade ruby-red (`g_emit -> 0`).
     if kin.affected_by_gravity && !has_thrust && !sources.is_empty() {
         let mut gp_source: Option<(GravitatingSource, f64, DVec3, f64)> = None;
         for &s in sources {
@@ -528,7 +528,7 @@ pub fn relativistic_kinematics_system(
         .map(|rs| rs.coordinate_time + epoch_offset)
         .unwrap_or(epoch_offset);
 
-    // Collect gravitating celestial sources once into a stack buffer (zero heap allocation!)
+    // Collect gravitating celestial sources once into a stack buffer (zero heap allocation)
     let mut sources_buf = [GravitatingSource::default(); 64];
     let mut source_count = 0usize;
     for (
@@ -754,7 +754,7 @@ pub(crate) fn step_gravity_and_position_integration(
             );
 
             // Seamless entry into GP chart: convert current world coordinate velocity into exact
-            // local raindrop-frame rapidity with ZERO velocity jump!
+            // local raindrop-frame rapidity with ZERO velocity jump.
             if shuttle.gp_active_body != Some(gp_ent) {
                 let v_coord_rel = rel_state.velocity - body_vel;
                 let raw_v_loc = v_coord_rel - v_river_start;
@@ -783,7 +783,7 @@ pub(crate) fn step_gravity_and_position_integration(
             //   the river to hover (`v_coord -> 0`, i.e., `v_loc -> -v_river`).
             // - Inside the Event Horizon (`r <= 1.005 r_s` or `|v_river| >= 0.999 c`), hovering is
             //   physically impossible — dampers can only zero excess local motion while the superluminal
-            //   spacetime river continues sweeping the ship inexorably inward!
+            //   spacetime river continues sweeping the ship inexorably inward.
             if shuttle.braking_active {
                 let brake_factor = (-4.0 * d_tau).exp();
                 let can_hover = r_start > r_s * 1.005 && v_river_start.length() < 0.999 * config.c;
@@ -900,7 +900,7 @@ pub(crate) fn step_gravity_and_position_integration(
 
             // Synchronize `rel_state` using exact 3D Lorentz composition (`ζ_loc ⊕ v_river_eff ⊕ v_body`):
             // - Strictly subluminal (`β < 1`) everywhere — NEVER spikes to fake `γ = 200+` when Galilean
-            //   `v_loc + v_river` crosses `c` at `r = 22 r_s`, and NEVER snaps abruptly back to `ζ_loc`!
+            //   `v_loc + v_river` crosses `c` at `r = 22 r_s`, and NEVER snaps abruptly back to `ζ_loc`.
             // - Cancels identically to `0` when hovering statically outside the horizon (`v_loc = -v_river`).
             // - At the singularity core floor (`hit_core == true`), locks cleanly to `0` (stationary at core).
             if hit_core {
@@ -929,7 +929,7 @@ pub(crate) fn step_gravity_and_position_integration(
     // During free-fall coasting (including AlignOnly `F`, which fires no main thrusters),
     // use exact 2nd-order symplectic Drift-Kick-Drift Leapfrog at midpoint `t + 0.5 * dt_coordinate`.
     // During powered thrust / braking / Hyperdrive / Lorentz, evaluate gravity at consistent
-    // start-of-step timestamp `t` so midpoint gravity is never mixed with full-step Euler position!
+    // start-of-step timestamp `t` so midpoint gravity is never mixed with full-step Euler position.
     let use_symplectic_leapfrog = shuttle.landed_body.is_none()
         && !user_active_thrust
         && !shuttle.braking_active
@@ -998,7 +998,7 @@ pub(crate) fn step_gravity_and_position_integration(
             grav_ship_lo,
         );
         total_grav_accel += eval_source_gravity(rel_to_body, &src, body_back_dt, config.c);
-        // 2) Exact start-of-step gravity & orbital angular rate at TRUE ship position `(upos.0, residual)`!
+        // 2) Exact start-of-step gravity & orbital angular rate at TRUE ship position `(upos.0, residual)`.
         let (body_start_hi, body_start_lo) = src.position_at_back_dt(dt_coordinate);
         let rel_start = crate::coords::relative_pos_compensated_pair(
             body_start_hi,
@@ -1034,7 +1034,7 @@ pub(crate) fn step_gravity_and_position_integration(
     shuttle.current_grav_accel = start_grav_mag.max(total_grav_accel.length());
 
     // Adaptive symplectic Leapfrog substepping for tight compact-object, oblate-planet, and spinning-triaxial orbits:
-    // keeps Δθ <= 0.04 rad/substep (~2.3°) even at 1000x fast-forward around Haumea, Saturn, or Neutron Stars!
+    // keeps Δθ <= 0.04 rad/substep (~2.3°) even at 1000x fast-forward around Haumea, Saturn, or Neutron Stars.
     let leapfrog_substeps: usize =
         if use_symplectic_leapfrog && start_grav_mag > 1e-3 && dt_coordinate > 0.0 && min_start_r < f64::MAX {
             ((max_start_omega * dt_coordinate) / 0.04)
@@ -1055,7 +1055,7 @@ pub(crate) fn step_gravity_and_position_integration(
     let mut leapfrog_substepped = false;
 
     if shuttle.autopilot_mode == AutopilotMode::OrbitInsert {
-        // Sync `rel_state.velocity` with this frame's engine burn rapidity BEFORE projecting out radial drift!
+        // Sync `rel_state.velocity` with this frame's engine burn rapidity BEFORE projecting out radial drift.
         rel_state.update_from_rapidity(config.c);
         if let Some(target_ent) = nav.target_entity {
             if let Ok((target_upos, _, target_vel_opt, _)) = target_query.get(target_ent) {
@@ -1164,7 +1164,7 @@ pub(crate) fn step_gravity_and_position_integration(
             }
         }
         // Exact multi-substep symplectic Drift-Kick-Drift Leapfrog with 106-bit Knuth TwoSum,
-        // exact curved KeplerOrbit substep midpoint positions, and phase-locked rotating J2/C22 harmonics!
+        // exact curved KeplerOrbit substep midpoint positions, and phase-locked rotating J2/C22 harmonics.
         let sub_dt = dt_coordinate / (leapfrog_substeps as f64);
         let sub_half = 0.5 * sub_dt;
         let mut cur_hi = upos.0;
@@ -1224,7 +1224,7 @@ pub(crate) fn step_gravity_and_position_integration(
     // Recalculate relativistic quantities from rapidity
     rel_state.update_from_rapidity(config.c);
 
-    // If resting / landed on a celestial body, solidly lock position and velocity to surface (106-bit TwoSum safe!)
+    // If resting / landed on a celestial body, solidly lock position and velocity to surface (106-bit TwoSum safe)
     if let Some(landed_ent) = shuttle.landed_body {
         let mut found = false;
         for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _, b_res_opt) in
@@ -1359,7 +1359,7 @@ pub(crate) fn resolve_surface_collisions(
             continue;
         }
         let body_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
-        // Event Horizons (including Neutron Stars collapsed under low custom `c`) and Wormhole throats are NOT solid surfaces!
+        // Event Horizons (including Neutron Stars collapsed under low custom `c`) and Wormhole throats are NOT solid surfaces.
         if let Some(compact) = compact_opt {
             if compact.kind == crate::gr::CompactObjectKind::Wormhole {
                 continue;

@@ -347,7 +347,7 @@ pub fn update_autopilot_banner_system(
     >,
 ) {
     // Automatically tint the Full HUD top-center Targeting & Navigation panel border warning orange
-    // whenever the locked target is occluded (only in Full HUD and only when color actually changes!).
+    // whenever the locked target is occluded (only in Full HUD and only when color actually changes).
     if hud_state.mode == HudDisplayMode::Full {
         let nav_panel_border = if nav.target_entity.is_some() && nav.is_occluded {
             BorderColor(Color::srgba(1.0, 0.45, 0.1, 0.90))

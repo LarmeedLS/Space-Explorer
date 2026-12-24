@@ -222,7 +222,7 @@ pub fn eval_solar_ray_at_point(
     let mut geom_vis_total = 1.0_f64;
 
     for occ in occluders {
-        // 1. Optional ring shadow (can occur even when planet globe itself does not occlude!)
+        // 1. Optional ring shadow (can occur even when planet globe itself does not occlude)
         if let Some((r_in, r_out, strength, inv_rot)) = occ.ring {
             let p_rel = origin - occ.position;
             // Quick bounding check before plane intersection
@@ -241,7 +241,7 @@ pub fn eval_solar_ray_at_point(
         let atmo_h = occ.atmosphere.map_or(0.0, |a| a.profile.atmosphere_height_m);
         let r_outer = occ.radius_m + atmo_h;
 
-        // Inside this planet's atmosphere: evaluate exact Bruneton/Hillaire transmittance directly!
+        // Inside this planet's atmosphere: evaluate exact Bruneton/Hillaire transmittance directly.
         if dist_body < r_outer {
             if let Some(atmo) = occ.atmosphere {
                 // Smooth solar horizon cutoff over the finite solar disk
@@ -261,7 +261,7 @@ pub fn eval_solar_ray_at_point(
                 let smooth_vis = disk_vis * disk_vis * (3.0 - 2.0 * disk_vis);
 
                 // Sample LUT at the upper visible solar rim when partially set so the last sliver
-                // of the setting Sun still glows deeply crimson-red!
+                // of the setting Sun still glows deeply crimson-red.
                 let sample_mu = mu.max(horizon_cos + 0.0004);
                 let sin_sample = (1.0 - sample_mu * sample_mu).max(0.0).sqrt();
                 let tangent_dir = (sun_dir - up * mu).normalize_or_zero();
@@ -326,7 +326,7 @@ pub fn eval_solar_ray_at_point(
                 }
             }
 
-            // 2. Physical Snell horizontal refraction into the umbra (derived from the SAME real LUT!)
+            // 2. Physical Snell horizontal refraction into the umbra (derived from the SAME real LUT)
             if disk_vis < 1.0 {
                 let inward = (occ.radius_m - perp).max(0.0);
                 let bend_angle = (inward / proj.max(1.0)).atan();
@@ -334,7 +334,7 @@ pub fn eval_solar_ray_at_point(
                     let u = (bend_angle / MAX_ATMO_REFRACT_RAD).clamp(0.0, 1.0);
                     let refract_weight = (1.0 - u) * (1.0 - u);
                     // Sample the planet's ACTUAL limb transmittance at ~5 km grazing altitude
-                    // (lower troposphere chord) so Terra is crimson-red, Mars dusty-red, Titan deep orange!
+                    // (lower troposphere chord) so Terra is crimson-red, Mars dusty-red, Titan deep orange.
                     let limb_h = (atmo.profile.rayleigh_scale_height_m * 0.65).clamp(2_000.0, 18_000.0);
                     let t_limb = atmo
                         .transmittance_grid
@@ -385,7 +385,7 @@ pub fn find_foreground_solar_atmosphere<'a, 'b>(
         let to_body = occ.position - cam_pos;
         let dist_body = to_body.length();
 
-        // Priority 0: Camera is physically inside this planet's atmosphere!
+        // Priority 0: Camera is physically inside this planet's atmosphere.
         if dist_body <= r_atmo * 1.05 {
             // Return immediately — local sky atmosphere always governs Sol's appearance
             return Some(&occluders[idx]);
@@ -504,7 +504,7 @@ pub struct RelativisticSkyLighting {
     pub unoccluded_sky_fraction: f32,
     /// Physical ambient sky tint matching the unoccluded relativistic sky.
     pub ambient_color: LinearRgba,
-    /// Physical ambient sky brightness (drops cleanly in planetary shadow — zero fake blue glow behind planets!).
+    /// Physical ambient sky brightness (drops cleanly in planetary shadow — zero fake blue glow behind planets).
     pub ambient_brightness: f32,
 }
 
@@ -513,7 +513,7 @@ pub struct RelativisticSkyLighting {
 /// atmospheric limb chords, and Saturn/Uranus planetary rings).
 ///
 /// Uses a finite angular bundle footprint (`r_ray_ang`) via `eval_solar_disk_visibility` so each of the
-/// 32 sky rays transitions smoothly from `1.0 -> 0.0` as a planet's limb sweeps across it (zero popping!).
+/// 32 sky rays transitions smoothly from `1.0 -> 0.0` as a planet's limb sweeps across it (zero popping).
 #[inline]
 fn eval_sky_ray_transmittance(
     d_rest: DVec3,
@@ -685,12 +685,12 @@ pub fn evaluate_relativistic_sky_lighting(
     let t2 = flight_dir.cross(t1).normalize();
 
     let u_beta = ((beta as f32 - 0.40) / 0.60).clamp(0.0, 1.0);
-    // Balanced diffuse sky-beam lux (per-pixel specular sky & star reflections live in ship_sky_ibl.wgsl!)
+    // Balanced diffuse sky-beam lux (per-pixel specular sky & star reflections live in ship_sky_ibl.wgsl)
     let star_peak_lux = u_beta.powf(5.0) * 2_900.0;
     let d_apex = (gamma * (1.0 + beta)).max(1.0) as f32;
 
     // 32 deterministic Fibonacci rays: 1 exact forward apex + 24 forward-cone rays + 7 flank/aft rays.
-    // Sampling in rest-frame cos(theta_rest) automatically matches the Lorentz aberration Jacobian at ANY gamma!
+    // Sampling in rest-frame cos(theta_rest) automatically matches the Lorentz aberration Jacobian at ANY gamma.
     const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
     const N_FWD: usize = 24;
     const N_AFT: usize = 7;
@@ -751,7 +751,7 @@ pub fn evaluate_relativistic_sky_lighting(
         let cont_lux_rgb = cont_hdr * (420.0 * sample_w);
 
         // 3. Analytical rest-frame occlusion with continuous bundle angular footprint (0.14 rad)
-        //    so planetary limbs fade the sky beam smoothly instead of stepping discretely ray-by-ray!
+        //    so planetary limbs fade the sky beam smoothly instead of stepping discretely ray-by-ray.
         let r_ray_ang = if i == 0 { 0.09 } else { 0.16 };
         let trans = eval_sky_ray_transmittance(d_rest, r_ray_ang, &active_occs).as_vec3();
 
@@ -800,7 +800,7 @@ pub fn evaluate_relativistic_sky_lighting(
         rest_sky_vis
     };
 
-    // Ambient sky light tracks the ACTUAL unoccluded sky color & visibility — no fake blue glow in shadow!
+    // Ambient sky light tracks the ACTUAL unoccluded sky color & visibility — no fake blue glow in shadow.
     let ambient_tint_t = (cone_vis * u_beta.powi(2)).clamp(0.0, 1.0);
     let ambient_color = LinearRgba::new(
         base_ambient.red * (1.0 - ambient_tint_t) + beam_color.red * 0.65 * ambient_tint_t,
@@ -845,7 +845,7 @@ mod ship_sky_material {
         /// Second-nearest occluder #1
         pub occ1_dir_and_sin_r: Vec4,
         pub occ1_albedo_and_lit: Vec4,
-        /// XYZ = ship 3D offset in light-years relative to active star-catalog bucket origin (smooth 165 Hz parallax!)
+        /// XYZ = ship 3D offset in light-years relative to active star-catalog bucket origin (live per-frame parallax).
         pub ship_offset_ly: Vec4,
     }
 
@@ -917,7 +917,7 @@ pub fn pack_ship_reflection_occluders(
         }
         // For Black Holes (`albedo_lit.w == 0.0` where `radius_m = 2.598076 * r_s`), compute the
         // exact curved-spacetime shadow angular radius — including wide-angle `> 90°` enclosure
-        // (`w in (1.0, 2.0]`) inside the photon sphere (`r < 1.5 r_s`) and Event Horizon (`r < 1.0 r_s`)!
+        // (`w in (1.0, 2.0]`) inside the photon sphere (`r < 1.5 r_s`) and Event Horizon (`r < 1.0 r_s`).
         let occ_w = if albedo_lit.w <= 0.0001 {
             const B_CRIT_RS: f64 = 2.598_076_211_353_316;
             let r_s = radius_m / B_CRIT_RS;
@@ -1043,7 +1043,7 @@ mod tests {
         let t_b = eval_ring_shadow_transmission(p_b, sun_dir, r_in, r_out, 0.85, DQuat::IDENTITY);
         assert!(t_b < 0.65, "Dense B-ring must cast clear shadow, got {}", t_b);
 
-        // Point directly beneath Cassini Division (ru = 0.55) -> much brighter gap!
+        // Point directly beneath Cassini Division (ru = 0.55) -> much brighter gap.
         let r_c = r_in + 0.55 * (r_out - r_in);
         let p_c = DVec3::new(r_c - 0.866 * 20_000_000.0, -0.5 * 20_000_000.0, 0.0);
         let t_c = eval_ring_shadow_transmission(p_c, sun_dir, r_in, r_out, 0.85, DQuat::IDENTITY);
@@ -1054,7 +1054,7 @@ mod tests {
             t_b
         );
 
-        // Narrow single ring (Haumea: 2,210..2,364 km) must cast a continuous shadow at ru = 0.55 (no Cassini gap!)
+        // Narrow single ring (Haumea: 2,210.2,364 km) must cast a continuous shadow at ru = 0.55 (no Cassini gap)
         let h_in = 2_210_000.0;
         let h_out = 2_364_000.0;
         let h_mid = h_in + 0.55 * (h_out - h_in);
@@ -1075,7 +1075,7 @@ mod tests {
         let terra_ent = Entity::from_raw(1);
         let luna_ent = Entity::from_raw(2);
         let terra_pos = DVec3::new(149_597_870_700.0, 0.0, 0.0);
-        // Place Luna directly behind Terra -> lunar eclipse (Blood Moon!)
+        // Place Luna directly behind Terra -> lunar eclipse (Blood Moon)
         let luna_pos = terra_pos + DVec3::new(384_400_000.0, 0.0, 0.0);
 
         let bodies = vec![
@@ -1138,7 +1138,7 @@ mod tests {
         assert!(open.light_ray_dir.z > 0.95, "Open space beam must arrive from -Z (traveling +Z)");
         assert!(open.color.blue >= open.color.red, "Blueshifted starlight must be blue-shifted");
 
-        // 2. Terra directly ahead at low altitude (100 km): completely blocks forward aberration cone!
+        // 2. Terra directly ahead at low altitude (100 km): completely blocks forward aberration cone.
         let terra_ahead = vec![SolarOccluderBody {
             entity: Entity::from_raw(10),
             position: DVec3::new(0.0, 0.0, -(terra_r + 100_000.0)),
@@ -1171,7 +1171,7 @@ mod tests {
         );
 
         // 3. Grazing over an airless horizon at 1 km altitude (horizon ~ 1 deg below horizontal):
-        //    lower half of forward cone is blocked -> ~50% flux, and net light tilts downward (-Y) from upper sky!
+        //    lower half of forward cone is blocked -> ~50% flux, and net light tilts downward (-Y) from upper sky.
         let airless_below = vec![SolarOccluderBody {
             entity: Entity::from_raw(11),
             position: DVec3::new(0.0, -(terra_r + 1_000.0), 0.0),
@@ -1203,7 +1203,7 @@ mod tests {
             horizon.light_ray_dir
         );
 
-        // With Terra's 100 km atmosphere at 1 km altitude, horizontal Rayleigh extinction dims the beam further!
+        // With Terra's 100 km atmosphere at 1 km altitude, horizontal Rayleigh extinction dims the beam further.
         let terra_atmo_below = vec![SolarOccluderBody {
             entity: Entity::from_raw(12),
             position: DVec3::new(0.0, -(terra_r + 1_000.0), 0.0),
@@ -1229,7 +1229,7 @@ mod tests {
             horizon_atmo.illuminance_lux
         );
 
-        // 4. Extreme Lorentz factor (gamma = 300, CMB ~ 1,635 K ember): warm crimson-orange hull light!
+        // 4. Extreme Lorentz factor (gamma = 300, CMB ~ 1,635 K ember): warm crimson-orange hull light.
         let gamma_cmb = 300.0_f64;
         let beta_cmb = (1.0 - 1.0 / (gamma_cmb * gamma_cmb)).sqrt();
         let rap_cmb = DVec3::new(0.0, 0.0, -gamma_cmb.acosh());
@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(occ1_alb.w, 0.0, "Black hole silhouette must emit zero planetshine bounce");
 
         // Inside photon sphere (r = 1.2 r_s) and inside Event Horizon (r = 0.05 r_s):
-        // wide-angle shadow must exceed 90 deg (`w > 1.0`) and reach full 180 deg (`w == 2.0`) at the core!
+        // wide-angle shadow must exceed 90 deg (`w > 1.0`) and reach full 180 deg (`w == 2.0`) at the core.
         let bh_close = [(
             DVec3::new(0.0, 0.0, -(1.2 * bh_rs)),
             bh_r,

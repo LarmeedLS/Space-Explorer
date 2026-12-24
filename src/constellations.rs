@@ -1,9 +1,9 @@
-//! Step 3.5: Optional 3D Constellation Lines & Famous Star Labels Overlay (`[U]` to cycle).
+//! Optional 3D Constellation Lines & Famous Star Labels Overlay (`[U]` to cycle).
 //!
 //! Projects 10 iconic real constellations (Orion, Ursa Major, Cassiopeia, Scorpius, Crux, Cygnus,
 //! Canis Major, Lyra, Taurus, Leo) and 28 famous real stars directly from their true 3D J2000
 //! heliocentric positions (`RA, Dec, dist_ly`) with:
-//! - True real-time 3D interstellar parallax (fly 50+ ly from Sol and watch constellations deform!)
+//! - True real-time 3D interstellar parallax (fly 50+ ly from Sol and watch constellations deform)
 //! - Exact Special Relativistic aberration (curved multi-segment geodesic arcs when `F4` is active)
 //! - Natural Reversed-Z depth occlusion behind planets, moons, rings, Black Holes, and the ship hull
 //! - Daytime atmospheric sky fading and **0.00 ms CPU/GPU overhead** while `Off` (default)
@@ -88,7 +88,7 @@ pub struct NamedStarDef {
     pub ra_deg: f64,
     pub dec_deg: f64,
     pub dist_ly: f64,
-    /// True if this star should display an individual HUD label (with live 3D distance!) in `LinesAndLabels` mode
+    /// True if this star should display an individual HUD label (with live 3D distance) in `LinesAndLabels` mode
     pub show_label: bool,
 }
 
@@ -109,7 +109,7 @@ pub struct ConstellationDef {
     pub segments: &'static [(usize, usize)],
 }
 
-// Indices into `NAMED_STARS` (verified against `assets/data/real_stars.bin` by unit test!)
+// Indices into `NAMED_STARS` (verified against `assets/data/real_stars.bin` by unit test)
 // 0..8: Orion
 const BETELGEUSE: usize = 0;
 const BELLATRIX: usize = 1;
@@ -294,7 +294,7 @@ pub const NAMED_STARS: &[NamedStarDef] = &[
     NamedStarDef { name: "Polaris", ra_deg: 37.9546, dec_deg: 89.2641, dist_ly: 432.6, show_label: true },
 ];
 
-/// 10 iconic Northern & Southern real IAU constellations whose stick figures deform live in 3D parallax!
+/// 10 iconic Northern & Southern real IAU constellations whose stick figures deform live in 3D parallax.
 pub const CONSTELLATIONS: &[ConstellationDef] = &[
     ConstellationDef {
         name: "ORION",
@@ -427,7 +427,7 @@ pub fn setup_constellation_overlay(
 
     let font_mono: Handle<Font> = asset_server.load("fonts/DejaVuSansMono.ttf");
 
-    // Pre-spawn lightweight pooled UI labels (hidden with Display::None while overlay is Off -> 0 cost!)
+    // Pre-spawn lightweight pooled UI labels (hidden with Display::None while overlay is Off -> 0 cost)
     for (idx, cdef) in CONSTELLATIONS.iter().enumerate() {
         commands.spawn((
             ConstellationNameLabel {
@@ -525,7 +525,7 @@ pub fn format_star_distance_ly(dist_ly: f64) -> String {
 }
 
 /// Renders 3D parallax-accurate constellation lines (via Layer-0 `Gizmos` at `5e13 m` so every planet,
-/// moon, black hole, and ship hull cleanly occludes them!) and updates projected famous star &
+/// moon, black hole, and ship hull cleanly occludes them) and updates projected famous star &
 /// constellation labels in `PostUpdate`. Runs at **0.00 ms** whenever `mode == Off`.
 #[allow(clippy::too_many_arguments)]
 pub fn update_constellation_overlay_system(
@@ -568,7 +568,7 @@ pub fn update_constellation_overlay_system(
     };
 
     // Directional atmospheric twilight/daytime visibility so constellation lines & star labels vanish
-    // inside bright sunset/daylight glare while remaining visible in the dark overhead & anti-solar sky!
+    // inside bright sunset/daylight glare while remaining visible in the dark overhead & anti-solar sky.
     let mut local_atmo = LocalAtmosphereSkyParams::default();
     let terra_profile = crate::atmosphere::AtmosphereProfile::terra();
     for terra_upos in terra_query.iter() {
@@ -596,7 +596,7 @@ pub fn update_constellation_overlay_system(
     };
 
     // Collect large foreground occluders (planets/moons with angular radius > 0.008 rad) so UI text
-    // labels cleanly disappear behind Terra, Luna, Jupiter, etc. instead of floating on top of planets!
+    // labels cleanly disappear behind Terra, Luna, Jupiter, etc. instead of floating on top of planets.
     let mut fg_occluders: Vec<(Vec3, f32)> = Vec::new();
     for (b_upos, body) in bodies_query.iter() {
         let rel = b_upos.0 - shuttle_upos.0;
@@ -626,7 +626,7 @@ pub fn update_constellation_overlay_system(
     let rapidity = rel_state.rapidity;
 
     // 5e13 m (334 AU): strictly inside camera far=1e16 and strictly behind every Solar System planet,
-    // moon, ring, and the Layer-1 ship hull -> automatic Reversed-Z depth occlusion!
+    // moon, ring, and the Layer-1 ship hull -> automatic Reversed-Z depth occlusion.
     const LINE_SPHERE_R: f32 = 5.0e13;
 
     // Precompute rest-frame unit directions, observed directions & live distances for all 74 named stars
@@ -644,7 +644,7 @@ pub fn update_constellation_overlay_system(
     }
 
     // 1. Draw 3D Constellation Stick-Figure Lines (subdivided into great-circle arcs so long lines
-    //    bend smoothly under relativistic aberration instead of cutting flat chords!)
+    //    bend smoothly under relativistic aberration instead of cutting flat chords)
     let subdivs: usize = if aber_on && rel_state.beta > 0.05 { 6 } else { 3 };
     for cdef in CONSTELLATIONS {
         for &(ia, ib) in cdef.segments {
@@ -728,7 +728,7 @@ pub fn update_constellation_overlay_system(
         }
     }
 
-    // 3. Update Projected Famous Star Labels (with live 3D parallax distance!)
+    // 3. Update Projected Famous Star Labels (with live 3D parallax distance)
     let show_stars = state.mode.show_star_labels();
     for (marker, mut node, mut text, mut color) in star_labels.iter_mut() {
         if !show_stars {
@@ -786,7 +786,7 @@ mod tests {
             }
         }
 
-        // 2. Every named star must align to < 0.35 deg with an actual Hipparcos star in real_stars.bin!
+        // 2. Every named star must align to < 0.35 deg with an actual Hipparcos star in real_stars.bin.
         let real_stars = crate::stars::load_real_star_catalog();
         assert!(real_stars.len() > 5000);
 
@@ -821,7 +821,7 @@ mod tests {
         let (dir_b_earth, _) = project_3d_star_direction(betelgeuse, DVec3::ZERO, false, DVec3::ZERO);
         assert!((d_s_earth - 8.60).abs() < 0.05);
 
-        // Fly 15 light-years perpendicular to Sirius -> nearby Sirius swings massively while distant Betelgeuse barely moves!
+        // Fly 15 light-years perpendicular to Sirius -> nearby Sirius swings massively while distant Betelgeuse barely moves.
         let far_ship = DVec3::new(15.0, 0.0, 0.0);
         let (dir_s_far, _) = project_3d_star_direction(sirius, far_ship, false, DVec3::ZERO);
         let (dir_b_far, _) = project_3d_star_direction(betelgeuse, far_ship, false, DVec3::ZERO);

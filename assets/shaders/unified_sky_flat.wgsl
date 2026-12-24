@@ -20,7 +20,7 @@ fn vertex(in: SkyVertexInput) -> SkyVertexOutput {
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
     out.clip_position = position_world_to_clip(world_pos.xyz);
-    // Pin strictly to Reversed-Z infinite far plane in vertex shader (NO frag_depth -> full Early-Z!)
+    // Pin strictly to Reversed-Z infinite far plane in vertex shader (NO frag_depth -> full Early-Z)
     out.clip_position.z = 0.0;
     out.local_dir = normalize(in.position);
     return out;

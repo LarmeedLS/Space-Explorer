@@ -315,12 +315,12 @@ fn integrate_physical_atmosphere(
         let inv_r = 1.0 / sample_r;
         let up = sample_p * inv_r;
         let mu_s = clamp(dot(up, sun_dir), -1.0, 1.0);
-        // Reuse `rho = sqrt(h * (r + R_p))` for BOTH horizon visibility and Bruneton LUT UV!
+        // Reuse `rho = sqrt(h * (r + R_p))` for BOTH horizon visibility and Bruneton LUT UV.
         let rho = sqrt(h_m * (sample_r + p.r_planet));
         let horizon_cos = -rho * inv_r;
         let sun_vis = smoothstep(horizon_cos - penumbra, horizon_cos + penumbra, mu_s);
 
-        // Single scattering attenuated by exact precomputed Transmittance LUT (skipped on night side!)
+        // Single scattering attenuated by exact precomputed Transmittance LUT (skipped on night side)
         var step_scat = vec3<f32>(0.0);
         if sun_vis > 1e-5 {
             let sun_trans = sample_transmittance_lut_cached(
@@ -337,7 +337,7 @@ fn integrate_physical_atmosphere(
         }
 
         // Infinite-order isotropic multiple scattering from Hillaire's 32x32 LUT
-        // (skipped in deep anti-solar umbral shadow where 2nd-order scatter is strictly zero!)
+        // (skipped in deep anti-solar umbral shadow where 2nd-order scatter is strictly zero)
         if mu_s > ms_min_mu {
             let ms_u = clamp(0.5 + 0.5 * mu_s, 0.0, 1.0);
             let ms_v = sqrt(clamp(h_m * inv_atmo_h, 0.0, 1.0));

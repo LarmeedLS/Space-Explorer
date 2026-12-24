@@ -1,4 +1,4 @@
-//! General Relativity Compact Objects & Curved-Spacetime Geodesics (Step 5).
+//! General Relativity Compact Objects & Curved-Spacetime Geodesics.
 //!
 //! Provides exact General Relativity metric physics, gravitational time dilation,
 //! tidal gradient (spaghettification), gravitational redshift/blueshift, curved
@@ -29,7 +29,7 @@ pub const SHIP_TIDAL_LENGTH_M: f64 = 167.0;
 pub const SHIP_TIDAL_WIDTH_M: f64 = 87.0;
 pub const SHIP_TIDAL_HEIGHT_M: f64 = 28.0;
 
-/// Physical class of a Step 5 General Relativity compact object.
+/// Physical class of a General Relativity compact object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactObjectKind {
     /// Schwarzschild / Kerr Black Hole with Event Horizon (`r_s = 2GM/c^2`) & optional accretion disk
@@ -97,7 +97,7 @@ pub struct GravitationalFieldState {
     pub nearest_is_black_hole: bool,
     /// True when the shuttle is actively integrated in Gullstrand–Painlevé / Kerr-Schild coordinates
     pub gp_active: bool,
-    /// Local Gullstrand–Painlevé Lorentz factor `γ_loc = dT_GP / dτ` (finite across `r = r_s`!)
+    /// Local Gullstrand–Painlevé Lorentz factor `γ_loc = dT_GP / dτ` (finite across `r = r_s`)
     pub gp_local_gamma: f64,
     /// Kerr Lense–Thirring frame-dragging swirl speed `|v_LT| / c` at the shuttle's position
     pub frame_dragging_beta: f64,
@@ -179,7 +179,7 @@ pub fn gravitational_frequency_shift(r_emit_m: f64, r_obs_m: f64, r_s_m: f64) ->
 /// Effective physical & GPU lensing geometry for a compact object at the active speed of light `c`.
 /// Shared by `unified_sky_update_system` (`src/stars.rs`), `floating_origin_system` (`src/coords.rs`),
 /// and `gravitational_field_system` so the ray-tracing geometry ALWAYS strictly encloses the
-/// shader's live `r_s(c)` & lensing ring with zero clipping at any custom `c`!
+/// shader's live `r_s(c)` & lensing ring with zero clipping at any custom `c`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveCompactGeometry {
     /// Characteristic metric radius (`r_s = 2GM/c^2` for BH/NS, `b_0` throat for Wormhole)
@@ -227,7 +227,7 @@ pub fn effective_compact_geometry(
             let r_crust = physical_radius_m.max(1.0);
             if r_s >= r_crust {
                 // Physically, once custom `c` pushes r_s = 2GM/c^2 past the 11.5 km iron crust,
-                // no light can escape the crust — the Neutron Star has collapsed inside its own Event Horizon!
+                // no light can escape the crust — the Neutron Star has collapsed inside its own Event Horizon.
                 EffectiveCompactGeometry {
                     metric_r: r_s,
                     solid_r: r_s,
@@ -236,7 +236,7 @@ pub fn effective_compact_geometry(
                     theme_or_temp: 7_500.0,
                 }
             } else {
-                // Keep exact physical crust radius (zero artificial inflation!) while scaling the
+                // Keep exact physical crust radius (zero artificial inflation) while scaling the
                 // outer lensing envelope with r_s(c) so Einstein rings never clip against the proxy.
                 let r_bound = (r_crust * 16.0).max(r_s * 24.0);
                 EffectiveCompactGeometry {
@@ -295,13 +295,13 @@ pub fn is_compact_object_sky_active(
     }
 }
 
-/// Shared deterministic gate (Phase 3 — Step 3.1) deciding whether a foreground luminous star
+/// Shared deterministic gate deciding whether a foreground luminous star
 /// (`Star S2`, `Sol`, etc.) should be rendered directly along the curved RK4 / weak-field
 /// null geodesics inside `unified_sky_curved.wgsl` instead of flat-space `sun.wgsl` / `solar_corona.wgsl`.
 ///
 /// Guarantees:
 /// - Star S2 orbiting Sagittarius A* bends authentically into sapphire Einstein arcs & double images
-///   behind Sgr A* and is 100% occluded by the Kerr D-shadow & Event Horizon (even inside `r < 1.0 r_s`!).
+///   behind Sgr A* and is 100% occluded by the Kerr D-shadow & Event Horizon (even inside `r < 1.0 r_s`).
 /// - Hovering close to Star S2 (`< 35 R_star` with Sgr A* far away) preserves its high-resolution
 ///   textured granulation & 3D volumetric corona in `sun.wgsl` / `solar_corona.wgsl`.
 /// - Local 1 AU Sol inside an expanded custom-`c` horizon preserves f32 precision without cancellation.
@@ -386,13 +386,13 @@ pub fn gravity_gradient_tidal_angular_accel_local(
         return Vec3::ZERO;
     }
 
-    // Principal moments of inertia (mass/12 factor cancels identically in I⁻¹ τ!):
+    // Principal moments of inertia (mass/12 factor cancels identically in I⁻¹ τ):
     const IX: f64 = SHIP_TIDAL_HEIGHT_M * SHIP_TIDAL_HEIGHT_M + SHIP_TIDAL_LENGTH_M * SHIP_TIDAL_LENGTH_M;
     const IY: f64 = SHIP_TIDAL_WIDTH_M * SHIP_TIDAL_WIDTH_M + SHIP_TIDAL_LENGTH_M * SHIP_TIDAL_LENGTH_M;
     const IZ: f64 = SHIP_TIDAL_WIDTH_M * SHIP_TIDAL_WIDTH_M + SHIP_TIDAL_HEIGHT_M * SHIP_TIDAL_HEIGHT_M;
 
     // Cap effective `3GM/r^3` at 25.0 s^-2 for ultra-close stellar-mass compact objects while staying
-    // 100% exact everywhere `3GM/r^3 <= 25 s^-2` (all planets + Sagittarius A* down to r = 0.032 r_s!).
+    // 100% exact everywhere `3GM/r^3 <= 25 s^-2` (all planets + Sagittarius A* down to r = 0.032 r_s).
     let k = ((3.0 * GRAVITATIONAL_CONSTANT * mass_kg) / (r2 * r)).min(25.0);
     let nx = n.x as f64;
     let ny = n.y as f64;
@@ -631,7 +631,7 @@ pub fn gravitational_field_system(
     };
     field.tidal_accel_m_s2 = max_tidal;
     // Exact observer-tetrad sky shift when in Gullstrand–Painlevé river mode (smoothly finite ~0.5x
-    // across r = r_s in free fall instead of blowing up to 1,000x static hover blueshift!)
+    // across r = r_s in free fall instead of blowing up to 1,000x static hover blueshift)
     field.sky_blueshift_factor = if gp_active && best_rs > 1.0 && best_rel_from_body.length_squared() > 1.0 {
         let u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, c);
         let v_loc = crate::relativity::u_loc_to_v_loc(u_loc, c);
@@ -657,7 +657,7 @@ pub fn gravitational_field_system(
     field.nearest_is_black_hole = best_is_bh;
 
     // Periodic GR proximity telemetry log (every 2.5 s wall-clock when within 2,500 r_s of a
-    // Neutron Star or Black Hole) — strictly suppressed while paused so taking a break never spams logs!
+    // Neutron Star or Black Hole) — strictly suppressed while paused so taking a break never spams logs.
     let is_paused = pause.as_ref().map_or(false, |p| p.0);
     if best_r_over_rs <= 2_500.0 && !is_paused {
         let dt_wall = time.as_ref().map(|t| t.delta_secs()).unwrap_or(0.0);
@@ -692,7 +692,7 @@ pub fn gravitational_field_system(
 
 /// Seamless Ellis-Morris-Thorne Wormhole traversal system:
 /// When the player flies inside `dist < throat_radius_m`, maps the shuttle smoothly out of the
-/// partner mouth light-years away with zero loading screen while preserving relativistic momentum!
+/// partner mouth light-years away with zero loading screen while preserving relativistic momentum.
 pub fn wormhole_traversal_system(
     time: Res<Time>,
     pause: Res<crate::flight::SimulationPause>,
@@ -734,7 +734,7 @@ pub fn wormhole_traversal_system(
             let radial_dir = if dist > 1.0 { rel / dist } else { DVec3::Z };
             let radial_v = rel_state.velocity.dot(radial_dir);
             if radial_v <= 5.0 {
-                // Emerge smoothly on the opposite side of the partner throat along the flight direction!
+                // Emerge smoothly on the opposite side of the partner throat along the flight direction.
                 let exit_dir = if rel_state.velocity.length_squared() > 1.0 {
                     rel_state.velocity.normalize()
                 } else {
@@ -748,7 +748,7 @@ pub fn wormhole_traversal_system(
                 shuttle.gp_coord_velocity = DVec3::ZERO;
                 shuttle.gp_singularity_warning = false;
 
-                // Disengage any autopilot locked onto the entry mouth so it doesn't U-turn back in!
+                // Disengage any autopilot locked onto the entry mouth so it doesn't U-turn back in.
                 if shuttle.autopilot_mode != AutopilotMode::Off {
                     shuttle.autopilot_mode = AutopilotMode::Off;
                     shuttle.autopilot_phase = AutopilotPhase::Idle;
@@ -809,8 +809,8 @@ mod tests {
         assert!((g_out - 0.5_f64.sqrt()).abs() < 1e-3, "Light from 2 r_s to infinity redshifted by sqrt(0.5)");
         assert!((g_in - 2.0_f64.sqrt()).abs() < 1e-3, "Light from infinity to 2 r_s blueshifted by sqrt(2)");
 
-        // Supermassive BH tidal force at horizon is gentle (< 0.2 m/s² across 167 m hull -> survivable crossing!),
-        // whereas 2.08 M_sun Neutron Star at 50 km has massive spaghettification tidal gradient (> 1e5 m/s²)!
+        // Supermassive BH tidal force at horizon is gentle (< 0.2 m/s² across 167 m hull -> survivable crossing),
+        // whereas 2.08 M_sun Neutron Star at 50 km has massive spaghettification tidal gradient (> 1e5 m/s²).
         let tidal_bh_horizon = tidal_acceleration_m_s2(m_sgr_a, rs_bh, SHIP_TIDAL_LENGTH_M);
         let tidal_ns_50km = tidal_acceleration_m_s2(2.08 * SOLAR_MASS_KG, 50_000.0, SHIP_TIDAL_LENGTH_M);
         assert!(
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(ellis_wormhole_radius_m(0.0, b0), b0);
         assert!((ellis_wormhole_radius_m(b0, b0) - ellis_wormhole_radius_m(-b0, b0)).abs() < 1e-6);
 
-        // Sol grazing light deflection (Eddington 1919 eclipse measurement: 1.75 arcsec = 8.485e-6 rad!)
+        // Sol grazing light deflection (Eddington 1919 eclipse measurement: 1.75 arcsec = 8.485e-6 rad)
         let rs_sol = schwarzschild_radius_m(SOLAR_MASS_KG, REAL_C);
         let alpha_sol = einstein_deflection_rad(rs_sol, 696_340_000.0);
         assert!(
@@ -906,7 +906,7 @@ mod tests {
             ratio
         );
 
-        // Move ship inside Event Horizon (r = 0.7 r_s): inside_event_horizon flag must engage!
+        // Move ship inside Event Horizon (r = 0.7 r_s): inside_event_horizon flag must engage.
         app.world_mut()
             .get_mut::<UniversalPosition>(shuttle_ent)
             .unwrap()
@@ -1016,7 +1016,7 @@ mod tests {
         assert_eq!(g_ns_real.effective_kind, CompactObjectKind::NeutronStar);
         assert_eq!(g_ns_real.solid_r, r_crust);
 
-        // At 0.65 c (r_s ≈ 9.79 km < 11.5 km): crust MUST NOT artificially inflate to 1.5 * r_s!
+        // At 0.65 c (r_s ≈ 9.79 km < 11.5 km): crust MUST NOT artificially inflate to 1.5 * r_s.
         let g_ns_mid = effective_compact_geometry(&ns, r_crust, None, REAL_C * 0.65);
         assert_eq!(g_ns_mid.effective_kind, CompactObjectKind::NeutronStar);
         assert_eq!(
@@ -1025,7 +1025,7 @@ mod tests {
         );
         assert!(g_ns_mid.bound_r >= g_ns_mid.metric_r * 24.0);
 
-        // At 0.27 c (r_s ≈ 56.7 km > 11.5 km): collapses inside its own Event Horizon -> BlackHole!
+        // At 0.27 c (r_s ≈ 56.7 km > 11.5 km): collapses inside its own Event Horizon -> BlackHole.
         let g_ns_collapsed = effective_compact_geometry(&ns, r_crust, None, REAL_C * 0.27);
         assert_eq!(
             g_ns_collapsed.effective_kind,
@@ -1166,8 +1166,8 @@ mod tests {
         );
 
         // 2b. Authentic Kerr D-shaped asymmetric shadow for Sagittarius A* (a* = 0.90):
-        //     Prograde side (-X, approaching plasma) is flattened (escapes at b=2.10 < 2.598!),
-        //     Retrograde side (+X, receding plasma) bulges outward (captured at b=3.10 > 2.598!).
+        //     Prograde side (-X, approaching plasma) is flattened (escapes at b=2.10 < 2.598),
+        //     Retrograde side (+X, receding plasma) bulges outward (captured at b=3.10 > 2.598).
         let pos_pro = DVec3::new(-2.10, 0.0, 20.0);
         let q_pro = coord_dir_to_q(pos_pro, DVec3::NEG_Z, 0.90);
         assert!(
@@ -1181,33 +1181,33 @@ mod tests {
             "Kerr a*=0.90 retrograde ray at b=3.10 must be CAPTURED (bulged D-shadow edge!)"
         );
 
-        // 2c. Horizon-penetrating interior optics at r = 0.50 r_s (INSIDE Event Horizon!):
+        // 2c. Horizon-penetrating interior optics at r = 0.50 r_s (INSIDE Event Horizon):
         let pos_inside = DVec3::new(0.0, 0.0, 0.50);
-        // Overhead (chi = 0 deg): escapes smoothly OUT through r=1.0 r_s with redshifted g = 1/(1+sqrt(2)) = 0.414!
+        // Overhead (chi = 0 deg): escapes smoothly OUT through r=1.0 r_s with redshifted g = 1/(1+sqrt(2)) = 0.414.
         let (hit_zenith, _, e_zenith) = trace_gp_ray(pos_inside, DVec3::Z, 0.0);
         assert!(!hit_zenith, "Overhead ray from r=0.5 r_s must escape outward through r=1.0 r_s");
         assert!((1.0 / e_zenith - 1.0 / (1.0 + 2.0_f64.sqrt())).abs() < 1e-4);
 
-        // Sideways-downward rim (chi = 120 deg, cos = -0.5, b = 1.478 < 2.598): escapes with blueshift g = 3.41!
+        // Sideways-downward rim (chi = 120 deg, cos = -0.5, b = 1.478 < 2.598): escapes with blueshift g = 3.41.
         let q_rim = DVec3::new(3.0_f64.sqrt() * 0.5, 0.0, -0.5).normalize();
         let (hit_rim, _, e_rim) = trace_gp_ray(pos_inside, q_rim, 0.0);
         assert!(!hit_rim, "Interior ray at chi=120 deg (b=1.48 < 2.598) must escape outward through r=1.0 r_s");
         assert!(1.0 / e_rim > 3.0, "Interior shadow-rim sky must be strongly blueshifted (g > 3.0, got {})", 1.0 / e_rim);
 
-        // Turning-point interior ray (chi = 132 deg, E_rain > 0 but b = 6.92 > 2.598): turns around & captured!
+        // Turning-point interior ray (chi = 132 deg, E_rain > 0 but b = 6.92 > 2.598): turns around & captured.
         let chi_turn = 132.0_f64.to_radians();
         let q_turn = DVec3::new(chi_turn.sin(), 0.0, chi_turn.cos()).normalize();
         let (hit_turn, _, e_turn) = trace_gp_ray(pos_inside, q_turn, 0.0);
         assert!(e_turn > 0.0, "chi=132 deg at r=0.5 r_s has positive E_rain");
         assert!(hit_turn, "Interior ray with b > b_crit must turn back and be captured as dark shadow");
 
-        // Deep nadir ray (chi = 150 deg, E_rain < 0): instant 0-step horizon capture!
+        // Deep nadir ray (chi = 150 deg, E_rain < 0): instant 0-step horizon capture.
         let chi_nadir = 150.0_f64.to_radians();
         let q_nadir = DVec3::new(chi_nadir.sin(), 0.0, chi_nadir.cos()).normalize();
         let (hit_nadir, _, e_nadir) = trace_gp_ray(pos_inside, q_nadir, 0.0);
         assert!(e_nadir < 0.0 && hit_nadir, "Nadir ray inside horizon (E_rain < 0) must be captured instantly");
 
-        // Singularity core floor (r = 0.02 r_s): overhead sky MUST remain visible (never cut to black on step 0!)
+        // Singularity core floor (r = 0.02 r_s): overhead sky MUST remain visible (never cut to black on step 0)
         let pos_core = DVec3::new(0.0, 0.0, 0.02);
         let (hit_core_zenith, _, e_core_zenith) = trace_gp_ray(pos_core, DVec3::Z, 0.0);
         assert!(
@@ -1217,7 +1217,7 @@ mod tests {
             e_core_zenith
         );
 
-        // 3. WGSL shader contracts for Step 2.2
+        // 3. WGSL shader contracts for Kerr null geodesics & interior optics
         let geo_wgsl = std::fs::read_to_string("assets/shaders/gr_geodesic.wgsl").unwrap();
         assert!(geo_wgsl.contains("fn gr_gp_kerr_rk4_step"));
         assert!(geo_wgsl.contains("fn gr_kerr_omega_and_grad"));
@@ -1232,7 +1232,7 @@ mod tests {
     #[test]
     fn test_step23_schiff_precession_and_gravity_gradient_tidal_torque() {
         // 1. Exact Gravity Probe B validation around Earth (h = 642 km, r = 7,013 km, v = 7,540 m/s):
-        //    Predicted de Sitter geodetic precession = 6.606 arcsec/year!
+        //    Predicted de Sitter geodetic precession = 6.606 arcsec/year.
         let r_gpb = 7_013_000.0;
         let v_gpb = 7_540.0;
         let r_s_earth = schwarzschild_radius_m(5.9722e24, REAL_C);
@@ -1293,7 +1293,7 @@ mod tests {
             alpha_eq
         );
 
-        //    - When pitched 30 deg down toward a body below (-Y), alpha_x MUST be negative (pulling nose further down!)
+        //    - When pitched 30 deg down toward a body below (-Y), alpha_x MUST be negative (pulling nose further down)
         let rot_pitched_down = Quat::from_rotation_x(-30.0_f32.to_radians());
         let alpha_pitch = gravity_gradient_tidal_angular_accel_local(
             rel_below,
@@ -1306,7 +1306,7 @@ mod tests {
             alpha_pitch
         );
 
-        //    - When yawed 30 deg right toward a body on +X (rel_from_body = -X), alpha_y MUST be negative!
+        //    - When yawed 30 deg right toward a body on +X (rel_from_body = -X), alpha_y MUST be negative.
         let rel_left = DVec3::new(-500_000.0, 0.0, 0.0);
         let rot_yawed_right = Quat::from_rotation_y(-30.0_f32.to_radians());
         let alpha_yaw = gravity_gradient_tidal_angular_accel_local(
@@ -1328,7 +1328,7 @@ mod tests {
         let au = 1.495_978_707e11_f64;
 
         // 1. Star S2 directly behind Sagittarius A* (camera 10 AU in front, Star S2 1,056 AU behind):
-        //    MUST activate curved-geodesic lensing so S2 splits into Einstein arcs / double image!
+        //    MUST activate curved-geodesic lensing so S2 splits into Einstein arcs / double image.
         let cam_to_bh = DVec3::new(0.0, 0.0, -10.0 * au);
         let cam_to_s2_behind = DVec3::new(0.0, 0.0, -1_066.0 * au);
         assert!(
@@ -1344,7 +1344,7 @@ mod tests {
         );
 
         // 2. Camera INSIDE Sagittarius A*'s Event Horizon (r = 0.5 r_s) looking at Star S2 (1,056 AU away):
-        //    MUST stay in unified_sky_curved.wgsl so Star S2 NEVER bleeds through the black shadow!
+        //    MUST stay in unified_sky_curved.wgsl so Star S2 NEVER bleeds through the black shadow.
         let cam_inside_bh = DVec3::new(0.0, 0.0, -0.5 * sgr_rs);
         assert!(
             should_lens_foreground_star(
@@ -1359,7 +1359,7 @@ mod tests {
         );
 
         // 3. Hovering right next to Star S2 (0.1 AU from S2, 1,056 AU from Sgr A*):
-        //    MUST stay false so sun.wgsl + solar_corona.wgsl render full high-res granulation & 3D corona!
+        //    MUST stay false so sun.wgsl + solar_corona.wgsl render full high-res granulation & 3D corona.
         assert!(
             !should_lens_foreground_star(
                 DVec3::new(0.0, 0.0, -1_056.0 * au),
@@ -1373,7 +1373,7 @@ mod tests {
         );
 
         // 4. Local Sol (1 AU away) while Sgr A* is 26.7 kly away even under lowered custom c (r_s = 30 kly):
-        //    Precision guard keeps local 1 AU Sol crisp without f32 cancellation!
+        //    Precision guard keeps local 1 AU Sol crisp without f32 cancellation.
         assert!(
             !should_lens_foreground_star(
                 DVec3::new(0.0, 0.0, -26_700.0 * LIGHT_YEAR_METERS),
@@ -1386,7 +1386,7 @@ mod tests {
             "Local 1 AU Sol inside 30 kly custom-c horizon must avoid f32 cancellation"
         );
 
-        // 5. Distant invisible Sol (26.7 kly from Sgr A*, eq_dist_ly >> 75 ly): MUST stay false!
+        // 5. Distant invisible Sol (26.7 kly from Sgr A*, eq_dist_ly >> 75 ly): MUST stay false.
         assert!(
             !should_lens_foreground_star(
                 DVec3::new(0.0, 0.0, -2.0 * au),
@@ -1402,7 +1402,7 @@ mod tests {
         // 6. Exact finite-distance Einstein ring & double-image convergence test (mirrors WGSL weak-field + post-lens ray):
         //    Camera at (0, 0, +D_L), BH at origin, Star S2 at (0, 0, -D_LS) -> Einstein impact parameter
         //    b_E = sqrt(2 * D_L * D_LS / (D_L + D_LS)). Rays launched at BOTH +b_E and -b_E deflect
-        //    through the lens plane `p_ca` straight onto Star S2 (`psi < 0.005 rad`)!
+        //    through the lens plane `p_ca` straight onto Star S2 (`psi < 0.005 rad`).
         let d_l = 100.0_f64;
         let d_ls = 1_500.0_f64;
         let b_e = (2.0 * d_l * d_ls / (d_l + d_ls)).sqrt();
@@ -1431,7 +1431,7 @@ mod tests {
             );
         }
 
-        // 7. WGSL shader contracts for Step 3.1
+        // 7. WGSL shader contracts for foreground star lensing
         let sky_wgsl = std::fs::read_to_string("assets/shaders/unified_sky_common.wgsl").unwrap();
         assert!(sky_wgsl.contains("fg_star0_pos_and_r"));
         assert!(sky_wgsl.contains("fn eval_curved_fg_star_on_ray"));

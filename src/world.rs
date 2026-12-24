@@ -270,7 +270,7 @@ pub fn ship_flashlight_update_system(
             let to_body = rel / dist;
             // Exact directional surface radius for triaxial ellipsoids (e.g. Haumea 1161 x 513 x 852 km,
             // Methone, Phobos, Deimos) so polar approaches don't prematurely clamp to 0 m altitude and
-            // equatorial tip/waist landings don't blast 15 km max floodlight glare on touchdown!
+            // equatorial tip/waist landings don't blast 15 km max floodlight glare on touchdown.
             let surf_r = if let (Some(ellipsoid), Some(body_tf)) = (ellipsoid_opt, body_tf_opt) {
                 let local_dir = body_tf.rotation.as_dquat().inverse() * (-to_body);
                 ellipsoid.surface_radius_in_local_dir(local_dir).max(1.0)
@@ -489,10 +489,10 @@ pub fn spawn_world(
         j2000_days,
     );
 
-    // 3. Spawn the Single Unified Relativistic Sky & Geodesic Pass (Phase 4 / Step 4.1):
+    // 3. Spawn the Single Unified Relativistic Sky & Geodesic Pass:
     //    ONE 3D Milky Way + Sgr A* Nuclear Cluster spatial catalog & 6-level mip pyramid shared 1:1
     //    between open space (`UnifiedSkyFlatDome`), curved GR spacetime (`UnifiedSkyCurvedDome`),
-    //    and per-pixel ship hull reflections (`ShipRelativisticSkyMaterial`)!
+    //    and per-pixel ship hull reflections (`ShipRelativisticSkyMaterial`).
     let star_catalog_gpu = crate::stars::spawn_unified_sky(
         &mut commands,
         &mut meshes,
@@ -734,7 +734,7 @@ fn spawn_shuttle(
                 Transform::from_xyz(x, y, z).with_rotation(led_rot),
             ));
 
-            // Forward SpotLight beam (Layer 0 ONLY: illuminates planets/moons without blasting ship nose bloom!)
+            // Forward SpotLight beam (Layer 0 ONLY: illuminates planets/moons without blasting ship nose bloom)
             parent.spawn((
                 ShipFloodlight,
                 RenderLayers::layer(0),
@@ -1306,7 +1306,7 @@ pub fn sun_light_tracking_system(
 
         // 3. Unified Physical Solar Ray Trace (finite-disk eclipses + real Bruneton/Hillaire
         //    atmospheric RGB transmittance + Snell refraction + Saturn/Uranus ring shadows)
-        //    while also collecting orbiting luminous stars (e.g. Star S2 around Sagittarius A*)!
+        //    while also collecting orbiting luminous stars (e.g. Star S2 around Sagittarius A*).
         let mut refl_candidates: Vec<(DVec3, f64, Vec4)> = Vec::new();
         let mut terra_pos_opt: Option<DVec3> = None;
         let mut orbiting_stars: Vec<(DVec3, f64, f32)> = Vec::new(); // (rel_vec_to_star, radius_m, rest_temp_k)
@@ -1378,7 +1378,7 @@ pub fn sun_light_tracking_system(
         let sol_lux = base_sol_lux * beaming * peak_t;
 
         // Check ALL non-Sol luminous sources (orbiting stars like Star S2, Neutron Stars, and
-        // close-range accreting Black Hole disks like Sagittarius A*'s quiescent ADAF!) so the
+        // close-range accreting Black Hole disks like Sagittarius A*'s quiescent ADAF) so the
         // shuttle hull receives physically accurate directional starlight & shadows anywhere in the galaxy.
         let c_now = config
             .as_ref()
@@ -1388,7 +1388,7 @@ pub fn sun_light_tracking_system(
         let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32)> = None;
 
         // 3a. Orbiting luminous main-sequence/giant stars (e.g. Star S2: 7 R_sol, 28,500 K B0V):
-        //     Exact Planck visible-band (550 nm) luminosity ratio L_V / L_V,sol!
+        //     Exact Planck visible-band (550 nm) luminosity ratio L_V / L_V,sol.
         let sol_planck_denom = (26_160.0_f64 / 5_778.0).exp() - 1.0;
         for &(to_star, star_r, star_temp_k) in &orbiting_stars {
             let d_star = to_star.length().max(star_r.max(1.0));
@@ -1400,7 +1400,7 @@ pub fn sun_light_tracking_system(
             let star_lux = (4_500.0 * visor_dim * star_prox).clamp(0.0, 11_500.0);
             if star_lux > sol_lux && star_lux > 0.5 {
                 let dir_rest = to_star / d_star;
-                // Check eclipse by nearby compact-object shadows (e.g. Sgr A* eclipsing Star S2!)
+                // Check eclipse by nearby compact-object shadows (e.g. Sgr A* eclipsing Star S2)
                 let mut shadow_vis = 1.0_f32;
                 for (c_upos, compact, body_opt) in compact_stars_query.iter() {
                     let r_s = compact.schwarzschild_radius_m(c_now);
@@ -1446,7 +1446,7 @@ pub fn sun_light_tracking_system(
             }
         }
 
-        // 3b. Luminous compact objects: Neutron Stars & close-range accreting Black Hole disks!
+        // 3b. Luminous compact objects: Neutron Stars & close-range accreting Black Hole disks.
         for (c_upos, compact, body_opt) in compact_stars_query.iter() {
             let to_c = crate::coords::relative_pos_compensated(
                 c_upos.0,
@@ -1481,7 +1481,7 @@ pub fn sun_light_tracking_system(
                 }
                 crate::gr::CompactObjectKind::BlackHole => {
                     // Quiescent ADAF accretion disk (~3 L_sun visible, 4,000 K warm golden-amber):
-                    // illuminates hull smoothly when orbiting close outside the event horizon!
+                    // illuminates hull smoothly when orbiting close outside the event horizon.
                     if compact.accretion_outer_m > compact.accretion_inner_m
                         && compact.accretion_outer_m > 1.0
                     {
@@ -1588,7 +1588,7 @@ pub fn sun_light_tracking_system(
         // 4. Physically Integrated & Planet-Occluded Relativistic Sky Illumination on the Ship:
         //    Traces a 32-ray importance-sampled bundle over the relativistic aberration cone against
         //    every nearby planet, moon, ring system, atmosphere, and compact-object shadow horizon.
-        //    Hiding behind Terra/Luna/Jupiter/Gaia BH1 cleanly blocks the relativistic sky beam!
+        //    Hiding behind Terra/Luna/Jupiter/Gaia BH1 cleanly blocks the relativistic sky beam.
         let mut sky_occluders = occluders;
         let mut bh_interior_star_atten = 1.0_f32;
         for (compact_upos, compact, body_opt) in compact_stars_query.iter() {
@@ -1649,7 +1649,7 @@ pub fn sun_light_tracking_system(
         if let Ok((mut s_tf, mut s_light)) = searchlight_query.get_single_mut() {
             s_light.illuminance = sky_lit.illuminance_lux;
             s_light.color = Color::LinearRgba(sky_lit.color);
-            // Dynamically enable local ship self-shadows ONLY while the sky beam is active (0 ms cost at rest!)
+            // Dynamically enable local ship self-shadows ONLY while the sky beam is active (0 ms cost at rest)
             s_light.shadows_enabled = sky_lit.illuminance_lux > 5.0;
             if sky_lit.illuminance_lux > 0.0 {
                 s_tf.translation = -sky_lit.light_ray_dir * 150.0;
@@ -1663,7 +1663,7 @@ pub fn sun_light_tracking_system(
         }
 
         // 5. Update Per-Pixel GPU Ray-Traced Relativistic Sky, Star Catalog, CMB & Planetshine Reflections
-        //    on the Shuttle's Extended PBR Materials (`assets/shaders/ship_sky_ibl.wgsl`, change-gated!)
+        //    on the Shuttle's Extended PBR Materials (`assets/shaders/ship_sky_ibl.wgsl`, change-gated)
         if let Some(ref mut sky_mats) = ship_sky_mats {
             let flight_dir_f32 = if rap.length_squared() > 1e-12 {
                 rap.normalize().as_vec3()
@@ -1827,7 +1827,7 @@ pub fn configure_ship_materials_system(
                 }
 
                 // Upgrade hull StandardMaterial -> ExtendedMaterial with per-pixel ray-traced
-                // relativistic sky, star catalog, CMB & planetshine reflections (`ship_sky_ibl.wgsl`)!
+                // relativistic sky, star catalog, CMB & planetshine reflections (`ship_sky_ibl.wgsl`).
                 if let (Some(base), Some(ref mut sky_mats), Some(ref star_gpu)) = (
                     cloned_base,
                     ship_sky_mats.as_mut(),
@@ -1924,7 +1924,7 @@ mod tests {
         let light_tf = app.world().get::<Transform>(light_ent).unwrap();
         let light = app.world().get::<DirectionalLight>(light_ent).unwrap();
 
-        // Unified physical solar ray light receives relativistically aberrated sunlight matching Sol's apparent sky position!
+        // Unified physical solar ray light receives relativistically aberrated sunlight matching Sol's apparent sky position.
         let ray_forward = light_tf.forward();
         assert!(
             ray_forward.z > 0.5,
@@ -1934,7 +1934,7 @@ mod tests {
         assert!(light.illuminance > 0.0, "Light illuminance must be positive");
         let transverse_lux = light.illuminance;
 
-        // Now fly directly AWAY from Sol (+X at 0.9c): direct sunlight on the local ship dims & redshifts!
+        // Now fly directly AWAY from Sol (+X at 0.9c): direct sunlight on the local ship dims & redshifts.
         let beta_away = 0.9f64;
         let zeta_away = beta_away.atanh();
         let gamma_away = 1.0 / (1.0 - beta_away * beta_away).sqrt();
@@ -2046,9 +2046,9 @@ mod tests {
         assert!(sunlit.illuminance > 0.0, "Unified solar light must be positive when line of sight to Sol is clear");
         let full_sun_lux = sunlit.illuminance;
 
-        // Now mark the occluding planet as atmospheric Terra (using real Bruneton/Hillaire LUT!):
+        // Now mark the occluding planet as atmospheric Terra (using real Bruneton/Hillaire LUT):
         // 1. Close behind Earth's solid bulk (10,000 km behind center -> required bend = 32.5° >> 1.13°):
-        //    ZERO light may pass through solid Earth!
+        //    ZERO light may pass through solid Earth.
         let occluder_ent = app
             .world_mut()
             .query_filtered::<Entity, With<crate::celestial::KeplerOrbit>>()
@@ -2066,7 +2066,7 @@ mod tests {
         );
 
         // 2. Out at Lunar Eclipse distance (384,400 km behind Earth's center -> bend = 0.95° < 1.13°):
-        //    Terra's real Bruneton/Hillaire limb transmittance casts dim crimson-red Blood-Moon light!
+        //    Terra's real Bruneton/Hillaire limb transmittance casts dim crimson-red Blood-Moon light.
         app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap().0 =
             DVec3::new(earth_x + 384_400_000.0, 0.0, 0.0);
         app.update();
@@ -2164,7 +2164,7 @@ mod tests {
         assert_eq!(s_light.illuminance, 0.0, "Searchlight illuminance must be 0.0 lux at beta = 0.15");
         assert!(!s_light.shadows_enabled, "Sky beam self-shadows must turn off at rest for 0 ms GPU cost");
 
-        // Now fly at beta = 0.90 directly toward an occluding planet (Terra at 100 km ahead) -> beam MUST be blocked!
+        // Now fly at beta = 0.90 directly toward an occluding planet (Terra at 100 km ahead) -> beam MUST be blocked.
         let mut rel_state = app.world_mut().query::<&mut RelativisticState>().single_mut(app.world_mut());
         rel_state.beta = beta;
         rel_state.rapidity = rap;
@@ -2248,7 +2248,7 @@ mod tests {
         let flood_led_r = app.world().resource::<Assets<StandardMaterial>>().get(&led_mat).unwrap().emissive.red;
         assert!(flood_led_r > 5.0, "Flood LED emissive must be brightly lit");
 
-        // 3. Press B again -> Adaptive Orbital High Beam (always strictly brighter than Flood!)
+        // 3. Press B again -> Adaptive Orbital High Beam (always strictly brighter than Flood)
         let flood_intensity = flood_spot.intensity;
         let flood_angle = flood_spot.outer_angle;
         {
@@ -2358,7 +2358,7 @@ mod tests {
             ))
             .id();
 
-        // Station Alpha (80 m) at 24,000 km straight ahead (sub-pixel speck in front of Terra!)
+        // Station Alpha (80 m) at 24,000 km straight ahead (sub-pixel speck in front of Terra)
         let station_ent = app
             .world_mut()
             .spawn((
@@ -2395,7 +2395,7 @@ mod tests {
             ))
             .id();
 
-        // Even with [T] locked onto Station Alpha, beam MUST illuminate Terra in front of us!
+        // Even with [T] locked onto Station Alpha, beam MUST illuminate Terra in front of us.
         let mut nav = crate::navigation::NavigationComputer::default();
         nav.target_entity = Some(station_ent);
         nav.target_radius_m = 80.0;
@@ -2417,7 +2417,7 @@ mod tests {
             spot_terra.range
         );
 
-        // Turn ship 180 deg to look at Luna (25,000 km away, smaller than Terra) -> less light!
+        // Turn ship 180 deg to look at Luna (25,000 km away, smaller than Terra) -> less light.
         app.world_mut()
             .get_mut::<Transform>(shuttle_ent)
             .unwrap()
@@ -2432,7 +2432,7 @@ mod tests {
             spot_terra.intensity
         );
 
-        // Turn back toward Terra & place Station Alpha 10 km ahead -> resolved station adapts down cleanly!
+        // Turn back toward Terra & place Station Alpha 10 km ahead -> resolved station adapts down cleanly.
         app.world_mut()
             .get_mut::<Transform>(shuttle_ent)
             .unwrap()
@@ -2471,7 +2471,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(crate::celestial::CanopyVisorState::default());
 
-        // Sol at origin (26,670 ly away -> 0 lux!)
+        // Sol at origin (26,670 ly away -> 0 lux)
         app.world_mut().spawn((
             UniversalPosition(DVec3::ZERO),
             crate::celestial::CelestialBody {
@@ -2567,8 +2567,8 @@ mod tests {
             haumea_ell,
         ));
 
-        // 1. Approaching Haumea's flattened +Y pole (r = 513 km) at 256 km true altitude (dist = 769 km < 816 km mean radius!):
-        //    High Beam must see true polar altitude (~256 km), NOT clamp to 0 m (which collapsed brightness 40,000,000x!).
+        // 1. Approaching Haumea's flattened +Y pole (r = 513 km) at 256 km true altitude (dist = 769 km < 816 km mean radius):
+        //    High Beam must see true polar altitude (~256 km), NOT clamp to 0 m (which collapsed brightness 40,000,000x).
         let shuttle_ent = app
             .world_mut()
             .spawn((
@@ -2592,8 +2592,8 @@ mod tests {
             "High Beam at 256 km over Haumea's 513 km pole must scale to 256 km (not 0 m!), got {actual_pole_int:.2e} vs expected {expected_pole_int:.2e}"
         );
 
-        // 2. Landed on Haumea's +Z waist (r = 852 km > 816 km mean radius!) in Flood mode:
-        //    Floodlight must see 0 m true surface altitude (d_eff = 30 m), NOT 36 km -> 15 km blinding flare!
+        // 2. Landed on Haumea's +Z waist (r = 852 km > 816 km mean radius) in Flood mode:
+        //    Floodlight must see 0 m true surface altitude (d_eff = 30 m), NOT 36 km -> 15 km blinding flare.
         app.world_mut().resource_mut::<ShipFlashlightState>().mode = FlashlightMode::Flood;
         {
             let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
@@ -2610,8 +2610,8 @@ mod tests {
             "Floodlight landed on Haumea's +Z waist must use 0 m (d_eff=30 m) power, got {actual_waist_int:.2e} vs {expected_landed_int:.2e}"
         );
 
-        // 3. Landed on Haumea's +X tip (r = 1,161 km > 816 km mean radius!) in Flood mode:
-        //    Must also use gentle 0 m power (NOT 345 km -> 15 km blinding flare!).
+        // 3. Landed on Haumea's +X tip (r = 1,161 km > 816 km mean radius) in Flood mode:
+        //    Must also use gentle 0 m power (NOT 345 km -> 15 km blinding flare).
         {
             let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
             upos.0 = DVec3::new(1_161_000.0, 0.0, 0.0);

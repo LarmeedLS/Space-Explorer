@@ -1046,7 +1046,7 @@ pub fn update_ui_system(
     mut nav_lock_query: Query<&mut Text, (With<NavTargetLockNameText>, Without<TelemetryText>, Without<FlightModeText>, Without<SpacetimeClocksText>, Without<NavTelemetryText>, Without<CrosshairHoverText>, Without<BetaTapeText>, Without<GammaAlertText>, Without<AberrationConeText>, Without<VisorStatusText>, Without<SettingsOverlayTelemetryText>)>,
     mut gr_ctx: UiGrContext,
 ) {
-    // Skip ALL Full-HUD formatting & CosmicText layout work when Full HUD is hidden (Minimal / Hidden)!
+    // Skip ALL Full-HUD formatting & CosmicText layout work when Full HUD is hidden (Minimal / Hidden).
     if gr_ctx
         .hud_state
         .as_ref()
@@ -1812,7 +1812,7 @@ pub fn calculate_relativistic_beam_alignment(
     }
 }
 
-/// Real-time updates for Phase 5 Relativistic Avionics:
+/// Real-time updates for Relativistic Avionics HUD telemetry:
 /// 1. Dynamic Beta (v/c) tape gauge with multi-stage color transitions & 95%+ pulse
 /// 2. Logarithmic Lorentz gamma meter and visual dilation alert badge
 /// 3. Direction-aware Relativistic Aberration searchlight cone aperture & cosmic void indicator
@@ -1908,7 +1908,7 @@ pub fn update_relativistic_gauges_system(
         ),
     >,
 ) {
-    // Skip ALL hidden Full-HUD gauge node/text mutations in Minimal & Hidden HUD modes!
+    // Skip ALL hidden Full-HUD gauge node/text mutations in Minimal & Hidden HUD modes.
     if hud_state
         .as_ref()
         .is_some_and(|h| h.mode != HudDisplayMode::Full)

@@ -78,7 +78,7 @@ impl AtmosphereProfile {
 
     /// Physical Mars atmosphere (`~0.6%` Earth pressure CO2 + suspended iron-oxide dust):
     /// Thin Rayleigh layer + warm butterscotch Mie dust that absorbs blue light while forward-scattering
-    /// cool bluish-white twilight around the setting Sun (real Martian blue sunsets!).
+    /// cool bluish-white twilight around the setting Sun (real Martian blue sunsets).
     pub fn mars() -> Self {
         Self {
             name: "Mars",
@@ -558,7 +558,7 @@ fn vec3_grid_to_rgba16f_image(width: usize, height: usize, data: &[DVec3]) -> Im
 
 /// IEEE 754 binary32 (`f32`) to binary16 (`f16`) conversion (handles normal, subnormal, zero, clamp to max finite).
 /// Subnormal `f16` holds 10 mantissa bits (`2^-15 .. 2^-24`), so any exponent `< -24` (`shift > 10`)
-/// MUST flush cleanly to zero — never shifting a `u32` by `>= 32`!
+/// MUST flush cleanly to zero — never shifting a `u32` by `>= 32`.
 #[inline]
 fn f32_to_f16_bits(val: f32) -> u16 {
     if !val.is_finite() {
@@ -574,7 +574,7 @@ fn f32_to_f16_bits(val: f32) -> u16 {
         return sign | 0x7BFF;
     }
     if exp < -14 {
-        // f16 subnormal range: exp in [-24, -15] => shift in [1, 10], shift + 13 in [14, 23] (< 32!)
+        // f16 subnormal range: exp in [-24, -15] => shift in [1, 10], shift + 13 in [14, 23] (< 32)
         let shift = -14 - exp;
         if shift > 10 {
             return sign;
@@ -773,7 +773,7 @@ mod tests {
             t_zenith
         );
 
-        // 2. Sea-level sunset horizon (mu = 0.0): blue almost completely extinguished, red survives!
+        // 2. Sea-level sunset horizon (mu = 0.0): blue almost completely extinguished, red survives.
         let t_horizon = grid.sample(&p, p.planet_radius_m, 0.0);
         assert!(
             t_horizon.x > t_horizon.z * 5.0 && t_horizon.z < 0.02,
@@ -807,7 +807,7 @@ mod tests {
             );
             prev_tau_blue = tau.z;
         }
-        // Sea-level optical depth must be > 50x denser than 40 km stratosphere!
+        // Sea-level optical depth must be > 50x denser than 40 km stratosphere.
         let tau_40km = p.optical_depth_from_altitude(40_000.0, 1.0, 48);
         let tau_0m = p.optical_depth_from_altitude(0.0, 1.0, 48);
         assert!(
@@ -839,7 +839,7 @@ mod tests {
         assert!((f16_bits_to_f32(f32_to_f16_bits(0.5)) - 0.5).abs() < 1e-3);
 
         // Regression test across the EXACT exponential decay band (2^-15 .. 2^-126, including 2^-33..2^-38)
-        // that previously triggered u32 shift-by-32 wrap into huge garbage f16 spikes!
+        // that previously triggered u32 shift-by-32 wrap into huge garbage f16 spikes.
         for p in 1..=126 {
             let v = 2.0_f32.powi(-p) * 1.375;
             let h = f32_to_f16_bits(v);

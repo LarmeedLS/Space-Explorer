@@ -30,7 +30,7 @@ pub struct CelestialBody {
     pub mass_kg: f64,
 }
 
-/// Phase 3 / Step 3.3: Non-spherical gravitational harmonics ($J_2$ zonal oblateness and
+/// Non-spherical gravitational harmonics ($J_2$ zonal oblateness and
 /// $C_{22}$ triaxial quadrupole) in the body's rotating local frame (`+Y` spin pole, `+X` longest
 /// equatorial axis, `+Z` intermediate equatorial axis).
 ///
@@ -360,7 +360,7 @@ impl EllipsoidRadii {
     /// Computes the distance from center to surface in local direction `local_dir`.
     /// Uses the exact irregular 3D mesh heightmap when present, falling back to the scale-invariant
     /// analytic triaxial ellipsoid (immune to `1 / R^2 < 1e-12` underflow on bodies with `R > 1,000 km`,
-    /// such as Haumea's 1,161 km major-axis tips!).
+    /// such as Haumea's 1,161 km major-axis tips).
     pub fn surface_radius_in_local_dir(&self, local_dir: DVec3) -> f64 {
         let len_sq = local_dir.length_squared();
         if len_sq < 1e-12 {
@@ -431,7 +431,7 @@ impl EllipsoidRadii {
 
         // Scale-invariant exact analytic outward normal of ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 at P = r * u:
         // grad(F) is proportional to (u.x * (r_ref/a)^2, u.y * (r_ref/b)^2, u.z * (r_ref/c)^2),
-        // whose squared norm is >= 1.0 for every body size (avoiding `1 / R^4 < 1e-24` underflow on R > 1,000 km!).
+        // whose squared norm is >= 1.0 for every body size (avoiding `1 / R^4 < 1e-24` underflow on R > 1,000 km).
         let r_ref = self.radii.max_element().max(1.0);
         let sx = r_ref / self.radii.x.max(1e-6);
         let sy = r_ref / self.radii.y.max(1e-6);
@@ -785,7 +785,7 @@ pub struct AxialRotation {
 /// High-precision f64 axial rotation state, initialized at spawn or lazily on first tick.
 /// Accumulates spin angle in f64 and computes a normalized quaternion every frame,
 /// completely preventing f32 quaternion norm drift (which otherwise scales planetary meshes
-/// outward by tens to hundreds of meters over minutes at 165 Hz).
+/// outward by tens to hundreds of meters over minutes at high frame rates).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct AxialRotationState {
     pub base_rotation: bevy::math::DQuat,

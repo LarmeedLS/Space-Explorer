@@ -201,7 +201,7 @@ fn trace_bvh_closest(ro: vec3<f32>, rd: vec3<f32>, t_limit: f32) -> BvhHit {
     return out;
 }
 
-// Fast any-hit shadow ray for real crater rim self-shadowing (e.g. Stickney Crater on Phobos!)
+// Fast any-hit shadow ray for real crater rim self-shadowing (e.g. Stickney Crater on Phobos)
 fn trace_bvh_shadow_any(ro: vec3<f32>, rd: vec3<f32>, t_max: f32) -> bool {
     let inv_rd = safe_inv_dir(rd);
     let root = bvh_nodes[0];
@@ -282,7 +282,7 @@ fn fragment(
     let h_bound = dist_m - r_bound;
 
     // 2. Cancellation-free bounding sphere pre-test (shifts ray origin onto bounding sphere so
-    //    BVH traversal stays millimeter-exact in f32 from 0.01 m landed out to 100 AU+!)
+    //    BVH traversal stays millimeter-exact in f32 from 0.01 m landed out to 100 AU+)
     let hit_bound = intersect_ray_planet_exact(ro_local, rd_local, r_bound, h_bound, c_unit_local, dist_m);
     if hit_bound.t_range.y <= 0.0 {
         discard;
@@ -303,7 +303,7 @@ fn fragment(
     let ro_trace = apply_retarded_spin_twist(ro_bvh, omega_over_c, t_entry - t_ref);
     let rd_trace = normalize(apply_retarded_spin_twist(rd_local, omega_over_c, t_entry - t_ref));
 
-    // 3. Traverse flat SAH BVH2 on GPU storage buffers (zero RTX hardware required!)
+    // 3. Traverse flat SAH BVH2 on GPU storage buffers (zero RTX hardware required)
     let hit = trace_bvh_closest(ro_trace, rd_trace, t_span + 10.0);
     if !hit.hit {
         discard;
@@ -341,7 +341,7 @@ fn fragment(
     let albedo_shifted = spectral_reflected_sunlight_rgb(albedo, d_pixel);
     let albedo_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
 
-    // 5. Solar illumination + REAL ray-traced crater self-shadowing across Phobos & Deimos!
+    // 5. Solar illumination + REAL ray-traced crater self-shadowing across Phobos & Deimos.
     let ndotl_raw = dot(N_world, sun_dir);
     let terminator_wrap = smoothstep(-0.04, 0.08, ndotl_raw);
     let diffuse_core = max(ndotl_raw, 0.0);
@@ -385,7 +385,7 @@ fn fragment(
     let day_contrib = albedo_shifted * eclipse_rgb * (terminator_wrap * lommel * shadow_factor * 1.15 * sun_scale * visor_tint) + ambient;
 
     // 6. Ship bow & belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
-    //    Evaluate range/cone geometry FIRST so spectral math only runs inside the beam cone!
+    //    Evaluate range/cone geometry FIRST so spectral math only runs inside the beam cone.
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
     let has_bow = dot(mesh_u.bow_spot_power_cos_inner.rgb, mesh_u.bow_spot_power_cos_inner.rgb) > 1e-8;

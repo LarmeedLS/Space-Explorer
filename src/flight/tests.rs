@@ -175,7 +175,7 @@ fn test_pause_mouse_sensitivity_adjustment() {
     let mut app = App::new();
     app.insert_resource(RelativisticConfig::default());
     app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
-    app.insert_resource(SimulationPause(true)); // Paused!
+    app.insert_resource(SimulationPause(true)); // Paused.
     app.insert_resource(crate::navigation::NavigationComputer::default());
     let mut keyboard = ButtonInput::<KeyCode>::default();
     keyboard.press(KeyCode::NumpadAdd); // +20%
@@ -332,7 +332,7 @@ fn test_lorentz_flip_distance_accounts_for_rotation_duration() {
 #[test]
 fn test_initiate_target_alignment_triggers_tracking_braking() {
     let mut shuttle = Shuttle {
-        smoothed_angular_speed_deg: 45.0, // Spinning fast!
+        smoothed_angular_speed_deg: 45.0, // Spinning fast.
         ..default()
     };
     let transform = Transform::IDENTITY;
@@ -364,7 +364,7 @@ fn test_lorentz_retrograde_anti_velocity_orientation() {
     } else {
         -to_target_behind.normalize().as_vec3()
     };
-    // Retrograde MUST point in -Z (opposing +Z velocity) to brake, NOT forward!
+    // Retrograde MUST point in -Z (opposing +Z velocity) to brake, NOT forward.
     assert!((retro_dir_overshot - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6);
 }
 
@@ -412,7 +412,7 @@ fn test_flight_assist_rotation_controls_active() {
     app.update();
 
     let shuttle = app.world().get::<Shuttle>(shuttle_entity).unwrap();
-    // Keyboard roll must be applied to angular_velocity when flight_assist is true!
+    // Keyboard roll must be applied to angular_velocity when flight_assist is true.
     assert!(shuttle.angular_velocity.z.abs() > 0.01, "Roll angular velocity must not be zero!");
 }
 
@@ -1070,7 +1070,7 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
     };
 
     // Case A: Hovering 125 km above Terra (d_terra_center = 6,496 km) while Station Alpha is
-    // 6,164 km away (< 6,496 km!). Holding [X] MUST brake to Terra (0 m/s), NOT Station Alpha (7.26 km/s)!
+    // 6,164 km away (< 6,496 km). Holding [X] MUST brake to Terra (0 m/s), NOT Station Alpha (7.26 km/s).
     let v_a = run_brake_case(
         DVec3::new(0.0, 0.0, terra_r + 125_000.0),
         DVec3::new(6_164_000.0, 0.0, terra_r + 125_000.0),
@@ -1085,8 +1085,8 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
     );
 
     // Case B: At Terra spawn (3,500 km alt) in 100x fast-forward while Station Alpha swings
-    // directly underneath at 1,200 km alt (only 2,300 km from ship < 3,500 km Terra alt!).
-    // Holding [X] MUST remain stationary relative to Terra, NOT snap sideways at 7.26 km/s!
+    // directly underneath at 1,200 km alt (only 2,300 km from ship < 3,500 km Terra alt).
+    // Holding [X] MUST remain stationary relative to Terra, NOT snap sideways at 7.26 km/s.
     let v_b = run_brake_case(
         DVec3::new(0.0, 0.0, terra_r + 3_500_000.0),
         DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
@@ -1100,7 +1100,7 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
         v_b
     );
 
-    // Case C: Within 10 km docking zone of Station Alpha -> holding [X] MUST match Station Alpha!
+    // Case C: Within 10 km docking zone of Station Alpha -> holding [X] MUST match Station Alpha.
     let v_c = run_brake_case(
         DVec3::new(0.0, 0.0, terra_r + 1_210_000.0),
         DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
@@ -1115,7 +1115,7 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
     );
 
     // Case D: Stellar-mass compact object (RX J1856.5-3754, R = 11.5 km, 1.40 M_sun) at 1,000 km
-    // MUST remain a dominant reference body despite its small physical radius!
+    // MUST remain a dominant reference body despite its small physical radius.
     let ns_ent = Entity::from_raw(999);
     assert_eq!(
         crate::navigation::local_reference_priority_distance(
@@ -1355,7 +1355,7 @@ fn test_lorentz_overshoot_recovery() {
     app.update();
 
     let s = app.world().get::<Shuttle>(shuttle_entity).unwrap();
-    // In overshoot, Decelerating must NOT coast with thrusters off; it must engage thrust/braking!
+    // In overshoot, Decelerating must NOT coast with thrusters off; it must engage thrust/braking.
     assert!(s.boost_active || s.braking_active, "Lorentz overshoot must fire retro-thrust or dampers, never coast idle!");
 }
 
@@ -1484,7 +1484,7 @@ fn test_interplanetary_launch_no_false_overshoot() {
     app.update();
 
     let s = app.world().get::<Shuttle>(shuttle_entity).unwrap();
-    // Hyperdrive launch must NOT drop to EmergencyBraking due to Keplerian orbital opening velocity!
+    // Hyperdrive launch must NOT drop to EmergencyBraking due to Keplerian orbital opening velocity.
     assert_ne!(s.autopilot_phase, AutopilotPhase::EmergencyBraking, "Hyperdrive must not falsely abort on interplanetary launch");
     assert!(s.boost_active, "Hyperdrive warp propulsion must be active during Accelerating");
 }
@@ -1651,7 +1651,7 @@ fn test_lorentz_mercury_orbital_approach() {
     let s = app.world().get::<Shuttle>(shuttle_entity).unwrap();
     // Since remaining distance (4.54 ls) is outside the 3 ls approach window,
     // it must transition to Aligning to re-engage forward thrust and close the distance,
-    // NEVER getting stuck in Decelerating (RETRO-COASTING)!
+    // NEVER getting stuck in Decelerating (RETRO-COASTING).
     assert_eq!(
         s.autopilot_phase,
         AutopilotPhase::Aligning,
@@ -1765,7 +1765,7 @@ fn test_hyperdrive_cruise_glide_no_spam_braking() {
 
     let s = app.world().get::<Shuttle>(shuttle_entity).unwrap();
     // At 1 AU, gamma*v exceeds max_allowed_gamma_v. It must smoothly coast (Cruising, ap_braking == false)
-    // instead of slamming dampers (EmergencyBraking) and spamming back and forth!
+    // instead of slamming dampers (EmergencyBraking) and spamming back and forth.
     assert_eq!(s.autopilot_phase, AutopilotPhase::Cruising);
     assert!(!s.braking_active, "Hyperdrive must coast smoothly without spam-braking dampers");
 }
@@ -1796,7 +1796,7 @@ fn test_lorentz_retro_coasting_and_closed_loop_burn() {
     // Shuttle at 240 AU from Sedna, moving toward Sedna (-Z) at gamma ~ 9580
     // d_stop from gamma 9580 is ~ 230 AU.
     // Since remaining distance (240 AU) is greater than d_stop (230 AU),
-    // it must coast in free fall facing retrograde (need_burn == false) rather than burning prematurely!
+    // it must coast in free fall facing retrograde (need_burn == false) rather than burning prematurely.
     let dist = 240.0 * 149_597_870_700.0;
     let v_shuttle = DVec3::new(0.0, 0.0, -c * 0.99999999);
     let rap = crate::relativity::rapidity_from_velocity(v_shuttle, c);
@@ -1845,7 +1845,7 @@ fn test_lorentz_retro_coasting_and_closed_loop_burn() {
     app.update();
 
     let s = app.world().get::<Shuttle>(shuttle_entity).unwrap();
-    // Since 240 AU > d_stop (230 AU), it must retro-coast in free fall without thrusting!
+    // Since 240 AU > d_stop (230 AU), it must retro-coast in free fall without thrusting.
     assert_eq!(s.autopilot_phase, AutopilotPhase::Decelerating);
     assert!(!s.boost_active, "Must coast in free fall when ahead of required stopping distance");
     assert_eq!(s.thruster_forward, 0.0, "Thrusters must be idle during retro-coast");
@@ -2207,7 +2207,7 @@ fn test_forward_flight_points_dead_center_along_line_of_sight() {
 #[test]
 fn test_hyperdrive_lead_buffer_warp_braking() {
     let c: f64 = 299_792_458.0;
-    let dt_frame: f64 = 0.006; // 165 FPS
+    let dt_frame: f64 = 0.006; // ~167 FPS high-refresh frame step
     let lead_buffer = c * dt_frame * 1.5;
 
     // Hyperdrive lead buffer is tight (1.5 frames) to brake at the very last moment like sci-fi
@@ -2220,7 +2220,7 @@ fn test_landed_surface_lock_maintained_during_simulation_pause() {
     let c = 299_792_458.0;
     app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
     app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
-    app.insert_resource(SimulationPause(true)); // Paused!
+    app.insert_resource(SimulationPause(true)); // Paused.
     app.insert_resource(crate::navigation::NavigationComputer::default());
     app.insert_resource(crate::celestial::CanopyVisorState::default());
 
@@ -2515,7 +2515,7 @@ fn test_liftoff_without_shift_at_165hz_space_and_forward() {
 
         app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
 
-        // Simulate 165 frames (1.0 second at 165 Hz) holding Space or W WITHOUT Shift
+        // Simulate 165 high-refresh frames (1.0 second) holding Space or W without Shift
         let frame_dt = std::time::Duration::from_micros(6061);
         for _ in 0..165 {
             app.world_mut().resource_mut::<Time>().advance_by(frame_dt);
@@ -2618,7 +2618,7 @@ fn test_time_scale_and_pause_transitions_zero_lunar_altitude_jump() {
     app.update();
     let alt_1 = get_alt(app.world());
 
-    // Frame 2: press F7 to jump to 2.0x -> must NOT cause an orbital desync jump!
+    // Frame 2: press F7 to jump to 2.0x -> must NOT cause an orbital desync jump.
     app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F7);
     app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
     app.update();
@@ -2629,7 +2629,7 @@ fn test_time_scale_and_pause_transitions_zero_lunar_altitude_jump() {
         alt_1, alt_2
     );
 
-    // Frame 3: press F1 to pause -> must NOT cause an altitude jump!
+    // Frame 3: press F1 to pause -> must NOT cause an altitude jump.
     {
         let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         kb.release(KeyCode::F7);
@@ -2754,7 +2754,7 @@ fn test_haumea_corotating_ground_brake_and_sloped_touchdown() {
         Transform::IDENTITY,
     )).id();
 
-    // 1. Hold X at 10 km altitude over Haumea's +X equator tip -> must brake to co-rotating surface velocity (~517 m/s), NOT center!
+    // 1. Hold X at 10 km altitude over Haumea's +X equator tip -> must brake to co-rotating surface velocity (~517 m/s), NOT center.
     let pos_hover = DVec3::new(1_161_000.0 + 10_000.0, 0.0, 0.0);
     let expected_ground_v = body_vel + DVec3::Y.cross(pos_hover) * (omega as f64);
     let rap_init = crate::relativity::rapidity_from_velocity(body_vel, c);
@@ -3029,7 +3029,7 @@ fn test_hyperdrive_and_lorentz_time_scale_invariance() {
             }
 
             // Since shuttle starts at 0 m/s while Mars orbits at 24 km/s, must enter PreBraking FIRST,
-            // then run Calculating with a valid flight plan once stopped!
+            // then run Calculating with a valid flight plan once stopped.
             {
                 let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
                 assert_eq!(s.autopilot_mode, mode);
@@ -3161,7 +3161,7 @@ fn test_station_alpha_hyperdrive_and_lorentz_exact_rendezvous() {
             Transform::IDENTITY,
         )).id();
 
-        // Exact user log scenario: 41,000 km away from Station Alpha, starting with ~1,000 km/s initial drift!
+        // Exact user log scenario: 41,000 km away from Station Alpha, starting with ~1,000 km/s initial drift.
         let start_pos = s_pos0 + DVec3::new(0.0, 0.0, 41_000_000.0);
         let start_vel = t_vel0 + DVec3::new(150_000.0, 0.0, -900_000.0);
         let start_rap = crate::relativity::rapidity_from_velocity(start_vel, c);
@@ -3202,7 +3202,7 @@ fn test_station_alpha_hyperdrive_and_lorentz_exact_rendezvous() {
             kb.clear_just_released(key);
         }
 
-        // Simulate full flight until arrival and verify NO multi-hop jumping!
+        // Simulate full flight until arrival and verify NO multi-hop jumping.
         let mut arrived = false;
         let mut emergency_brake_entries = 0u32;
         let mut entered_terminal = false;
@@ -3343,7 +3343,7 @@ fn test_moon_lorentz_and_hyperdrive_dead_center_arrival() {
             Transform::IDENTITY,
         )).id();
 
-        // Launch 50 ls away with 29.8 km/s sideways Earth-like initial orbital velocity!
+        // Launch 50 ls away with 29.8 km/s sideways Earth-like initial orbital velocity.
         let start_pos = ti_pos0 + DVec3::new(0.0, 0.0, 50.0 * c);
         let start_vel = DVec3::new(29_800.0, 0.0, 0.0);
         let start_rap = crate::relativity::rapidity_from_velocity(start_vel, c);
@@ -3422,7 +3422,7 @@ fn test_moon_lorentz_and_hyperdrive_dead_center_arrival() {
 fn test_high_gamma_europa_hyperdrive_no_collision_and_lorentz_full_flip() {
     let c = crate::relativity::REAL_C;
 
-    // 1. Exact user scenario: 5.04 AU Hyperdrive to Europa (γ ≈ 210) -> must NEVER collide or dip below 10,000 km!
+    // 1. Exact user scenario: 5.04 AU Hyperdrive to Europa (γ ≈ 210) -> must NEVER collide or dip below 10,000 km.
     {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -3517,7 +3517,7 @@ fn test_high_gamma_europa_hyperdrive_no_collision_and_lorentz_full_flip() {
         );
     }
 
-    // 2. High-γ Lorentz (5 AU to Titan, γ > 100): must execute full 180° flip (> 100 frames) with ZERO overshoot!
+    // 2. High-γ Lorentz (5 AU to Titan, γ > 100): must execute full 180° flip (> 100 frames) with ZERO overshoot.
     {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -3627,7 +3627,7 @@ fn test_planet_nine_extreme_gamma_zero_oscillation_and_single_shot_arrival() {
     let c = 299_792_458.0_f64;
 
     // 1. 685 AU Hyperdrive to inclined Planet Nine (γ > 20,000), launching with Terra's 29.8 km/s velocity:
-    //    Must keep a rock-steady nose (ZERO top-to-bottom bang-bang oscillation) and arrive in ONE shot!
+    //    Must keep a rock-steady nose (ZERO top-to-bottom bang-bang oscillation) and arrive in ONE shot.
     {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -3661,7 +3661,7 @@ fn test_planet_nine_extreme_gamma_zero_oscillation_and_single_shot_arrival() {
             Transform::IDENTITY,
         )).id();
 
-        // Shuttle starts near Terra (1 AU) with Terra's 29.8 km/s ecliptic velocity (perpendicular to inclined P9!)
+        // Shuttle starts near Terra (1 AU) with Terra's 29.8 km/s ecliptic velocity (perpendicular to inclined P9)
         let terra_vel = DVec3::new(0.0, 0.0, 29_780.0);
         let mut rel0 = RelativisticState::default();
         rel0.rapidity = crate::relativity::rapidity_from_velocity(terra_vel, c);
@@ -3768,7 +3768,7 @@ fn test_planet_nine_extreme_gamma_zero_oscillation_and_single_shot_arrival() {
     }
 
     // 2. 685 AU Lorentz to fast-moving Mercury (47.4 km/s, γ > 10,000):
-    //    Must keep a rock-steady nose during relativistic climb and arrive cleanly without repositioning!
+    //    Must keep a rock-steady nose during relativistic climb and arrive cleanly without repositioning.
     {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -3888,7 +3888,7 @@ fn test_planet_nine_extreme_gamma_zero_oscillation_and_single_shot_arrival() {
     }
 
     // 3. 0.43 AU Hyperdrive from Mercury to Sol (huge arrival radius 5.57 ls):
-    //    Must arrive in ONE single warp drop without a tiny second hop!
+    //    Must arrive in ONE single warp drop without a tiny second hop.
     {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default());
@@ -4032,7 +4032,7 @@ fn test_terra_spawn_circular_orbit_stable_at_100x_fast_forward() {
     );
 
     // 1. During startup loading screen (!is_loaded): Terra and Shuttle MUST stay locked at t = 0
-    //    with ZERO orbital altitude drift!
+    //    with ZERO orbital altitude drift.
     for _ in 0..150 {
         app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
         app.update();
@@ -4048,7 +4048,7 @@ fn test_terra_spawn_circular_orbit_stable_at_100x_fast_forward() {
     );
 
     // 2. Unlock loading screen, enable AlignOnly (F) on Terra, and run a FULL 360° orbit (~9,800 s)
-    //    at 100× fast-forward (165 Hz frames): altitude must stay circular with ZERO inward spiral!
+    //    at 100× fast-forward (high-refresh frames): altitude must stay circular with zero inward spiral.
     app.world_mut().resource_mut::<crate::ui::StartupLoadingTracker>().is_loaded = true;
     app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 100.0;
     {
@@ -4061,7 +4061,7 @@ fn test_terra_spawn_circular_orbit_stable_at_100x_fast_forward() {
 
     let mut min_alt = f64::MAX;
     let mut max_alt = 0.0_f64;
-    // 16,500 frames * 6.06 ms * 100x = ~10,000 s (> 1 full 9,760 s orbit around Terra!)
+    // 16,500 frames * 6.06 ms * 100x = ~10,000 s (> 1 full 9,760 s orbit around Terra)
     for _ in 0..16_500 {
         app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_micros(6_060));
         app.update();
@@ -4086,7 +4086,7 @@ fn test_terra_spawn_circular_orbit_stable_at_100x_fast_forward() {
 fn test_prebraking_completes_near_spinning_sol_and_at_1000x_fast_forward() {
     // 1. Regression: Near Sol's spinning photosphere (705,860 km from center, ~2 km/s equatorial spin,
     //    g = 267 m/s²), Hyperdrive & Lorentz PreBraking must NEVER stall on Sol's surface co-rotation
-    //    and must hold station during Calculating & Aligning without falling into Sol!
+    //    and must hold station during Calculating & Aligning without falling into Sol.
     for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
         let mut app = App::new();
         app.insert_resource(ButtonInput::<KeyCode>::default());
@@ -4193,7 +4193,7 @@ fn test_prebraking_completes_near_spinning_sol_and_at_1000x_fast_forward() {
 
     // 2. Regression: At 1000x fast-forward from Terra spawn orbit (ALT = 3,500 km),
     //    Hyperdrive & Lorentz PreBraking -> Calculating -> Aligning -> Accelerating
-    //    must NEVER crash into Terra!
+    //    must NEVER crash into Terra.
     for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
         let mut app = App::new();
         app.insert_resource(ButtonInput::<KeyCode>::default());
@@ -4670,9 +4670,9 @@ fn test_physical_orbit_insertion_around_neutron_star_and_black_hole() {
     );
 
     // 2. Test physical [J] orbit insertion + subsequent free-fall circular orbit stability for:
-    //    (a) RX J1856.5-3754 at 4,421.6 km altitude under 0.005x slow-motion (exact user scenario!)
-    //    (b) Gaia BH1 at 150 r_s (~4,262 km, v_circ ~ 17,400 km/s) at 1.0x real-time!
-    //    (c) Gaia BH1 at 12 r_s (~341 km, relativistic v_circ ~ 0.21c) under 0.005x slow-motion!
+    //    (a) RX J1856.5-3754 at 4,421.6 km altitude under 0.005x slow-motion (exact user scenario)
+    //    (b) Gaia BH1 at 150 r_s (~4,262 km, v_circ ~ 17,400 km/s) at 1.0x real-time.
+    //    (c) Gaia BH1 at 12 r_s (~341 km, relativistic v_circ ~ 0.21c) under 0.005x slow-motion.
     let cases = [
         (
             "RX J1856.5-3754 (4422 km @ 0.005x)",
@@ -4698,7 +4698,7 @@ fn test_physical_orbit_insertion_around_neutron_star_and_black_hole() {
             gaia_mass,
             gaia_rs,
             crate::gr::CompactObjectKind::BlackHole,
-            gaia_rs * 12.0,  // 12 r_s tight relativistic orbit (~0.21c)!
+            gaia_rs * 12.0,  // 12 r_s tight relativistic orbit (~0.21c).
             0.005_f64,
         ),
     ];
@@ -4836,7 +4836,7 @@ fn test_physical_orbit_insertion_around_neutron_star_and_black_hole() {
         );
 
         // Now coast in 100% engine-off FREE-FALL for 120 frames (~2 s real-time)
-        // and verify the ship stays in a stable circular orbit without getting flung away!
+        // and verify the ship stays in a stable circular orbit without getting flung away.
         let r_after_insert = {
             let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
             let sp = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0;
@@ -4909,7 +4909,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
 
     let mut nav = crate::navigation::NavigationComputer::default();
     nav.pending_target_entity = Some(earth_ent);
-    nav.is_occluded = true; // Simulate occluded target to prove Ctrl+F bypasses occlusion!
+    nav.is_occluded = true; // Simulate occluded target to prove Ctrl+F bypasses occlusion.
     app.insert_resource(nav);
 
     // Start in 344 km LEO circular orbit (r = 6,715 km, v_circ = 7.70 km/s), facing 90 deg off-axis
@@ -4934,7 +4934,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
             Shuttle::default(),
             rel0,
             UniversalPosition(DVec3::new(r_leo, 0.0, 0.0)),
-            Transform::IDENTITY, // Forward is -Z, target is -X (90 deg away!)
+            Transform::IDENTITY, // Forward is -Z, target is -X (90 deg away)
         ))
         .id();
 
@@ -4957,7 +4957,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
         .resource_mut::<crate::navigation::NavigationComputer>()
         .is_occluded = true;
 
-    // 1. Press Ctrl + F while occluded -> MUST engage Force-Focus!
+    // 1. Press Ctrl + F while occluded -> MUST engage Force-Focus.
     {
         let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         kb.press(KeyCode::ControlLeft);
@@ -4978,7 +4978,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
         assert!(s.force_align && s.align_to_target, "Ctrl+F must engage Force-Focus even when occluded!");
     }
 
-    // 2. While slewing at 5.0x simulation speed, HUD angular speed must read <= ~35 deg/s (NOT 150 deg/s!)
+    // 2. While slewing at 5.0x simulation speed, HUD angular speed must read <= ~35 deg/s (NOT 150 deg/s)
     let mut peak_ang_5x = 0.0_f32;
     for _ in 0..45 {
         app.world_mut()
@@ -4995,7 +4995,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
     );
 
     // 3. Crank simulation speed to 1000x AND hold 'Q' (AZERTY 'A' roll) during Force-Focus:
-    //    Nose must stay DEAD-CENTER (< 0.5 deg bearing) AND Force-Focus must stay engaged!
+    //    Nose must stay DEAD-CENTER (< 0.5 deg bearing) AND Force-Focus must stay engaged.
     app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 1000.0;
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
@@ -5020,7 +5020,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
         );
     }
 
-    // 4. Pressing 'T' must cleanly cancel Force-Focus!
+    // 4. Pressing 'T' must cleanly cancel Force-Focus.
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyT);
@@ -5038,7 +5038,7 @@ fn test_ctrl_f_force_focus_1000x_orbit_lock_and_proper_angular_speed() {
 #[test]
 fn test_autopilot_low_speed_of_light_no_clamp_panic() {
     // Regression test for real crash when player lowered `config.c` via KeyO (`c = 834,773 m/s`,
-    // where `0.35 * c < 25,000,000.0`) or Demo `c = 5,000 m/s` and engaged Hyperdrive / Lorentz!
+    // where `0.35 * c < 25,000,000.0`) or Demo `c = 5,000 m/s` and engaged Hyperdrive / Lorentz.
     assert_eq!(safe_clamp_f64(100.0, 25_000_000.0, 292_170.75), 292_170.75);
     assert_eq!(safe_clamp_f64(f64::NAN, 10.0, 20.0), 10.0);
 
@@ -5114,7 +5114,7 @@ fn test_autopilot_low_speed_of_light_no_clamp_panic() {
                     .chain(),
             );
 
-            // Exercise Aligning, Accelerating, EmergencyBraking, and TerminalApproach without panic!
+            // Exercise Aligning, Accelerating, EmergencyBraking, and TerminalApproach without panic.
             for _ in 0..8 {
                 app.world_mut()
                     .resource_mut::<Time>()
@@ -5127,9 +5127,9 @@ fn test_autopilot_low_speed_of_light_no_clamp_panic() {
 
 #[test]
 fn test_tight_orbit_autofocus_dead_center_and_shift_f_momentum_release() {
-    // Reproduces user's 281.8 km Neutron Star orbit (`v = 26,006 km/s` -> 5,288 deg/s orbital rate!)
-    // at 1.0x simulation speed: locked autofocus must stay dead-center (< 0.1 deg!) across curved
-    // multi-substep Leapfrog frames, and `Shift+F` must release lock while preserving angular spin!
+    // Reproduces user's 281.8 km Neutron Star orbit (`v = 26,006 km/s` -> 5,288 deg/s orbital rate)
+    // at 1.0x simulation speed: locked autofocus must stay dead-center (< 0.1 deg) across curved
+    // multi-substep Leapfrog frames, and `Shift+F` must release lock while preserving angular spin.
     let mut app = App::new();
     app.insert_resource(Time::<()>::default());
     app.insert_resource(ButtonInput::<KeyCode>::default());
@@ -5182,7 +5182,7 @@ fn test_tight_orbit_autofocus_dead_center_and_shift_f_momentum_release() {
 
     let init_rot = target_rotation_facing(Vec3::NEG_X, Vec3::Y, Vec3::Z);
     let mut shuttle = Shuttle::default();
-    shuttle.flight_assist = false; // SAS OFF so released angular momentum persists!
+    shuttle.flight_assist = false; // SAS OFF so released angular momentum persists.
     shuttle.autopilot_mode = AutopilotMode::AlignOnly;
     shuttle.autopilot_phase = AutopilotPhase::Aligning;
     shuttle.align_to_target = true;
@@ -5218,7 +5218,7 @@ fn test_tight_orbit_autofocus_dead_center_and_shift_f_momentum_release() {
             .chain(),
     );
 
-    // Run 12 frames at 1.0x (6 ms each -> ~32 deg of curved orbit per frame!)
+    // Run 12 frames at 1.0x (6 ms each -> ~32 deg of curved orbit per frame)
     for _ in 0..12 {
         app.world_mut()
             .resource_mut::<Time>()
@@ -5239,7 +5239,7 @@ fn test_tight_orbit_autofocus_dead_center_and_shift_f_momentum_release() {
         );
     }
 
-    // Now press Shift+F: must disengage lock AND preserve non-zero orbital angular velocity!
+    // Now press Shift+F: must disengage lock AND preserve non-zero orbital angular velocity.
     {
         let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         kb.press(KeyCode::ShiftLeft);
@@ -5266,7 +5266,7 @@ fn test_tight_orbit_autofocus_dead_center_and_shift_f_momentum_release() {
 #[test]
 fn test_orbit_insert_holds_exact_pressed_radius_at_420km_inward_approach() {
     // Reproduces user's exact log scenario (421 km inward approach to RX J1856 at 6,267 km/s, 0.1x slow-mo):
-    // pressing [J] must hold near ~421 km instead of plunging to 217 km and flinging out to 3,773 km!
+    // pressing [J] must hold near ~421 km instead of plunging to 217 km and flinging out to 3,773 km.
     let mut app = App::new();
     app.insert_resource(Time::<()>::default());
     app.insert_resource(ButtonInput::<KeyCode>::default());
@@ -5306,7 +5306,7 @@ fn test_orbit_insert_holds_exact_pressed_radius_at_420km_inward_approach() {
 
     let r_press = 421_100.0_f64;
     let mut rel = RelativisticState::default();
-    // Approaching inward at 6,267 km/s!
+    // Approaching inward at 6,267 km/s.
     rel.rapidity = crate::relativity::rapidity_from_velocity(
         DVec3::new(-6_267_000.0, 0.0, 0.0),
         crate::relativity::REAL_C,
@@ -5440,7 +5440,7 @@ fn test_target_switch_smooth_slew_and_force_focus_free_roll() {
         let mut nav = app
             .world_mut()
             .resource_mut::<crate::navigation::NavigationComputer>();
-        nav.target_entity = Some(tgt_b); // Switched to Target B (180 deg behind!)
+        nav.target_entity = Some(tgt_b); // Switched to Target B (180 deg behind)
         nav.pending_target_entity = Some(tgt_b);
         nav.target_name = "Target B".to_string();
     }
@@ -5455,7 +5455,7 @@ fn test_target_switch_smooth_slew_and_force_focus_free_roll() {
             .chain(),
     );
 
-    // 1. After 1 frame of switching target 180 deg behind, nose must NOT snap instantly to +Z!
+    // 1. After 1 frame of switching target 180 deg behind, nose must NOT snap instantly to +Z.
     app.world_mut()
         .resource_mut::<Time>()
         .advance_by(std::time::Duration::from_millis(16));
@@ -5471,7 +5471,7 @@ fn test_target_switch_smooth_slew_and_force_focus_free_roll() {
     }
 
     // 2. Engage Ctrl+F Force-Focus onto Target A (straight ahead) and tap roll (KeyQ = AZERTY 'A'):
-    //    Roll momentum (`angular_velocity.z`) must persist freely after key release (unbraked)!
+    //    Roll momentum (`angular_velocity.z`) must persist freely after key release (unbraked).
     {
         let mut nav = app
             .world_mut()
@@ -5504,7 +5504,7 @@ fn test_target_switch_smooth_slew_and_force_focus_free_roll() {
         "Holding A/E during Ctrl+F Force-Focus must build roll velocity, got z={:.4}",
         z_at_release
     );
-    // Coast 5 frames with no roll key pressed: in SAS OFF, roll velocity must persist 100% unbraked!
+    // Coast 5 frames with no roll key pressed: in SAS OFF, roll velocity must persist 100% unbraked.
     for _ in 0..5 {
         app.world_mut()
             .resource_mut::<Time>()
@@ -5529,7 +5529,7 @@ fn test_target_switch_smooth_slew_and_force_focus_free_roll() {
 fn test_hyperdrive_escape_from_neutron_star_gravity_well_no_false_overshoot() {
     // Reproduces exact log bug (lines 360-419): launching Hyperdrive to Gaia BH1 (1.29 kly away)
     // from 3,200 km outside RX J1856 (g = 18 Mm/s² pulling sideways) must accelerate cleanly out
-    // of the gravity well instead of looping Accelerating -> EmergencyBraking!
+    // of the gravity well instead of looping Accelerating -> EmergencyBraking.
     let mut app = App::new();
     app.insert_resource(Time::<()>::default());
     app.insert_resource(ButtonInput::<KeyCode>::default());
@@ -5563,7 +5563,7 @@ fn test_hyperdrive_escape_from_neutron_star_gravity_well_no_false_overshoot() {
         Transform::default(),
     ));
 
-    // Distant Gaia BH1 1.29 kly away along (+0.4, 0, -0.9165) so NS pulls > 110 deg off-axis!
+    // Distant Gaia BH1 1.29 kly away along (+0.4, 0, -0.9165) so NS pulls > 110 deg off-axis.
     let bh_pos = DVec3::new(0.4, 0.0, -0.9165).normalize() * (1_290.0 * 9.4607e15);
     let bh_ent = app
         .world_mut()
@@ -5628,7 +5628,7 @@ fn test_hyperdrive_escape_from_neutron_star_gravity_well_no_false_overshoot() {
             .chain(),
     );
 
-    // Run 40 frames (0.64 s): must accelerate cleanly away into warp without dropping to EmergencyBraking!
+    // Run 40 frames (0.64 s): must accelerate cleanly away into warp without dropping to EmergencyBraking.
     for frame in 0..40 {
         app.world_mut()
             .resource_mut::<Time>()
@@ -5680,7 +5680,7 @@ fn test_focus_reengage_after_shift_f_and_ctrl_f_upgrade_preserves_spin() {
         ))
         .id();
 
-    // Ship spinning at 180 deg/s in a circular orbit with nose 3 deg off target (just after Shift+F!)
+    // Ship spinning at 180 deg/s in a circular orbit with nose 3 deg off target (just after Shift+F)
     let mut shuttle = Shuttle::default();
     shuttle.flight_assist = false;
     shuttle.angular_velocity = Vec3::new(0.0, 180.0_f32.to_radians(), 0.0);
@@ -5715,7 +5715,7 @@ fn test_focus_reengage_after_shift_f_and_ctrl_f_upgrade_preserves_spin() {
             .chain(),
     );
 
-    // 1. Press 'F' while already spinning near target: must NOT enter tracking_braking!
+    // 1. Press 'F' while already spinning near target: must NOT enter tracking_braking.
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::KeyF);
@@ -5737,7 +5737,7 @@ fn test_focus_reengage_after_shift_f_and_ctrl_f_upgrade_preserves_spin() {
         );
     }
 
-    // 2. Now locked onto target: press Ctrl+F -> must upgrade seamlessly to force_align WITHOUT braking or losing align_locked!
+    // 2. Now locked onto target: press Ctrl+F -> must upgrade seamlessly to force_align WITHOUT braking or losing align_locked.
     {
         let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
         s.align_locked = true;
@@ -5956,7 +5956,7 @@ fn test_manual_arrows_preserve_orbital_spin_and_tracking_braking_exits_early() {
             .chain(),
     );
 
-    // 1. Tap ArrowRight while F-focused in SAS OFF -> must preserve orbital spin, NOT zero rotation!
+    // 1. Tap ArrowRight while F-focused in SAS OFF -> must preserve orbital spin, NOT zero rotation.
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::ArrowRight);
@@ -5980,7 +5980,7 @@ fn test_manual_arrows_preserve_orbital_spin_and_tracking_braking_exits_early() {
     }
 
     // 2. While in AlignOnly tracking_braking, if the orbiting target swings within < 15 deg of nose,
-    //    tracking_braking must exit early instead of braking all the way down to zero!
+    //    tracking_braking must exit early instead of braking all the way down to zero.
     {
         let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
         s.autopilot_mode = AutopilotMode::AlignOnly;
@@ -6045,7 +6045,7 @@ fn test_neutron_star_tight_orbit_stable_at_20x_and_50x_fast_forward() {
         ))
         .id();
 
-    // Reproduce exact 223.1 km circular orbit around RX J1856 (Period = 0.048 s!)
+    // Reproduce exact 223.1 km circular orbit around RX J1856 (Period = 0.048 s)
     let r0 = 223_100.0;
     let v_circ = compute_relativistic_circular_orbit_speed(
         ns_mass,
@@ -6090,7 +6090,7 @@ fn test_neutron_star_tight_orbit_stable_at_20x_and_50x_fast_forward() {
             .chain(),
     );
 
-    // Step 60 frames at 20x (over 140 full orbits!) and 60 frames at 50x (over 360 full orbits!)
+    // Step 60 frames at 20x (over 140 full orbits) and 60 frames at 50x (over 360 full orbits)
     for &scale in &[20.0_f64, 50.0_f64] {
         app.world_mut().resource_mut::<RelativisticConfig>().time_scale = scale;
         for _ in 0..60 {
@@ -6139,7 +6139,7 @@ fn test_autopilot_scales_acceleration_and_standoff_with_custom_c() {
     );
 
     // 2. Arrival standoff must stay safely outside solid planetary radii (>= 3 R) even at very low c,
-    //    while remaining 100% unchanged at REAL_C!
+    //    while remaining 100% unchanged at REAL_C.
     assert_eq!(target_arrival_distance(r_terra, real_c), 0.6 * real_c);
     assert_eq!(target_arrival_distance(r_jupiter, real_c), 3.2 * real_c);
     assert!(
@@ -6152,7 +6152,7 @@ fn test_autopilot_scales_acceleration_and_standoff_with_custom_c() {
     );
 
     // 3. End-to-end simulated flights at low custom c = 90 km/s toward a moving planet (`v = 29.8 km/s = 0.33 c`,
-    //    both head-on and tail-chase!) must arrive cleanly in ONE single burn/drop without multiple restarts!
+    //    both head-on and tail-chase) must arrive cleanly in ONE single burn/drop without multiple restarts.
     let test_c = 90_000.0_f64;
     for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
         for &target_vx in &[-29_800.0_f64, 29_800.0_f64] {
@@ -6311,9 +6311,9 @@ fn test_autopilot_scales_acceleration_and_standoff_with_custom_c() {
         }
     }
 
-    // 4. Real curved Keplerian interplanetary Terra -> Mars (~1.0 AU, 0.47 AU curved orbital drift!)
+    // 4. Real curved Keplerian interplanetary Terra -> Mars (~1.0 AU, 0.47 AU curved orbital drift)
     //    at c = 61.7 km/s (Earth moving at 0.48 c, Mars orbiting Sol at 0.39 c) & 10x time_scale:
-    //    both Hyperdrive and Lorentz must arrive cleanly in ONE single burn/drop!
+    //    both Hyperdrive and Lorentz must arrive cleanly in ONE single burn/drop.
     let low_interplanetary_c = 61_698.15_f64;
     let r_mars = 3_389_500.0_f64;
     for &mode in &[AutopilotMode::Hyperdrive, AutopilotMode::Lorentz] {
@@ -6503,7 +6503,7 @@ fn test_step12_shared_relativistic_kinematics_freefall_probe_and_npc_ship() {
         throttled_for_autopilot: false,
     });
 
-    // Place Sagittarius A* at its real 26,670 ly coordinate (~2.52e20 m, where raw f64 ULP is ~56 km!)
+    // Place Sagittarius A* at its real 26,670 ly coordinate (~2.52e20 m, where raw f64 ULP is ~56 km)
     let gc_origin = crate::stars::sgra_universal_position_m();
     let sgra_mass = 4.30e6 * crate::gr::SOLAR_MASS_KG;
     let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * sgra_mass / (REAL_C * REAL_C);
@@ -6616,7 +6616,7 @@ fn test_step12_shared_relativistic_kinematics_freefall_probe_and_npc_ship() {
         "10 r_s probe g_emit must match sqrt(0.9) ≈ 0.9487, got {:.5}",
         orb_k.grav_redshift_factor
     );
-    // Exact Schwarzschild GR circular-orbit proper time: dτ/dt = sqrt(1 - 3 r_s / (2 r)) = sqrt(0.85) ≈ 0.921954!
+    // Exact Schwarzschild GR circular-orbit proper time: dτ/dt = sqrt(1 - 3 r_s / (2 r)) = sqrt(0.85) ≈ 0.921954.
     let expected_orb_tau = 100.0 * (1.0 - 1.5 * r_s / r_orb).sqrt();
     assert!(
         (orb_k.proper_time - expected_orb_tau).abs() < 0.05,
@@ -6747,7 +6747,7 @@ fn test_lorentz_autopilot_to_star_s2_no_flip_stall_or_target_swap() {
     // Regression test for Star S2 Lorentz autopilot midcourse flip bug:
     // Previously, Star S2's 16-year orbit around Sagittarius A* caused |pos_S2| to oscillate
     // above/below |pos_SgrA*|, swapping their indices in `navigation_targeting_system` every
-    // few frames at γ ~ 2.9e10 and slamming RCS spin brakes during the 180° turnover flip!
+    // few frames at γ ~ 2.9e10 and slamming RCS spin brakes during the 180° turnover flip.
     let mut app = App::new();
     let c = crate::relativity::REAL_C;
     app.insert_resource(RelativisticConfig {
@@ -6943,13 +6943,13 @@ fn test_lorentz_autopilot_to_star_s2_no_flip_stall_or_target_swap() {
 
 #[test]
 fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezing() {
-    // End-to-end Phase 2 Step 2.1 verification:
+    // End-to-end Gullstrand–Painlevé horizon crossing verification:
     // 1. Ship drifting slowly into Sagittarius A* crosses r = 1.0 r_s smoothly with ZERO bounce
-    //    and finite sky blueshift (~0.5x instead of 1,000x!).
-    // 2. Inside r < 1.0 r_s, even firing full outward boost (`25 Mm/s²`) cannot escape back outside r_s!
+    //    and finite sky blueshift (~0.5x instead of 1,000x).
+    // 2. Inside r < 1.0 r_s, even firing full outward boost (`25 Mm/s²`) cannot escape back outside r_s.
     // 3. Spinning Sagittarius A* (`a* = 0.90`, +Y axis) visibly swirls the falling ship prograde (-Z).
     // 4. Distant-observer `RelativisticKinematics` probe dropped from 2.5 r_s smoothly slows down
-    //    and freezes right outside r = r_s while its `grav_redshift_factor` drops toward 0!
+    //    and freezes right outside r = r_s while its `grav_redshift_factor` drops toward 0.
     let mut app = App::new();
     let c = crate::relativity::REAL_C;
     app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
@@ -7042,7 +7042,7 @@ fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezin
             .chain(),
     );
 
-    // Phase A: Free-fall across r = 1.0 r_s — radius must decrease monotonically (ZERO bounce!)
+    // Phase A: Free-fall across r = 1.0 r_s — radius must decrease monotonically (ZERO bounce)
     let mut prev_r = 2.0 * r_s;
     let mut crossed_horizon = false;
     let mut sky_shift_at_crossing = 0.0_f64;
@@ -7070,7 +7070,7 @@ fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezin
             sky_shift_at_crossing = gf.sky_blueshift_factor;
             assert!(gf.inside_event_horizon, "HUD must flag inside_event_horizon at r < r_s");
             assert!(gf.gp_active, "Gullstrand–Painlevé river mode must be active inside 100 r_s");
-            // Verify Lense–Thirring frame dragging swirled the zero-angular-momentum ship prograde into -Z!
+            // Verify Lense–Thirring frame dragging swirled the zero-angular-momentum ship prograde into -Z.
             assert!(
                 p.z < -0.05 * r_s,
                 "Spinning Sagittarius A* (a*=0.90) must drag falling ship prograde into -Z (got z={:.5} r_s)",
@@ -7087,7 +7087,7 @@ fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezin
     );
 
     // Phase B: Inside Event Horizon (r ~ 0.85 r_s), engage FULL OUTWARD BOOST (`W + Shift`, 25 Mm/s²):
-    // Even at full rocket thrust outward, superluminal river (`|v_river| > c`) MUST prevent escape!
+    // Even at full rocket thrust outward, superluminal river (`|v_river| > c`) MUST prevent escape.
     let r_before_boost = prev_r;
     {
         let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
@@ -7111,7 +7111,7 @@ fn test_step21_smooth_horizon_crossing_trapping_frame_dragging_and_probe_freezin
     );
 
     // Phase C: Advance additional distant-observer coordinate time so the external probe plunges
-    // close to r = r_s — verify it asymptotically freezes strictly outside r = r_s and strongly redshifts!
+    // close to r = r_s — verify it asymptotically freezes strictly outside r = r_s and strongly redshifts.
     app.world_mut()
         .resource_mut::<RelativisticConfig>()
         .time_scale = 10.0;
@@ -7207,7 +7207,7 @@ fn test_step23_ecs_schiff_gyro_precession_and_tidal_radial_alignment() {
 
     // Phase A (SAS ON): Place ship over North Pole at r = 15 r_s (~426 km) in polar circular orbit
     // (`v_orb = sqrt(GM / r)`), advancing 6 ms (~12 deg polar arc) so it stays near the North Pole
-    // where Lense-Thirring Ω_LT is purely positive +Y!
+    // where Lense-Thirring Ω_LT is purely positive +Y.
     let r_pole = 15.0 * r_s;
     let v_orb_pole = (crate::raytrace::GRAVITATIONAL_CONSTANT * mass / r_pole).sqrt();
     let mut shuttle = Shuttle::default();
@@ -7244,7 +7244,7 @@ fn test_step23_ecs_schiff_gyro_precession_and_tidal_radial_alignment() {
     let fwd_after_schiff = app.world().get::<Transform>(shuttle_ent).unwrap().forward().as_vec3();
     // Both terms of Schiff precession act simultaneously over the polar orbit:
     // - Positive +Y Lense-Thirring Ω_LT rotates -Z forward vector toward -X
-    // - Negative -X de Sitter geodetic Ω_geo = (3 r_s / 4 r^3)(r x v) rotates -Z toward -Y!
+    // - Negative -X de Sitter geodetic Ω_geo = (3 r_s / 4 r^3)(r x v) rotates -Z toward -Y.
     assert!(
         fwd_after_schiff.x < -0.001
             && fwd_after_schiff.y < -0.005
@@ -7256,7 +7256,7 @@ fn test_step23_ecs_schiff_gyro_precession_and_tidal_radial_alignment() {
     // Phase B (SAS OFF): Place ship from rest at r = 60 r_s (~1,704 km) above the BH (body strictly at -Y),
     // pitched 35 deg down toward -Y, with SAS OFF.
     // Over 50 ms, pure radial infall keeps the body strictly along -Y while gravity-gradient tidal torque
-    // pulls the elongated Corvette nose (-Z) strongly downward toward radial alignment (-Y)!
+    // pulls the elongated Corvette nose (-Z) strongly downward toward radial alignment (-Y).
     let r_tidal = 60.0 * r_s;
     {
         let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
@@ -7306,7 +7306,7 @@ fn test_step23_ecs_schiff_gyro_precession_and_tidal_radial_alignment() {
     );
 
     // Phase C (Shift+F high orbital spin preservation under tidal torque):
-    // Releasing a 4,855 deg/s (~84.7 rad/s) orbital spin in SAS OFF near Gaia BH1 MUST NOT clamp to 8 rad/s!
+    // Releasing a 4,855 deg/s (~84.7 rad/s) orbital spin in SAS OFF near Gaia BH1 MUST NOT clamp to 8 rad/s.
     {
         let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
         s.flight_assist = false;
@@ -7339,14 +7339,14 @@ fn test_directional_and_prograde_orbit_insertion_tangent_selection() {
     let expected_prograde = spin_axis.cross(r_hat).normalize();
 
     // 1. Nose aimed directly at center (-Z) or within 12 deg deadzone (e.g. 6 deg off):
-    //    must automatically pick exact tilted PROGRADE even with retrograde residual velocity!
+    //    must automatically pick exact tilted PROGRADE even with retrograde residual velocity.
     let fwd_center = DVec3::NEG_Z;
     let (t_center, mode_center) = choose_orbit_insertion_tangent(
         r_hat,
         fwd_center,
         DVec3::X,
         spin_axis,
-        -expected_prograde * 500.0, // residual retrograde drift must NOT override prograde!
+        -expected_prograde * 500.0, // residual retrograde drift must NOT override prograde.
     );
     assert_eq!(mode_center, "PROGRADE");
     assert!(
@@ -7365,7 +7365,7 @@ fn test_directional_and_prograde_orbit_insertion_tangent_selection() {
     assert_eq!(mode_dz, "PROGRADE");
     assert!(t_dz.dot(expected_prograde) > 0.9999);
 
-    // 2. Nose aimed 45 deg to the left (-X) of target (-Z): must orbit left (-X) [PILOT-AIMED]!
+    // 2. Nose aimed 45 deg to the left (-X) of target (-Z): must orbit left (-X) [PILOT-AIMED].
     let fwd_left = DVec3::new(-1.0, 0.0, -1.0).normalize();
     let (t_left, mode_left) = choose_orbit_insertion_tangent(
         r_hat,
@@ -7398,7 +7398,7 @@ fn test_directional_and_prograde_orbit_insertion_tangent_selection() {
     assert_eq!(mode_pole_aim, "PILOT-AIMED");
     assert!(t_pole_aim.dot(pole_perp_n) > 0.9999);
 
-    //    - Aiming straight down at singularity from the pole falls back cleanly to POLAR along ship right!
+    //    - Aiming straight down at singularity from the pole falls back cleanly to POLAR along ship right.
     let (t_pole_center, mode_pole_center) = choose_orbit_insertion_tangent(
         spin_axis,
         -spin_axis,
@@ -7419,7 +7419,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
     use crate::relativity::{RelativisticKinematics, GRAVITATIONAL_CONSTANT, REAL_C};
 
     // 1. Inclined low-Saturn orbit (a = 1.45 R_sat, i = 45 deg, J2 = 0.0162907):
-    //    must exhibit authentic retrograde nodal precession dΩ/dt = -(3/2) * J2 * (R/a)^2 * n * cos(i)!
+    //    must exhibit authentic retrograde nodal precession dΩ/dt = -(3/2) * J2 * (R/a)^2 * n * cos(i).
     let sat_mass = 5.6834e26_f64;
     let sat_r = 60_268_000.0_f64;
     let sat_j2 = 1.629_07e-2_f64;
@@ -7444,7 +7444,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
     let period_sat = std::f64::consts::TAU / n_orb;
 
     // Launch at ascending node on +X with prograde velocity tilted by 45 deg toward +Y
-    // Prograde around +Y means angular momentum h = r x v has h_y > 0 -> v_z < 0 at +X!
+    // Prograde around +Y means angular momentum h = r x v has h_y > 0 -> v_z < 0 at +X.
     let mut pos_hi = DVec3::new(a_sat, 0.0, 0.0);
     let mut pos_lo = DVec3::ZERO;
     let v0 = DVec3::new(0.0, v_circ * inc.sin(), -v_circ * inc.cos());
@@ -7468,7 +7468,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
     );
     let h_end = (pos_hi + pos_lo).cross(kin.velocity);
     let node_end = DVec3::Y.cross(h_end).normalize();
-    // Signed precession angle around +Y (prograde is +angle, retrograde nodal regression is NEGATIVE!)
+    // Signed precession angle around +Y (prograde is +angle, retrograde nodal regression is NEGATIVE)
     let sin_domega = DVec3::Y.dot(node0.cross(node_end));
     let cos_domega = node0.dot(node_end);
     let domega_sim = sin_domega.atan2(cos_domega);
@@ -7489,7 +7489,7 @@ fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
 
     // 2. Close equatorial orbit INSIDE Haumea's 2,287 km ring (r = 1,650 km) around rapidly spinning Haumea:
     //    rotating triaxial C22 quadrupole (T_spin = 3.9155 h) must noticeably pump radial oscillation
-    //    compared to a spherical point-mass control!
+    //    compared to a spherical point-mass control.
     let haumea_mass = 4.006e21_f64;
     let haumea_r = 816_000.0_f64;
     let haumea_spin = 4.456e-4_f64; // 3.9155 h
@@ -7551,7 +7551,7 @@ fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
 
     // 1. Two-level moon hierarchy (Phobos orbiting Mars orbiting Sol) at 1000x fast-forward (dt = 50 s):
     //    Linear extrapolation `pos - vel * back_dt` incurs > 600 m curvature error over 50 s,
-    //    whereas exact `GravitatingSource::position_at_back_dt` matches analytical Mars+Phobos to < 1 mm!
+    //    whereas exact `GravitatingSource::position_at_back_dt` matches analytical Mars+Phobos to < 1 mm.
     let mars_orbit = KeplerOrbit::circular(None, 2.279_4e11, 0.0, 59_355_072.0, 0.35);
     let phobos_orbit = KeplerOrbit::circular(None, 9_376_000.0, 0.0, 27_553.0, 1.1);
     let t_end = 500.0_f64;
@@ -7591,10 +7591,10 @@ fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
         linear_err
     );
 
-    // 2. Tight circular orbit around fast-moving Io (orbiting Jupiter!) at huge fast-forward steps:
+    // 2. Tight circular orbit around fast-moving Io (orbiting Jupiter) at huge fast-forward steps:
     //    both Jupiter and Io pull on the probe; with exact curved Kepler substep synchronization,
     //    Io's curved arc around Jupiter is tracked at every substep midpoint instead of drifting along
-    //    a linear chord (linear chord is off by >30 km over dt = 300 s, destabilizing the tight orbit!).
+    //    a linear chord (linear chord is off by >30 km over dt = 300 s, destabilizing the tight orbit).
     let jup_mass = 1.898_13e27_f64;
     let jup_r = 69_911_000.0_f64;
     let a_io = 421_700_000.0_f64;
@@ -7674,7 +7674,7 @@ fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
 
     // 3. Full ECS deep-space test at 26.7 kly (Sagittarius A* + eccentric Star S2 + orbiting probe):
     //    auto_attach_deep_space_residuals_system + planet_orbit_system + relativistic_kinematics_system
-    //    preserve sub-kilometer orbit stability despite 56 km raw f64 ULP!
+    //    preserve sub-kilometer orbit stability despite 56 km raw f64 ULP.
     let mut app = App::new();
     app.insert_resource(SimulationPause(false))
         .insert_resource(RelativisticConfig::default())
@@ -7714,7 +7714,7 @@ fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
         0.0,
         0.0,
         5.06e8,
-        0.05, // near periapsis (fastest curvature!)
+        0.05, // near periapsis (fastest curvature)
     );
     let (s2_rel0, s2_v0) = s2_orbit.evaluate_state_at_time(0.0);
     let (s2_hi0, s2_lo0) = crate::coords::two_sum_dvec3(sgra_pos, s2_rel0);

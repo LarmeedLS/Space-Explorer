@@ -134,7 +134,7 @@ fn test_canopy_visor_mode_cycling_and_transmittance() {
 #[test]
 fn test_sol_visor_emissive_hierarchy() {
     // Sol photosphere HDR brightness must strictly follow Clear > Polarized > SolarFilter
-    // AND keep uniform warm-white solar chromaticity (no 18x blue spike / green-pole artifact!).
+    // AND keep uniform warm-white solar chromaticity (no 18x blue spike / green-pole artifact).
     let clear_emissive = sol_visor_base_hdr(CanopyVisorMode::Clear);
     let polarized_emissive = sol_visor_base_hdr(CanopyVisorMode::Polarized);
     let solar_filter_emissive = sol_visor_base_hdr(CanopyVisorMode::SolarFilter);
@@ -322,7 +322,7 @@ fn test_texture_quality_config_defaults_and_cycling() {
     assert_eq!(config.max_texture_dimension, 2048);
     assert!(l2.contains("2K Performance"));
 
-    // Cycle 2K -> 8K (when hardware_max_texture_dimension == 8192, must NEVER exceed 8K!)
+    // Cycle 2K -> 8K (when hardware_max_texture_dimension == 8192, must NEVER exceed 8K)
     let l3 = config.cycle_quality();
     assert_eq!(config.max_texture_dimension, 8192);
     assert!(l3.contains("8K Ultra"));
@@ -338,7 +338,7 @@ fn test_texture_quality_config_defaults_and_cycling() {
 
     // Verify hardware & VRAM safety gating in choose_initial_texture_cap:
     // 1. 8GB discrete GPU with 16K HW limit + 16GB+ RAM -> 16K Extreme
-    let (cap_hi, _) = choose_initial_texture_cap(true, 16384, Some(8.0), 32.0, "NVIDIA GeForce RTX 5070");
+    let (cap_hi, _) = choose_initial_texture_cap(true, 16384, Some(8.0), 32.0, "Discrete GPU 8GB");
     assert_eq!(cap_hi, 16384);
     // 2. 4GB discrete GPU with 16K HW limit -> stays at 8K (does not blow VRAM on 16K)
     let (cap_4gb, _) = choose_initial_texture_cap(true, 16384, Some(4.0), 16.0, "NVIDIA GeForce GTX 1650");
@@ -1251,7 +1251,7 @@ fn test_child_entity_doppler_uses_parent_position() {
         ..default()
     });
 
-    // Earth is at (0, 0, 200_000_000), which is behind the shuttle!
+    // Earth is at (0, 0, 200_000_000), which is behind the shuttle.
     // The shuttle is receding from Earth.
     let earth_mat = materials.add(StandardMaterial::default());
     let atmo_child = app.world_mut().spawn((
@@ -1283,7 +1283,7 @@ fn test_child_entity_doppler_uses_parent_position() {
 
     // Check the atmosphere material:
     // Since Earth is behind the shuttle, the relative velocity is RECEDING.
-    // Therefore Doppler factor D = gamma * (1 + beta_vec . n_rest) < 1.0 (redshift!).
+    // Therefore Doppler factor D = gamma * (1 + beta_vec . n_rest) < 1.0 (redshift).
     // If the atmosphere erroneously defaulted to DVec3::ZERO, it would be APPROACHING (D > 1.0, blueshift),
     // causing high thermal emissive and blue tinting.
     let mat = app.world().resource::<Assets<StandardMaterial>>().get(&atmo_mat).unwrap();
@@ -1309,7 +1309,7 @@ fn test_axial_rotation_zero_quaternion_norm_drift_at_165hz() {
 
     app.add_systems(Update, axial_rotation_system);
 
-    // Simulate 40,000 frames (~4 minutes at 165 Hz)
+    // Simulate 40,000 high-FPS frames (~4 minutes at ~165 FPS)
     let frame_dt = std::time::Duration::from_micros(6061);
     for _ in 0..40_000 {
         app.world_mut().resource_mut::<Time>().advance_by(frame_dt);
@@ -1353,7 +1353,7 @@ fn test_martian_moons_phobos_deimos_assets_and_model_materials() {
     assert!((combined.z - 1_000.0).abs() < 1e-2);
 
     // 3. configure_celestial_model_materials_system replaces metallic glTF defaults with matte regolith,
-    //    attaches RelativisticOpticsBody, and builds an exact IrregularSurfaceGrid from the 3D mesh!
+    //    attaches RelativisticOpticsBody, and builds an exact IrregularSurfaceGrid from the 3D mesh.
     let mut app = App::new();
     app.init_resource::<Assets<StandardMaterial>>();
     app.init_resource::<Assets<Mesh>>();
@@ -1370,7 +1370,7 @@ fn test_martian_moons_phobos_deimos_assets_and_model_materials() {
         for v in verts.iter_mut() {
             let p = Vec3::from_array(*v);
             if p.normalize().x > 0.85 {
-                let indented = p.normalize() * 8.0; // 8 km crater floor vs 10 km body!
+                let indented = p.normalize() * 8.0; // 8 km crater floor vs 10 km body.
                 *v = indented.to_array();
             }
         }
@@ -1404,7 +1404,7 @@ fn test_martian_moons_phobos_deimos_assets_and_model_materials() {
     let optics = app.world().get::<RelativisticOpticsBody>(child_mesh).expect("RelativisticOpticsBody attached");
     assert!((optics.rest_temperature_k - 233.0).abs() < 1e-3);
 
-    // Verify exact crater surface sampling (~8,000 m at +X crater floor, ~10,000 m at -X rim, NOT 12,186 m bbox!)
+    // Verify exact crater surface sampling (~8,000 m at +X crater floor, ~10,000 m at -X rim, NOT 12,186 m bbox)
     let ellip = app.world().get::<EllipsoidRadii>(parent_body).unwrap();
     assert!(ellip.surface_grid.is_some(), "Exact IrregularSurfaceGrid must be attached to parent EllipsoidRadii");
     let r_crater = ellip.surface_radius_in_local_dir(DVec3::X);
@@ -1545,7 +1545,7 @@ fn test_earth_optics_system_day_night_atmosphere_and_floodlight() {
     assert_eq!(clouds.uniform_data.doppler_tint_and_cloud_offset.w, surf.uniform_data.doppler_tint_and_cloud_offset.w);
 
     // Relativistic observer velocity (0.95c perpendicular to Sun-Earth line) must NEVER rotate Earth's
-    // physical day/night terminator or city-light boundary (only Doppler color shifts!).
+    // physical day/night terminator or city-light boundary (only Doppler color shifts).
     {
         let mut q = app.world_mut().query_filtered::<&mut crate::relativity::RelativisticState, With<crate::flight::Shuttle>>();
         let mut rel = q.single_mut(app.world_mut());
@@ -1693,7 +1693,7 @@ fn test_step2_earth_optics_raytrace_uniforms_orbit_and_landed() {
     app.update();
 
     let surf = app.world().resource::<Assets<EarthSurfaceMaterial>>().get(&surf_handle).unwrap();
-    // True 1:1 physical radius preserved in ray-trace uniforms regardless of proxy scale!
+    // True 1:1 physical radius preserved in ray-trace uniforms regardless of proxy scale.
     assert!((surf.uniform_data.planet_center_and_radius.w - r_earth as f32).abs() < 1.0);
     // Exact f64 camera altitude = 73,800 m + 30 m chase cam offset
     assert!(
@@ -1731,7 +1731,7 @@ fn test_step2_earth_optics_raytrace_uniforms_orbit_and_landed() {
     assert!((surf_no_aber.uniform_data.flight_dir_and_beta.w - 0.92).abs() < 0.01);
 
     // Landed on Terra: zero relative rapidity & zero Doppler even while orbiting Sol at 29.78 km/s,
-    // and exact millimeter altitude `13.95 m belly clearance + 30 m camera height`!
+    // and exact millimeter altitude `13.95 m belly clearance + 30 m camera height`.
     app.world_mut()
         .resource_mut::<crate::relativity::RelativisticOpticsConfig>()
         .aberration_enabled = true;
@@ -2008,7 +2008,7 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
     assert!(ven_u.aber_rapidity_and_beta.z < -1.4);
     assert!((ven_u.aber_rapidity_and_beta.w - 0.90).abs() < 0.01);
 
-    // Verify lightweight 320-triangle circumscribed icosphere proxy (replaces 524K-tri UV sphere!)
+    // Verify lightweight 320-triangle circumscribed icosphere proxy (replaces 524K-tri UV sphere)
     let mut test_meshes = Assets::<Mesh>::default();
     let proxy_h = generate_raytrace_proxy_mesh(&mut test_meshes);
     let proxy_mesh = test_meshes.get(&proxy_h).unwrap();
@@ -2018,7 +2018,7 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
         "Ray-trace proxy must be a lightweight circumscribed icosphere (got {tri_count} tris)"
     );
 
-    // Verify High Beam spotlight reaches Luna at 500 km altitude (no 50 km cutoff!) while
+    // Verify High Beam spotlight reaches Luna at 500 km altitude (no 50 km cutoff) while
     // still skipping out-of-range outer planets (Saturn at 9 AU).
     let r_luna = 1_737_400.0_f64;
     let luna_mat = make_raytraced_planet_mat(
@@ -2069,7 +2069,7 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
         "Distant Saturn at 9 AU must still skip spotlight evaluation cleanly"
     );
 
-    // Verify all 5 Step 3 ray-tracing WGSL shaders exist and wire into the shared relativity + spectral libraries
+    // Verify all 5 ray-tracing WGSL shaders exist and wire into the shared relativity + spectral libraries
     for path in [
         "assets/shaders/planet_raytrace.wgsl",
         "assets/shaders/planet_ring.wgsl",
@@ -2203,7 +2203,7 @@ fn test_step4_bvh_mesh_raytracing_and_cosmic_sky_continuum() {
     assert!((bvh_u.flight_dir_and_beta.w - 0.88).abs() < 0.01);
     assert!(bvh_u.retarded_and_flags.x > 0.0, "Retarded-time omega/c must be populated");
 
-    // 3. Verify Step 4 WGSL shaders exist and link into shared libraries
+    // 3. Verify BVH and cosmic sky WGSL shaders exist and link into shared libraries
     let bvh_wgsl = std::fs::read_to_string("assets/shaders/bvh_mesh_raytrace.wgsl").unwrap();
     assert!(bvh_wgsl.contains("trace_bvh_closest") && bvh_wgsl.contains("trace_bvh_shadow_any"));
     let sky_wgsl = std::fs::read_to_string("assets/shaders/cosmic_sky.wgsl").unwrap();
@@ -2280,7 +2280,7 @@ fn test_per_pixel_surface_thermal_profiles_and_shaders() {
 
 #[test]
 fn test_step14_1pn_schwarzschild_perihelion_precession() {
-    // 1. Einstein (1915) Mercury perihelion advance around Sol: +42.98 arcsec / Julian century!
+    // 1. Einstein (1915) Mercury perihelion advance around Sol: +42.98 arcsec / Julian century.
     let sol_mass_kg = 1.9885e30_f64;
     let mercury = crate::ephemeris::MERCURY_JPL
         .to_kepler_orbit(None, 0.0)
@@ -2296,7 +2296,7 @@ fn test_step14_1pn_schwarzschild_perihelion_precession() {
 
     // 2. ESO GRAVITY (2020) Star S2 Schwarzschild precession around Sagittarius A* (4.30M M_sun):
     //    - With a = 1,031 AU (GRAVITY 2020): +12.1' / orbit
-    //    - With our solar_system.rs a = 970 AU, e = 0.8846: +13.04' / orbit -> +21.7 deg in 100 orbits!
+    //    - With our solar_system.rs a = 970 AU, e = 0.8846: +13.04' / orbit -> +21.7 deg in 100 orbits.
     let sgra_mass_kg = 4.30e6 * crate::gr::SOLAR_MASS_KG;
     let s2_period_s = 16.0518 * 365.25 * 86_400.0;
     let s2_gravity_rate = KeplerOrbit::schwarzschild_1pn_precession_rad_per_s(
@@ -2340,7 +2340,7 @@ fn test_step14_1pn_schwarzschild_perihelion_precession() {
     );
 
     // 4. Rosette advance after 100 full orbits (~1,605 yr): periapsis advances by ~+21.7 deg while
-    //    preserving exact periapsis radius `r_p = a * (1 - e)`!
+    //    preserving exact periapsis radius `r_p = a * (1 - e)`.
     let t_peri_0 = (-s2_gr.initial_mean_anomaly / (2.0 * std::f64::consts::PI)) * s2_period_s;
     let t_peri_100 = t_peri_0 + 100.0 * s2_period_s;
     let (p_peri_0, _) = s2_gr.evaluate_state_at_time(t_peri_0);
@@ -2363,7 +2363,7 @@ fn test_step14_1pn_schwarzschild_perihelion_precession() {
     );
 
     // 5. Analytical velocity `v(t)` matches exact central finite difference `dr(t)/dt` even under
-    //    strong artificial precession (verifying exact precession cross-term `ω̇ × r`!)
+    //    strong artificial precession (verifying exact precession cross-term `ω̇ × r`)
     let mut fast_rosette = s2_gr;
     fast_rosette.gr_precession_rad_per_s = 1e-5; // strong rosette to stress velocity cross-term
     let t_probe = 123_456.789_f64;
@@ -2422,8 +2422,8 @@ fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
         .id();
 
     // 1. Hovering 35 km over Haumea's flattened +Y pole (513 km) with 45 km Floodlight:
-    //    Stretched h_s_f64 = 35 km * (1161/513) = 79.2 km > 45 km * 1.15 = 51.75 km!
-    //    Unscaled true altitude gate (35 km < 51.75 km) must keep ship spotlights ACTIVE!
+    //    Stretched h_s_f64 = 35 km * (1161/513) = 79.2 km > 45 km * 1.15 = 51.75 km.
+    //    Unscaled true altitude gate (35 km < 51.75 km) must keep ship spotlights ACTIVE.
     let pole_world = (haumea_rot.as_dquat() * DVec3::Y).normalize();
     let shuttle_ent = app
         .world_mut()
@@ -2623,10 +2623,10 @@ fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
         u_live.cam_local_scaled_and_h
     );
 
-    // 4. Regression test for scale-invariant EllipsoidRadii across Haumea's entire `r > 1,000 km` tip cap!
+    // 4. Regression test for scale-invariant EllipsoidRadii across Haumea's entire `r > 1,000 km` tip cap.
     // Previously `1 / r^2 < 1e-12` and `1 / r^4 < 1e-24` caused `surface_radius_in_local_dir` to return
     // a flat `1,161.0 km` sphere cap and `surface_normal_in_local_dir` to return radial `u` anywhere on
-    // Haumea where `r > 1,000 km`, floating ships ~4 km in mid-air at lat = -2.36 deg (and up to 150 km at lat = 15 deg)!
+    // Haumea where `r > 1,000 km`, floating ships ~4 km in mid-air at lat = -2.36 deg (and up to 150 km at lat = 15 deg).
     let lat_rad = (-2.36_f64).to_radians();
     let u_off_tip = DVec3::new(-lat_rad.cos(), lat_rad.sin(), 0.0).normalize();
     let r_off_tip = haumea_ell.surface_radius_in_local_dir(u_off_tip);
@@ -2649,7 +2649,7 @@ fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
         n_off_tip
     );
 
-    // Also verify live ray-traced optics `h_s` is flush (~7-12 m, NEVER +4,050 m!) when landed at lat=-2.36 deg near -X tip:
+    // Also verify live ray-traced optics `h_s` is flush (~7-12 m, NEVER +4,050 m) when landed at lat=-2.36 deg near -X tip:
     {
         let mut q_sh = app2
             .world_mut()

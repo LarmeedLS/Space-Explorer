@@ -49,7 +49,7 @@ pub struct HardwareResourceSnapshot {
 
 /// Frame-rate and frame-time statistics tracker + 1 Hz file reporter resource.
 /// Enabled automatically when `SPACE_PERF=1` (set by `./run.sh`) or `--perf` CLI flag is passed;
-/// completely inactive (zero file writes, zero background threads) in public release binaries!
+/// completely inactive (zero file writes, zero background threads) in public release binaries.
 #[derive(Resource)]
 pub struct PerfTelemetryState {
     enabled: bool,
@@ -87,7 +87,7 @@ impl Default for PerfTelemetryState {
             ..Default::default()
         }));
 
-        // Spawn 1 Hz background resource sampler ONLY when explicitly enabled (never in public releases!)
+        // Spawn 1 Hz background resource sampler ONLY when explicitly enabled (never in public releases)
         #[cfg(not(test))]
         if enabled {
             spawn_resource_monitor_thread(Arc::clone(&shared_hw));

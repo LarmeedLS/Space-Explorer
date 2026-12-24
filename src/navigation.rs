@@ -148,7 +148,7 @@ where
 
     // Step 2: Build maps of primary bodies (Sol-orbiting planets AND extrasolar primaries like Sgr A*)
     // so orbiting children (moons around planets, or Star S2 around Sagittarius A*) always sort
-    // deterministically right after their parent instead of swapping indices as they orbit!
+    // deterministically right after their parent instead of swapping indices as they orbit.
     let mut primary_dist_map: HashMap<Entity, f64> = HashMap::new();
     let mut extrasolar_primary_map: HashMap<Entity, f64> = HashMap::new();
     for item in items.iter() {
@@ -266,7 +266,7 @@ pub fn navigation_targeting_system(
     sort_nav_targets(&mut targets, |t| (t.0, t.1.name, t.8, t.2.0.length()));
 
     // Keep `selected_index` synchronized to the currently locked `target_entity` so orbital motion
-    // or target-list reordering can NEVER silently swap the locked target under pilot or autopilot!
+    // or target-list reordering can NEVER silently swap the locked target under pilot or autopilot.
     if let Some(locked_ent) = nav.target_entity {
         if let Some(idx) = targets.iter().position(|(ent, ..)| *ent == locked_ent) {
             nav.selected_index = Some(idx);
@@ -432,7 +432,7 @@ pub fn navigation_targeting_system(
             // Coordinate velocity difference (for `dr/dt` closing/ETA telemetry & autopilot guidance)
             let v_rel = rel_state.velocity - target_vel;
             nav.relative_velocity = v_rel;
-            // Exact Special-Relativistic relative speed `c * tanh(||zeta_rel||)` (strictly `< c` everywhere!)
+            // Exact Special-Relativistic relative speed `c * tanh(||zeta_rel||)` (strictly `< c` everywhere)
             let rel_rapidity = if is_landed_on_target {
                 DVec3::ZERO
             } else {
@@ -477,7 +477,7 @@ pub fn navigation_targeting_system(
             nav.bearing_deg = cos_angle.acos().to_degrees() as f32;
 
             // Exact cancellation-free f64 Relativistic Doppler Factor using target-relative rapidity
-            // (so comoving with Terra/Phobos at lowered custom `c` correctly reports 1.00x [REST]!)
+            // (so comoving with Terra/Phobos at lowered custom `c` correctly reports 1.00x [REST])
             let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
                 dir_to_target,
                 rel_rapidity,
@@ -504,7 +504,7 @@ pub fn navigation_targeting_system(
 
                 // Line-of-sight ray-sphere intersection with safety corridor.
                 // Measure perpendicular offset from whichever ray endpoint (shuttle or target) is closer
-                // to the obstacle, avoiding `f64` catastrophic cancellation in `|to_obs|^2 - t^2` at kly scales!
+                // to the obstacle, avoiding `f64` catastrophic cancellation in `|to_obs|^2 - t^2` at kly scales.
                 if t > 0.0 && t < dist {
                     let anchor_rel = if t > dist * 0.5 {
                         obs_pos.0 - target_upos.0
@@ -574,7 +574,7 @@ pub fn navigation_targeting_system(
 
     // Solve closest dominant celestial body proximity telemetry (always active, independent of target lock):
     // Uses surface altitude + `local_reference_priority_distance` so orbiting stations (Station Alpha, R=80m)
-    // or tiny distant moons never override Terra while hovering over Terra's surface or at spawn!
+    // or tiny distant moons never override Terra while hovering over Terra's surface or at spawn.
     let mut closest_ent = None;
     let mut closest_name = None;
     let mut closest_score = f64::MAX;
@@ -662,7 +662,7 @@ pub fn navigation_targeting_system(
 ///   close-approach / docking distance (`max(25 * R, 20 km)`, or `100 km` when explicitly locked with `[T]`),
 ///   so Station Alpha passing underneath Terra spawn at 100x+ fast-forward never hijacks `[X]` braking at
 ///   7.26 km/s, while stellar-mass compact objects (Neutron Star `R = 11.5 km`, Black Hole `R = 28.4 km`)
-///   always remain dominant reference bodies!
+///   always remain dominant reference bodies.
 #[inline]
 pub fn local_reference_priority_distance(
     entity: Entity,
@@ -771,7 +771,7 @@ pub fn update_target_screen_position_system(
 
         // 3. Dual reticle activation:
         // Enable the Amber [TRUE] reticle (and [APPARENT] label) whenever aberration produces a meaningful
-        // separation — EITHER on-screen pixel offset >= threshold OR 3D angular separation >= 0.8 deg!
+        // separation — EITHER on-screen pixel offset >= threshold OR 3D angular separation >= 0.8 deg.
         // This guarantees turning around to look behind you still shows the Amber [TRUE] bracket even when
         // the aberrated [APPARENT] mirage has been pulled all the way in front of the ship.
         if optics.aberration_enabled && to_apparent.length_squared() > 0.5 && to_true.length_squared() > 0.5 {
@@ -905,7 +905,7 @@ pub fn update_navigation_reticle_system(
         return;
     }
 
-    // 1. Primary Apparent Reticle (all Node/BorderColor/Text writes change-gated to prevent Taffy/CosmicText churn!)
+    // 1. Primary Apparent Reticle (all Node/BorderColor/Text writes change-gated to prevent Taffy/CosmicText churn)
     if let (Ok((mut node, mut border_color)), Ok(mut label)) = (
         reticle_query.get_single_mut(),
         text_query.get_single_mut(),
@@ -1118,7 +1118,7 @@ mod tests {
         app.update();
 
         let nav = app.world().resource::<NavigationComputer>();
-        // During autonomous flight, pressing T must NOT change target!
+        // During autonomous flight, pressing T must NOT change target.
         assert_eq!(nav.selected_index, Some(0));
     }
 
@@ -1464,7 +1464,7 @@ mod tests {
         assert_eq!(nav.target_name, "Mars");
         assert_eq!(nav.selected_index, Some(1));
 
-        // 2. Press 'T' to cycle target. It must switch to Earth (index 0) without being reverted!
+        // 2. Press 'T' to cycle target. It must switch to Earth (index 0) without being reverted.
         {
             let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             kb.press(KeyCode::KeyT);
@@ -1518,7 +1518,7 @@ mod tests {
         app.world_mut().resource_mut::<NavigationComputer>().pending_target_entity = Some(t2);
         app.update();
 
-        // Autopilot must block target change!
+        // Autopilot must block target change.
         let nav_blocked = app.world().resource::<NavigationComputer>();
         assert_eq!(nav_blocked.target_entity, Some(t1), "Hyperdrive autopilot must prevent changing target via Radar map click");
         assert_eq!(nav_blocked.pending_target_entity, None, "Pending target must be discarded");
@@ -1610,7 +1610,7 @@ mod tests {
     fn test_interstellar_kly_line_of_sight_no_false_planet_occlusion() {
         // Reproduce user's exact 4.8 kly scenario: ship at (-3.334 kly, +0.073 kly, +3.446 kly)
         // targeting Sol at origin, while Earth orbits at 1 AU in front of Sol in the ecliptic plane.
-        // Previously `|to_obs|^2 - t^2` suffered ~4.5 AU f64 cancellation and falsely flagged Earth/Venus!
+        // Previously `|to_obs|^2 - t^2` suffered ~4.5 AU f64 cancellation and falsely flagged Earth/Venus.
         let kly = 1_000.0 * LIGHT_YEAR_METERS;
         let au = crate::celestial::ASTRONOMICAL_UNIT;
 
@@ -1661,7 +1661,7 @@ mod tests {
     #[test]
     fn test_dual_reticle_shows_true_target_when_aberrated_opposite_hemisphere() {
         // When Sol is physically behind the ship (+Z) at 9.76 ly while aberrated dead ahead (-Z),
-        // looking backward (+Z) must still enable `show_true_reticle` so the Amber [TRUE] bracket renders!
+        // looking backward (+Z) must still enable `show_true_reticle` so the Amber [TRUE] bracket renders.
         let mut app = App::new();
         app.insert_resource(crate::relativity::RelativisticOpticsConfig {
             aberration_enabled: true,
@@ -1744,7 +1744,7 @@ mod tests {
     #[test]
     fn test_relativistic_nav_speed_never_exceeds_c_and_comoving_doppler_is_rest() {
         // 1. Ship approaching Star S2 at 0.999999c while S2 moves opposite at 791 km/s:
-        //    Exact Einstein relative speed MUST remain strictly < c (never 300,247 km/s!).
+        //    Exact Einstein relative speed MUST remain strictly < c (never 300,247 km/s).
         let mut app = App::new();
         let c = crate::relativity::REAL_C;
         app.insert_resource(crate::relativity::RelativisticConfig { c, time_scale: 1.0 });
@@ -1787,7 +1787,7 @@ mod tests {
         );
 
         // 2. Comoving with Terra (30 km/s) at lowered custom c = 52 km/s:
-        //    `nav.relative_speed` must be ~0 and `nav.doppler_factor` must be 1.00 (REST, not 0.58x RED!).
+        //    `nav.relative_speed` must be ~0 and `nav.doppler_factor` must be 1.00 (REST, not 0.58x RED).
         let mut app2 = App::new();
         let c_low = 52_000.0;
         let v_terra = DVec3::new(30_000.0, 0.0, 0.0);
@@ -1851,7 +1851,7 @@ mod tests {
     fn test_sort_nav_targets_keeps_star_s2_stable_after_sgr_a_star() {
         // Star S2 orbits Sagittarius A* at a = 970 AU, so half the time |pos_S2| < |pos_SgrA*|
         // and half the time |pos_S2| > |pos_SgrA*|. `sort_nav_targets` MUST ALWAYS keep
-        // Star S2 immediately after Sagittarius A* so their indices NEVER swap mid-flight!
+        // Star S2 immediately after Sagittarius A* so their indices NEVER swap mid-flight.
         let sol_ent = Entity::from_raw(1);
         let sgra_ent = Entity::from_raw(2);
         let s2_ent = Entity::from_raw(3);

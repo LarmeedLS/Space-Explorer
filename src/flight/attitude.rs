@@ -59,7 +59,7 @@ pub fn align_shuttle_to_surface(current_rot: Quat, surface_normal: Vec3) -> Quat
 pub fn initiate_target_alignment(shuttle: &mut Shuttle, transform: &Transform) {
     shuttle.align_to_target = true;
     shuttle.align_locked = false;
-    // In Force-Focus (`Ctrl+F`), preserve independent roll angular momentum (`z`) and only brake pitch/yaw!
+    // In Force-Focus (`Ctrl+F`), preserve independent roll angular momentum (`z`) and only brake pitch/yaw.
     let ang_speed_deg = if shuttle.force_align {
         Vec2::new(shuttle.angular_velocity.x, shuttle.angular_velocity.y)
             .length()
@@ -91,7 +91,7 @@ pub fn initiate_target_alignment(shuttle: &mut Shuttle, transform: &Transform) {
 /// Smart target alignment for manual `[F]` / `[Ctrl+F]`:
 /// If the nose is already close to the target (`< 18°`) OR the ship's current spin is already
 /// turning toward the target (e.g. re-engaging `F` after `Shift+F` in a fast circular orbit),
-/// skips full-stop spin braking and smoothly adjusts rate straight onto dead-center lock!
+/// skips full-stop spin braking and smoothly adjusts rate straight onto dead-center lock.
 pub(crate) fn initiate_target_alignment_smart(
     shuttle: &mut Shuttle,
     transform: &Transform,
@@ -173,8 +173,8 @@ pub(crate) fn step_angular_dynamics(
             && !shuttle.flight_assist
         {
             // Preserve current orbital tracking spin (minus Schiff precession, which is added
-            // separately in world space!) so pressing arrows / moving mouse in SAS OFF smoothly
-            // adds manual torque ON TOP OF the ship's current rotation with zero +Ω_Schiff jump!
+            // separately in world space) so pressing arrows / moving mouse in SAS OFF smoothly
+            // adds manual torque ON TOP OF the ship's current rotation with zero +Ω_Schiff jump.
             let mut release_omega = shuttle.last_align_ang_vel_local;
             if let Some(gf) = grav_field {
                 let schiff_world = gf.schiff_total_omega.as_vec3();
@@ -195,12 +195,12 @@ pub(crate) fn step_angular_dynamics(
     }
 
     // Tracks the actual simulated proper-time step used for attitude integration so the
-    // HUD angular speed (`°/s`) reports true proper ship rotation rate, invariant to time_scale!
+    // HUD angular speed (`°/s`) reports true proper ship rotation rate, invariant to time_scale.
     let mut rot_dt_measured: f64 = dt_f32 as f64;
 
     // Detect target switching (`T`/`Y`/`G`) while `AlignOnly` (`F`) is active:
     // Reset `align_locked` immediately so switching from e.g. RX J1856 -> Gaia BH1 smoothly
-    // rotates the ship at 30°/s instead of snapping the nose instantaneously!
+    // rotates the ship at 30°/s instead of snapping the nose instantaneously.
     // Never fire spin-braking (`initiate_target_alignment`) mid-flight during autonomous autopilot.
     if shuttle.align_to_target {
         if let Some(prev_tgt) = shuttle.last_aligned_target {
@@ -243,7 +243,7 @@ pub(crate) fn step_angular_dynamics(
                 // Early exit from spin-braking in manual Focus (`F` / `Ctrl+F`):
                 // If the orbiting target swings in front of the nose (< 15°) OR our current
                 // spin is already turning toward the moving target, abort full-stop spin
-                // braking and smoothly accelerate/blend directly into Phase 2 tracking!
+                // braking and smoothly accelerate/blend directly into Phase 2 tracking.
                 if shuttle.tracking_braking
                     && shuttle.autopilot_mode == AutopilotMode::AlignOnly
                     && to_target_dist > 1.0
@@ -277,7 +277,7 @@ pub(crate) fn step_angular_dynamics(
 
                     let rot_dt = if shuttle.autopilot_mode == AutopilotMode::OrbitInsert {
                         // Match Phase 2 real-wall floor so compact-object Δτ throttling NEVER
-                        // traps OrbitInsert in a multi-minute spin-braking loop after Shift+F!
+                        // traps OrbitInsert in a multi-minute spin-braking loop after Shift+F.
                         ap_rot_dt_f32.max(dt_real_wall)
                     } else if in_autonomous_flight {
                         ap_rot_dt_f32
@@ -328,7 +328,7 @@ pub(crate) fn step_angular_dynamics(
                 } else {
                     // PHASE 2: Smooth roll-neutral steering using unified same-timestamp guidance direction.
                     // In `AlignOnly` (`F` / `Ctrl+F`), step with exact simulated `d_tau` so tracking
-                    // keeps pace cleanly even at 1000x fast-forward (no 5x clamp lag!).
+                    // keeps pace cleanly even at 1000x fast-forward (no 5x clamp lag).
                     let rot_dt = if shuttle.autopilot_mode == AutopilotMode::OrbitInsert {
                         ap_rot_dt_f32.max(dt_real_wall)
                     } else if in_autonomous_flight {
@@ -390,7 +390,7 @@ pub(crate) fn step_angular_dynamics(
                                 (shuttle.active_track_speed_deg + accel * rot_dt).min(max_turn_speed);
 
                             // 2. Cubic Hermite ease-out deceleration when acquiring target within 8.0 degrees:
-                            // glides smoothly down to just +3% above orbital rate -> dead-center with ZERO snap!
+                            // glides smoothly down to just +3% above orbital rate -> dead-center with ZERO snap.
                             let decel_zone_deg = 8.0f32;
                             let min_tracking_speed = 4.5f32.max(omega_orbit_deg_s * 1.03 + 4.5);
                             if angle_deg < decel_zone_deg {
@@ -410,13 +410,13 @@ pub(crate) fn step_angular_dynamics(
                         } else {
                             transform.rotation = target_rot;
                             // Only engage post-integration orbital lock AFTER smooth Hermite slew
-                            // naturally reaches exact dead-center (eliminates the 2-deg end-of-slew snap!)
+                            // naturally reaches exact dead-center (eliminates the 2-deg end-of-slew snap)
                             if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
                                 shuttle.align_locked = true;
                             }
                         }
 
-                        // In Force-Focus (`Ctrl+F`), NEVER brake manual `A`/`E` roll!
+                        // In Force-Focus (`Ctrl+F`), NEVER brake manual `A`/`E` roll.
                         if shuttle.force_align {
                             shuttle.angular_velocity.x = 0.0;
                             shuttle.angular_velocity.y = 0.0;
@@ -478,7 +478,7 @@ pub(crate) fn step_angular_dynamics(
         }
 
         // In extreme compact-object tidal fields exceeding RCS reaction-wheel saturation (> 2.5 rad/s²),
-        // gravity-gradient tidal torque can still visibly tug against SAS!
+        // gravity-gradient tidal torque can still visibly tug against SAS.
         if let Some(gf) = grav_field {
             if shuttle.landed_body.is_none()
                 && !shuttle.gp_singularity_warning
@@ -529,7 +529,7 @@ pub(crate) fn step_angular_dynamics(
             transform.rotation = (transform.rotation * rot_yaw * rot_pitch).normalize();
         }
     } else {
-        // RAW SAS OFF: Newtonian rotational inertia (tumbling) + exact Gravity-Gradient Tidal Torque!
+        // RAW SAS OFF: Newtonian rotational inertia (tumbling) + exact Gravity-Gradient Tidal Torque.
         let mouse_accel_scale = 35.0f32;
         shuttle.angular_velocity.x += mouse_pitch * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
         shuttle.angular_velocity.y += mouse_yaw * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
@@ -540,7 +540,7 @@ pub(crate) fn step_angular_dynamics(
 
         // When coasting freely without manual steering input, advance attitude + tidal torque + Schiff
         // precession on one shared proper-time step (`dt_free`) so `ANGULAR:` stays 100% invariant to
-        // fast-forward (`50x`/`1000x`) AND never wraps > 180 deg per frame during tight compact orbits!
+        // fast-forward (`50x`/`1000x`) AND never wraps > 180 deg per frame during tight compact orbits.
         let cur_ang_speed = shuttle.angular_velocity.length() as f64;
         let max_safe_dt = if cur_ang_speed > 1.0 {
             (1.2 / cur_ang_speed).min(0.25)
@@ -572,7 +572,7 @@ pub(crate) fn step_angular_dynamics(
             if alpha0.length_squared() > 1e-12 && dt_free > 0.0 {
                 // Symplectic semi-implicit Euler substeps keep high-gradient compact-object tidal
                 // pendulums 100% energy-conserving while preserving existing orbital spin momentum
-                // (e.g., 4,855 deg/s released via Shift+F around Gaia BH1!).
+                // (e.g., 4,855 deg/s released via Shift+F around Gaia BH1).
                 let omega_nat = alpha0.length().sqrt().max(1.0);
                 let substeps = ((omega_nat * dt_free / 0.12).ceil() as usize).clamp(1, 16);
                 let h = dt_free / (substeps as f32);
@@ -608,7 +608,7 @@ pub(crate) fn step_angular_dynamics(
 
     // Exact Schiff (1960) General Relativistic Gyroscopic Precession (de Sitter geodetic + Kerr
     // Lense–Thirring frame dragging): rotates the ship's inertial gyro reference smoothly in world
-    // space during free-flight (both SAS ON and SAS OFF — just like NASA's Gravity Probe B!).
+    // space during free-flight (both SAS ON and SAS OFF — just like NASA's Gravity Probe B).
     if !shuttle.align_to_target
         && !in_autonomous_flight
         && shuttle.landed_body.is_none()
@@ -620,7 +620,7 @@ pub(crate) fn step_angular_dynamics(
             let omega_mag = omega_schiff.length();
             if omega_mag > 1e-10 {
                 // Step Schiff on the exact same `dt_schiff` time base as `rot_dt_measured` in SAS OFF
-                // (or `d_tau` in SAS ON when gyro is idle) so `ANGULAR:` stays 100% time-scale invariant!
+                // (or `d_tau` in SAS ON when gyro is idle) so `ANGULAR:` stays 100% time-scale invariant.
                 let dt_schiff = if !shuttle.flight_assist {
                     rot_dt_measured
                 } else if shuttle.angular_velocity.length_squared() < 1e-8 && !has_manual_rot {
@@ -653,7 +653,7 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
 ) {
     // Post-integration dead-center orbital target lock for `AlignOnly` (`F` / `Ctrl+F`):
     // Re-evaluates the exact compensated end-of-frame line-of-sight AFTER multi-substep
-    // curved Leapfrog integration so even ultra-tight compact-object orbits stay 100% dead-center!
+    // curved Leapfrog integration so even ultra-tight compact-object orbits stay 100% dead-center.
     if shuttle.align_to_target
         && shuttle.align_locked
         && shuttle.autopilot_mode == AutopilotMode::AlignOnly

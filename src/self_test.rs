@@ -353,7 +353,7 @@ mod tests {
     /// Compiles and validates EVERY `.wgsl` shader in `assets/shaders/` using the exact same
     /// `naga_oil` preprocessor + `naga` validator that Bevy runs on the GPU at runtime —
     /// catching syntax errors, struct/field typos, bad imports, and type mismatches in < 0.2s
-    /// offline with zero GPU or window needed!
+    /// offline with zero GPU or window needed.
     #[test]
     fn test_all_wgsl_shaders_compose_and_validate_with_naga() {
         use naga::valid::{Capabilities, ValidationFlags, Validator};

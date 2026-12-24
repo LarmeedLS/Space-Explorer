@@ -5,11 +5,11 @@
 // 1. Schwarzschild + Kerr frame-dragging spacetime (Black Holes & Neutron Stars):
 //      d²x / dλ² = -1.5 * h² * x / |x|^5 + a_frame_drag(x, v, a*)
 //    Exact photon sphere at r = 1.5 r_s, shadow radius b_crit = 2.598 r_s,
-//    multi-order photon rings, Einstein rings, and >180° Neutron Star crust visibility!
+//    multi-order photon rings, Einstein rings, and >180° Neutron Star crust visibility.
 // 2. Ellis-Morris-Thorne traversable wormhole spacetime:
 //      ds² = -c² dt² + dl² + (l² + b_0²)(dθ² + sin²θ dφ²)
 //      d²l / dλ² = h² * l / (l² + b_0²)²,  dφ / dλ = h / (l² + b_0²)
-//    Rays with b < b_0 pass cleanly through l = 0 into the destination universe!
+//    Rays with b < b_0 pass cleanly through l = 0 into the destination universe.
 // ============================================================================
 #define_import_path space_explorer::gr_geodesic
 #import space_explorer::spectral::{
@@ -116,8 +116,8 @@ fn gr_rk4_step(s: GeodesicState, dt: f32, h2: f32, spin: f32) -> GeodesicState {
 // ============================================================================
 // Integrates backward-in-time photon trajectories smoothly across r = 1.0 r_s
 // down to r = 0.02 r_s with ZERO coordinate singularity and exact Kerr
-// Boyer–Lindquist frame-dragging ω_Kerr(r, θ) + ∇ω_Kerr (matches CPU Step 2.1
-// `gp_river_velocity` & `kerr_frame_dragging_omega_and_grad` bit-for-bit!):
+// Boyer–Lindquist frame-dragging ω_Kerr(r, θ) + ∇ω_Kerr (matches CPU Gullstrand–Painlevé
+// `gp_river_velocity` & `kerr_frame_dragging_omega_and_grad` bit-for-bit):
 //   dr / ds     = q_hat - v_river(r)
 //   dq_hat / ds = A(r, q_hat) - dot(q_hat, A(r, q_hat)) * q_hat
 // where q_hat = -p_loc / |p_loc| is the unit backward local raindrop-frame
@@ -217,9 +217,9 @@ fn gr_gp_kerr_deriv(pos: vec3<f32>, q_hat_in: vec3<f32>, spin: f32) -> GpGeodesi
     let q_dot_r = dot(q_hat, r_hat);
     var dq_ds = (1.5 * v_r * inv_r * q_dot_r) * (r_hat - q_hat * q_dot_r);
 
-    // Exact Kerr Boyer–Lindquist gravitomagnetic frame-dragging coupling (produces authentic D-shadow!)
+    // Exact Kerr Boyer–Lindquist gravitomagnetic frame-dragging coupling (produces authentic D-shadow)
     // Smoothly tapered across r = 10..16 r_s (r2 = 100..256) so there is ZERO step discontinuity
-    // at r = 8.94 r_s and seamless C1 handoff to Schwarzschild weak-field outside b = 15 r_s!
+    // at r = 8.94 r_s and seamless C1 handoff to Schwarzschild weak-field outside b = 15 r_s.
     if abs(spin) > 1e-4 && r2 < 256.0 {
         let kerr_fade = smoothstep(256.0, 100.0, r2);
         let og = gr_kerr_omega_and_grad(pos, r, r_hat, spin);
@@ -268,7 +268,7 @@ const GR_GALACTIC_NORTH: vec3<f32> = vec3<f32>(-0.867666, 0.497147, 0.000352);
 
 /// Mutually tilted irrational orthonormal 3x3 rotations for each starfield octave so integer
 /// 3D shell slices NEVER align with +-X/+-Y/+-Z or with each other (eliminates concentric rings
-/// and grid-line artifacts under relativistic aberration!).
+/// and grid-line artifacts under relativistic aberration).
 const STAR_ROT_A: mat3x3<f32> = mat3x3<f32>(
     vec3<f32>( 0.116734,  0.576471, -0.808736),
     vec3<f32>(-0.705825,  0.621026,  0.340790),
@@ -286,9 +286,9 @@ const STAR_ROT_C: mat3x3<f32> = mat3x3<f32>(
 );
 
 /// Evaluates one 100% SEAMLESS, isotropic, rotation-decorrelated 3D-shell 2x2x2 starfield octave.
-/// - ZERO cube faces, ZERO starless rings (`shell_half = 0.90 > sqrt(3)/2`), ZERO concentric rings!
-/// - `px_rest_rad` Nyquist anti-aliasing keeps compressed relativistic stars flicker-free!
-/// - True relativistic optical Rayleigh-Jeans beaming + vibrant sapphire-violet blueshift!
+/// - ZERO cube faces, ZERO starless rings (`shell_half = 0.90 > sqrt(3)/2`), ZERO concentric rings.
+/// - `px_rest_rad` Nyquist anti-aliasing keeps compressed relativistic stars flicker-free.
+/// - True relativistic optical Rayleigh-Jeans beaming + vibrant sapphire-violet blueshift.
 fn sample_sphere_star_layer(
     d: vec3<f32>,
     rot: mat3x3<f32>,
@@ -306,14 +306,14 @@ fn sample_sphere_star_layer(
 
     // Nyquist-safe anti-aliased angular radius: keeps 1/e core width >= 0.85 screen pixels so
     // compressed relativistic stars gliding across pixel centers near the aberration apex have
-    // < 3% integrated 2x2 Bloom ripple (eliminates single-frame aura blinking!), while staying
-    // strictly inside the 2x2x2 cell safety margin (`0.18 / scale`)!
+    // < 3% integrated 2x2 Bloom ripple (eliminates single-frame aura blinking), while staying
+    // strictly inside the 2x2x2 cell safety margin (`0.18 / scale`).
     let s_rad = min(max(ang_radius, px_rest_rad * 1.18), 0.18 / scale);
     let inv_rad2 = 1.0 / max(s_rad * s_rad, 1e-10);
     let aa_flux = clamp(pow(ang_radius / s_rad, 1.35), 0.18, 1.0);
 
     // Exact relativistic Doppler shift & optical beaming (Rayleigh-Jeans visible tail stays blazingly
-    // bright and shifts unmistakably into electric sapphire-blue/violet at high gamma, matching the ship hull!).
+    // bright and shifts unmistakably into electric sapphire-blue/violet at high gamma, matching the ship hull).
     let d_eff = max(d_total, 0.001);
     let d_clamped = min(d_eff, 24.0);
     let beaming = select(
@@ -330,7 +330,7 @@ fn sample_sphere_star_layer(
             for (var ix = 0; ix <= 1; ix = ix + 1) {
                 let cell = base + vec3<f32>(f32(ix), f32(iy), f32(iz));
                 let cell_center = cell + vec3<f32>(0.5, 0.5, 0.5);
-                // Half-shell thickness 0.90 > sqrt(3)/2 = 0.866 guarantees ZERO starless rings anywhere on S^2!
+                // Half-shell thickness 0.90 > sqrt(3)/2 = 0.866 guarantees ZERO starless rings anywhere on S^2.
                 if abs(length(cell_center) - scale) > 0.90 {
                     continue;
                 }
@@ -364,7 +364,7 @@ fn sample_sphere_star_layer(
                     let halo = exp(-0.78 * u2) * (0.14 + 0.24 * blue_shift_t) * max(1.0 - u2 / 7.5, 0.0);
 
                     // Realistic Morgan-Keenan OBAFGKM stellar temperatures with unmistakable electric
-                    // sapphire-blue shift under strong relativistic approach (survives ACES tonemapping!)
+                    // sapphire-blue shift under strong relativistic approach (survives ACES tonemapping)
                     let temp_r = gr_hash31(key + vec3<f32>(71.0, 19.0, 3.0));
                     let rest_temp = mix(3400.0, 24000.0, temp_r * temp_r);
                     let raw_spec = spectral_star_rgb(rest_temp * d_clamped, 1.35);
@@ -384,19 +384,19 @@ fn sample_sphere_star_layer(
 
 /// Evaluates the SINGLE unified, 100% seamless ray-traced celestial starfield along a rest-frame
 /// unit direction `dir` with frequency shift `d_total` and pixel rest-frame angular footprint `px_rest_rad`.
-/// Identical across open space (`starfield.wgsl`) and curved GR spacetime (`unified_sky_curved.wgsl`)!
+/// Identical across open space (`starfield.wgsl`) and curved GR spacetime (`unified_sky_curved.wgsl`).
 fn sample_unified_starfield(dir: vec3<f32>, theme: f32, d_total: f32, px_rest_rad: f32) -> vec3<f32> {
     let d = normalize(dir);
     let seed_off = vec3<f32>(theme * 101.0, theme * 37.0, 0.0);
 
     // Pure pitch-black vacuum + 3 mutually tilted irrational 3D-shell 2x2x2 star octaves:
-    // ZERO grid lines, ZERO concentric rings, ZERO starless gaps anywhere on the sphere!
+    // ZERO grid lines, ZERO concentric rings, ZERO starless gaps anywhere on the sphere.
     var sky = vec3<f32>(0.0);
     // Layer 1: Fine distant Milky Way field stars (tilted frame A)
     sky += sample_sphere_star_layer(d, STAR_ROT_A, 43.37, 0.72, 0.00066, 4.0, d_total, px_rest_rad, seed_off + vec3<f32>(11.0, 23.0, 37.0));
     // Layer 2: Mid-field stars breaking up any residual spatial correlation (tilted frame B)
     sky += sample_sphere_star_layer(d, STAR_ROT_B, 31.73, 0.74, 0.00078, 6.2, d_total, px_rest_rad, seed_off + vec3<f32>(29.0, 41.0, 13.0));
-    // Layer 3: Blazing constellation & navigational plasma beacons (tilted frame C, drive real GPU Bloom!)
+    // Layer 3: Blazing constellation & navigational plasma beacons (tilted frame C, drive real GPU Bloom)
     sky += sample_sphere_star_layer(d, STAR_ROT_C, 19.29, 0.84, 0.00108, 20.0, d_total, px_rest_rad, seed_off + vec3<f32>(53.0, 7.0, 19.0));
 
     // Only wormhole destination portals (`theme > 0.5`) add a distant destination star beacon

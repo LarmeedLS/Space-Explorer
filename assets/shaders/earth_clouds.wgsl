@@ -91,7 +91,7 @@ fn fragment(
     let t_cloud = select(hit_clouds.t_range.y, hit_clouds.t_range.x, above_clouds);
     let N = select(hit_clouds.normal_far, hit_clouds.normal_near, above_clouds);
 
-    // When below the cloud deck (< 14 km altitude or landed), only render overhead clouds (not beneath ground!)
+    // When below the cloud deck (< 14 km altitude or landed), only render overhead clouds (not beneath ground)
     let occluded_by_ground = (!above_clouds)
         && (hit_earth.t_range.y > 0.0)
         && (hit_earth.t_range.x >= 0.0)
@@ -155,7 +155,7 @@ fn fragment(
 
     let day_rgb = cloud_sun_col * eclipse_rgb * (day_lit * sun_scale * 1.12) * doppler_visor;
 
-    // Subtle night-side city light diffusion glowing softly through clouds (16K night_tex gated to night side!)
+    // Subtle night-side city light diffusion glowing softly through clouds (16K night_tex gated to night side)
     let night_mask = smoothstep(0.05, -0.18, ndotl);
     var city_glow = vec3<f32>(0.0);
     if night_mask > 0.0 {
@@ -164,7 +164,7 @@ fn fragment(
             * (0.28 * visor_tint * night_mask) * white_doppler;
     }
 
-    // Ship bow spotlight illumination on Earth's dark-side cloud banks (spectral math gated inside cone!)
+    // Ship bow spotlight illumination on Earth's dark-side cloud banks (spectral math gated inside cone)
     var spot_cloud_rgb = vec3<f32>(0.0);
     var spot_boost = 0.0;
     if dot(clouds.bow_spot_power_cos_inner.rgb, clouds.bow_spot_power_cos_inner.rgb) > 1e-8 {
@@ -188,9 +188,9 @@ fn fragment(
     }
 
     // Night clouds remain softly translucent dark silhouettes so bright cities shine through,
-    // and become opaque white banks wherever sunlight OR the ship's High Beam hits them!
+    // and become opaque white banks wherever sunlight OR the ship's High Beam hits them.
     // Smooth vertical cloud-deck thickness fade (±2.5 km around 14 km) & horizon grazing taper
-    // eliminates any sudden pop when descending through the cloud layer!
+    // eliminates any sudden pop when descending through the cloud layer.
     let alt_clear = smoothstep(0.0, 2500.0, abs(h_clouds));
     let view_grazing = abs(dot(N, body_world_dir));
     let grazing_fade = mix(smoothstep(0.0, 0.16, view_grazing), 1.0, smoothstep(2500.0, 15000.0, abs(h_clouds)));

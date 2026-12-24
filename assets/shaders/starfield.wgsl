@@ -24,7 +24,7 @@ struct StarfieldUniform {
     visor_mode: u32,
     /// X = physical eye/camera star exposure visibility in `[0, 1]` (fades smoothly in bright sunlit atmospheres), Y = gravitational sky blueshift (>= 1.0)
     sky_exposure: vec4<f32>,
-    /// XYZ = ship's 3D heliocentric J2000 Ecliptic position in light-years (real-time 3D parallax & 1/d^2 flux!)
+    /// XYZ = ship's 3D heliocentric J2000 Ecliptic position in light-years (real-time 3D parallax & 1/d^2 flux)
     ship_pos_ly: vec4<f32>,
     /// XYZ = local planetary atmosphere zenith unit vector (`up`), W = local air scattering scale (0.0 in vacuum)
     atmo_up_and_air: vec4<f32>,
@@ -87,7 +87,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     var out: StarVertexOutput;
     out.uv = in.uv;
 
-    // 1. True 3D Interstellar Parallax & exact 1/d^2 Pogson apparent magnitude from ship's 3D position!
+    // 1. True 3D Interstellar Parallax & exact 1/d^2 Pogson apparent magnitude from ship's 3D position.
     let delta_ly = in.normal - uniforms.ship_pos_ly.xyz;
     let dist_ly = max(length(delta_ly), 1e-4);
     let n0 = delta_ly / dist_ly;
@@ -97,7 +97,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let raw_brightness = mag_props.x;
     let ang_rad = mag_props.y;
 
-    // Smoothly feather very faint stars instead of a hard pop at 0.004 (prevents threshold flicker!)
+    // Smoothly feather very faint stars instead of a hard pop at 0.004 (prevents threshold flicker)
     if (raw_brightness < 0.002) {
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec4<f32>(0.0);
@@ -119,7 +119,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let up_vec = cross(right_vec, obs_dir);
 
     // Gently tighten quad radius at extreme Lorentz factors (gamma > 10) ONLY when aberration is ON,
-    // so aberration-compressed star clusters stay crisp pinpoint diamonds without dimming un-aberrated stars!
+    // so aberration-compressed star clusters stay crisp pinpoint diamonds without dimming un-aberrated stars.
     let gamma_safe = max(uniforms.gamma, 1.0);
     let size_comp = select(
         1.0,
@@ -129,7 +129,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
 
     // Nyquist-safe screen-space anti-aliasing: enforce a minimum 1.40-pixel Gaussian radius
     // (`2.8 px` quad diameter) and conserve integrated flux via `aa_flux` so sub-pixel stars
-    // NEVER pop, disappear, or strobe — neither at the aberration apex nor far off-axis!
+    // NEVER pop, disappear, or strobe — neither at the aberration apex nor far off-axis.
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
     let natural_px = ang_rad * size_comp * px_per_rad;
     let clamped_px = max(natural_px, 1.40);
@@ -171,7 +171,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
             }
             raw_doppler *= max(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001);
         }
-        // Unified 4 KB CIE 1931 Planckian LUT + exact temperature-aware Liouville beaming (matches unified_sky_common.wgsl 1:1!)
+        // Unified 4 KB CIE 1931 Planckian LUT + exact temperature-aware Liouville beaming (matches unified_sky_common.wgsl 1:1)
         let s_rest = sample_planck_lut_local(rest_temp);
         let s_eff = sample_planck_lut_local(max(raw_doppler, 0.0) * rest_temp);
         let spec = spectral_catalog_star_hdr_from_lut(in.color.rgb, rest_temp, raw_doppler, s_rest, s_eff);
@@ -187,9 +187,9 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     }
 
     var star_exposure = clamp(uniforms.sky_exposure.x, 0.0, 1.0);
-    // Physical per-direction twilight/daytime atmospheric contrast masking (0.00 ms in vacuum!):
+    // Physical per-direction twilight/daytime atmospheric contrast masking (0.00 ms in vacuum):
     // masks stars inside bright sunlit/orange twilight glow while revealing bright stars first in the
-    // dark overhead & anti-solar sky during sunset/twilight!
+    // dark overhead & anti-solar sky during sunset/twilight.
     let air_scale = uniforms.atmo_up_and_air.w;
     if (air_scale > 1e-5) {
         let up = uniforms.atmo_up_and_air.xyz;
@@ -213,7 +213,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
             star_exposure *= exp(-sky_lum * k);
         }
     }
-    // Early-out cull invisible heavily-redshifted backward stars in @vertex (0 fragment cost during gamma > 50 warp!)
+    // Early-out cull invisible heavily-redshifted backward stars in @vertex (0 fragment cost during gamma > 50 warp)
     if (beaming * brightness * aa_flux * star_exposure < 1e-4) {
         out.clip_position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.color = vec4<f32>(0.0);
@@ -227,7 +227,7 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
 
 @fragment
 fn fragment(in: StarVertexOutput) -> @location(0) vec4<f32> {
-    // Nyquist-smooth circular optical Airy/Gaussian point-spread function (zero sub-pixel flicker!)
+    // Nyquist-smooth circular optical Airy/Gaussian point-spread function (zero sub-pixel flicker)
     let dist_sq = dot(in.uv, in.uv);
     if (dist_sq > 1.0) {
         discard;

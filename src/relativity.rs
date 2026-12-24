@@ -502,7 +502,7 @@ pub fn relativistic_config_system(
 /// Inside a normal celestial body (r < R and R > r_s):
 ///   By Newton's shell theorem, interior mass scales as (r / R)^3, yielding linear
 ///   force scaling towards the core: a_grav = a_surface * (r / R).
-///   This physically prevents any singularity / division-by-zero if a craft penetrates terrain!
+///   This physically prevents any singularity / division-by-zero if a craft penetrates terrain.
 ///
 /// Physical Properties:
 /// - When r >> r_s (planets, normal stars): Identical to Newtonian gravity G * M / r^2.
@@ -547,7 +547,7 @@ pub fn paczynski_wiita_gravity(
     dir * accel_mag
 }
 
-/// Phase 3 / Step 3.3: Outer evaluation cutoff for non-spherical $J_2$ / $C_{22}$ gravity harmonics (`10 R_ref`).
+/// Outer evaluation cutoff for non-spherical $J_2$ / $C_{22}$ gravity harmonics (`10 R_ref`).
 pub const HARMONIC_GRAVITY_RANGE_MULT: f64 = 10.0;
 
 /// Exact conservative quadrupole gravitational potential $U_{J_2} + U_{C_{22}}$ (J/kg, positive-upward so
@@ -574,7 +574,7 @@ pub fn non_spherical_gravity_potential_local(
     u_j2 + u_c22
 }
 
-/// Phase 3 / Step 3.3: Analytical non-spherical gravitational perturbation $\mathbf{a}_{J_2} + \mathbf{a}_{C_{22}}$
+/// Analytical non-spherical gravitational perturbation $\mathbf{a}_{J_2} + \mathbf{a}_{C_{22}}$
 /// (m/s²) in world space for an oblate planet ($J_2$) or rotating triaxial ellipsoid ($J_2 + C_{22}$, e.g. Haumea).
 ///
 /// - `rel_from_body_world`: displacement vector **from body center to ship** (`ship_pos - body_pos`, meters).
@@ -606,7 +606,7 @@ pub fn non_spherical_gravity_harmonics(
     }
 
     let r_raw = r2_raw.sqrt();
-    // Smooth C1 outer range fade across 9.5 .. 10.0 R_ref (0.00 ns outside 10 R_ref!)
+    // Smooth C1 outer range fade across 9.5 . 10.0 R_ref (0.00 ns outside 10 R_ref)
     let fade_start = (HARMONIC_GRAVITY_RANGE_MULT - 0.5) * ref_radius_m;
     let outer_fade = if r_raw > fade_start {
         let s = ((r_raw - fade_start) / (max_r - fade_start)).clamp(0.0, 1.0);
@@ -620,7 +620,7 @@ pub fn non_spherical_gravity_harmonics(
 
     // Safeguard multipole convergence inside the circumscribing Brillouin sphere (`r < max(a,b,c)`):
     // evaluate the harmonic gradient on the Brillouin sphere along the same direction and taper smoothly
-    // by `(r / r_brillouin)²` so polar gravity on triaxial bodies (Haumea) never inverts!
+    // by `(r / r_brillouin)²` so polar gravity on triaxial bodies (Haumea) never inverts.
     let r_brill = brillouin_radius_m.max(ref_radius_m);
     let (p, r, r2, inner_taper) = if r_raw < r_brill {
         let scale = r_brill / r_raw;
@@ -669,7 +669,7 @@ pub fn non_spherical_gravity_harmonics(
 /// Then new rapidity is:
 ///   zeta_new = asinh(||u_new|| / c) * (u_new / ||u_new||)
 ///
-/// This mathematically guarantees that coordinate velocity v = c * tanh(zeta) can NEVER exceed c!
+/// This mathematically guarantees that coordinate velocity v = c * tanh(zeta) can NEVER exceed c.
 pub fn integrate_relativistic_acceleration(rapidity: DVec3, accel: DVec3, dt: f64, c: f64) -> DVec3 {
     if accel.length_squared() < 1e-18 || dt <= 0.0 {
         return rapidity;
@@ -848,7 +848,7 @@ pub fn gp_geodesic_u_accel(
 /// - Static hovering observer (`v_loc · r̂ = +sqrt(r_s/r) c`, `γ_loc = 1/sqrt(1 - r_s/r)`):
 ///   recovers exact Schwarzschild blueshift `1 / sqrt(1 - r_s / r)`.
 /// - Free-falling raindrop from rest at ∞ (`v_loc = 0`, `γ_loc = 1`):
-///   yields exact finite `1 / (1 + sqrt(r_s / r))` -> **`0.50x`** smoothly across `r = r_s`!
+///   yields exact finite `1 / (1 + sqrt(r_s / r))` -> **`0.50x`** smoothly across `r = r_s`.
 /// - Circular orbit (`v_loc · r̂ = +sqrt(r_s/r) c`, `γ_loc = 1/sqrt(1 - 3 r_s / (2r))`):
 ///   recovers exact `1 / sqrt(1 - 3 r_s / (2r))`.
 #[inline]
@@ -878,7 +878,7 @@ pub fn gp_observer_sky_blueshift(
 ///
 /// - For a circular orbit (`v_r_GP == 0`): identically `1.0` (zero orbital distortion).
 /// - For radial infall (`v_r_GP < 0`): vanishes smoothly as `(1 - r_s / r) -> 0` at `r -> r_s+`,
-///   causing distant observers to watch infalling probes freeze on the Event Horizon while reddening!
+///   causing distant observers to watch infalling probes freeze on the Event Horizon while reddening.
 #[inline]
 pub fn gp_dt_over_schwarzschild_dt(r_m: f64, r_s: f64, v_r_gp: f64, c: f64) -> f64 {
     if r_s <= 1e-6 || c <= 1.0 || r_m <= 1e-6 {
@@ -928,7 +928,7 @@ pub fn u_loc_to_rapidity(u_loc: DVec3, c: f64) -> DVec3 {
 /// - Exact identity (`v_river_eff == v_river`) everywhere `|v_river| <= 0.95 c` (`r >= 1.11 r_s`),
 ///   so static hovering cancels to exact `0.00 m/s` and entry/exit at `100 r_s` is seamless.
 /// - C1-smooth `tanh` saturation from `0.95 c` toward `0.995 c` right at and inside `r <= r_s`
-///   so crossing the horizon has ZERO discontinuity and NEVER snaps aberration/Doppler!
+///   so crossing the horizon has ZERO discontinuity and NEVER snaps aberration/Doppler.
 #[inline]
 pub fn gp_smooth_subluminal_river_vel(v_river: DVec3, c: f64) -> DVec3 {
     if c <= 1.0 {
@@ -953,7 +953,7 @@ pub fn gp_smooth_subluminal_river_vel(v_river: DVec3, c: f64) -> DVec3 {
 /// river velocity `v_river` (and parent body velocity `body_vel`) via exact 3D Lorentz boost
 /// composition (`ζ_obs = ζ_loc ⊕ v_river_eff ⊕ body_vel`):
 /// - Strictly `< c` ALWAYS (never spikes to fake `γ = 205×` when Galilean `v_loc + v_river`
-///   crosses `c` at `r = 22 r_s`, and never snaps suddenly down to `ζ_loc`!).
+///   crosses `c` at `r = 22 r_s`, and never snaps suddenly down to `ζ_loc`).
 /// - Cancels identically to `0` for a static hovering observer outside the horizon (`v_loc = -v_river`).
 /// - Remains smoothly `[CLOSING]` across and inside `r < r_s` with zero discontinuity.
 pub fn gp_compose_observed_rapidity(
@@ -1314,7 +1314,7 @@ pub fn penrose_apparent_angular_radius(
 /// which remains continuous and exact across the forward apex (`theta = 0`), transverse (`90 deg`),
 /// and rear antapex (`180 deg`).
 ///
-/// Used by per-pixel relativistic ray-traced bodies (Step 2 Terra, Step 3 Planets) to size and
+/// Used by per-pixel relativistic ray-traced bodies (Terra, planets, moons) to size and
 /// aim the proxy bounding sphere so ZERO limb pixels are clipped at any altitude, angle, or gamma.
 pub fn exact_penrose_bounding_cone(
     physical_radius: f64,
@@ -1376,7 +1376,7 @@ pub fn exact_penrose_bounding_cone(
 ///   `L(-body_rapidity) * L(ship_rapidity) = R_wigner * L(rel_rapidity_obs)`
 ///
 /// Valid across ALL velocities from `0` to `0.999999999999 c` (`gamma > 10^12`) with zero
-/// catastrophic subtraction cancellation!
+/// catastrophic subtraction cancellation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RelativeLorentzFrame {
     /// Exact observer-frame relative rapidity vector (`u_rel_obs = -u_{body in obs}`):
@@ -1437,7 +1437,7 @@ pub fn compose_relative_lorentz_frame(
     let cross_12 = n1.cross(n2);
     let sin_theta = cross_12.length();
 
-    // Exact overflow-safe Wigner rotation quaternion `R_wigner` (uses bounded `tanh(z/2) in [0, 1)`!)
+    // Exact overflow-safe Wigner rotation quaternion `R_wigner` (uses bounded `tanh(z/2) in [0, 1)`)
     let wigner_rotation = if sin_theta > 1e-14 {
         let th1 = (0.5 * z1).tanh();
         let th2 = (0.5 * z2).tanh();
@@ -1519,7 +1519,7 @@ pub fn compose_relative_lorentz_frame(
 /// - Automatically gives exact zero relative rapidity for comoving observers at ANY speed (sublight or `0.9999c`).
 /// - Automatically applies exact Lorentz transverse time dilation at ultra-high `gamma` (e.g., `gamma = 229,042`
 ///   past Terra's 30 km/s perpendicular orbit tilts the apex by only `~4.3e-10 rad`).
-/// - Automatically obeys Einstein 3D relativistic velocity addition when both observer and target move near `c`!
+/// - Automatically obeys Einstein 3D relativistic velocity addition when both observer and target move near `c`.
 pub fn exact_relative_rapidity(
     ship_rapidity: DVec3,
     _ship_vel: DVec3,
@@ -1647,7 +1647,7 @@ where
 /// Combined with per-pixel un-aberration + Wigner rotation `d_body = R_W * unaberrate(obs_dir, zeta_rel_obs)`,
 /// tracing a rigid mesh/sphere/ellipsoid from `r_cam,body` along `d_body` automatically produces
 /// **exact Lorentz length contraction, retarded light-travel time, Terrell–Penrose visual rotation,
-/// and apparent superluminal approach** at every pixel with zero extra BVH traversal cost!
+/// and apparent superluminal approach** at every pixel with zero extra BVH traversal cost.
 ///
 /// Fast-path: returns `offset_univ` unchanged when `beta_body < 1e-4` (`gamma_body - 1 < 5e-9`).
 #[inline]
@@ -1917,7 +1917,7 @@ pub fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> LinearRgba {
     LinearRgba::new(norm.x, norm.y, norm.z, 1.0)
 }
 
-/// Phase 3 / Step 3.2: Precomputed `256 × 1` `Rgba32Float` (`4 KB` VRAM) exact CIE 1931 Planckian
+/// Precomputed `256 × 1` `Rgba32Float` (`4 KB` VRAM) exact CIE 1931 Planckian
 /// Chromaticity + Visible-Band Luminance LUT shared across CPU & GPU (`sun.wgsl`, `solar_corona.wgsl`,
 /// `starfield.wgsl`, `unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`).
 ///
@@ -1925,7 +1925,7 @@ pub fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> LinearRgba {
 /// - `RGB`: exact 81-band (380..=780 nm, Δλ = 5 nm) CIE 1931 Linear sRGB chromaticity (peak = 1.0)
 /// - `A`:   exact `ln(Y_vis(T_i) / Y_vis(5778 K))` — log photopic visible-band blackbody radiance
 ///   normalized to Sol (`5,778 K` → `0.0`), enabling exact Liouville specific-intensity scaling
-///   `I_ν^obs(ν) = D³ I_ν^emit(ν/D) = B_ν(ν, D·T₀)` in 2 L1-cached texel loads with zero `exp()` loops!
+///   `I_ν^obs(ν) = D³ I_ν^emit(ν/D) = B_ν(ν, D·T₀)` in 2 L1-cached texel loads with zero `exp()` loops.
 pub const PLANCK_LUT_SIZE: usize = 256;
 pub const PLANCK_LUT_T_MIN: f32 = 300.0;
 pub const PLANCK_LUT_T_MAX: f32 = 200_000.0;
@@ -1956,7 +1956,7 @@ fn integrate_planck_cie1931_f64(temp_k: f64) -> (Vec3, f64) {
     const LAMBDA_MAX: f64 = 780.0;
 
     let t = temp_k.clamp(100.0, 1.0e12);
-    // Factor out `exp(-x_ref)` where `x_ref = c2 / (780 nm * T)` so extreme Wien tails never underflow f64!
+    // Factor out `exp(-x_ref)` where `x_ref = c2 / (780 nm * T)` so extreme Wien tails never underflow f64.
     let x_ref = C2_NM_K / (LAMBDA_MAX * t);
 
     let mut xyz = [0.0_f64; 3];
@@ -2290,12 +2290,12 @@ pub fn blackbody_reflected_sunlight_shift(doppler: f32) -> (LinearRgba, f32, f32
             1.0,
         );
         // Specular reflectance scales down to zero with dim_factor:
-        // When redshifting, the reflection of Sol completely extinguishes!
+        // When redshifting, the reflection of Sol completely extinguishes.
         (color_tint, dim_factor, dim_factor)
     } else {
         // Blueshift (Approaching planet):
         // 1. Color shifts to crisp white -> brilliant cyan/blue.
-        // 2. Beaming amplifies illuminated radiance, making the planet's sunlit side luminous!
+        // 2. Beaming amplifies illuminated radiance, making the planet's sunlit side luminous.
         let bright_factor = beaming.clamp(1.0, 6.0);
         let color_tint = LinearRgba::new(
             r_ratio * bright_factor,
@@ -2331,7 +2331,7 @@ pub fn planet_blueshifted_thermal_emission(rest_temp_k: f32, doppler: f32) -> Li
     let intensity_fade = u * u * (3.0 - 2.0 * u);
 
     // Relativistic beaming boost: as the observer approaches near c,
-    // total flux scales with D^4, transforming cold dark worlds into incandescent glowing stellar bodies!
+    // total flux scales with D^4, transforming cold dark worlds into incandescent glowing stellar bodies.
     // Smoothly scale beaming up to 40.0 for extreme ultra-relativistic encounters.
     let beaming_mult = if doppler > 8.0 {
         4.0 + ((doppler - 8.0) * 1.5).min(36.0)
@@ -3147,7 +3147,7 @@ mod tests {
             let (p_dir, p_half) = exact_penrose_bounding_cone(r_terra, dist, c_hat, rapidity);
 
             // Sample 16 rays around the rest limb ring of the sphere and verify every aberrated
-            // limb ray sits at angular distance == p_half from p_dir!
+            // limb ray sits at angular distance == p_half from p_dir.
             let up = DVec3::Y;
             let right = c_hat.cross(up).normalize();
             let true_up = right.cross(c_hat).normalize();
@@ -3177,7 +3177,7 @@ mod tests {
     fn test_exact_relative_rapidity_and_smooth_blue_spectral_shift() {
         // 1. At gamma = 229,042 (216 ly from Terra), Terra's 30 km/s perpendicular orbital velocity
         //    must NEVER tilt the ship's aberration apex by ~0.00044 deg (which slingshotted Terra
-        //    across the 0.0005 deg searchlight beam every 13 seconds!).
+        //    across the 0.0005 deg searchlight beam every 13 seconds).
         let gamma = 229_042.0_f64;
         let zeta = gamma.acosh();
         let ship_rap = DVec3::new(0.0, 0.0, -zeta);
@@ -3217,7 +3217,7 @@ mod tests {
         );
 
         // 4. Strong blueshift (D = 5.27 at 93.05% c and D = 8.0) on sunlit Jupiter clouds must
-        //    stay brighter in perceived luminance than at rest (no premature darkening before thermal IR!)
+        //    stay brighter in perceived luminance than at rest (no premature darkening before thermal IR)
         let jupiter_cloud = Vec3::new(0.55, 0.45, 0.33);
         let luma = |c: Vec3| 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
         let rest_y = luma(jupiter_cloud);
@@ -3293,11 +3293,11 @@ mod tests {
     fn test_step11_exact_3d_lorentz_boost_composition_and_wigner_rotation() {
         // 1. Verify FULL 4x4 Minkowski matrix identity:
         //      L(-zeta_2) * L(zeta_1) == R_wigner * L(rel_rapidity_obs)
-        //    across arbitrary 3D non-collinear speeds (low speed, 0.9c perp, 0.99c oblique, head-on, comoving)!
+        //    across arbitrary 3D non-collinear speeds (low speed, 0.9c perp, 0.99c oblique, head-on, comoving).
         let test_pairs: &[(DVec3, DVec3)] = &[
             // Slow orbital vs relativistic ship
             (DVec3::new(0.0, 0.0, -2.5), DVec3::new(1e-4, 2e-5, -5e-5)),
-            // Two ships at 0.90c perpendicular (classic strong Thomas-Wigner rotation ~42.88 deg!)
+            // Two ships at 0.90c perpendicular (classic strong Thomas-Wigner rotation ~42.88 deg)
             (DVec3::new(0.9_f64.atanh(), 0.0, 0.0), DVec3::new(0.0, 0.9_f64.atanh(), 0.0)),
             // Oblique 3D relativistic flyby (0.85c vs 0.95c at arbitrary 3D angles)
             (
@@ -3311,7 +3311,7 @@ mod tests {
             ),
             // Head-on relativistic collision (0.9c vs -0.9c -> exact beta_rel = 1.8 / 1.81)
             (DVec3::new(0.9_f64.atanh(), 0.0, 0.0), DVec3::new(-0.9_f64.atanh(), 0.0, 0.0)),
-            // Exact comoving at 0.9999c (cancellation-free zero!)
+            // Exact comoving at 0.9999c (cancellation-free zero)
             (DVec3::new(0.0, 0.0, 5.3), DVec3::new(0.0, 0.0, 5.3)),
             // Target moving fast while observer is stationary
             (DVec3::ZERO, DVec3::new(0.0, 0.0, 2.2)),
@@ -3366,7 +3366,7 @@ mod tests {
             actual_angle
         );
 
-        // 4. Verify extreme gamma = 70 billion comoving cancellation-free zero (no NaN / Inf!)
+        // 4. Verify extreme gamma = 70 billion comoving cancellation-free zero (no NaN / Inf)
         let z_warp = (7.0e10_f64).acosh();
         let comoving_warp = compose_relative_lorentz_frame(
             DVec3::new(0.0, 0.0, -z_warp),
@@ -3435,20 +3435,20 @@ mod tests {
         let obs_dir = DVec3::Y;
         let d_rest = aberrate_direction_from_rapidity(obs_dir, -frame.rel_rapidity_obs);
         let d_body = frame.wigner_rotation * d_rest;
-        // Ray enters body rest frame at exact 60 deg = asin(beta) revealing the rear -X face!
+        // Ray enters body rest frame at exact 60 deg = asin(beta) revealing the rear -X face.
         assert!((d_body.x - beta).abs() < 1e-12);
         assert!((d_body.y - 0.5).abs() < 1e-12);
-        // Ray hits exact cube center (0, 0, 0) at proper distance t_hit_body = 200 m!
+        // Ray hits exact cube center (0, 0, 0) at proper distance t_hit_body = 200 m.
         let t_hit_body = -ro_body.dot(d_body);
         let miss = (ro_body + d_body * t_hit_body).length();
         assert!((t_hit_body - 200.0).abs() < 1e-10);
         assert!(miss < 1e-10, "Terrell-Penrose abeam ray missed cube center by {miss:.3e} m");
-        // Exact universal retarded light-travel depth: t_hit_0 = t_hit_body * gamma * (1 - beta . d_body) == 100 m!
+        // Exact universal retarded light-travel depth: t_hit_0 = t_hit_body * gamma * (1 - beta . d_body) == 100 m.
         let t_hit_univ = t_hit_body * gamma * (1.0 - (v_body / c).dot(d_body));
         assert!((t_hit_univ - 100.0).abs() < 1e-10);
 
         // 4. Dual-relativistic non-collinear flyby with strong Thomas-Wigner rotation:
-        //    Observer moving at 0.85 c along +Z, body moving at 0.85 c along +X!
+        //    Observer moving at 0.85 c along +Z, body moving at 0.85 c along +X.
         let v_ship = DVec3::new(0.0, 0.0, 0.85 * c);
         let v_obj = DVec3::new(0.85 * c, 0.0, 0.0);
         let z_ship = rapidity_from_velocity(v_ship, c);
@@ -3463,7 +3463,7 @@ mod tests {
         // Observed direction in S_ship of the exact retarded center ray from S_0:
         let obs_center_exact = aberrate_direction_from_rapidity(dir_univ_ret, z_ship);
 
-        // Now run the exact Step 1.3 GPU + CPU pipeline:
+        // Run the exact GPU + CPU Lorentz-boosted BVH pipeline:
         let ro_obj_body = lorentz_boost_offset_to_body_rest_frame(-rel_now, v_obj, c);
         let d_rest_obs = aberrate_direction_from_rapidity(obs_center_exact, -dual_frame.rel_rapidity_obs);
         let d_obj_body = dual_frame.wigner_rotation * d_rest_obs;
@@ -3476,7 +3476,7 @@ mod tests {
         // Verify floating_origin_system Penrose cone tracks the exact same observed center direction:
         // - In the point limit (r -> 0), the Penrose cone axis equals `obs_center_exact` to < 1e-11 rad.
         // - For a finite sphere (r = 10 km), the nonlinear limb shift offsets the circle midpoint by
-        //   O(alpha^2) (~7.5e-6 rad << alpha_prime), keeping `obs_center_exact` strictly inside the cone!
+        //   O(alpha^2) (~7.5e-6 rad << alpha_prime), keeping `obs_center_exact` strictly inside the cone.
         let c_body = (-ro_obj_body).normalize();
         let c_pre_wigner = (dual_frame.wigner_rotation.inverse() * c_body).normalize();
         let (penrose_point, _) = exact_penrose_bounding_cone(
@@ -3592,7 +3592,7 @@ mod tests {
         let sgra_mass = 4.30e6 * 1.988_47e30;
         let r_s = 2.0 * GRAVITATIONAL_CONSTANT * sgra_mass / (c * c);
 
-        // 1. Exact Schwarzschild radial river velocity: |v_river(r_s)| == c, subluminal outside, superluminal inside!
+        // 1. Exact Schwarzschild radial river velocity: |v_river(r_s)| == c, subluminal outside, superluminal inside.
         let v_at_rs = gp_river_velocity(DVec3::new(r_s, 0.0, 0.0), r_s, 0.0, DVec3::Y, c);
         assert!(
             (v_at_rs.x + c).abs() / c < 1e-12,
@@ -3607,7 +3607,7 @@ mod tests {
 
         // 2. Exact GP observer sky shift:
         //    - Static hover at 1.5 r_s -> exact sqrt(3)
-        //    - Free-fall raindrop at r_s -> exact finite 0.50x (NOT 1000x!)
+        //    - Free-fall raindrop at r_s -> exact finite 0.50x (NOT 1000x)
         //    - Circular orbit at 3 r_s (ISCO) -> exact sqrt(2)
         let r_15 = DVec3::new(1.5 * r_s, 0.0, 0.0);
         let v_hover_15 = -gp_river_velocity(r_15, r_s, 0.0, DVec3::Y, c);
@@ -3635,7 +3635,7 @@ mod tests {
             sky_isco
         );
 
-        // 3. Exact Schwarzschild circular orbit stability at ISCO (r = 3 r_s) over 5 full orbits via gp_step_rk4!
+        // 3. Exact Schwarzschild circular orbit stability at ISCO (r = 3 r_s) over 5 full orbits via gp_step_rk4.
         let u_loc_isco = v_loc_isco * g_isco;
         let period_isco = std::f64::consts::TAU * (3.0 * r_s) / v_orb_isco;
         let (rel_hi, rel_lo, _, hit_core) = gp_step_rk4(
@@ -3660,7 +3660,7 @@ mod tests {
 
         // 4. Exact Kerr Lense–Thirring frame dragging (a* = 0.90 around +Y spin axis):
         //    A raindrop dropped from rest (u_loc = 0) at (+3 r_s, 0, 0) must be dragged prograde
-        //    in the exact `+Y × +X = -Z` azimuthal direction!
+        //    in the exact `+Y × +X = -Z` azimuthal direction.
         let v_kerr = gp_river_velocity(DVec3::new(3.0 * r_s, 0.0, 0.0), r_s, 0.90, DVec3::Y, c);
         assert!(
             v_kerr.z < -0.02 * c,
@@ -3698,11 +3698,11 @@ mod tests {
         // 6. Exact 3D Lorentz composition of GP local rapidity + river velocity:
         //    Reproduces the exact 22.1 r_s Sagittarius A* inward boost scenario (v_loc = -0.7873 c,
         //    v_river = -0.2127 c): Galilean sum crosses c and would spike γ -> 205x then snap down,
-        //    whereas exact Lorentz composition stays smooth & monotonic (~0.857 c, γ ~ 1.94)!
+        //    whereas exact Lorentz composition stays smooth & monotonic (~0.857 c, γ ~ 1.94).
         let v_river_22 = gp_river_velocity(DVec3::new(22.1 * r_s, 0.0, 0.0), r_s, 0.0, DVec3::Y, c);
         let mut prev_beta = 0.0_f64;
         for step in 0..=20 {
-            let b_loc = 0.70 + (step as f64) * 0.01; // 0.70 c -> 0.90 c inward (crosses Galilean 1.0 c at 0.787 c!)
+            let b_loc = 0.70 + (step as f64) * 0.01; // 0.70 c -> 0.90 c inward (crosses Galilean 1.0 c at 0.787 c)
             let rap_loc = rapidity_from_velocity(DVec3::new(-b_loc * c, 0.0, 0.0), c);
             let obs_rap = gp_compose_observed_rapidity(rap_loc, v_river_22, DVec3::ZERO, c);
             let obs_beta = obs_rap.length().tanh();
@@ -3717,7 +3717,7 @@ mod tests {
             );
             prev_beta = obs_beta;
         }
-        // Static hover at 1.5 r_s cancels to exact 0.00 m/s!
+        // Static hover at 1.5 r_s cancels to exact 0.00 m/s.
         let hover_rap = rapidity_from_velocity(v_hover_15, c);
         let obs_hover = gp_compose_observed_rapidity(hover_rap, -v_hover_15, DVec3::ZERO, c);
         assert!(
@@ -3768,7 +3768,7 @@ mod tests {
         );
 
         // 3. Exact Liouville visible-band specific-intensity law: I_nu' = D^3 I_nu(nu / D) = B_nu(nu, D * T_0)
-        //    - Exact rest identity R(T_0, 1.0) == 1.0 for ALL stellar classes!
+        //    - Exact rest identity R(T_0, 1.0) == 1.0 for ALL stellar classes.
         for &t0 in &[3_000.0_f32, 5_778.0, 10_000.0, 28_500.0, 35_000.0] {
             let r_rest = lut.liouville_visible_ratio(t0, 1.0);
             assert!(
@@ -3777,7 +3777,7 @@ mod tests {
             );
         }
         //    - Temperature-dependent physics: M-dwarf (3,000 K) brightens MUCH steeper at D=2 and dims
-        //      MUCH faster at D=0.5 than a hot O-star (35,000 K) whose UV shifts into visible!
+        //      MUCH faster at D=0.5 than a hot O-star (35,000 K) whose UV shifts into visible.
         let m_blue = lut.liouville_visible_ratio(3_000.0, 2.0);
         let o_blue = lut.liouville_visible_ratio(35_000.0, 2.0);
         assert!(
@@ -3791,7 +3791,7 @@ mod tests {
             "At D=0.5, M-dwarf ({m_red:.5}x) must fade into IR far faster than O-star ({o_red:.3}x)"
         );
 
-        // 4. Strictly monotonic, linear-below-knee C∞ highlight shoulder (NEVER dims on stronger blueshift!)
+        // 4. Strictly monotonic, linear-below-knee C∞ highlight shoulder (NEVER dims on stronger blueshift)
         assert_eq!(spectral_highlight_shoulder(22.0, 25.3, 57.2), 22.0);
         let mut prev_s = 0.0_f32;
         for step in 1..=20 {
@@ -3805,7 +3805,7 @@ mod tests {
         }
 
         // 5. Shader contract assertions: all 4 primary optical shaders bind `planck_lut` and have zero
-        //    remaining empirical `pow(d, 1.35)` / `pow(d, 1.25)` / `blue_cap` overrides!
+        //    remaining empirical `pow(d, 1.35)` / `pow(d, 1.25)` / `blue_cap` overrides.
         let spectral_wgsl = std::fs::read_to_string("assets/shaders/spectral.wgsl").unwrap();
         assert!(spectral_wgsl.contains("fn spectral_planck_lut_coords("));
         assert!(spectral_wgsl.contains("fn spectral_planck_lut_resolve("));
@@ -3830,7 +3830,7 @@ mod tests {
     #[test]
     fn test_step33_non_spherical_j2_and_c22_gravity_harmonics() {
         // 1. Haumea exact uniform triaxial ellipsoid harmonics (1,161 x 513 x 852 km, R_ref = 816 km):
-        //    must match Ortiz et al. (2017) / Winter et al. (2019): J2 ~ 0.2324, C22 ~ 0.04671!
+        //    must match Ortiz et al. (2017) / Winter et al. (2019): J2 ~ 0.2324, C22 ~ 0.04671.
         let h = crate::celestial::GravityHarmonics::from_uniform_ellipsoid(
             1_161_000.0,
             513_000.0,
@@ -3850,7 +3850,7 @@ mod tests {
         assert_eq!(h.brillouin_radius_m, 1_161_000.0);
 
         // 2. Exact analytical gradient verification a = +∇(U_J2 + U_C22) against central finite differences
-        //    at an arbitrary 3D off-axis point AND arbitrary rotated body orientation!
+        //    at an arbitrary 3D off-axis point AND arbitrary rotated body orientation.
         let mass = 4.006e21_f64;
         let rot = DQuat::from_euler(bevy::math::EulerRot::XYZ, 0.48, 1.15, 0.22).normalize();
         let p_local = DVec3::new(1_520_000.0, 640_000.0, -980_000.0); // r = 1,919 km > 1,161 km Brillouin
@@ -3883,10 +3883,10 @@ mod tests {
         );
 
         // 3. Physical sign & directional checks around Haumea at r = 2,000 km:
-        //    - Long equatorial tip (+X): strongest inward pull (both J2 & C22 pull inward!)
-        //    - Narrow equatorial waist (+Z): weaker than +X (C22 opposes J2!)
+        //    - Long equatorial tip (+X): strongest inward pull (both J2 & C22 pull inward)
+        //    - Narrow equatorial waist (+Z): weaker than +X (C22 opposes J2)
         //    - Pole (+Y): weakest inward pull (J2 reduces polar gravity)
-        //    - 45 deg equatorial diagonal (+X/+Z): pure azimuthal torque pulling toward long axis (+X)!
+        //    - 45 deg equatorial diagonal (+X/+Z): pure azimuthal torque pulling toward long axis (+X).
         let r_eq = 2_000_000.0;
         let a_tip = non_spherical_gravity_harmonics(
             DVec3::new(r_eq, 0.0, 0.0),
@@ -3942,7 +3942,7 @@ mod tests {
             a_45.dot(toward_long_axis)
         );
 
-        // 4. Inside Brillouin sphere over Haumea's flattened 513 km pole: net gravity stays strictly inward!
+        // 4. Inside Brillouin sphere over Haumea's flattened 513 km pole: net gravity stays strictly inward.
         let p_pole_surf = DVec3::new(0.0, 520_000.0, 0.0);
         let g_sph_pole = paczynski_wiita_gravity(p_pole_surf, DVec3::ZERO, mass, 816_000.0, REAL_C);
         let g_harm_pole = non_spherical_gravity_harmonics(

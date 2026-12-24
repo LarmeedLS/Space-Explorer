@@ -36,11 +36,11 @@
 }
 
 // =============================================================================
-// SPACE-EXPLORER — SINGLE UNIFIED RELATIVISTIC SKY & GEODESIC ENGINE (PHASE 4)
+// SPACE-EXPLORER — SINGLE UNIFIED RELATIVISTIC SKY & GEODESIC ENGINE
 // =============================================================================
 // Renders ONE single universe sky in a single opaque pass:
 //   - 24,000 real Hipparcos + 3D Milky Way stars + 4,000 Sgr A* Nuclear Cluster
-//     stars with continuous 165 Hz live 3D parallax (`pos_rel - ship_offset_ly`)
+//     stars with continuous per-frame 3D parallax (`pos_rel - ship_offset_ly`)
 //   - 6-level pre-filtered cube-map starlight mip pyramid (`128 KiB` VRAM) for
 //     flicker-free, energy-conserving forward compression at `gamma > 5.5`
 //   - Diffuse Milky Way ribbon & Great Rift dark dust lane
@@ -55,7 +55,7 @@ struct UnifiedSkyUniformData {
     aber_rapidity_and_beta: vec4<f32>,
     // XYZ = unit relative flight direction, W = gamma (>= 1.0)
     flight_dir_and_gamma: vec4<f32>,
-    // XYZ = ship offset from active `bucket_origin_ly` (live 3D parallax!), W = star_exposure [0, 1]
+    // XYZ = ship offset from active `bucket_origin_ly` (live 3D parallax), W = star_exposure [0, 1]
     ship_offset_and_exposure: vec4<f32>,
     // XYZ = unit direction from ship to Galactic Center (Sgr A*), W = 3D bulge wrap factor [0, 1]
     mw_center_and_bulge: vec4<f32>,
@@ -86,7 +86,7 @@ struct UnifiedSkyUniformData {
     atmo_sun_and_pad: vec4<f32>,
     // XYZ = Gullstrand-Painleve local raindrop-frame rapidity (world space), W = GP tetrad active (1.0/0.0)
     gp_local_rapidity_and_active: vec4<f32>,
-    // Phase 3 / Step 3.1: Foreground lensed luminous stars (e.g. Star S2 around Sgr A*, or Sol)
+    // Foreground lensed luminous stars (e.g., Star S2 around Sgr A*, or Sol)
     // XYZ = star position in compact-object local r_s=1 coords, W = physical radius in r_s=1 (0 = inactive)
     fg_star0_pos_and_r: vec4<f32>,
     // RGB = calibrated rest-frame linear HDR tint (visor-matched), A = rest effective temperature (K)
@@ -218,7 +218,7 @@ fn sample_star_mip_trilinear(d: vec3<f32>, ang_rad: f32) -> vec4<f32> {
     return mix(s0, s1, frac);
 }
 
-/// Physical directional sunlit/twilight sky luminance along rest-frame ray `dir_world` (0.0 in vacuum!).
+/// Physical directional sunlit/twilight sky luminance along rest-frame ray `dir_world` (0.0 in vacuum).
 fn eval_unified_atmo_sky_luminance(dir_world: vec3<f32>) -> f32 {
     let air_scale = sky.atmo_up_and_air.w;
     if air_scale <= 1e-5 {
@@ -306,7 +306,7 @@ fn sample_unified_sky(
 
     let star_gain = star_visor_tint * star_exposure;
     // Fast-path early-out: skips ALL storage-buffer star loops across the pitch-black redshifted sky
-    // (when even the hottest 50,000 K O-star drops below 300 K infrared) and inside bright daytime skies!
+    // (when even the hottest 50,000 K O-star drops below 300 K infrared) and inside bright daytime skies.
     if star_gain < 1e-4 || (has_shift && raw_doppler * 50000.0 <= 300.0) {
         return acc;
     }
@@ -314,7 +314,7 @@ fn sample_unified_sky(
     // 3. Exact hardware screen-space Jacobian (`dpdx`/`dpdy`) anisotropic star AA:
     //    Maps each catalog star's tangent offset `diff = d - n0` directly into exact screen pixels
     //    `(px_x, px_y)` using the true 2x2 lensing Jacobian — eliminating ALL sub-pixel flicker near
-    //    the Event Horizon & photon sphere AND removing artificial `total_deflect` transition rings!
+    //    the Event Horizon & photon sphere AND removing artificial `total_deflect` transition rings.
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
     let px_rad_base = 1.0 / px_per_rad;
     // Match `starfield.wgsl` bit-for-bit across all 4 (Aberration x Doppler) toggle states:
@@ -346,9 +346,9 @@ fn sample_unified_sky(
     // Exact Liouville flux conservation comparing the UNCLAMPED lensed sky solid angle `|dpdx x dpdy|`
     // against this pixel's true unlensed perspective solid angle `px_rad_base^2 * cos^3(theta)`:
     // - On a flat sky (at 5.5 ly or anywhere from center to 45 deg screen corners), `raw_solid_ang == obs_solid_ang`
-    //   so `demag_atten == 1.000` identically everywhere!
+    //   so `demag_atten == 1.000` identically everywhere.
     // - Inside Sgr A*'s tiny unresolved Einstein ring at 142..1,070 AU, `raw_solid_ang` is 50x..10,000x larger,
-    //   dimming demagnified background stars proportionally with zero fake sparkling dot cluster!
+    //   dimming demagnified background stars proportionally with zero fake sparkling dot cluster.
     let cos_cam = max((view.clip_from_world * vec4<f32>(normalize(obs_dir), 0.0)).w, 0.15);
     let obs_solid_ang = px_rad_base * px_rad_base * (cos_cam * cos_cam * cos_cam);
     let raw_solid_ang = length(cross(d_lens_dx, d_lens_dy));
@@ -368,7 +368,7 @@ fn sample_unified_sky(
     if cell.count > 0u && rim_fade > 1e-4 {
         for (var k = 0u; k < cell.count; k = k + 1u) {
             let s = star_entries[cell.start + k];
-            // Live 165 Hz 3D parallax & exact 1/d^2 Pogson flux relative to active bucket origin!
+            // Live per-frame 3D parallax and exact 1/d^2 Pogson flux relative to active bucket origin.
             let delta_ly = s.pos_rel_and_mag.xyz - ship_off;
             let dist_ly = max(length(delta_ly), 1e-4);
             let n0 = delta_ly / dist_ly;
@@ -393,8 +393,8 @@ fn sample_unified_sky(
                     let px_x = (g_yy * r_x - g_xy * r_y) * inv_det;
                     let px_y = (g_xx * r_y - g_xy * r_x) * inv_det;
                     // True anisotropic screen-pixel radii: compare against this pixel's actual projected
-                    // natural radii `(nat_px_x, nat_px_y)` (not screen-center `natural_px`!) so stars near
-                    // the outer edges of a wide perspective FOV match `starfield.wgsl` 1:1 across 5.5 ly!
+                    // natural radii `(nat_px_x, nat_px_y)` (not screen-center `natural_px`) so stars near
+                    // the outer edges of a wide perspective FOV match `starfield.wgsl` 1:1 across 5.5 ly.
                     let nat_px_x = natural_rad / jx_len;
                     let nat_px_y = natural_rad / jy_len;
                     let r_px_x = max(nat_px_x, 1.40);
@@ -479,7 +479,7 @@ fn eval_volumetric_accretion_sample(
     let vert_env = exp(-0.85 * y_norm * y_norm) * smoothstep(2.25, 1.55, y_norm);
 
     // Exact Kerr prograde Keplerian angular velocity Omega(r) = sqrt(M) / (r^(3/2) + a * sqrt(M))
-    // in r_s = 1 (M = 0.5, a = 0.5 * spin) units!
+    // in r_s = 1 (M = 0.5, a = 0.5 * spin) units.
     let a_kerr = 0.5 * clamp(spin, -0.998, 0.998);
     let a2 = a_kerr * a_kerr;
     let sqrt_m = 0.70710678;
@@ -509,7 +509,7 @@ fn eval_volumetric_accretion_sample(
     let dust_knot = smoothstep(0.45, 0.85, fine) * midplane_t * smoothstep(0.12, 0.55, r_norm);
     let sigma_t = base_rho * (0.48 + 0.65 * midplane_t + 0.55 * dust_knot);
 
-    // Exact Bardeen-Press-Teukolsky (1972) Kerr ZAMO circular orbital speed + equatorial lapse!
+    // Exact Bardeen-Press-Teukolsky (1972) Kerr ZAMO circular orbital speed + equatorial lapse.
     let r_sph = max(length(p_rs), 1.005);
     let r2_s = r_sph * r_sph;
     let delta_s = max(r2_s - r_sph + a2, 0.005);
@@ -518,7 +518,7 @@ fn eval_volumetric_accretion_sample(
     let beta_orb = clamp(zamo_num / max(zamo_den, 1e-4), 0.0, 0.72);
     let gamma_orb = 1.0 / sqrt(max(1.0 - beta_orb * beta_orb, 0.05));
     // Exact right-handed prograde tangent around local +Y spin axis: (+Y) x p = (+p.z, 0, -p.x),
-    // matching Kerr frame-dragging swirl AND visual spiral arm rotation!
+    // matching Kerr frame-dragging swirl AND visual spiral arm rotation.
     let tangent_dir = normalize(vec3<f32>(p_rs.z, 0.0, -p_rs.x));
     let photon_dir = -normalize(ray_dir_local);
     let cos_orb = dot(tangent_dir, photon_dir);
@@ -560,11 +560,11 @@ fn eval_bh_disk_far_psf(
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
     let safe_aber = max(d_aber, 1e-4);
     let ang_disk = r_out_m / max(dist_m, 1.0);
-    // True observed screen radius in pixels after SR aberration compression (`ang_disk / d_aber`)!
+    // True observed screen radius in pixels after SR aberration compression (`ang_disk / d_aber`).
     let disk_px = (ang_disk / safe_aber) * px_per_rad;
-    // ONLY apply far-field PSF / relativistic beacon glare once the disk compresses below ~7 px!
+    // ONLY apply far-field PSF / relativistic beacon glare once the disk compresses below ~7 px.
     // When Sgr A* is resolved on screen (`disk_px >= 7 px`), show the sharp RK4 accretion disk & shadow
-    // cleanly without any white fog veil covering it!
+    // cleanly without any white fog veil covering it.
     let far_t = smoothstep(7.0, 2.2, disk_px);
     if far_t <= 1e-4 {
         return 0.0;
@@ -574,7 +574,7 @@ fn eval_bh_disk_far_psf(
     let psf_u = ang_from_center / max(psf_rad, 1e-7);
 
     // Physical relativistic beaming (`I_obs ~ g^3`): when accelerating toward Sgr A*,
-    // aberration shrinks its angular diameter while relativistic beaming dramatically boosts its brightness!
+    // aberration shrinks its angular diameter while relativistic beaming dramatically boosts its brightness.
     let doppler_beam = clamp(g_total * g_total * g_total, 0.0, 48.0);
     let theta_eff = (0.28 * r_out_m) / max(dist_m, 1.0);
     let solid_angle_ratio = 2.75 * (theta_eff / max(psf_rad, 1e-7)) * (theta_eff / max(psf_rad, 1e-7));
@@ -657,7 +657,7 @@ fn weak_field_tail_angle(r_u: f32, b_u: f32, s: f32) -> f32 {
 
 /// Exact C∞ finite-distance weak-field Schwarzschild deflection across ALL 360° of the sky
 /// matching `gr_geodesic_accel` (`a = -1.5 * h^2 * x / r^5`) with ZERO `r_bound` cutoff and ZERO `0/0`
-/// singularity looking straight away from the compact object!
+/// singularity looking straight away from the compact object.
 fn weak_field_einstein_deflect_finite(
     rd_local: vec3<f32>,
     p_ca_u: vec3<f32>,
@@ -669,7 +669,7 @@ fn weak_field_einstein_deflect_finite(
         return rd_local;
     }
     let cos_cam = clamp(t_ca_u / max(dist_u, 1e-4), -1.0, 1.0);
-    // Exact cancellation-free integral `(1 + cos_cam)^2 * (2 - cos_cam) / (2 * b_u)` for ALL 360°!
+    // Exact cancellation-free integral `(1 + cos_cam)^2 * (2 - cos_cam) / (2 * b_u)` for ALL 360°.
     var first_order = 0.0;
     if cos_cam >= 0.0 {
         let one_plus = 1.0 + cos_cam;
@@ -679,7 +679,7 @@ fn weak_field_einstein_deflect_finite(
     }
     let half_w = 0.5 * (1.0 + cos_cam);
     // Exact 2nd-order Schwarzschild deflection in Euclidean impact parameter `b_u` (`15*pi/16 + 1.0 ≈ 3.95`):
-    // matches GP/Kerr RK2 geodesics to < 0.5 px across the entire b = 10..20 r_s collar!
+    // matches GP/Kerr RK2 geodesics to < 0.5 px across the entire b = 10.20 r_s collar.
     let second_order = (3.95 / max(b_u * b_u, 1.0)) * half_w * half_w;
     let alpha = min(first_order + second_order, 1.2);
     if alpha < 1e-6 {
@@ -690,7 +690,7 @@ fn weak_field_einstein_deflect_finite(
 }
 
 /// Applies exact analytical weak-field Schwarzschild deflection tail from finite radius `r_exit`
-/// out to infinity along escaping geodesic `(pos, vel)`, matching `gr_geodesic_accel` bit-for-bit!
+/// out to infinity along escaping geodesic `(pos, vel)`, matching `gr_geodesic_accel` bit-for-bit.
 fn apply_exit_weak_field_tail(pos: vec3<f32>, vel: vec3<f32>) -> vec3<f32> {
     let r = length(pos);
     if r < 2.0 {
@@ -712,7 +712,7 @@ fn apply_exit_weak_field_tail(pos: vec3<f32>, vel: vec3<f32>) -> vec3<f32> {
 }
 
 // =============================================================================
-// PHASE 3 / STEP 3.1: CURVED-GEODESIC FOREGROUND STAR LENSING (STAR S2, SOL)
+// CURVED-GEODESIC FOREGROUND STAR LENSING (STAR S2, SOL)
 // =============================================================================
 
 /// Matches `sun.wgsl`'s `eval_sol_spectral_hdr` 1:1 so foreground lensed stars hand off
@@ -909,7 +909,7 @@ fn eval_curved_fg_star_in_rk4_seg(
 
 /// Evaluates ONLY the flat-space diffuse Milky Way + 3-band Cosmic Continuum (20 K Red Dust CIB +
 /// 2.7255 K CMB + Synchrotron Radio + extreme-gamma optical glare) with ZERO per-pixel star storage
-/// loops — used by `unified_sky_flat.wgsl` alongside crisp `starfield.wgsl` pinpoint stars!
+/// loops — used by `unified_sky_flat.wgsl` alongside crisp `starfield.wgsl` pinpoint stars.
 fn eval_flat_unified_continuum(obs_dir: vec3<f32>) -> vec3<f32> {
     let rd_world = unaberrate_ray_from_rapidity(obs_dir, sky.aber_rapidity_and_beta.xyz);
     let doppler_on = sky.mw_vis_tilt_doppler_visor.z > 0.5;
@@ -985,7 +985,7 @@ fn eval_flat_unified_sky(obs_dir: vec3<f32>) -> vec3<f32> {
 
 /// Evaluates ONE curved-spacetime unified sky & compact-object pixel (used by `unified_sky_curved.wgsl`):
 /// Returns `xyz = final linear HDR sky/horizon/crust/torus RGB`, `w = exact physical depth in meters`
-/// (`>= 1e13` means far plane `depth = 0.0`; `< 1e13` writes foreground Reversed-Z depth!).
+/// (`>= 1e13` means far plane `depth = 0.0`; `< 1e13` writes foreground Reversed-Z depth).
 fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32> {
     let rd_world = unaberrate_ray_from_rapidity(obs_dir, sky.aber_rapidity_and_beta.xyz);
 
@@ -1052,10 +1052,10 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
 
         // Exact horizon-penetrating GP / Kerr-Schild observer tetrad blend:
         // - For `dist_u >= 4.0 r_s` (`gp_tetrad_w == 0`): uses `rd_local` (un-aberrated by `rel_state.rapidity`,
-        //   matching the exterior sky AND HUD apparent reticle with 0.00 px jump across `r_rk4 = 31.5 r_s`!),
+        //   matching the exterior sky AND HUD apparent reticle with 0.00 px jump across `r_rk4 = 31.5 r_s`),
         //   converted into exact GP `q_hat` via `gr_gp_coord_dir_to_q_hat`.
         // - Smooth C1 blend across `4.0 -> 1.8 r_s` into pure singularity-free GP raindrop tetrad (`gp_tetrad_w == 1`)
-        //   for `dist_u <= 1.8 r_s` across and inside the Event Horizon `r <= 1.0 r_s`!
+        //   for `dist_u <= 1.8 r_s` across and inside the Event Horizon `r <= 1.0 r_s`.
         let gp_avail = (sky.gp_local_rapidity_and_active.w > 0.5) && (aber_on || dist_u <= 1.02);
         let gp_tetrad_w = select(0.0, smoothstep(4.0, 1.8, dist_u), gp_avail);
         let use_gp_tetrad = gp_tetrad_w > 1e-4;
@@ -1081,7 +1081,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let v_river_cam = gr_gp_river_velocity(cam_pos_u, spin);
             // Conserved Killing energy in local raindrop frame: E_rain = 1 - q_hat · v_river.
             // Inside the horizon (`dist_u < 1.0`), any ray with E_rain <= 0.001 cannot originate
-            // from infinity or the exterior accretion disk -> exact 0-step shadow capture!
+            // from infinity or the exterior accretion disk -> exact 0-step shadow capture.
             let e_rain = 1.0 - dot(q_local_cam, v_river_cam);
             if e_rain <= 0.001 {
                 gp_instant_capture = true;
@@ -1104,7 +1104,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             }
         }
 
-        // Exact impact parameters in coordinate space (seamless across `r_rk4` and `weak_b_min`!)
+        // Exact impact parameters in coordinate space (seamless across `r_rk4` and `weak_b_min`)
         let t_ca_bh = dot(c_unit_local, coord_dir_local) * dist_u;
         let p_ca_bh = (coord_dir_local * dot(c_unit_local, coord_dir_local) - c_unit_local) * dist_u;
         let b2_bh = dot(p_ca_bh, p_ca_bh);
@@ -1113,7 +1113,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         // Skip expensive 3D volumetric torus sampling when heavily redshifted out of visible light
         let disk_visible = has_disk && (g_ray_obs > 0.05);
         // Inside `weak_b_min` (or inside horizon), ALL 360° of pixels trace exact GP/Kerr RK4 geodesics;
-        // everywhere outside -> 0-loop exact finite-distance Schwarzschild deflection!
+        // everywhere outside -> 0-loop exact finite-distance Schwarzschild deflection.
         let use_rk4 = (dist_u <= weak_b_min) || (t_ca_bh > 0.0 && b_bh <= weak_b_min);
         let visor_mode_bh = sky.time_spin_flags.w;
         let has_fg_stars = (sky.fg_star0_pos_and_r.w > 0.0) || (sky.fg_star1_pos_and_r.w > 0.0);
@@ -1211,13 +1211,13 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                 && (length(sky.fg_star1_pos_and_r.xyz) < r_exit + sky.fg_star1_pos_and_r.w * 1.4);
             let any_fg_in_rk4 = fg0_in_rk4 || fg1_in_rk4;
             // Below 1.055 r_s (strictly inside prograde photon sphere even at a* = 0.90), any ray
-            // moving inward (`dr_ds <= 0`) is guaranteed captured -> 3x faster shadow pixels!
+            // moving inward (`dr_ds <= 0`) is guaranteed captured -> 3x faster shadow pixels.
             let r_capture = 1.055;
             var escaped_ok = false;
             var ray_travel_u = 0.0;
             let vol_jitter = gr_interleaved_gradient_noise(pixel_xy);
             let torus_max_y = min(r_out_rs * 0.42, 5.2);
-            // Smooth C1 step-size transition (eliminates sudden accretion-disk opacity jump at r = 16 r_s!)
+            // Smooth C1 step-size transition (eliminates sudden accretion-disk opacity jump at r = 16 r_s)
             let torus_dt_cap = mix(0.36, 0.48, smoothstep(10.0, 22.0, dist_u));
             let max_steps = select(96, 112, disk_visible);
             var last_dr_ds = 0.0;
@@ -1229,8 +1229,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                 last_dr_ds = dr_ds;
                 min_r = min(min_r, r_cur);
 
-                // Singularity core (only after step 0 so sitting at r=0.02 r_s floor NEVER cuts to black!)
-                // OR confirmed inward plunge into Event Horizon (strictly below photon sphere!)
+                // Singularity core (only after step 0 so sitting at r=0.02 r_s floor NEVER cuts to black)
+                // OR confirmed inward plunge into Event Horizon (strictly below photon sphere)
                 if (step > 0 && r_cur <= 0.015) || (r_cur <= r_capture && dr_ds <= 0.0) {
                     hit_horizon = true;
                     break;
@@ -1241,8 +1241,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                 }
 
                 // Horizon-penetrating adaptive GP step:
-                // - Inside r < 1.0 r_s: scales with r^(3/2) so Δr ≈ 0.125 r (climbs 0.02 -> 1.0 in ~32 steps!)
-                // - Outside r >= 1.0 r_s: smooth O(0.125 r) across photon sphere (zero jaggedness at 1.05 r_s!)
+                // - Inside r < 1.0 r_s: scales with r^(3/2) so Δr ≈ 0.125 r (climbs 0.02 -> 1.0 in ~32 steps)
+                // - Outside r >= 1.0 r_s: smooth O(0.125 r) across photon sphere (zero jaggedness at 1.05 r_s)
                 let ds_inner = select(
                     0.125 * r_cur,
                     0.125 * r_cur * sqrt(max(r_cur, 0.015)),
@@ -1257,7 +1257,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     ds = min(ds, torus_dt_cap);
                 }
 
-                // Exact 4-stage RK4 in strong-field core (r <= 5 r_s), fast 2-stage RK2 outside (2x faster!)
+                // Exact 4-stage RK4 in strong-field core (r <= 5 r_s), fast 2-stage RK2 outside (2x faster)
                 if r_cur <= 5.0 {
                     state = gr_gp_kerr_rk4_step(state, ds, spin);
                 } else {
@@ -1348,7 +1348,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             }
 
             // Only mark captured if the ray did not clear the photon sphere (prevents blocky step-limit
-            // shadow notches on escaping grazing rays near r = 1.05..1.5 r_s!)
+            // shadow notches on escaping grazing rays near r = 1.05.1.5 r_s)
             if !hit_fg_in_rk4 && !escaped_ok && disk_trans >= 0.015 && (r_cur <= 2.2 || last_dr_ds <= 0.0) {
                 hit_horizon = true;
             }
@@ -1360,7 +1360,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             exit_pos_u = state.pos;
             if !hit_horizon && !hit_fg_in_rk4 && t_ca_bh > 0.0 {
                 // Smooth C1 blend in BOTH impact parameter `b_bh` and distance `dist_u` so crossing
-                // `r = weak_b_min = 15 r_s` NEVER causes a 1-frame horizon/star pop!
+                // `r = weak_b_min = 15 r_s` NEVER causes a 1-frame horizon/star pop.
                 let dist_collar = smoothstep(weak_b_min - 1.5, weak_b_min + 2.5, dist_u);
                 let collar_t = smoothstep(weak_b_min - 5.0, weak_b_min, b_bh) * dist_collar;
                 if collar_t > 1e-4 {
@@ -1373,7 +1373,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         }
 
         // Compute exact 2x2 hardware screen-space lensing Jacobian in 100% UNIFORM control flow
-        // (strictly BEFORE any per-pixel early returns for foreground stars or Event Horizon!).
+        // (strictly BEFORE any per-pixel early returns for foreground stars or Event Horizon).
         let lensed_world = normalize(quat_rotate(sky.rot_quat, escaped_dir_local));
         let d_lens_dx_bh = dpdx(lensed_world);
         let d_lens_dy_bh = dpdy(lensed_world);
@@ -1389,7 +1389,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         }
 
         // Authentic Kerr photon ring: traces rays that orbited the true Kerr photon sphere
-        // (`total_deflect > 2.25 rad`), hugging the exact D-shaped Kerr shadow for ANY spin `a*`!
+        // (`total_deflect > 2.25 rad`), hugging the exact D-shaped Kerr shadow for ANY spin `a*`.
         var ring_col = vec3<f32>(0.0);
         if use_rk4 && !hit_horizon && dist_u > 1.35 && total_deflect > 2.15 {
             let photon_ring_scale = select(0.035, 0.42, has_disk);
@@ -1403,12 +1403,12 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             return vec4<f32>(out_rgb, t_depth_m);
         }
 
-        // Sample the ONE unified sky along the exact curved geodesic direction with exact GP/Kerr shift!
+        // Sample the ONE unified sky along the exact curved geodesic direction with exact GP/Kerr shift.
         let d_sky_eff = select(1.0, g_ray_obs, doppler_on);
         let lensed_sky = sample_unified_sky(lensed_world, d_aber_bh, obs_dir, d_sky_eff, 1.0, d_lens_dx_bh, d_lens_dy_bh, dist_u > 1.5);
 
-        // Phase 3 / Step 3.1: Evaluate gravitationally-lensed foreground stars (Star S2, Sol)
-        // along the exact escaping curved geodesic `(exit_pos_u, escaped_dir_local)`!
+        // Evaluate gravitationally-lensed foreground stars (Star S2, Sol)
+        // along the exact escaping curved geodesic `(exit_pos_u, escaped_dir_local)`.
         var fg_post = vec4<f32>(0.0);
         if has_fg_stars {
             fg_post = eval_curved_fg_stars_both(
@@ -1432,7 +1432,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let opposite_launch = normalize(c_unit_world - perp_view);
             let beam_on_opposite = pow(smoothstep(0.86, 0.992, dot(opposite_launch, ship_fwd)), 1.8);
             // Match `ring_col`: exact deflection-based Kerr photon-sphere orbit (`total_deflect > 2.15 rad`)
-            // so the bow-headlight boomerang ring smoothly hugs the true Kerr D-shadow with zero disk dent!
+            // so the bow-headlight boomerang ring smoothly hugs the true Kerr D-shadow with zero disk dent.
             let ring_psf = smoothstep(2.15, 3.05, total_deflect);
             let ring_glow = ring_psf * beam_on_opposite * 1.95;
             let retro_return = smoothstep(0.55, 0.98, dot(lensed_world, -c_unit_world));
@@ -1578,7 +1578,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             escaped_dir_local = select(apply_exit_weak_field_tail(state.pos, state.vel), state.vel, hit_surface);
             if !hit_surface {
                 // Outside `weak_b_ns`, rays only ran RK4 to integrate the outer polar beam volume;
-                // force bit-exact weak-field deflection across beam cone edges + C1 collar into `weak_b_ns`!
+                // force bit-exact weak-field deflection across beam cone edges + C1 collar into `weak_b_ns`.
                 if b_u >= weak_b_ns {
                     escaped_dir_local = weak_field_einstein_deflect_finite(rd_local, p_ca_u, b_u, t_ca_u, dist_u);
                 } else if t_ca_u > 0.0 {
@@ -1591,7 +1591,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             }
         }
 
-        // Compute exact 2x2 screen-space lensing Jacobian in 100% uniform control flow BEFORE `hit_surface` return!
+        // Compute exact 2x2 screen-space lensing Jacobian in 100% uniform control flow BEFORE `hit_surface` return.
         let lensed_world = normalize(quat_rotate(sky.rot_quat, escaped_dir_local));
         let d_lens_dx_ns = dpdx(lensed_world);
         let d_lens_dy_ns = dpdy(lensed_world);

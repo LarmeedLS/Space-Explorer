@@ -75,7 +75,7 @@ fn sample_planck_lut_local(temp_k: f32) -> vec4<f32> {
 }
 
 // Unified 4 KB CIE 1931 Planckian LUT + exact Liouville specific-intensity scaling (`I_nu' = D^3 I_nu(nu/D)`)
-// with smooth hue-preserving highlight shoulder (zero empirical beaming exponents or color-cap overrides!)
+// with smooth hue-preserving highlight shoulder (zero empirical beaming exponents or color-cap overrides)
 fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
     let ceiling_mult = select(2.6, 2.2, visor_mode > 1.5);
     let min_ceiling = select(select(48.0, 14.0, visor_mode > 0.5), 6.5, visor_mode > 1.5);
@@ -88,8 +88,8 @@ fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32,
 fn fragment(
     in: VertexOutput,
 ) -> SunFragOut {
-    // Phase 3 / Step 3.1: Suppress flat-space rendering atomically when `unified_sky_curved.wgsl`
-    // renders this star along the exact curved Kerr/Schwarzschild geodesics (uniform scalar -> 0 cost!).
+    // Suppress flat-space rendering atomically when `unified_sky_curved.wgsl`
+    // renders this star along the exact curved Kerr/Schwarzschild geodesics (uniform scalar -> 0 cost).
     if uniforms.rel_gr_params.w > 0.5 {
         discard;
     }
@@ -98,7 +98,7 @@ fn fragment(
     let rest_dir = unaberrate_ray_from_rapidity(obs_dir, uniforms.aber_rapidity_and_inside.xyz);
     let body_world_dir = apply_wigner_quat(rest_dir, uniforms.wigner_quat);
     // Exact foreground Black Hole photon-sphere shadow eclipse (prevents background stars like Star S2
-    // from shining through Sagittarius A*'s depth-less curved-sky Event Horizon!)
+    // from shining through Sagittarius A*'s depth-less curved-sky Event Horizon)
     let bh_shadow_hit = dot(uniforms.bh_shadow_dir_and_cos.xyz, uniforms.bh_shadow_dir_and_cos.xyz) > 0.5
         && dot(obs_dir, uniforms.bh_shadow_dir_and_cos.xyz) > uniforms.bh_shadow_dir_and_cos.w;
 
@@ -120,7 +120,7 @@ fn fragment(
     // At extreme gamma > 11,000 (`zeta > 10.0`), `f32` `vec3` un-aberration near the antapex reaches
     // machine epsilon (`6e-8 rad`) and would quantize distant receding Sol into concentric rings.
     // By Penrose (1959), the apparent disk of a sphere is an EXACT circle centered on `obs_center`
-    // with f64-computed half-angle `apparent_rad` — keeping Sol razor-smooth even at gamma = 10^9!
+    // with f64-computed half-angle `apparent_rad` — keeping Sol razor-smooth even at gamma = 10^9.
     let ultra_gamma_penrose = dot(uniforms.aber_rapidity_and_inside.xyz, uniforms.aber_rapidity_and_inside.xyz) > 100.0
         && h_sol > 0.0
         && apparent_rad > 1e-5;
@@ -132,14 +132,14 @@ fn fragment(
     );
 
     // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
-    // pinpoint star PSF (<= 0.0009 rad, ~5 AU and beyond) so Sol shrinks naturally as you leave the inner system!
+    // pinpoint star PSF (<= 0.0009 rad, ~5 AU and beyond) so Sol shrinks naturally as you leave the inner system.
     let far_t = 1.0 - smoothstep(0.0009, 0.0028, apparent_rad);
     let psf_u = obs_perp / max(psf_rad, 1e-4);
     let core_psf = select(0.0, exp(-2.85 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
     // Physical CIE inverse-square corneal/lens diffraction glow around blazing stars (Sol & Star S2):
     // stays crisp and tight around the pinpoint core from afar, and hugs the resolved photosphere limb
     // closely at near range (where the real 3D volumetric `SolarCorona` + HDR Bloom take over so the star
-    // looks incandescent and razor-sharp rather than a diffuse cloud!), turning off under [K] Solar Filter!
+    // looks incandescent and razor-sharp rather than a diffuse cloud), turning off under [K] Solar Filter.
     let glare_amp = uniforms.atmo_radii_and_active.w;
     var optical_glare = 0.0;
     if glare_amp > 0.001 && obs_cos > 0.0 {
@@ -188,7 +188,7 @@ fn fragment(
     let limb_dark = 0.58 + 0.42 * pow(ndotv, 0.45);
     let disk_detail = select(0.0, select(granule, 1.0, ultra_gamma_penrose) * limb_dark, hit_disk);
 
-    // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`)!
+    // 3. Per-pixel 16-band CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`).
     let d_sr = doppler_from_rest_dir(
         rest_dir,
         uniforms.flight_dir_and_beta.xyz,
@@ -202,7 +202,7 @@ fn fragment(
     // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening when viewing Sol through
     //     a foreground planet's atmosphere (Terra, Mars, Venus, Titan, Uranus, Neptune).
     //     Pre-compensates AtmosphereShellMaterial's scalar `dst * luma(T)` blend so the final
-    //     composited pixel equals exact per-channel RGB Beer-Lambert radiative transfer `inscatter + sol * T`!
+    //     composited pixel equals exact per-channel RGB Beer-Lambert radiative transfer `inscatter + sol * T`.
     if uniforms.atmo_radii_and_active.z > 0.5 {
         let atmo_t = eval_ray_atmosphere_transmittance(
             atmo_transmittance_tex,
@@ -226,10 +226,10 @@ fn fragment(
 
     // Premultiplied compositing (`final = out.rgb + dst * (1 - out.a)`):
     // - On the true physical 696,340 km solar disk (`hit_disk == true`): `alpha = 1.0` (100% opaque
-    //   star occluding background sky/CMB, writing exact Reversed-Z depth so planets eclipse Sol!).
+    //   star occluding background sky/CMB, writing exact Reversed-Z depth so planets eclipse Sol).
     // - On the far-field optical diffraction PSF halo (`hit_disk == false`): `alpha = 0.0` (100% pure
-    //   additive starlight!) and `out.depth = 0.0` (NEVER punches a black depth hole out of the bright
-    //   CMB behind it, while foreground planets in Opaque3d still cleanly eclipse it via GreaterEqual!).
+    //   additive starlight) and `out.depth = 0.0` (NEVER punches a black depth hole out of the bright
+    //   CMB behind it, while foreground planets in Opaque3d still cleanly eclipse it via GreaterEqual).
     let psf_contrib = core_psf * far_t + optical_glare;
     let detail = select(psf_contrib, max(disk_detail, psf_contrib), hit_disk);
     let alpha = select(0.0, 1.0, hit_disk);

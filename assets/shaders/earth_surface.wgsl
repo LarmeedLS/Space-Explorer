@@ -160,7 +160,7 @@ fn fragment(
     let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow
-    // BEFORE discarding so Naga validates cleanly and antimeridian/limb mipmaps stay artifact-free!
+    // BEFORE discarding so Naga validates cleanly and antimeridian/limb mipmaps stay artifact-free.
     // Includes exact Terrell-Penrose differential retarded-time spin lag `d_phi = -(omega/c) * (t_hit - t_ref)`
     let N_geom = hit.normal_near;
     let n_local_raw = normalize(quat_rotate(earth.inv_rot_quat, N_geom));
@@ -205,7 +205,7 @@ fn fragment(
     let normal_xy = mix(surf_data.rg, flat_n, ocean_mask);
     let N_surf = perturb_normal(N_geom, earth.planet_north_and_pad.xyz, normal_xy);
 
-    // 4. Physical Solar Day Geometry & Gated Texture Fetches (skip 16K night_tex on day side & 8K cloud shadow on night side!)
+    // 4. Physical Solar Day Geometry & Gated Texture Fetches (skip 16K night_tex on day side & 8K cloud shadow on night side)
     let r_atmo = r_earth + 100000.0;
     let ndotl_geom = dot(N_geom, sun_dir);
     let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
@@ -253,7 +253,7 @@ fn fragment(
         thermal_pixel = spectral_planet_thermal_rgb(t_local, d_pixel) * visor_tint;
     }
 
-    // Cloud density directly overhead & slightly parallax-shifted opposite Sol (gated to pixels that use them!)
+    // Cloud density directly overhead & slightly parallax-shifted opposite Sol (gated to pixels that use them)
     let cloud_uv = vec2<f32>(uv.x + cloud_offset, uv.y);
     var cloud_here = 0.0;
     if (ocean_mask > 0.0 && ndotl_geom > -0.08) || night_mask > 0.0 {
@@ -276,7 +276,7 @@ fn fragment(
     let cloud_shadow_floor = mix(0.38, 0.56, ocean_mask);
     let cloud_shadow = mix(1.0, cloud_shadow_floor, cloud_shadow_density * smoothstep(-0.02, 0.25, ndotl_geom));
 
-    // Precomputed noon solar transmittance (zero per-pixel LUT fetch!) + night-gated solar transmittance LUT
+    // Precomputed noon solar transmittance (zero per-pixel LUT fetch) + night-gated solar transmittance LUT
     let t_noon = max(earth.t_noon_and_pad.xyz, vec3<f32>(0.05));
     var t_sun_raw = vec3<f32>(0.0);
     var sun_trans_col = vec3<f32>(0.0);
@@ -307,7 +307,7 @@ fn fragment(
         * eclipse_rgb * doppler_visor * sun_scale;
 
     // Physical Fresnel ocean sky reflection tinted by real solar transmittance (aerial perspective is now
-    // computed purely in `earth_atmosphere.wgsl` via physical optical depth — zero duplicate fake haze!)
+    // computed purely in `earth_atmosphere.wgsl` via physical optical depth — zero duplicate fake haze)
     var ocean_sky_reflect = vec3<f32>(0.0);
     if ocean_mask > 0.0 && day_sky_vis > 0.0 {
         let one_minus_ndotv = max(1.0 - ndotv, 0.0);
@@ -325,7 +325,7 @@ fn fragment(
     let spec_lit = sun_trans_col * doppler_visor * (ocean_spec * sun_scale);
     let day_contrib = land_lit + spec_lit + ocean_subsurface + ocean_sky_reflect + ambient;
 
-    // 7. Night-Side City Lights (16K night_tex strictly gated to night/terminator pixels!)
+    // 7. Night-Side City Lights (16K night_tex strictly gated to night/terminator pixels)
     var city_contrib = vec3<f32>(0.0);
     if night_mask > 0.0 {
         let night_raw = textureSampleGrad(night_tex, night_sampler, uv, grad_x, grad_y).rgb;
@@ -336,7 +336,7 @@ fn fragment(
             * white_doppler;
     }
 
-    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2) — spectral math ONLY inside cone!
+    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2) — spectral math ONLY inside cone.
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
     if bow_active || belly_active {

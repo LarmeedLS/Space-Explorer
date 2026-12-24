@@ -198,7 +198,7 @@ fn main() {
         // Truly windowless real-GPU mode (works identically on Wayland, X11, Windows & CI):
         // disables WinitPlugin so zero OS window is ever created, drives frames via
         // ScheduleRunnerPlugin, and renders Camera 0 + Camera 1 onto a real 1280x720 Vulkan
-        // off-screen RenderTarget::Image!
+        // off-screen RenderTarget::Image.
         app.add_plugins((
             DefaultPlugins
                 .set(LogPlugin {
@@ -255,7 +255,7 @@ fn main() {
         .add_plugins(crate::relativity::RelativisticShadersPlugin)
         // Custom GPU Unified Relativistic Sky, Geodesic & Ray-Traced Celestial Material Plugins
         // (`prepass_enabled: false` + `shadows_enabled: false`: zero lights cast shadows & no prepass is used,
-        // avoiding unused per-frame render-phase extraction & pipeline hooks!)
+        // avoiding unused per-frame render-phase extraction & pipeline hooks)
         .add_plugins(MaterialPlugin::<crate::stars::UnifiedSkyFlatMaterial> {
             prepass_enabled: false,
             shadows_enabled: false,
@@ -317,7 +317,7 @@ fn main() {
             shadows_enabled: true,
             ..default()
         })
-        // Step 5 General Relativity gravitational time dilation, tidal gradient & wormhole portal state
+        // General Relativity gravitational time dilation, tidal gradient, and wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()
         // Lightweight FPS & hardware resource benchmark telemetry (`/tmp/space-perf.txt`)

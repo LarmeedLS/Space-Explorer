@@ -27,7 +27,7 @@ pub fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
 
 /// Error-free double-double displacement accumulation `(hi, lo) += dx`.
 /// Preserves sub-nanometer displacement precision even at kilolight-year coordinates
-/// (e.g. Gaia BH1 at 1,558 ly ≈ 1.474e19 m where raw `f64` ULP is 2,048 meters!),
+/// (e.g. Gaia BH1 at 1,558 ly ≈ 1.474e19 m where raw `f64` ULP is 2,048 meters),
 /// preventing slow-motion (`0.005x`) position freezing and ULP quantization jumps.
 #[inline]
 pub fn add_compensated_dvec3(hi: &mut DVec3, lo: &mut DVec3, dx: DVec3) {
@@ -46,7 +46,7 @@ pub fn add_compensated_dvec3(hi: &mut DVec3, lo: &mut DVec3, dx: DVec3) {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct UniversalPositionResidual(pub DVec3);
 
-/// Error-free Knuth TwoSum for `DVec3`: returns `(hi, lo)` such that `hi + lo == a + b` to 106 bits!
+/// Error-free Knuth TwoSum for `DVec3`: returns `(hi, lo)` such that `hi + lo == a + b` to 106 bits.
 #[inline]
 pub fn two_sum_dvec3(a: DVec3, b: DVec3) -> (DVec3, DVec3) {
     let (hx, lx) = two_sum_f64(a.x, b.x);
@@ -218,7 +218,7 @@ pub fn calculate_uv_sphere_sagitta_drop(local_dir: DVec3, radius: f64) -> f64 {
 ///    - Combined with Reversed-Z 32-bit float depth and astronomical far plane (1.0e16 m ~ 1.05 ly),
 ///      depth buffer precision is monotonic and uniform across 16 orders of magnitude.
 ///    - Completely eliminates artificial mesh scaling, flattening, and depth inversions.
-/// Computes the smooth landing-skid belly clearance shift (ZERO UV-sphere polygon sagitta!)
+/// Computes the smooth landing-skid belly clearance shift (ZERO UV-sphere polygon sagitta)
 /// for any analytically ray-traced spherical or triaxial-ellipsoid celestial body.
 /// Shared between `floating_origin_system` and `celestial_optics_system` so proxy & ray-traced
 /// surfaces stay 100% flush with the Corvette's landing skids (-13.95 m) everywhere on the globe.
@@ -322,9 +322,9 @@ pub fn floating_origin_system(
         if let Some(body) = celestial {
             let is_landed_on_this_body = shuttle.landed_body == Some(entity);
 
-            // Step 2 & Step 3: Per-pixel relativistic ray-traced celestial bodies (Sol, Terra, all ~38
+            // Per-pixel relativistic ray-traced celestial bodies (Sol, Terra, all ~38
             // planets/moons/triaxial ellipsoids, rings & atmospheres) use an exact Penrose bounding proxy
-            // sphere (with ZERO UV-sphere polygon sagitta!) while their fragment shaders un-aberrate
+            // sphere (with ZERO UV-sphere polygon sagitta) while their fragment shaders un-aberrate
             // every pixel ray and intersect the true 1:1 analytical geometry.
             let rt_envelope_mult = raytraced_opt
                 .map(|rt| rt.envelope_multiplier)
@@ -384,7 +384,7 @@ pub fn floating_origin_system(
 
                 let (max_r, r_envelope) = if let Some(geom) = compact_geom {
                     // Use live custom-c Schwarzschild/lensing geometry so lowering `c` NEVER clips
-                    // a Black Hole, its Einstein ring, or a Neutron Star against a stale static proxy!
+                    // a Black Hole, its Einstein ring, or a Neutron Star against a stale static proxy.
                     (geom.solid_r, geom.bound_r * 1.04)
                 } else {
                     let base_r = bvh_opt
@@ -395,7 +395,7 @@ pub fn floating_origin_system(
                 };
                 // Aim transform.translation dead-center on the ACTUAL solid body's Penrose disk
                 // (never jumping to un-aberrated rest direction when entering Sol's 1.40x corona,
-                // Saturn's 2.42x rings, or a planet's atmosphere envelope!), while sizing the proxy
+                // Saturn's 2.42x rings, or a planet's atmosphere envelope), while sizing the proxy
                 // bounding cone to strictly enclose the full outer envelope around `penrose_dir`.
                 let (penrose_dir, _) = crate::relativity::exact_penrose_bounding_cone(
                     max_r,
@@ -414,13 +414,13 @@ pub fn floating_origin_system(
 
                 const MAX_RENDER_DIST_M: f64 = 1.0e15;
                 // Switch to the full-viewport back-face interior shell above 58° apparent angular
-                // radius (sin(58° * 1.06) = 0.88 < 0.92 clamp!) so rapidly receding stars/planets
-                // stretched by SR aberration (e.g. Star S2 at 0.16 AU, 0.96c -> 70°!) NEVER clip
-                // against the proxy sphere's low-poly silhouette!
+                // radius (sin(58° * 1.06) = 0.88 < 0.92 clamp) so rapidly receding stars/planets
+                // stretched by SR aberration (e.g. Star S2 at 0.16 AU, 0.96c -> 70°) NEVER clip
+                // against the proxy sphere's low-poly silhouette.
                 let outside_proxy =
                     dist.min(body_dist) > r_envelope * 1.08 && alpha_bound < 58.0_f64.to_radians();
                 // Keep interior back-face proxy shells strictly inside `far = 1.0e16` even if custom `c`
-                // makes `r_envelope` astronomically huge!
+                // makes `r_envelope` astronomically huge.
                 let render_dist = if outside_proxy {
                     dist.min(MAX_RENDER_DIST_M)
                 } else {
@@ -432,7 +432,7 @@ pub fn floating_origin_system(
                 const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
                 let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
                     // Far-field optical diffraction PSF & CIE glare footprint ONLY while within
-                    // real naked-eye visibility (Sol: < 75 ly; 7 R_sol B0V Star S2 M_V=-2.5: < 2,500 ly)!
+                    // real naked-eye visibility (Sol: < 75 ly; 7 R_sol B0V Star S2 M_V=-2.5: < 2,500 ly).
                     let is_super_luminous_star = body.physical_radius > 1.5e9;
                     let max_vis_ly = if is_super_luminous_star { 2_500.0 } else { 75.0 };
                     let glare_reach_m = if is_super_luminous_star {
@@ -442,7 +442,7 @@ pub fn floating_origin_system(
                     };
                     if dist < glare_reach_m {
                         // Room for smooth CIE optical diffraction glare veil both far (0.026 rad)
-                        // and close up (`2.85 * apparent_rad` up to 0.25 rad) without proxy clipping!
+                        // and close up (`2.85 * apparent_rad` up to 0.25 rad) without proxy clipping.
                         let close_glare_pad = (alpha_prime_env * 2.15).min(0.25);
                         0.026_f64.max(close_glare_pad)
                     } else if dist < max_vis_ly * LIGHT_YEAR_M {
@@ -452,9 +452,9 @@ pub fn floating_origin_system(
                     }
                 } else if is_luminous_neutron_star {
                     // RX J1856.5-3754 (M_V = +20.1 -> naked-eye limit m_V = +6.5 at ~30 AU):
-                    // - Beyond 30 AU (incl. 401 ly!): physically invisible to naked eyes (NO artificial ball!)
+                    // - Beyond 30 AU (incl. 401 ly): physically invisible to naked eyes (NO artificial ball)
                     // - Within 30 AU: crisp pinpoint PSF (0.0052 rad)
-                    // - Inside 40,000 km (> 11x Earth midday Sun!): allow room for real CIE 1/theta^2 optical glare!
+                    // - Inside 40,000 km (> 11x Earth midday Sun): allow room for real CIE 1/theta^2 optical glare.
                     if dist < 40_000_000.0 {
                         let glare_t = (1.0 - dist / 40_000_000.0).clamp(0.0, 1.0);
                         0.0052 + 0.14 * glare_t * glare_t
@@ -474,7 +474,7 @@ pub fn floating_origin_system(
                 } else {
                     // Close to body, inside lensing envelope/horizon/atmosphere/rings/corona, or wide
                     // receding relativistic cone: expand proxy past camera so back-faces cover 100% of
-                    // the viewport while staying strictly inside the `1.0e16` far clip plane!
+                    // the viewport while staying strictly inside the `1.0e16` far clip plane.
                     (render_dist * 1.35).max(1_000.0).min(1.5e14)
                 };
 
@@ -579,7 +579,7 @@ pub fn floating_origin_system(
                     let smooth_blend = t * t * (3.0 - 2.0 * t);
                     // The shuttle model spans 27.9m in height, with its belly / landing skids at -13.95m
                     // along its local -Y axis (aligned to -world_surf_normal). Pushing the ground plane
-                    // along -world_surf_normal keeps the skids flush on sloped ellipsoids and crater walls!
+                    // along -world_surf_normal keeps the skids flush on sloped ellipsoids and crater walls.
                     let clearance = crate::flight::SHUTTLE_BELLY_CLEARANCE + footprint_margin;
                     (to_shuttle_normal * sagitta - world_surf_normal * clearance) * smooth_blend
                 } else {
@@ -862,7 +862,7 @@ mod tests {
             .id();
 
         // 1. Landed at Corsica (42N, 9E): legacy UV-sphere had ~50-150 m sagitta,
-        //    but ray-traced Terra has ZERO sagitta — only exact -13.95 m belly clearance!
+        //    but ray-traced Terra has ZERO sagitta — only exact -13.95 m belly clearance.
         let phi = 42.0_f64.to_radians();
         let lam = 9.0_f64.to_radians();
         let corsica_normal = DVec3::new(phi.cos() * lam.cos(), phi.sin(), -phi.cos() * lam.sin()).normalize();
@@ -969,7 +969,7 @@ mod tests {
             .id();
 
         // 1. Receding from Sol at 0.99c from 5 R_sol:
-        //    Penrose expansion blows Sol's apparent radius past the Case B threshold (NO 3.5x cap!),
+        //    Penrose expansion blows Sol's apparent radius past the Case B threshold (NO 3.5x cap),
         //    so floating_origin_system MUST switch Sol's proxy to Case B enclosing sphere.
         let mut rel_state = crate::relativity::RelativisticState::default();
         rel_state.rapidity = DVec3::new(0.0, 0.0, -(0.99_f64.atanh())); // flying -Z away from Sol at +Z
@@ -997,7 +997,7 @@ mod tests {
 
         // 1b. Flying past Sol at 97.73% c INSIDE Sol's 1.40x corona envelope (dist = 917,425 km < 974,876 km):
         //     `transform.translation` (HUD apparent reticle) MUST stay aimed at Sol's aberrated visible disk
-        //     center (pulled forward toward flight direction), NEVER snapping back to un-aberrated rest direction!
+        //     center (pulled forward toward flight direction), NEVER snapping back to un-aberrated rest direction.
         {
             let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
             // Sol is 917,425 km to our left (-X) while we fly forward (-Z) at 97.73% c
@@ -1018,7 +1018,7 @@ mod tests {
         );
 
         // 2. Landed on sloped mid-latitude of triaxial Haumea:
-        //    ZERO polygon sagitta — proxy center shifts strictly along Haumea's true ellipsoid surface normal by -13.95 m!
+        //    ZERO polygon sagitta — proxy center shifts strictly along Haumea's true ellipsoid surface normal by -13.95 m.
         let local_dir = DVec3::new(0.6, 0.7, 0.387_298_334_6).normalize();
         let surf_r = haumea_ell.surface_radius_in_local_dir(local_dir);
         let local_n = haumea_ell.surface_normal_in_local_dir(local_dir);
@@ -1059,9 +1059,9 @@ mod tests {
 
     #[test]
     fn test_kilolightyear_compensated_position_precision_no_ulp_freeze() {
-        // At Gaia BH1 (1,558 ly ≈ 1.474e19 m), raw IEEE f64 ULP is 2,048 meters!
-        // A ship drifting at 0.005x slow-mo moves only ~0.05 m .. 300 m per 165 Hz frame.
-        // Without Knuth TwoSum compensation, `hi += dx` rounds completely to ZERO every frame!
+        // At Gaia BH1 (1,558 ly ≈ 1.474e19 m), raw IEEE f64 ULP is 2,048 meters.
+        // A ship drifting at 0.005x slow-mo moves only ~0.05 m .. 300 m per high-FPS frame.
+        // Without Knuth TwoSum compensation, `hi += dx` rounds completely to ZERO every frame.
         let gaia_bh1_pos = DVec3::new(1.474e19, -5.2e18, 9.1e18);
         let initial_offset = DVec3::new(0.0, 0.0, 4_421_600.0); // 4,421.6 km away
         let mut ship_hi = gaia_bh1_pos + initial_offset;
@@ -1122,7 +1122,7 @@ mod tests {
         );
 
         // 1. Spawn Shuttle beyond 1 ly (must NOT receive UniversalPositionResidual — uses shuttle.position_residual)
-        let sgra_pos = DVec3::new(-1.38e19, -2.47e19, 2.51e20); // ~26.7 kly (raw f64 ULP ~ 56 km!)
+        let sgra_pos = DVec3::new(-1.38e19, -2.47e19, 2.51e20); // ~26.7 kly (raw f64 ULP ~ 56 km)
         let shuttle_ent = app
             .world_mut()
             .spawn((
@@ -1174,7 +1174,7 @@ mod tests {
             .id();
         let moon_orbit = KeplerOrbit::circular(
             Some(planet_ent),
-            10_000_000.0, // 10,000 km orbit — smaller than raw 56 km ULP if uncompensated!
+            10_000_000.0, // 10,000 km orbit — smaller than raw 56 km ULP if uncompensated.
             0.0,
             50_000.0,
             0.0,
@@ -1193,7 +1193,7 @@ mod tests {
             ))
             .id();
 
-        // Frame 1 inserts UniversalPositionResidual via Commands; Frame 2 populates exact 106-bit residuals!
+        // Frame 1 inserts UniversalPositionResidual via Commands; Frame 2 populates exact 106-bit residuals.
         app.update();
         app.update();
 
@@ -1213,7 +1213,7 @@ mod tests {
         );
 
         // Verify 106-bit relative vector between exomoon and exoplanet at 26.7 kly matches exact
-        // analytical Kepler offset to < 1 mm despite raw f64 ULP being ~56,000 meters!
+        // analytical Kepler offset to < 1 mm despite raw f64 ULP being ~56,000 meters.
         let p_hi = app.world().get::<UniversalPosition>(planet_ent).unwrap().0;
         let p_lo = app.world().get::<UniversalPositionResidual>(planet_ent).unwrap().0;
         let m_hi = app.world().get::<UniversalPosition>(moon_ent).unwrap().0;
@@ -1227,7 +1227,7 @@ mod tests {
             err_m
         );
 
-        // Now move local_probe past 1 ly and verify it auto-attaches on the very next update!
+        // Now move local_probe past 1 ly and verify it auto-attaches on the very next update.
         app.world_mut()
             .get_mut::<UniversalPosition>(local_probe)
             .unwrap()

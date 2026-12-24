@@ -1318,7 +1318,7 @@ pub fn planet_distance_texture_streaming_system(
 
         match (streamable.current_tier, desired_tier) {
             (PlanetLodTier::LowRes, PlanetLodTier::HighRes) => {
-                // Needs promotion!
+                // Needs promotion.
                 let aux_stems = auxiliary_texture_stems_for(streamable.texture_path.as_ref());
                 // Fast-Path: If full pyramid is resident in CPU RAM cache, promote immediately in ~2ms (zero disk I/O, zero decode, zero MipsGen)
                 if ram_cache.enabled {
@@ -1343,7 +1343,7 @@ pub fn planet_distance_texture_streaming_system(
                                     demote_image_to_cap(image, quality_config.max_texture_dimension);
                                 }
                                 // Queue auxiliary high-res maps (e.g. Terra's 16K night/surface + 8K clouds) for staggered
-                                // 1-per-100ms RAM restoration so Vulkan doesn't stall uploading ~580 MB in one frame!
+                                // 1-per-100ms RAM restoration so Vulkan doesn't stall uploading ~580 MB in one frame.
                                 for aux_stem in aux_stems {
                                     let aux_path = resolve_planet_texture_path(aux_stem);
                                     if !streaming.pending_ram_aux.iter().any(|p| p == &aux_path) {
@@ -1394,7 +1394,7 @@ pub fn planet_distance_texture_streaming_system(
                 }
             }
             (PlanetLodTier::HighRes, PlanetLodTier::LowRes) => {
-                // Needs demotion!
+                // Needs demotion.
                 let demote_start = std::time::Instant::now();
                 let aux_stems = auxiliary_texture_stems_for(streamable.texture_path.as_ref());
                 // Find exact target asset ID using immutable iter() to avoid dirtying other textures in Assets<Image>
