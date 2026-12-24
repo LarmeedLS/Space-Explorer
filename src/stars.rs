@@ -92,6 +92,8 @@ pub struct UnifiedSkyFlatMaterial {
     pub star_entries: Handle<ShaderStorageBuffer>,
     #[storage(3, read_only)]
     pub star_mip_texels: Handle<ShaderStorageBuffer>,
+    #[texture(4, sample_type = "float", filterable = false)]
+    pub planck_lut: Handle<Image>,
 }
 
 impl Material for UnifiedSkyFlatMaterial {
@@ -153,6 +155,8 @@ pub struct UnifiedSkyCurvedMaterial {
     pub star_entries: Handle<ShaderStorageBuffer>,
     #[storage(3, read_only)]
     pub star_mip_texels: Handle<ShaderStorageBuffer>,
+    #[texture(4, sample_type = "float", filterable = false)]
+    pub planck_lut: Handle<Image>,
 }
 
 impl Material for UnifiedSkyCurvedMaterial {
@@ -419,6 +423,8 @@ pub fn cmb_local_doppler_factor(
 pub struct RelativisticStarMaterial {
     #[uniform(0)]
     pub uniform_data: StarfieldUniformData,
+    #[texture(1, sample_type = "float", filterable = false)]
+    pub planck_lut: Handle<Image>,
 }
 
 /// 64-byte uniform buffer sent to GPU every frame (updated in-place via queue.write_buffer)
@@ -1578,6 +1584,7 @@ pub fn spawn_unified_sky(
     curved_materials: &mut ResMut<Assets<UnifiedSkyCurvedMaterial>>,
     star_materials: &mut ResMut<Assets<RelativisticStarMaterial>>,
     storage_buffers: &mut ResMut<Assets<ShaderStorageBuffer>>,
+    planck_lut: &crate::relativity::PlanckSpectralLut,
 ) -> StarCatalogGpuBuffers {
     let catalog = build_3d_galaxy_star_catalog();
     info!(
@@ -1612,6 +1619,7 @@ pub fn spawn_unified_sky(
         star_cells: gpu_buffers.star_cells.clone(),
         star_entries: gpu_buffers.star_entries.clone(),
         star_mip_texels: gpu_buffers.star_mip_texels.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
     commands.spawn((
         UnifiedSkyFlatDome,
@@ -1644,6 +1652,7 @@ pub fn spawn_unified_sky(
             atmo_up_and_air: Vec4::ZERO,
             atmo_sun_and_pad: Vec4::ZERO,
         },
+        planck_lut: planck_lut.image.clone(),
     });
     commands.spawn((
         ProceduralStarfield,
@@ -1666,6 +1675,7 @@ pub fn spawn_unified_sky(
         star_cells: gpu_buffers.star_cells.clone(),
         star_entries: gpu_buffers.star_entries.clone(),
         star_mip_texels: gpu_buffers.star_mip_texels.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
     commands.spawn((
         UnifiedSkyCurvedDome,
@@ -1704,6 +1714,7 @@ pub fn spawn_unified_sky(
             atmo_up_and_air: Vec4::ZERO,
             atmo_sun_and_pad: Vec4::ZERO,
         },
+        planck_lut: planck_lut.image.clone(),
     });
     commands.spawn((
         NuclearStarCluster {

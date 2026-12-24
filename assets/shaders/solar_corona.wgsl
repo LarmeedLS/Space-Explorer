@@ -8,7 +8,11 @@
     apply_wigner_quat,
     body_rest_t_to_univ_depth,
 }
-#import space_explorer::spectral::spectral_solar_blackbody_chroma
+#import space_explorer::spectral::{
+    spectral_planck_lut_coords,
+    spectral_planck_lut_resolve,
+    spectral_star_hdr_from_lut,
+}
 #import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
 
 struct SolarCoronaUniform {
@@ -48,6 +52,15 @@ struct CoronaFragOut {
 @group(2) @binding(0) var<uniform> uniforms: SolarCoronaUniform;
 @group(2) @binding(1) var atmo_transmittance_tex: texture_2d<f32>;
 @group(2) @binding(2) var atmo_transmittance_sampler: sampler;
+@group(2) @binding(3) var planck_lut: texture_2d<f32>;
+
+fn sample_planck_lut_local(temp_k: f32) -> vec4<f32> {
+    let cf = spectral_planck_lut_coords(temp_k);
+    let idx = i32(cf.x);
+    let s0 = textureLoad(planck_lut, vec2<i32>(idx, 0), 0);
+    let s1 = textureLoad(planck_lut, vec2<i32>(idx + 1, 0), 0);
+    return spectral_planck_lut_resolve(s0, s1, temp_k, cf.y);
+}
 
 @fragment
 fn fragment(
@@ -121,7 +134,7 @@ fn fragment(
         discard;
     }
 
-    // 3. Per-pixel CIE 1931 Planck blackbody Doppler (exact SR * GR `g_emit * g_obs`) matching photosphere
+    // 3. Per-pixel 4 KB CIE 1931 Planckian LUT + exact Liouville specific-intensity scaling (matching sun.wgsl 1:1!)
     let d_sr = doppler_from_rest_dir(
         rest_dir,
         uniforms.flight_dir_and_beta.xyz,
@@ -130,32 +143,11 @@ fn fragment(
     );
     let g_grav = select(1.0, max(uniforms.doppler_params.z, 1e-4), uniforms.doppler_params.z > 0.0);
     let d_pixel = d_sr * g_grav;
-    var corona_hdr = uniforms.hdr_color.rgb;
-    {
-        let t_eff = d_pixel * rest_temp_k;
-        if t_eff < 300.0 {
-            discard;
-        }
-        let base_peak = max(corona_hdr.r, max(corona_hdr.g, max(corona_hdr.b, 1e-5)));
-        let chroma = spectral_solar_blackbody_chroma(corona_hdr / base_peak, t_eff, d_pixel, 0.0);
-        var beaming = 1.0;
-        if d_pixel < 1.0 {
-            beaming = clamp(d_pixel * d_pixel * d_pixel * smoothstep(300.0, 1600.0, t_eff), 0.0, 1.0);
-        } else {
-            beaming = clamp(pow(d_pixel, 1.25), 1.0, 3.5);
-        }
-        // Mirror `sun.wgsl`: gate sapphire-blue saturation ramp on actual relativistic blueshift (`d_pixel > 1.0`)
-        // with C1-smooth `shift_t` so hot B0V stars like Star S2 (28,500 K) NEVER snap dim/blue at 30 km/s!
-        var final_chroma = chroma;
-        var final_peak = base_peak * beaming;
-        if d_pixel > 1.0 && t_eff > 6500.0 {
-            let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
-            let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
-            let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
-            final_chroma = mix(final_chroma, vec3<f32>(0.14, 0.42, 1.0), blue_t);
-            final_peak = mix(final_peak, min(final_peak, max(base_peak * 2.2, 32.0)), blue_t);
-        }
-        corona_hdr = final_chroma * final_peak;
+    let s_rest = sample_planck_lut_local(rest_temp_k);
+    let s_eff = sample_planck_lut_local(max(d_pixel, 0.0) * rest_temp_k);
+    var corona_hdr = spectral_star_hdr_from_lut(uniforms.hdr_color.rgb, 0.0, rest_temp_k, d_pixel, s_rest, s_eff, 2.6, 28.0);
+    if max(corona_hdr.r, max(corona_hdr.g, corona_hdr.b)) <= 1e-6 {
+        discard;
     }
 
     // 3b. Exact per-pixel Bruneton/Hillaire RGB atmospheric reddening for Sol's corona

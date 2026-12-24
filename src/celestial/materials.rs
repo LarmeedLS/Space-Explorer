@@ -275,6 +275,8 @@ mod solar_materials {
         #[texture(3)]
         #[sampler(4)]
         pub atmo_transmittance_lut: Handle<Image>,
+        #[texture(5, sample_type = "float", filterable = false)]
+        pub planck_lut: Handle<Image>,
     }
 
     impl Material for SolarPhotosphereMaterial {
@@ -340,6 +342,8 @@ mod solar_materials {
         #[texture(1)]
         #[sampler(2)]
         pub atmo_transmittance_lut: Handle<Image>,
+        #[texture(3, sample_type = "float", filterable = false)]
+        pub planck_lut: Handle<Image>,
     }
 
     impl Material for SolarCoronaMaterial {

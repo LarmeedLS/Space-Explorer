@@ -637,6 +637,7 @@ mod tests {
             .init_asset::<crate::bvh::BvhMeshRaytraceMaterial>()
             .init_asset::<bevy::render::storage::ShaderStorageBuffer>()
             .init_resource::<AtmosphereLutBank>()
+            .init_resource::<crate::relativity::PlanckSpectralLut>()
             .init_resource::<StartupLoadingTracker>()
             .init_resource::<RealTimeEpoch>()
             .init_resource::<RelativisticConfig>()

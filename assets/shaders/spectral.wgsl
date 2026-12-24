@@ -97,6 +97,12 @@ const PLANCK_BAND_LUT: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
 const BB_LOG2_MIN: f32 = 8.22881869;
 const BB_LOG2_INV_SPAN: f32 = 6.82243000;
 const BB_RJ_CHROM_RG: vec2<f32> = vec2<f32>(0.167998, 0.250832);
+// Phase 3 / Step 3.2: 256 x 1 Rgba32Float (4 KB VRAM) CIE 1931 Planckian Chromaticity + Log Visible Luminance LUT
+const PLANCK_LUT_T_MIN: f32 = 300.0;
+const PLANCK_LUT_T_MAX: f32 = 200000.0;
+const PLANCK_LUT_LOG2_MIN: f32 = 8.22881869;
+const PLANCK_LUT_INV_LOG2_SPAN: f32 = 27.18309026;
+const PLANCK_RJ_PEAK_RGB: vec3<f32> = vec3<f32>(0.289069, 0.431598, 1.0);
 const BLACKBODY_CHROM_LUT: array<vec2<f32>, 65> = array<vec2<f32>, 65>(
     vec2<f32>(0.724809, 0.275191), vec2<f32>(0.825977, 0.174023), vec2<f32>(0.898803, 0.101197), vec2<f32>(0.949862, 0.050138),
     vec2<f32>(0.984442, 0.015558), vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000), vec2<f32>(1.000000, 0.000000),
@@ -344,10 +350,10 @@ fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) ->
         }
         return spectral_rgb * clamp(beaming * ir_fade, 0.0, 1.0);
     } else {
-        // Exact D^3 beaming up to 6.0x (D ~ 1.817), then smooth logarithmic growth so
-        // blueshifted planets stay brighter than rest frame without ACES whitewash.
-        let beam_cap = 6.0 + 1.8 * log(max(d / 1.8171206, 1.0));
-        return spectral_rgb * clamp(beaming, 1.0, beam_cap);
+        // Exact D^3 beaming through our unified C∞ highlight shoulder so blueshifted planets
+        // brighten monotonically without ACES whitewash or discontinuous clamp corners.
+        let shouldered = spectral_highlight_shoulder(beaming, 4.5, 11.0);
+        return spectral_rgb * shouldered;
     }
 }
 
@@ -554,4 +560,140 @@ fn spectral_solar_blackbody_chroma(
     }
     let shift_blend = clamp(abs(log(max(d_pixel, 1e-4))) * 3.5, 0.0, 1.0);
     return mix(rest_tint, bb_norm, shift_blend);
+}
+
+// =============================================================================
+// PHASE 3 / STEP 3.2: UNIFIED 4 KB CIE 1931 PLANCKIAN LUT & EXACT LIOUVILLE LAW
+// =============================================================================
+
+/// Smooth C∞, strictly monotonic, hue-preserving highlight shoulder mapping unbounded physical
+/// Liouville HDR radiance into ACES/Bloom display range (matches `relativity.rs::spectral_highlight_shoulder`).
+/// - Below `knee`: 100% linear (`y = x`).
+/// - Above `knee`: rational asymptotic rolloff approaching `ceiling` (never dims on stronger blueshift!).
+fn spectral_highlight_shoulder(raw_peak: f32, knee: f32, ceiling: f32) -> f32 {
+    if raw_peak <= knee {
+        return max(raw_peak, 0.0);
+    }
+    let span = max(ceiling - knee, 1e-4);
+    let excess = raw_peak - knee;
+    return knee + (span * excess) / (span + excess);
+}
+
+/// Computes exact log2 lookup index & interpolation fraction for the `256 x 1` `Rgba32Float` (`4 KB` VRAM)
+/// CIE 1931 Planckian LUT (`300 K .. 200,000 K`). Returns `vec2(idx_f, frac)` where `idx_f ∈ [0, 254]`.
+fn spectral_planck_lut_coords(temp_k: f32) -> vec2<f32> {
+    let t = clamp(temp_k, PLANCK_LUT_T_MIN, PLANCK_LUT_T_MAX);
+    let pos = clamp((log2(t) - PLANCK_LUT_LOG2_MIN) * PLANCK_LUT_INV_LOG2_SPAN, 0.0, 254.9999);
+    let idx_f = floor(pos);
+    return vec2<f32>(idx_f, pos - idx_f);
+}
+
+/// Resolves two adjacent `Rgba32Float` LUT texels `(s0, s1)` into exact `(peak_norm_rgb, ln_y_vis_rel_sol)`
+/// across `300 K .. 10^12 K`, applying exact analytic Rayleigh-Jeans continuation above `200,000 K`.
+fn spectral_planck_lut_resolve(s0: vec4<f32>, s1: vec4<f32>, temp_k: f32, frac: f32) -> vec4<f32> {
+    let t = clamp(temp_k, PLANCK_LUT_T_MIN, 1.0e12);
+    if t >= PLANCK_LUT_T_MAX {
+        let f = PLANCK_LUT_T_MAX / t;
+        let rgb = mix(PLANCK_RJ_PEAK_RGB, s1.rgb, f);
+        let ln_y = s1.a + log(t / PLANCK_LUT_T_MAX);
+        return vec4<f32>(rgb, ln_y);
+    }
+    return mix(s0, s1, frac);
+}
+
+/// Astrophotographic CIE 1931 Planckian RGB from a resolved `planck_lut` sample `s_eff`
+/// with continuous Draper Wien infrared rolloff below 1,800 K (for accretion disks, NS crusts, photon rings).
+fn spectral_lut_star_rgb_from_sample(s_eff: vec4<f32>, temp_k: f32, sat_boost: f32) -> vec3<f32> {
+    if temp_k <= PLANCK_LUT_T_MIN {
+        return vec3<f32>(0.0);
+    }
+    let base_rgb = s_eff.rgb;
+    var infrared_fade = 1.0;
+    if temp_k < 1800.0 {
+        let u = clamp(temp_k / 1800.0, 0.0, 1.0);
+        infrared_fade = u * u * (3.0 - 2.0 * u);
+    }
+    let y = dot(base_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat_rgb = max(vec3<f32>(0.0), vec3<f32>(y) + sat_boost * (base_rgb - vec3<f32>(y)));
+    let peak_sat = max(sat_rgb.r, max(sat_rgb.g, max(sat_rgb.b, 1e-4)));
+    return (sat_rgb / peak_sat) * infrared_fade;
+}
+
+/// Unified exact Liouville specific-intensity scaling (`I_nu^obs(nu) = D^3 * I_nu^emit(nu / D) = B_nu(nu, D * T_0)`)
+/// and hue-preserving highlight shoulder shared 1:1 by `sun.wgsl`, `solar_corona.wgsl`, and curved foreground stars
+/// in `unified_sky_common.wgsl`. Pure `vec4` math (zero `OpTypeImage` parameter forwarding!).
+fn spectral_star_hdr_from_lut(
+    base_hdr: vec3<f32>,
+    visor_mode: f32,
+    rest_temp_k: f32,
+    d_pixel: f32,
+    s_rest: vec4<f32>,
+    s_eff: vec4<f32>,
+    ceiling_mult: f32,
+    min_ceiling: f32,
+) -> vec3<f32> {
+    let d_safe = max(d_pixel, 0.0);
+    let t_eff = d_safe * rest_temp_k;
+    if t_eff <= PLANCK_LUT_T_MIN {
+        return vec3<f32>(0.0);
+    }
+    let base_peak = max(base_hdr.r, max(base_hdr.g, max(base_hdr.b, 1e-5)));
+    let rest_tint = base_hdr / base_peak;
+
+    let bb_rest = s_rest.rgb;
+    let bb_eff = s_eff.rgb;
+
+    var chroma = rest_tint;
+    if visor_mode > 1.5 {
+        let blue_breakthrough = smoothstep(0.0, 1.8, log(max(d_safe, 1e-4)));
+        let filter_tint = mix(rest_tint, vec3<f32>(1.0), blue_breakthrough);
+        let rel_bb = bb_eff / max(bb_rest, vec3<f32>(0.05));
+        let eff_bb = mix(rel_bb, bb_eff, blue_breakthrough);
+        let filtered = eff_bb * filter_tint;
+        chroma = filtered / max(max(filtered.r, max(filtered.g, filtered.b)), 1e-4);
+    } else {
+        let shift_blend = clamp(abs(log(max(d_safe, 1e-4))) * 3.5, 0.0, 1.0);
+        chroma = mix(rest_tint, bb_eff, shift_blend);
+    }
+
+    // Exact Liouville visible-band radiance ratio `Y_vis(D * T_0) / Y_vis(T_0)` (`== 1.0` identically at D = 1.0)
+    let liouville_ratio = exp(clamp(s_eff.a - s_rest.a, -45.0, 20.0));
+    let raw_peak = base_peak * liouville_ratio;
+    let knee = max(base_peak * 1.15, 1.0);
+    let ceiling = max(base_peak * ceiling_mult, min_ceiling);
+    let final_peak = spectral_highlight_shoulder(raw_peak, knee, ceiling);
+    return chroma * final_peak;
+}
+
+/// Unified exact CIE 1931 Planckian LUT + temperature-aware Liouville beaming for catalog stars
+/// shared 1:1 by `starfield.wgsl` and `unified_sky_common.wgsl`.
+/// Returns `vec4(shifted_rgb, beaming_multiplier)` — exact identity `(rest_rgb, 1.0)` at D = 1.0!
+fn spectral_catalog_star_hdr_from_lut(
+    rest_rgb: vec3<f32>,
+    rest_temp_k: f32,
+    raw_doppler: f32,
+    s_rest: vec4<f32>,
+    s_eff: vec4<f32>,
+) -> vec4<f32> {
+    let d_safe = max(raw_doppler, 0.0);
+    let t_eff = d_safe * rest_temp_k;
+    if t_eff <= PLANCK_LUT_T_MIN {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
+    let abs_ln_d = abs(log(max(d_safe, 1e-4)));
+    let sat_t = smoothstep(0.0, 0.35, abs_ln_d);
+    let sat_boost = mix(1.0, 1.85, sat_t);
+    let base_rgb = s_eff.rgb;
+    let y = dot(base_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat_rgb = max(vec3<f32>(0.0), vec3<f32>(y) + sat_boost * (base_rgb - vec3<f32>(y)));
+    let peak_sat = max(sat_rgb.r, max(sat_rgb.g, max(sat_rgb.b, 1e-4)));
+    let shifted_rgb = mix(rest_rgb, sat_rgb / peak_sat, smoothstep(0.0, 0.12, abs_ln_d));
+
+    // Exact Liouville visible-band ratio: red dwarfs brighten steeply on approach & vanish fast aft,
+    // while hot O/B supergiants stay visible longer aft and brighten linearly in Rayleigh-Jeans!
+    let liouville = exp(clamp(s_eff.a - s_rest.a, -45.0, 20.0));
+    let shouldered = spectral_highlight_shoulder(liouville, 6.0, 28.0);
+    let ultra_uv_ease = 1.0 / (1.0 + pow(max(d_safe - 1200.0, 0.0) / 2500.0, 1.2));
+    return vec4<f32>(shifted_rgb, shouldered * ultra_uv_ease);
 }

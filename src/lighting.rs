@@ -845,6 +845,8 @@ mod ship_sky_material {
         /// Second-nearest occluder #1
         pub occ1_dir_and_sin_r: Vec4,
         pub occ1_albedo_and_lit: Vec4,
+        /// XYZ = ship 3D offset in light-years relative to active star-catalog bucket origin (smooth 165 Hz parallax!)
+        pub ship_offset_ly: Vec4,
     }
 
     /// `MaterialExtension` adding real per-pixel ray-traced relativistic sky, star catalog, CMB, and

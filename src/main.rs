@@ -324,6 +324,7 @@ fn main() {
         .init_resource::<crate::perf::PerfTelemetryState>()
         // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
         .init_resource::<crate::atmosphere::AtmosphereLutBank>()
+        .init_resource::<crate::relativity::PlanckSpectralLut>()
         // Compact 2048px shadow map for single-cascade real local shadows on ship hull & stations (~8 MB VRAM)
         .insert_resource(bevy::pbr::DirectionalLightShadowMap { size: 2048 })
         // Space vacuum background color

@@ -373,6 +373,7 @@ pub fn spawn_realistic_solar_system(
     earth_surface_materials: &mut ResMut<Assets<EarthSurfaceMaterial>>,
     earth_clouds_materials: &mut ResMut<Assets<EarthCloudsMaterial>>,
     atmo_luts: &crate::atmosphere::AtmosphereLutBank,
+    planck_lut: &crate::relativity::PlanckSpectralLut,
     _star_catalog_gpu: &crate::stars::StarCatalogGpuBuffers,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
@@ -532,6 +533,7 @@ pub fn spawn_realistic_solar_system(
         },
         photosphere_texture: sun_texture.clone(),
         atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
 
     let corona_clear_hdr = sol_corona_visor_base_hdr(CanopyVisorMode::Clear);
@@ -548,6 +550,7 @@ pub fn spawn_realistic_solar_system(
             ..default()
         },
         atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
 
     let sol_entity = commands
@@ -3085,6 +3088,7 @@ pub fn spawn_realistic_solar_system(
         },
         photosphere_texture: sun_texture.clone(),
         atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
     let s2_corona_bb = crate::relativity::blackbody_temperature_to_linear_rgb(28_500.0);
     let s2_corona_hdr = LinearRgba::new(
@@ -3106,6 +3110,7 @@ pub fn spawn_realistic_solar_system(
             ..default()
         },
         atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
     });
     commands
         .spawn((

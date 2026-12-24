@@ -37,6 +37,8 @@ struct ShipSkyReflectionUniform {
     // Second-nearest celestial occluder #1
     occ1_dir_and_sin_r: vec4<f32>,
     occ1_albedo_and_lit: vec4<f32>,
+    // xyz = ship 3D offset in light-years relative to active star-catalog bucket origin (live 165 Hz parallax!)
+    ship_offset_ly: vec4<f32>,
 }
 
 struct GpuStarCell {
@@ -130,10 +132,11 @@ fn sample_reflected_catalog_stars(
     let doppler = min(max(d_refl, 0.001), 24.0);
     let end_i = cell.start + min(cell.count, 32u);
 
+    let ship_off = ship_sky.ship_offset_ly.xyz;
     var acc = vec3<f32>(0.0);
     for (var i = cell.start; i < end_i; i = i + 1u) {
         let s = star_entries[i];
-        let delta_ly = s.pos_rel_and_mag.xyz;
+        let delta_ly = s.pos_rel_and_mag.xyz - ship_off;
         let dist_ly = max(length(delta_ly), 1e-4);
         let s_dir = delta_ly / dist_ly;
         let v_mag = s.pos_rel_and_mag.w + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;

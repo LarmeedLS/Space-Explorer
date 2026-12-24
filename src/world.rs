@@ -399,6 +399,7 @@ pub fn spawn_world(
     mut earth_surface_materials: ResMut<Assets<crate::celestial::EarthSurfaceMaterial>>,
     mut earth_clouds_materials: ResMut<Assets<crate::celestial::EarthCloudsMaterial>>,
     atmo_luts: Res<crate::atmosphere::AtmosphereLutBank>,
+    planck_lut: Res<crate::relativity::PlanckSpectralLut>,
     asset_server: Res<AssetServer>,
     mut loading_tracker: Option<ResMut<crate::ui::StartupLoadingTracker>>,
     epoch: Option<Res<crate::ephemeris::RealTimeEpoch>>,
@@ -481,6 +482,7 @@ pub fn spawn_world(
         &mut unified_curved_materials,
         &mut star_materials,
         &mut storage_buffers,
+        &planck_lut,
     );
 
     // 4. Spawn 1:1 Scale Authentic Solar System at real-world UTC epoch (Default Universe Mode)
@@ -492,6 +494,7 @@ pub fn spawn_world(
         &mut earth_surface_materials,
         &mut earth_clouds_materials,
         &atmo_luts,
+        &planck_lut,
         &star_catalog_gpu,
         &asset_server,
         loading_tracker.as_deref_mut(),
@@ -1217,6 +1220,7 @@ pub fn sun_light_tracking_system(
     >,
     ambient_light: Option<ResMut<AmbientLight>>,
     mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
+    lensing_state: Option<Res<crate::stars::StarCatalogLensingState>>,
 ) {
     let Ok(sol_upos) = sol_query.get_single() else {
         return;
@@ -1667,6 +1671,12 @@ pub fn sun_light_tracking_system(
             let [(occ0_dir_sin, occ0_alb), (occ1_dir_sin, occ1_alb)] =
                 crate::lighting::pack_ship_reflection_occluders(shuttle_upos.0, &refl_candidates);
             let sun_dir_f32 = active_star_dir_rest.as_vec3();
+            let ship_pos_ly = shuttle_upos.0 / crate::gr::LIGHT_YEAR_METERS;
+            let bucket_origin_ly = lensing_state
+                .as_deref()
+                .map(|s| s.last_bucket_origin_ly)
+                .unwrap_or(DVec3::ZERO);
+            let ship_off_ly = (ship_pos_ly - bucket_origin_ly).as_vec3();
             let new_u = crate::lighting::ShipSkyReflectionUniform {
                 aber_rapidity_and_beta: Vec4::new(
                     aber_rap_f32.x,
@@ -1696,6 +1706,7 @@ pub fn sun_light_tracking_system(
                 occ0_albedo_and_lit: occ0_alb,
                 occ1_dir_and_sin_r: occ1_dir_sin,
                 occ1_albedo_and_lit: occ1_alb,
+                ship_offset_ly: ship_off_ly.extend(0.0),
             };
             let any_changed = sky_mats
                 .iter()

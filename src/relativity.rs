@@ -1,5 +1,7 @@
+use bevy::asset::RenderAssetUsages;
 use bevy::math::{DQuat, DVec3};
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 pub const REAL_C: f64 = 299_792_458.0; // True speed of light in vacuum (m/s)
 pub const DEMO_C: f64 = 5_000.0;       // Scaled demonstration speed of light (m/s)
@@ -1805,6 +1807,179 @@ pub fn blackbody_temperature_to_linear_rgb(temp_kelvin: f32) -> LinearRgba {
     LinearRgba::new(norm.x, norm.y, norm.z, 1.0)
 }
 
+/// Phase 3 / Step 3.2: Precomputed `256 × 1` `Rgba32Float` (`4 KB` VRAM) exact CIE 1931 Planckian
+/// Chromaticity + Visible-Band Luminance LUT shared across CPU & GPU (`sun.wgsl`, `solar_corona.wgsl`,
+/// `starfield.wgsl`, `unified_sky_flat.wgsl`, `unified_sky_curved.wgsl`).
+///
+/// Each texel `i ∈ 0..256` at `T_i = 300 * (200_000 / 300)^(i / 255)` stores:
+/// - `RGB`: exact 81-band (380..=780 nm, Δλ = 5 nm) CIE 1931 Linear sRGB chromaticity (peak = 1.0)
+/// - `A`:   exact `ln(Y_vis(T_i) / Y_vis(5778 K))` — log photopic visible-band blackbody radiance
+///   normalized to Sol (`5,778 K` → `0.0`), enabling exact Liouville specific-intensity scaling
+///   `I_ν^obs(ν) = D³ I_ν^emit(ν/D) = B_ν(ν, D·T₀)` in 2 L1-cached texel loads with zero `exp()` loops!
+pub const PLANCK_LUT_SIZE: usize = 256;
+pub const PLANCK_LUT_T_MIN: f32 = 300.0;
+pub const PLANCK_LUT_T_MAX: f32 = 200_000.0;
+pub const PLANCK_LUT_LOG2_MIN: f32 = 8.228_819; // log2(300.0)
+pub const PLANCK_LUT_INV_LOG2_SPAN: f32 = 27.183_09; // 255.0 / (log2(200_000.0) - log2(300.0))
+pub const PLANCK_RJ_PEAK_RGB: Vec3 = Vec3::new(0.289_069, 0.431_598, 1.0);
+
+/// Smooth $C^\infty$, strictly monotonic, hue-preserving highlight shoulder mapping unbounded physical
+/// Liouville HDR radiance into ACES / Bloom display range (matches `spectral.wgsl::spectral_highlight_shoulder`).
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn spectral_highlight_shoulder(raw_peak: f32, knee: f32, ceiling: f32) -> f32 {
+    if raw_peak <= knee {
+        return raw_peak.max(0.0);
+    }
+    let span = (ceiling - knee).max(1e-4);
+    let excess = raw_peak - knee;
+    knee + (span * excess) / (span + excess)
+}
+
+/// Exact 81-band (380..=780 nm, Δλ = 5 nm) `f64` CIE 1931 Planck blackbody integrator.
+/// Returns `(peak_normalized_linear_srgb, ln_y_vis_absolute)` with zero underflow/overflow across `100 K .. 10^12 K`.
+fn integrate_planck_cie1931_f64(temp_k: f64) -> (Vec3, f64) {
+    const C2_NM_K: f64 = 14_387_768.8;
+    const LAMBDA_START: f64 = 380.0;
+    const LAMBDA_STEP: f64 = 5.0;
+    const BANDS: usize = 81; // 380..=780 nm
+    const LAMBDA_MAX: f64 = 780.0;
+
+    let t = temp_k.clamp(100.0, 1.0e12);
+    // Factor out `exp(-x_ref)` where `x_ref = c2 / (780 nm * T)` so extreme Wien tails never underflow f64!
+    let x_ref = C2_NM_K / (LAMBDA_MAX * t);
+
+    let mut xyz = [0.0_f64; 3];
+    for i in 0..BANDS {
+        let lam = LAMBDA_START + (i as f64) * LAMBDA_STEP;
+        let l_norm = lam / 550.0;
+        let l5 = l_norm * l_norm * l_norm * l_norm * l_norm;
+        let x = C2_NM_K / (lam * t);
+        let scaled_b = if x < 1e-4 {
+            // Exact Rayleigh-Jeans limit scaled by `exp(+x_ref)`
+            x_ref.exp() / (l5 * x)
+        } else {
+            let dx = x - x_ref;
+            if dx > 700.0 {
+                0.0
+            } else {
+                let denom = (1.0 - (-x).exp()).max(1e-30);
+                (-dx).exp() / (l5 * denom)
+            }
+        };
+        let cie = cie1931_xyz_nm(lam as f32);
+        xyz[0] += (cie.x as f64) * scaled_b;
+        xyz[1] += (cie.y as f64) * scaled_b;
+        xyz[2] += (cie.z as f64) * scaled_b;
+    }
+
+    let r = (3.240_454_2 * xyz[0] - 1.537_138_5 * xyz[1] - 0.498_531_4 * xyz[2]).max(0.0);
+    let g = (-0.969_266_0 * xyz[0] + 1.876_010_8 * xyz[1] + 0.041_556_0 * xyz[2]).max(0.0);
+    let b = (0.055_643_4 * xyz[0] - 0.204_025_9 * xyz[1] + 1.057_225_2 * xyz[2]).max(0.0);
+    let peak = r.max(g).max(b).max(1e-30);
+    let rgb = Vec3::new((r / peak) as f32, (g / peak) as f32, (b / peak) as f32);
+
+    // Exact log photopic visible-band luminance: `ln(Y_vis) = -x_ref + ln(xyz[1])`
+    let ln_y = -x_ref + xyz[1].max(1e-300).ln();
+    (rgb, ln_y)
+}
+
+#[derive(Resource, Clone, Debug)]
+pub struct PlanckSpectralLut {
+    /// `256 × 1` `Rgba32Float` GPU texture (`4,096 bytes` = `4 KB` VRAM)
+    pub image: Handle<Image>,
+    /// CPU-side 256-entry mirror `(r, g, b, ln_y_vis_rel_sol)` matching GPU texels bit-for-bit
+    pub entries: Vec<Vec4>,
+}
+
+impl FromWorld for PlanckSpectralLut {
+    fn from_world(world: &mut World) -> Self {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        Self::build(&mut images)
+    }
+}
+
+impl PlanckSpectralLut {
+    /// Precomputes the `256 × 1` `Rgba32Float` exact CIE 1931 Planckian LUT (`4 KB` VRAM) in `< 0.2 ms`.
+    pub fn build(images: &mut Assets<Image>) -> Self {
+        let (_, ln_y_sol) = integrate_planck_cie1931_f64(5778.0);
+        let t_min = PLANCK_LUT_T_MIN as f64;
+        let t_max = PLANCK_LUT_T_MAX as f64;
+        let ratio = t_max / t_min;
+
+        let mut entries = Vec::with_capacity(PLANCK_LUT_SIZE);
+        let mut bytes = Vec::with_capacity(PLANCK_LUT_SIZE * 16);
+
+        for i in 0..PLANCK_LUT_SIZE {
+            let u = (i as f64) / ((PLANCK_LUT_SIZE - 1) as f64);
+            let temp_k = t_min * ratio.powf(u);
+            let (rgb, ln_y_abs) = integrate_planck_cie1931_f64(temp_k);
+            let ln_y_rel = (ln_y_abs - ln_y_sol) as f32;
+            let v = Vec4::new(rgb.x, rgb.y, rgb.z, ln_y_rel);
+            entries.push(v);
+            bytes.extend_from_slice(&v.x.to_le_bytes());
+            bytes.extend_from_slice(&v.y.to_le_bytes());
+            bytes.extend_from_slice(&v.z.to_le_bytes());
+            bytes.extend_from_slice(&v.w.to_le_bytes());
+        }
+
+        let img = Image::new(
+            Extent3d {
+                width: PLANCK_LUT_SIZE as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            bytes,
+            TextureFormat::Rgba32Float,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        let handle = images.add(img);
+        info!(
+            "[Spectral] Baked {}x1 Rgba32Float CIE 1931 Planckian Spectral LUT ({} bytes VRAM, 300 K .. 200,000 K)",
+            PLANCK_LUT_SIZE,
+            PLANCK_LUT_SIZE * 16
+        );
+        Self {
+            image: handle,
+            entries,
+        }
+    }
+
+    /// Samples `(peak_norm_r, peak_norm_g, peak_norm_b, ln_y_vis_rel_sol)` identically to
+    /// `assets/shaders/spectral.wgsl::spectral_sample_planck_lut`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sample(&self, temp_k: f32) -> Vec4 {
+        let t = temp_k.clamp(PLANCK_LUT_T_MIN, 1.0e12);
+        if t >= PLANCK_LUT_T_MAX {
+            let last = self.entries[PLANCK_LUT_SIZE - 1];
+            let f = PLANCK_LUT_T_MAX / t;
+            let rgb = PLANCK_RJ_PEAK_RGB.lerp(last.truncate(), f);
+            let ln_y = last.w + (t / PLANCK_LUT_T_MAX).ln();
+            return rgb.extend(ln_y);
+        }
+        let pos = ((t.log2() - PLANCK_LUT_LOG2_MIN) * PLANCK_LUT_INV_LOG2_SPAN)
+            .clamp(0.0, (PLANCK_LUT_SIZE - 1) as f32 - 1e-4);
+        let idx = pos as usize;
+        let frac = pos - (idx as f32);
+        self.entries[idx].lerp(self.entries[idx + 1], frac)
+    }
+
+    /// Exact Liouville visible-band specific-intensity ratio `Y_vis(D * T_0) / Y_vis(T_0)`
+    /// (`I_ν^obs(ν) = D³ I_ν^emit(ν/D) = B_ν(ν, D·T₀)`), identical to `spectral.wgsl::spectral_liouville_ratio_lut`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn liouville_visible_ratio(&self, rest_temp_k: f32, doppler: f32) -> f32 {
+        let d = doppler.max(0.0);
+        let t_eff = d * rest_temp_k;
+        if t_eff <= PLANCK_LUT_T_MIN {
+            return 0.0;
+        }
+        let s_rest = self.sample(rest_temp_k);
+        let s_eff = self.sample(t_eff);
+        (s_eff.w - s_rest.w).clamp(-45.0, 20.0).exp()
+    }
+}
+
 /// CPU counterpart of `spectral.wgsl::spectral_reflected_sunlight_rgb`:
 /// uplifts `(R, G, B)` surface albedo into a continuous UV/Visible/Near-IR reflectance curve `R(λ)`
 /// and integrates `R(D * λ_obs) * B(λ_obs, D * 5778 K)` against CIE 1931 across 16 visible bands.
@@ -3439,5 +3614,106 @@ mod tests {
             obs_hover.length() < 1e-10,
             "Static hovering observer outside horizon must compose to exact zero observed rapidity"
         );
+    }
+
+    #[test]
+    fn test_step32_planck_spectral_lut_and_exact_liouville_beaming() {
+        // 1. Verify startup-baked 256x1 Rgba32Float LUT is exactly 4 KB VRAM and finite everywhere
+        let mut images = Assets::<Image>::default();
+        let lut = PlanckSpectralLut::build(&mut images);
+        assert_eq!(lut.entries.len(), PLANCK_LUT_SIZE);
+        let img = images.get(&lut.image).expect("PlanckSpectralLut image must be registered");
+        assert_eq!(img.texture_descriptor.size.width, 256);
+        assert_eq!(img.texture_descriptor.size.height, 1);
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Rgba32Float);
+        assert_eq!(img.data.len(), 4096, "256x1 Rgba32Float LUT must be exactly 4,096 bytes (4 KB)");
+        for (i, e) in lut.entries.iter().enumerate() {
+            assert!(
+                e.is_finite() && e.x >= 0.0 && e.y >= 0.0 && e.z >= 0.0,
+                "LUT entry {i} must be finite non-negative chromaticity, got {e:?}"
+            );
+            let peak = e.x.max(e.y).max(e.z);
+            assert!(
+                (peak - 1.0).abs() < 1e-5,
+                "LUT entry {i} chromaticity must be peak-normalized to 1.0, got {peak}"
+            );
+        }
+
+        // 2. Solar 5,778 K reference normalization & Rayleigh-Jeans continuation up to 10^8 K
+        let s_sol = lut.sample(5778.0);
+        assert!(
+            s_sol.w.abs() < 0.015,
+            "ln(Y_vis(5778 K) / Y_vis(5778 K)) must be ~0.0, got {}",
+            s_sol.w
+        );
+        let s_rj_1m = lut.sample(1_000_000.0);
+        let s_rj_10m = lut.sample(10_000_000.0);
+        assert!(
+            ((s_rj_10m.w - s_rj_1m.w) - 10.0_f32.ln()).abs() < 1e-4,
+            "Rayleigh-Jeans visible radiance must scale linearly with T above 200,000 K"
+        );
+        assert!(
+            (s_rj_10m.truncate() - PLANCK_RJ_PEAK_RGB).length() < 0.02,
+            "Extreme UV/X-ray blackbody must converge smoothly to exact CIE Rayleigh-Jeans limit"
+        );
+
+        // 3. Exact Liouville visible-band specific-intensity law: I_nu' = D^3 I_nu(nu / D) = B_nu(nu, D * T_0)
+        //    - Exact rest identity R(T_0, 1.0) == 1.0 for ALL stellar classes!
+        for &t0 in &[3_000.0_f32, 5_778.0, 10_000.0, 28_500.0, 35_000.0] {
+            let r_rest = lut.liouville_visible_ratio(t0, 1.0);
+            assert!(
+                (r_rest - 1.0).abs() < 1e-5,
+                "Rest Liouville ratio must be exact 1.0 for T_0={t0} K, got {r_rest}"
+            );
+        }
+        //    - Temperature-dependent physics: M-dwarf (3,000 K) brightens MUCH steeper at D=2 and dims
+        //      MUCH faster at D=0.5 than a hot O-star (35,000 K) whose UV shifts into visible!
+        let m_blue = lut.liouville_visible_ratio(3_000.0, 2.0);
+        let o_blue = lut.liouville_visible_ratio(35_000.0, 2.0);
+        assert!(
+            m_blue > 15.0 && o_blue > 1.8 && o_blue < 3.0 && m_blue > o_blue * 5.0,
+            "At D=2, M-dwarf ({m_blue:.2}x) must brighten far more steeply than Rayleigh-Jeans O-star ({o_blue:.2}x)"
+        );
+        let m_red = lut.liouville_visible_ratio(3_000.0, 0.5);
+        let o_red = lut.liouville_visible_ratio(35_000.0, 0.5);
+        assert!(
+            m_red < 0.01 && o_red > 0.30 && o_red > m_red * 30.0,
+            "At D=0.5, M-dwarf ({m_red:.5}x) must fade into IR far faster than O-star ({o_red:.3}x)"
+        );
+
+        // 4. Strictly monotonic, linear-below-knee C∞ highlight shoulder (NEVER dims on stronger blueshift!)
+        assert_eq!(spectral_highlight_shoulder(22.0, 25.3, 57.2), 22.0);
+        let mut prev_s = 0.0_f32;
+        for step in 1..=20 {
+            let raw = (step as f32).powi(3);
+            let s = spectral_highlight_shoulder(raw, 25.3, 57.2);
+            assert!(
+                s > prev_s && s < 57.2,
+                "Highlight shoulder must be strictly monotonic and bounded below ceiling (raw={raw}, s={s}, prev={prev_s})"
+            );
+            prev_s = s;
+        }
+
+        // 5. Shader contract assertions: all 4 primary optical shaders bind `planck_lut` and have zero
+        //    remaining empirical `pow(d, 1.35)` / `pow(d, 1.25)` / `blue_cap` overrides!
+        let spectral_wgsl = std::fs::read_to_string("assets/shaders/spectral.wgsl").unwrap();
+        assert!(spectral_wgsl.contains("fn spectral_planck_lut_coords("));
+        assert!(spectral_wgsl.contains("fn spectral_planck_lut_resolve("));
+        assert!(spectral_wgsl.contains("fn spectral_star_hdr_from_lut("));
+        assert!(spectral_wgsl.contains("fn spectral_catalog_star_hdr_from_lut("));
+        assert!(spectral_wgsl.contains("fn spectral_highlight_shoulder("));
+
+        for path in [
+            "assets/shaders/sun.wgsl",
+            "assets/shaders/solar_corona.wgsl",
+            "assets/shaders/starfield.wgsl",
+            "assets/shaders/unified_sky_common.wgsl",
+        ] {
+            let src = std::fs::read_to_string(path).unwrap();
+            assert!(src.contains("var planck_lut: texture_2d<f32>"), "{path} must bind planck_lut");
+            assert!(!src.contains("blue_cap"), "{path} must not contain manual blue_cap hack");
+            assert!(!src.contains("pow(d_pixel, 1.35)"), "{path} must not contain empirical pow(d, 1.35)");
+            assert!(!src.contains("pow(d_pixel, 1.25)"), "{path} must not contain empirical pow(d, 1.25)");
+        }
     }
 }

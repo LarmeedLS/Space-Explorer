@@ -4,8 +4,9 @@
     view_transformations::position_world_to_clip,
 }
 #import space_explorer::spectral::{
-    spectral_star_rgb,
-    star_relativistic_beaming,
+    spectral_planck_lut_coords,
+    spectral_planck_lut_resolve,
+    spectral_catalog_star_hdr_from_lut,
 }
 #import space_explorer::relativity_ray::{
     aberrate_dir_from_rapidity,
@@ -32,6 +33,15 @@ struct StarfieldUniform {
 };
 
 @group(2) @binding(0) var<uniform> uniforms: StarfieldUniform;
+@group(2) @binding(1) var planck_lut: texture_2d<f32>;
+
+fn sample_planck_lut_local(temp_k: f32) -> vec4<f32> {
+    let cf = spectral_planck_lut_coords(temp_k);
+    let idx = i32(cf.x);
+    let s0 = textureLoad(planck_lut, vec2<i32>(idx, 0), 0);
+    let s1 = textureLoad(planck_lut, vec2<i32>(idx + 1, 0), 0);
+    return spectral_planck_lut_resolve(s0, s1, temp_k, cf.y);
+}
 
 struct StarVertexInput {
     @builtin(instance_index) instance_index: u32,
@@ -161,16 +171,12 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
             }
             raw_doppler *= max(doppler_from_rest_dir(n0, beta_hat, uniforms.beta, uniforms.gamma), 0.001);
         }
-        let doppler = min(raw_doppler, 24.0);
-        let shifted_temp = doppler * rest_temp;
-        // C1-smooth saturation ramp from rest-frame 1.0 (matches CPU-baked in.color.rgb!)
-        // to vivid 1.85 at strong relativistic shift — ZERO color pop at 450 km/s (0.15% c)!
-        let sat_t = smoothstep(0.0, 0.35, abs(log(max(doppler, 0.001))));
-        let sat_boost = mix(1.0, 1.85, sat_t);
-        shifted_col = spectral_star_rgb(shifted_temp, sat_boost);
-
-        // Continuous relativistic optical luminosity progression (shared with gr_compact.wgsl)
-        beaming = star_relativistic_beaming(raw_doppler);
+        // Unified 4 KB CIE 1931 Planckian LUT + exact temperature-aware Liouville beaming (matches unified_sky_common.wgsl 1:1!)
+        let s_rest = sample_planck_lut_local(rest_temp);
+        let s_eff = sample_planck_lut_local(max(raw_doppler, 0.0) * rest_temp);
+        let spec = spectral_catalog_star_hdr_from_lut(in.color.rgb, rest_temp, raw_doppler, s_rest, s_eff);
+        shifted_col = spec.rgb;
+        beaming = spec.a;
     }
 
     var visor_tint = 1.0;

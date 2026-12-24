@@ -9,9 +9,11 @@
     project_obs_depth,
 }
 #import space_explorer::spectral::{
-    spectral_star_rgb,
-    star_relativistic_beaming,
-    spectral_solar_blackbody_chroma,
+    spectral_planck_lut_coords,
+    spectral_planck_lut_resolve,
+    spectral_lut_star_rgb_from_sample,
+    spectral_star_hdr_from_lut,
+    spectral_catalog_star_hdr_from_lut,
 }
 #import space_explorer::cosmic_sky::{
     eval_cosmic_continuum,
@@ -121,6 +123,20 @@ var<storage, read> star_cells: array<GpuStarCell>;
 var<storage, read> star_entries: array<GpuCatalogStar>;
 @group(2) @binding(3)
 var<storage, read> star_mip_texels: array<GpuStarMipTexel>;
+@group(2) @binding(4)
+var planck_lut: texture_2d<f32>;
+
+fn sky_sample_planck_lut(temp_k: f32) -> vec4<f32> {
+    let cf = spectral_planck_lut_coords(temp_k);
+    let idx = i32(cf.x);
+    let s0 = textureLoad(planck_lut, vec2<i32>(idx, 0), 0);
+    let s1 = textureLoad(planck_lut, vec2<i32>(idx + 1, 0), 0);
+    return spectral_planck_lut_resolve(s0, s1, temp_k, cf.y);
+}
+
+fn sky_lut_star_rgb(temp_k: f32, sat_boost: f32) -> vec3<f32> {
+    return spectral_lut_star_rgb_from_sample(sky_sample_planck_lut(temp_k), temp_k, sat_boost);
+}
 
 /// Exact cancellation-free SR aberration angular Jacobian `d(theta_rest) / d(theta_obs) = D(n_rest)`
 /// for ANY unit rest-frame sky direction `d` and observer rapidity `rap`.
@@ -242,15 +258,10 @@ fn sample_unified_sky(
     include_apex_glare: bool,
 ) -> vec3<f32> {
     let d = normalize(dir_world);
-    let gamma_safe = max(sky.flight_dir_and_gamma.w, 1.0);
     let beta = sky.aber_rapidity_and_beta.w;
     let doppler_on = sky.mw_vis_tilt_doppler_visor.z > 0.5;
     let has_shift = doppler_on && (beta > 1e-5 || abs(d_sky_sr * g_obs - 1.0) > 1e-4);
-    let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.001), has_shift);
-    let doppler = min(raw_doppler, 24.0);
-    let beaming = select(1.0, star_relativistic_beaming(raw_doppler), has_shift);
-    let sat_t = smoothstep(0.0, 0.35, abs(log(max(doppler, 0.001))));
-    let sat_boost = mix(1.0, 1.85, sat_t);
+    let raw_doppler = select(1.0, max(d_sky_sr * g_obs, 0.0001), has_shift);
 
     let star_exposure = clamp(sky.ship_offset_and_exposure.w, 0.0, 1.0);
     let star_visor_tint = sky.visor_grav_and_comp_t.x;
@@ -293,10 +304,10 @@ fn sample_unified_sky(
         }
     }
 
-    let star_gain = beaming * star_visor_tint * star_exposure;
+    let star_gain = star_visor_tint * star_exposure;
     // Fast-path early-out: skips ALL storage-buffer star loops across the pitch-black redshifted sky
-    // during ultra-relativistic warp (gamma = 100 .. 10^11) and inside bright daytime planetary skies!
-    if star_gain < 1e-4 {
+    // (when even the hottest 50,000 K O-star drops below 300 K infrared) and inside bright daytime skies!
+    if star_gain < 1e-4 || (has_shift && raw_doppler * 50000.0 <= 300.0) {
         return acc;
     }
 
@@ -332,15 +343,19 @@ fn sample_unified_sky(
     let use_aniso_aa = has_jacobian && (g_det > 1e-16);
     let jx_len = sqrt(max(g_xx, 1e-14));
     let jy_len = sqrt(max(g_yy, 1e-14));
-    // Exact Liouville flux conservation using the UNCLAMPED sky solid angle `|dpdx x dpdy|`:
-    // when viewing Sgr A*'s tiny unresolved Einstein ring from 142..1,070 AU, a single pixel spans
-    // 50x..10,000x more sky area, so demagnified background stars dim proportionally instead of
-    // clamping at 0.14 and spawning a fake sparkling star cluster around Sgr A*!
+    // Exact Liouville flux conservation comparing the UNCLAMPED lensed sky solid angle `|dpdx x dpdy|`
+    // against this pixel's true unlensed perspective solid angle `px_rad_base^2 * cos^3(theta)`:
+    // - On a flat sky (at 5.5 ly or anywhere from center to 45 deg screen corners), `raw_solid_ang == obs_solid_ang`
+    //   so `demag_atten == 1.000` identically everywhere!
+    // - Inside Sgr A*'s tiny unresolved Einstein ring at 142..1,070 AU, `raw_solid_ang` is 50x..10,000x larger,
+    //   dimming demagnified background stars proportionally with zero fake sparkling dot cluster!
+    let cos_cam = max((view.clip_from_world * vec4<f32>(normalize(obs_dir), 0.0)).w, 0.15);
+    let obs_solid_ang = px_rad_base * px_rad_base * (cos_cam * cos_cam * cos_cam);
     let raw_solid_ang = length(cross(d_lens_dx, d_lens_dy));
-    let px_solid_ang = select(px_rad_base * px_rad_base, max(raw_solid_ang, 1e-16), has_valid_deriv);
+    let px_solid_ang = select(obs_solid_ang, max(raw_solid_ang, 1e-16), has_valid_deriv);
     let demag_atten = select(
         1.0,
-        clamp((px_rad_base * px_rad_base * d_aber * d_aber) / max(px_solid_ang, 1e-12), 0.001, 1.0),
+        clamp((obs_solid_ang * d_aber * d_aber) / max(px_solid_ang, 1e-12), 0.001, 1.0),
         has_valid_deriv,
     );
     // Smoothly fade extreme sub-pixel compressed stars (`raw_max_step > 0.008 rad/px`) into the
@@ -377,14 +392,17 @@ fn sample_unified_sky(
                     let inv_det = 1.0 / g_det;
                     let px_x = (g_yy * r_x - g_xy * r_y) * inv_det;
                     let px_y = (g_xx * r_y - g_xy * r_x) * inv_det;
-                    // True anisotropic screen-pixel radii: guaranteed >= 1.45 px radially (ZERO flicker!)
-                    // while allowing bright tangentially magnified stars to stretch smoothly into Einstein arcs!
-                    let r_px_x = max(natural_rad / jx_len, 1.45);
-                    let r_px_y = max(natural_rad / jy_len, 1.45);
+                    // True anisotropic screen-pixel radii: compare against this pixel's actual projected
+                    // natural radii `(nat_px_x, nat_px_y)` (not screen-center `natural_px`!) so stars near
+                    // the outer edges of a wide perspective FOV match `starfield.wgsl` 1:1 across 5.5 ly!
+                    let nat_px_x = natural_rad / jx_len;
+                    let nat_px_y = natural_rad / jy_len;
+                    let r_px_x = max(nat_px_x, 1.40);
+                    let r_px_y = max(nat_px_y, 1.40);
                     let ux = px_x / r_px_x;
                     let uy = px_y / r_px_y;
                     dist_sq = ux * ux + uy * uy;
-                    let area_ratio = clamp((natural_px * natural_px) / (r_px_x * r_px_y), 0.0025, 1.0);
+                    let area_ratio = clamp((nat_px_x * nat_px_y) / (r_px_x * r_px_y), 0.0025, 1.0);
                     aa_flux = pow(area_ratio, 0.775) * demag_atten * rim_fade;
                 }
             } else {
@@ -395,15 +413,22 @@ fn sample_unified_sky(
             }
             if dist_sq < 1.0 {
                 var col = s.color_and_temp.rgb;
+                var star_beam = 1.0;
                 if has_shift {
-                    col = spectral_star_rgb(doppler * s.color_and_temp.a, sat_boost);
+                    let s_rest = sky_sample_planck_lut(s.color_and_temp.a);
+                    let s_eff = sky_sample_planck_lut(max(raw_doppler, 0.0) * s.color_and_temp.a);
+                    let spec = spectral_catalog_star_hdr_from_lut(col, s.color_and_temp.a, raw_doppler, s_rest, s_eff);
+                    col = spec.rgb;
+                    star_beam = spec.a;
                 }
-                let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
-                let star_hdr = min(
-                    col * (star_gain * brightness * aa_flux),
-                    vec3<f32>(120.0),
-                );
-                acc += star_hdr * falloff;
+                if star_beam > 1e-5 {
+                    let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
+                    let star_hdr = min(
+                        col * (star_gain * star_beam * brightness * aa_flux),
+                        vec3<f32>(120.0),
+                    );
+                    acc += star_hdr * falloff;
+                }
             }
         }
     }
@@ -507,7 +532,7 @@ fn eval_volumetric_accretion_sample(
     let vert_temp_mod = mix(1.12, 0.84, dust_knot) * (0.74 + 0.52 * clump);
     let t_obs = clamp(radial_temp * vert_temp_mod * g_total, 450.0, 60000.0);
 
-    let bb_col = spectral_star_rgb(t_obs, 1.45);
+    let bb_col = sky_lut_star_rgb(t_obs, 1.45);
     let beaming = clamp(g_total * g_total * g_total, 0.04, 18.0);
     let inner_incandescence = 1.0 + 2.4 * exp(-r_norm * 4.8);
     let knot_dim = 1.0 - 0.58 * dust_knot;
@@ -698,33 +723,11 @@ fn eval_curved_star_spectral_hdr(
     rest_temp_k: f32,
     d_pixel: f32,
 ) -> vec3<f32> {
-    let t_eff = d_pixel * rest_temp_k;
-    if t_eff < 300.0 {
-        return vec3<f32>(0.0);
-    }
-    let base_peak = max(base_hdr.r, max(base_hdr.g, max(base_hdr.b, 1e-5)));
-    let rest_tint = base_hdr / base_peak;
-    let chroma = spectral_solar_blackbody_chroma(rest_tint, t_eff, d_pixel, visor_mode);
-    var beaming = 1.0;
-    if d_pixel < 1.0 {
-        let b3 = d_pixel * d_pixel * d_pixel;
-        let ir_fade = smoothstep(300.0, 1600.0, t_eff);
-        beaming = clamp(b3 * ir_fade, 0.0, 1.0);
-    } else {
-        let cap = select(4.5, 2.2, visor_mode > 1.5);
-        beaming = clamp(pow(d_pixel, 1.35), 1.0, cap);
-    }
-    var final_chroma = chroma;
-    var final_peak = base_peak * beaming;
-    if d_pixel > 1.0 && t_eff > 6500.0 && visor_mode < 1.5 {
-        let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
-        let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
-        let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
-        final_chroma = mix(final_chroma, vec3<f32>(0.18, 0.48, 1.0), blue_t);
-        let blue_cap = select(max(base_peak * 2.4, 38.0), max(base_peak * 1.4, 12.0), visor_mode > 0.5);
-        final_peak = mix(final_peak, min(final_peak, blue_cap), blue_t);
-    }
-    return final_chroma * final_peak;
+    let ceiling_mult = select(2.6, 2.2, visor_mode > 1.5);
+    let min_ceiling = select(select(48.0, 14.0, visor_mode > 0.5), 6.5, visor_mode > 1.5);
+    let s_rest = sky_sample_planck_lut(rest_temp_k);
+    let s_eff = sky_sample_planck_lut(max(d_pixel, 0.0) * rest_temp_k);
+    return spectral_star_hdr_from_lut(base_hdr, visor_mode, rest_temp_k, d_pixel, s_rest, s_eff, ceiling_mult, min_ceiling);
 }
 
 /// Evaluates ONE gravitationally-lensed foreground star along straight ray segment `(ray_orig_u, ray_dir_u)`
@@ -1391,7 +1394,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         if use_rk4 && !hit_horizon && dist_u > 1.35 && total_deflect > 2.15 {
             let photon_ring_scale = select(0.035, 0.42, has_disk);
             let photon_ring = smoothstep(2.15, 3.05, total_deflect) * photon_ring_scale;
-            ring_col = spectral_star_rgb(clamp(12000.0 * g_ray_obs, 2000.0, 50000.0), 1.8) * photon_ring;
+            ring_col = sky_lut_star_rgb(clamp(12000.0 * g_ray_obs, 2000.0, 50000.0), 1.8) * photon_ring;
         }
 
         if hit_horizon {
@@ -1446,7 +1449,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let d_aber_obj = sky_aberration_jacobian(rd_world);
             let psf_lum = eval_bh_disk_far_psf(ang_from_center, dist_m, sky.disk_and_spin.y, g_total_psf, d_aber_obj);
             if psf_lum > 0.001 {
-                let disk_tint = spectral_star_rgb(clamp(peak_temp * 0.85 * g_total_psf, 1400.0, 60000.0), 1.45);
+                let disk_tint = sky_lut_star_rgb(clamp(peak_temp * 0.85 * g_total_psf, 1400.0, 60000.0), 1.45);
                 far_disk_psf = disk_tint * psf_lum;
             }
         }
@@ -1605,7 +1608,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let crust_n = gr_fbm3(vec3<f32>(cos(phi_s) * 4.2, n_surf.y * 5.0, sin(phi_s) * 4.2));
             let meridian_stripes = 0.5 + 0.5 * sin(phi_s * 3.0 + crust_n * 2.4);
             let t_local = mix(surf_temp * (0.68 + 0.42 * crust_n + 0.18 * meridian_stripes), surf_temp * 3.5, polar_cap);
-            let surf_col = spectral_star_rgb(clamp(t_local * g_total, 1200.0, 80000.0), 1.45);
+            let surf_col = sky_lut_star_rgb(clamp(t_local * g_total, 1200.0, 80000.0), 1.45);
             let limb = 0.62 + 0.38 * abs(dot(n_surf, -escaped_dir_local));
             let surf_lum = mix(72.0, 190.0, polar_cap) * (0.78 + 0.34 * crust_n) * limb * grav_fade;
             let out_rgb = (surf_col * surf_lum + beam_accum * (1.4 * grav_fade)) * visor_tint;
@@ -1637,7 +1640,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         let inner_corona = select(0.0, exp(-halo_r * 4.8) * 14.0 * grav_fade, use_rk4_ns);
         let ang_from_center = b_u / max(dist_u, 1.0);
         let psf_lum = select(0.0, eval_ns_optical_glare(ang_from_center, dist_m, r_solid_u, dist_u, g_total, d_aber_ns) * grav_fade, t_ca_u > 0.0);
-        let star_tint = spectral_star_rgb(clamp(surf_temp * g_total, 2000.0, 80000.0), 1.45);
+        let star_tint = sky_lut_star_rgb(clamp(surf_temp * g_total, 2000.0, 80000.0), 1.45);
         let glow_rgb = star_tint * (inner_corona + psf_lum) + beam_accum * (1.4 * grav_fade);
         return vec4<f32>(lensed_sky + glow_rgb * visor_tint, 1.0e14);
     }

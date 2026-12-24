@@ -10,7 +10,11 @@
     apply_wigner_quat,
     body_rest_t_to_univ_depth,
 }
-#import space_explorer::spectral::spectral_solar_blackbody_chroma
+#import space_explorer::spectral::{
+    spectral_planck_lut_coords,
+    spectral_planck_lut_resolve,
+    spectral_star_hdr_from_lut,
+}
 #import space_explorer::atmosphere_common::eval_ray_atmosphere_transmittance
 
 struct SolarUniform {
@@ -60,41 +64,24 @@ struct SunFragOut {
 @group(2) @binding(2) var photosphere_sampler: sampler;
 @group(2) @binding(3) var atmo_transmittance_tex: texture_2d<f32>;
 @group(2) @binding(4) var atmo_transmittance_sampler: sampler;
+@group(2) @binding(5) var planck_lut: texture_2d<f32>;
 
-// Smooth per-pixel CIE 1931 Planck blackbody Doppler & relativistic beaming for stars (Sol & Star S2)
+fn sample_planck_lut_local(temp_k: f32) -> vec4<f32> {
+    let cf = spectral_planck_lut_coords(temp_k);
+    let idx = i32(cf.x);
+    let s0 = textureLoad(planck_lut, vec2<i32>(idx, 0), 0);
+    let s1 = textureLoad(planck_lut, vec2<i32>(idx + 1, 0), 0);
+    return spectral_planck_lut_resolve(s0, s1, temp_k, cf.y);
+}
+
+// Unified 4 KB CIE 1931 Planckian LUT + exact Liouville specific-intensity scaling (`I_nu' = D^3 I_nu(nu/D)`)
+// with smooth hue-preserving highlight shoulder (zero empirical beaming exponents or color-cap overrides!)
 fn eval_sol_spectral_hdr(base_hdr: vec3<f32>, visor_mode: f32, rest_temp_k: f32, d_pixel: f32) -> vec3<f32> {
-    let t_eff = d_pixel * rest_temp_k;
-    if t_eff < 300.0 {
-        return vec3<f32>(0.0);
-    }
-    let base_peak = max(base_hdr.r, max(base_hdr.g, max(base_hdr.b, 1e-5)));
-    let rest_tint = base_hdr / base_peak;
-    let chroma = spectral_solar_blackbody_chroma(rest_tint, t_eff, d_pixel, visor_mode);
-    // Relativistic beaming (smoothly clamped so ACES + Bloom stay vivid without NaN/whitewash)
-    var beaming = 1.0;
-    if d_pixel < 1.0 {
-        let b3 = d_pixel * d_pixel * d_pixel;
-        let ir_fade = smoothstep(300.0, 1600.0, t_eff);
-        beaming = clamp(b3 * ir_fade, 0.0, 1.0);
-    } else {
-        let cap = select(4.5, 2.2, visor_mode > 1.5);
-        beaming = clamp(pow(d_pixel, 1.35), 1.0, cap);
-    }
-    // Preserve vivid electric sapphire-blue saturation under ACES Fitted tonemapping + Bloom ONLY
-    // as a C1-smooth function of relativistic blueshift (`d_pixel > 1.0`) — anchored cleanly to
-    // exact `rest_tint` at `d_pixel == 1.0` so hot B0V stars like Star S2 (28,500 K) NEVER snap blue
-    // at 30 km/s or show a white `|D-1| < 1e-4` stripe across their photosphere!
-    var final_chroma = chroma;
-    var final_peak = base_peak * beaming;
-    if d_pixel > 1.0 && t_eff > 6500.0 && visor_mode < 1.5 {
-        let shift_t = clamp(log(d_pixel) / log(3.5), 0.0, 1.0);
-        let log_t = clamp((log(t_eff) - log(6500.0)) / (log(22000.0) - log(6500.0)), 0.0, 1.0);
-        let blue_t = shift_t * shift_t * (3.0 - 2.0 * shift_t) * log_t * log_t * (3.0 - 2.0 * log_t);
-        final_chroma = mix(final_chroma, vec3<f32>(0.18, 0.48, 1.0), blue_t);
-        let blue_cap = select(max(base_peak * 2.4, 38.0), max(base_peak * 1.4, 12.0), visor_mode > 0.5);
-        final_peak = mix(final_peak, min(final_peak, blue_cap), blue_t);
-    }
-    return final_chroma * final_peak;
+    let ceiling_mult = select(2.6, 2.2, visor_mode > 1.5);
+    let min_ceiling = select(select(48.0, 14.0, visor_mode > 0.5), 6.5, visor_mode > 1.5);
+    let s_rest = sample_planck_lut_local(rest_temp_k);
+    let s_eff = sample_planck_lut_local(max(d_pixel, 0.0) * rest_temp_k);
+    return spectral_star_hdr_from_lut(base_hdr, visor_mode, rest_temp_k, d_pixel, s_rest, s_eff, ceiling_mult, min_ceiling);
 }
 
 @fragment

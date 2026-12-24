@@ -1787,6 +1787,7 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
             uniform_data: SolarUniformData::default(),
             photosphere_texture: Handle::default(),
             atmo_transmittance_lut: Handle::default(),
+            planck_lut: Handle::default(),
         });
     let corona_mat = app
         .world_mut()
@@ -1794,6 +1795,7 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
         .add(SolarCoronaMaterial {
             uniform_data: SolarCoronaUniformData::default(),
             atmo_transmittance_lut: Handle::default(),
+            planck_lut: Handle::default(),
         });
     let corona_child = app
         .world_mut()
