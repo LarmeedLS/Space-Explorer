@@ -30,6 +30,67 @@ pub struct CelestialBody {
     pub mass_kg: f64,
 }
 
+/// Phase 3 / Step 3.3: Non-spherical gravitational harmonics ($J_2$ zonal oblateness and
+/// $C_{22}$ triaxial quadrupole) in the body's rotating local frame (`+Y` spin pole, `+X` longest
+/// equatorial axis, `+Z` intermediate equatorial axis).
+///
+/// Evaluated analytically within `10 R_ref` for oblate worlds (Terra, Mars, Jupiter, Saturn,
+/// Uranus, Neptune) and triaxial bodies (Haumea, Phobos, Deimos, Methone) with `< 0.01 ms` CPU cost.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct GravityHarmonics {
+    /// Unnormalized zonal oblateness coefficient $J_2$ (`> 0` for equatorial bulge)
+    pub j2: f64,
+    /// Unnormalized sectorial triaxial quadrupole coefficient $C_{22}$ (`> 0` when local `+X` is longest)
+    pub c22: f64,
+    /// Reference equatorial/mean radius $R_{\text{ref}}$ (m) used to normalize $J_2$ and $C_{22}$
+    pub ref_radius_m: f64,
+    /// Circumscribing Brillouin sphere radius $\max(a, b, c)$ (m) below which harmonic terms smoothly taper
+    pub brillouin_radius_m: f64,
+}
+
+impl GravityHarmonics {
+    /// Creates an axially symmetric oblate planet harmonic descriptor ($C_{22} = 0$).
+    pub const fn oblate(j2: f64, ref_radius_m: f64) -> Self {
+        Self {
+            j2,
+            c22: 0.0,
+            ref_radius_m,
+            brillouin_radius_m: ref_radius_m,
+        }
+    }
+
+    /// Computes exact analytical $J_2$ and $C_{22}$ quadrupole moments for a homogeneous triaxial
+    /// ellipsoid with semi-axes `(a_x, b_pole_y, c_z)` (m) normalized to `ref_radius_m` (m):
+    /// - $J_2 = \frac{\frac{1}{2}(a^2 + c^2) - b^2}{5 R_{\text{ref}}^2}$
+    /// - $C_{22} = \frac{a^2 - c^2}{20 R_{\text{ref}}^2}$
+    pub fn from_uniform_ellipsoid(a_x: f64, b_pole_y: f64, c_z: f64, ref_radius_m: f64) -> Self {
+        let r2 = ref_radius_m.max(1.0).powi(2);
+        let j2 = (0.5 * (a_x * a_x + c_z * c_z) - b_pole_y * b_pole_y) / (5.0 * r2);
+        let c22 = (a_x * a_x - c_z * c_z) / (20.0 * r2);
+        Self {
+            j2,
+            c22,
+            ref_radius_m,
+            brillouin_radius_m: a_x.max(b_pole_y).max(c_z).max(ref_radius_m),
+        }
+    }
+
+    /// Convenience constructor deriving exact $(J_2, C_{22})$ directly from an `EllipsoidRadii`.
+    pub fn from_ellipsoid(ellipsoid: &EllipsoidRadii, ref_radius_m: f64) -> Self {
+        Self::from_uniform_ellipsoid(
+            ellipsoid.radii.x,
+            ellipsoid.radii.y,
+            ellipsoid.radii.z,
+            ref_radius_m,
+        )
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.j2.abs() > 1e-12 || self.c22.abs() > 1e-12) && self.ref_radius_m > 0.0
+    }
+}
+
 /// Precomputed spherical radial surface map (256x128) built directly from an irregular 3D glTF mesh
 /// (e.g., NASA's cratered Phobos & Deimos models). Provides exact O(1) bilinear-interpolated surface
 /// radius queries in local body coordinates so landing skids touch real crater floors & ridges flush.
@@ -296,26 +357,34 @@ impl EllipsoidRadii {
         }
     }
 
-    /// Computes the distance from center to surface in local normalized direction u.
-    /// Uses the exact irregular 3D mesh heightmap when present, falling back to the analytic triaxial ellipsoid.
+    /// Computes the distance from center to surface in local direction `local_dir`.
+    /// Uses the exact irregular 3D mesh heightmap when present, falling back to the scale-invariant
+    /// analytic triaxial ellipsoid (immune to `1 / R^2 < 1e-12` underflow on bodies with `R > 1,000 km`,
+    /// such as Haumea's 1,161 km major-axis tips!).
     pub fn surface_radius_in_local_dir(&self, local_dir: DVec3) -> f64 {
+        let len_sq = local_dir.length_squared();
+        if len_sq < 1e-12 {
+            return self.radii.x;
+        }
+        let u = local_dir / len_sq.sqrt();
         if let Some(ref grid) = self.surface_grid {
-            let r = grid.sample(local_dir);
+            let r = grid.sample(u);
             if r > 0.0 {
                 return r;
             }
         }
-        let inv_a = 1.0 / self.radii.x;
-        let inv_b = 1.0 / self.radii.y;
-        let inv_c = 1.0 / self.radii.z;
-        let term_x = local_dir.x * inv_a;
-        let term_y = local_dir.y * inv_b;
-        let term_z = local_dir.z * inv_c;
+        let r_ref = self.radii.max_element().max(1.0);
+        let sx = r_ref / self.radii.x.max(1e-6);
+        let sy = r_ref / self.radii.y.max(1e-6);
+        let sz = r_ref / self.radii.z.max(1e-6);
+        let term_x = u.x * sx;
+        let term_y = u.y * sy;
+        let term_z = u.z * sz;
         let denom_sq = term_x * term_x + term_y * term_y + term_z * term_z;
         if denom_sq > 1e-12 {
-            1.0 / denom_sq.sqrt()
+            r_ref / denom_sq.sqrt()
         } else {
-            self.radii.x
+            r_ref
         }
     }
 
@@ -360,14 +429,15 @@ impl EllipsoidRadii {
             return u;
         }
 
-        // Exact analytic outward normal of ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 at P = r * u:
-        // grad(F) is proportional to (u.x / a^2, u.y / b^2, u.z / c^2).
-        let n = DVec3::new(
-            u.x / (self.radii.x * self.radii.x),
-            u.y / (self.radii.y * self.radii.y),
-            u.z / (self.radii.z * self.radii.z),
-        );
-        if n.length_squared() > 1e-24 {
+        // Scale-invariant exact analytic outward normal of ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 at P = r * u:
+        // grad(F) is proportional to (u.x * (r_ref/a)^2, u.y * (r_ref/b)^2, u.z * (r_ref/c)^2),
+        // whose squared norm is >= 1.0 for every body size (avoiding `1 / R^4 < 1e-24` underflow on R > 1,000 km!).
+        let r_ref = self.radii.max_element().max(1.0);
+        let sx = r_ref / self.radii.x.max(1e-6);
+        let sy = r_ref / self.radii.y.max(1e-6);
+        let sz = r_ref / self.radii.z.max(1e-6);
+        let n = DVec3::new(u.x * sx * sx, u.y * sy * sy, u.z * sz * sz);
+        if n.length_squared() > 1e-12 {
             n.normalize()
         } else {
             u

@@ -2371,3 +2371,311 @@ fn test_step14_1pn_schwarzschild_perihelion_precession() {
         "Analytical velocity with GR precession must match dr/dt (rel_err={rel_err:.3e})"
     );
 }
+
+#[test]
+fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
+    let mut app = App::new();
+    app.init_resource::<Assets<RelativisticPlanetMaterial>>();
+    app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+    app.insert_resource(crate::relativity::RelativisticConfig::default());
+    app.insert_resource(CanopyVisorState::default());
+
+    let haumea_pos = DVec3::new(4.0e12, 2.5e12, 4.4e12);
+    let haumea_ell = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+    let haumea_rot = (bevy::math::DQuat::from_euler(bevy::math::EulerRot::XYZ, 0.48, 0.0, 0.22)
+        * bevy::math::DQuat::from_rotation_y(1.234))
+        .normalize()
+        .as_quat()
+        .normalize();
+
+    let haumea_mat = make_raytraced_planet_mat(
+        &mut app.world_mut().resource_mut::<Assets<RelativisticPlanetMaterial>>(),
+        Handle::default(),
+        0.70,
+        None,
+    );
+    let haumea_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(haumea_pos),
+            Transform::from_rotation(haumea_rot).with_scale(Vec3::splat(1_600_000.0)),
+            CelestialBody {
+                physical_radius: 816_000.0,
+                mass_kg: 4.006e21,
+            },
+            haumea_ell.clone(),
+            MeshMaterial3d(haumea_mat.clone()),
+            RelativisticOpticsBody {
+                base_color: LinearRgba::WHITE,
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: false,
+                rest_temperature_k: 32.0,
+            },
+        ))
+        .id();
+
+    // 1. Hovering 35 km over Haumea's flattened +Y pole (513 km) with 45 km Floodlight:
+    //    Stretched h_s_f64 = 35 km * (1161/513) = 79.2 km > 45 km * 1.15 = 51.75 km!
+    //    Unscaled true altitude gate (35 km < 51.75 km) must keep ship spotlights ACTIVE!
+    let pole_world = (haumea_rot.as_dquat() * DVec3::Y).normalize();
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            crate::flight::Shuttle::default(),
+            crate::relativity::RelativisticState::default(),
+            UniversalPosition(haumea_pos + pole_world * (513_000.0 + 35_000.0)),
+            Transform::IDENTITY,
+        ))
+        .id();
+    app.world_mut().spawn((
+        crate::world::ShipFloodlight,
+        SpotLight {
+            color: Color::WHITE,
+            intensity: 1.0e9,
+            range: 45_000.0,
+            inner_angle: 0.5,
+            outer_angle: 1.0,
+            ..default()
+        },
+        Transform::default(),
+    ));
+    let cam_ent = app
+        .world_mut()
+        .spawn((crate::camera::SpaceCamera::default(), Transform::IDENTITY))
+        .id();
+
+    app.add_systems(Update, celestial_optics_system);
+    app.update();
+
+    let u_pole = app
+        .world()
+        .resource::<Assets<RelativisticPlanetMaterial>>()
+        .get(&haumea_mat)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_pole.cam_local_scaled_and_h.w > 70_000.0,
+        "Sanity check: stretched h_s at 35 km over Haumea pole is ~79 km, got {}",
+        u_pole.cam_local_scaled_and_h.w
+    );
+    assert!(
+        u_pole.bow_spot_power_cos_inner.x > 0.0,
+        "Unscaled altitude gate must keep 45 km Floodlight active at 35 km true polar altitude despite stretched h_s = {} m!",
+        u_pole.cam_local_scaled_and_h.w
+    );
+
+    // 2. Landed on Haumea's +X tip (r = 1,161 km) with Chase camera at min_elevation (-7.05 m) and 145 m offset:
+    let tip_world = (haumea_rot.as_dquat() * DVec3::X).normalize();
+    let tangent_world = (haumea_rot.as_dquat() * DVec3::Z).normalize();
+    {
+        let mut s = app.world_mut().get_mut::<crate::flight::Shuttle>(shuttle_ent).unwrap();
+        s.landed_body = Some(haumea_ent);
+        s.landed_local_normal = DVec3::X;
+        let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+        upos.0 = haumea_pos + tip_world * 1_161_000.0;
+        let mut cam_tf = app.world_mut().get_mut::<Transform>(cam_ent).unwrap();
+        cam_tf.translation = (tip_world * -7.05 + tangent_world * 145.0).as_vec3();
+    }
+    app.update();
+    let u_tip = app
+        .world()
+        .resource::<Assets<RelativisticPlanetMaterial>>()
+        .get(&haumea_mat)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        (u_tip.cam_local_scaled_and_h.w - 6.92).abs() < 0.25,
+        "Landed on Haumea +X tip, h_s must equal ~6.92 m above surface, got {}",
+        u_tip.cam_local_scaled_and_h.w
+    );
+
+    // 3. Full live-pipeline touchdown test on real Haumea at 43.2 AU with axial spin + Kepler orbit +
+    //    floating origin + chase camera + optics (simulating 60 frames after touching down at +X tip):
+    let mut app2 = App::new();
+    app2.add_plugins(MinimalPlugins);
+    app2.init_resource::<Assets<RelativisticPlanetMaterial>>();
+    app2.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+    app2.insert_resource(crate::relativity::RelativisticConfig::default());
+    app2.insert_resource(CanopyVisorState::default());
+    app2.insert_resource(crate::flight::SimulationPause::default());
+    app2.insert_resource(crate::flight::SimulationStepState::default());
+    app2.insert_resource(crate::navigation::NavigationComputer::default());
+    app2.insert_resource(ButtonInput::<KeyCode>::default());
+    app2.insert_resource(ButtonInput::<MouseButton>::default());
+    app2.add_event::<bevy::input::mouse::MouseMotion>();
+    app2.add_event::<bevy::input::mouse::MouseWheel>();
+    app2.world_mut()
+        .spawn((Window::default(), bevy::window::PrimaryWindow));
+
+    let haumea_orbit = KeplerOrbit::eccentric(
+        None,
+        6_465_300_000_000.0,
+        0.1912,
+        0.4920,
+        2.1275,
+        4.1923,
+        8_966_000_000.0,
+        1.5,
+    );
+    let t_start = 689_986.58_f64;
+    let (h_pos0, h_vel0) = haumea_orbit.evaluate_state_at_time(t_start);
+    let h_base = bevy::math::DQuat::from_euler(bevy::math::EulerRot::XYZ, 0.48, 0.0, 0.22);
+    let (h_rot_state, h_init_rot) = AxialRotationState::from_epoch(h_base, 0.0);
+    let h_mat2 = make_raytraced_planet_mat(
+        &mut app2.world_mut().resource_mut::<Assets<RelativisticPlanetMaterial>>(),
+        Handle::default(),
+        0.70,
+        None,
+    );
+    let h_ent2 = app2
+        .world_mut()
+        .spawn((
+            UniversalPosition(h_pos0),
+            BodyVelocity(h_vel0),
+            CelestialBody {
+                physical_radius: 816_000.0,
+                mass_kg: 4.006e21,
+            },
+            haumea_ell.clone(),
+            haumea_orbit,
+            AxialRotation {
+                speed_rad_per_sec: 4.456e-4,
+            },
+            h_rot_state,
+            RayTracedCelestialBody {
+                envelope_multiplier: 2.15,
+            },
+            GravityHarmonics::from_ellipsoid(&haumea_ell, 816_000.0),
+            MeshMaterial3d(h_mat2.clone()),
+            RelativisticOpticsBody {
+                base_color: LinearRgba::WHITE,
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: false,
+                rest_temperature_k: 32.0,
+            },
+            Transform::from_rotation(h_init_rot),
+        ))
+        .id();
+
+    let h_rot_at_t = (h_base * bevy::math::DQuat::from_rotation_y((4.456e-4 * t_start).rem_euclid(std::f64::consts::TAU))).normalize();
+    let tip_dir0 = (h_rot_at_t * DVec3::X).normalize();
+    let mut rs0 = crate::relativity::RelativisticState::default();
+    rs0.coordinate_time = t_start;
+    rs0.rapidity = crate::relativity::rapidity_from_velocity(h_vel0, crate::relativity::REAL_C);
+    rs0.update_from_rapidity(crate::relativity::REAL_C);
+    let mut sh0 = crate::flight::Shuttle::default();
+    sh0.landed_body = Some(h_ent2);
+    sh0.landed_local_normal = DVec3::X;
+    app2.world_mut().spawn((
+        sh0,
+        rs0,
+        UniversalPosition(h_pos0 + tip_dir0 * 1_161_000.0),
+        Transform::IDENTITY,
+    ));
+    let mut cam2 = crate::camera::SpaceCamera::default();
+    cam2.mode = crate::camera::CameraViewMode::Chase;
+    cam2.chase_distance = 145.0;
+    cam2.target_chase_distance = 145.0;
+    cam2.look_yaw = 1.5;
+    cam2.target_look_yaw = 1.5;
+    cam2.look_pitch = 0.25;
+    cam2.target_look_pitch = 0.25;
+    app2.world_mut().spawn((cam2, Transform::IDENTITY));
+
+    app2.add_systems(
+        Update,
+        (
+            crate::flight::shuttle_time_system,
+            axial_rotation_system,
+            planet_orbit_system,
+            crate::flight::shuttle_input_system,
+            crate::coords::floating_origin_system,
+            crate::camera::camera_follow_system,
+            celestial_optics_system,
+        )
+            .chain(),
+    );
+
+    for _ in 0..60 {
+        app2.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        app2.update();
+    }
+
+    let u_live = app2
+        .world()
+        .resource::<Assets<RelativisticPlanetMaterial>>()
+        .get(&h_mat2)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_live.cam_local_scaled_and_h.w > 0.0 && u_live.cam_local_scaled_and_h.w < 25.0,
+        "After 60 frames landed on live spinning/orbiting Haumea +X tip at 43.2 AU, h_s must stay ~7-9 m, got {} (o_s={:?})",
+        u_live.cam_local_scaled_and_h.w,
+        u_live.cam_local_scaled_and_h
+    );
+
+    // 4. Regression test for scale-invariant EllipsoidRadii across Haumea's entire `r > 1,000 km` tip cap!
+    // Previously `1 / r^2 < 1e-12` and `1 / r^4 < 1e-24` caused `surface_radius_in_local_dir` to return
+    // a flat `1,161.0 km` sphere cap and `surface_normal_in_local_dir` to return radial `u` anywhere on
+    // Haumea where `r > 1,000 km`, floating ships ~4 km in mid-air at lat = -2.36 deg (and up to 150 km at lat = 15 deg)!
+    let lat_rad = (-2.36_f64).to_radians();
+    let u_off_tip = DVec3::new(-lat_rad.cos(), lat_rad.sin(), 0.0).normalize();
+    let r_off_tip = haumea_ell.surface_radius_in_local_dir(u_off_tip);
+    let r_expected = 1.0
+        / ((u_off_tip.x / 1_161_000.0).powi(2) + (u_off_tip.y / 513_000.0).powi(2)).sqrt();
+    assert!(
+        (r_off_tip - r_expected).abs() < 1e-3 && r_off_tip < 1_157_200.0,
+        "Haumea at lat=-2.36 deg near -X tip must return exact ellipsoid radius ~1156.97 km (NOT 1161.0 km fallback!), got {:.3} m (expected {:.3} m)",
+        r_off_tip,
+        r_expected
+    );
+    let n_off_tip = haumea_ell.surface_normal_in_local_dir(u_off_tip);
+    let expected_ny = (u_off_tip.y * (1_161_000.0 / 513_000.0_f64).powi(2))
+        / ((u_off_tip.x).powi(2) + (u_off_tip.y * (1_161_000.0 / 513_000.0_f64).powi(2)).powi(2)).sqrt();
+    assert!(
+        (n_off_tip.y - expected_ny).abs() < 1e-6 && n_off_tip.y < -0.20,
+        "Haumea outward normal at lat=-2.36 deg must tilt to true ellipsoid slope (~-11.9 deg, ny={:.4}), NOT radial u ({:.4}), got {:?}",
+        expected_ny,
+        u_off_tip.y,
+        n_off_tip
+    );
+
+    // Also verify live ray-traced optics `h_s` is flush (~7-12 m, NEVER +4,050 m!) when landed at lat=-2.36 deg near -X tip:
+    {
+        let mut q_sh = app2
+            .world_mut()
+            .query::<(&mut crate::flight::Shuttle, &mut UniversalPosition)>();
+        let (mut sh, mut sup) = q_sh.single_mut(app2.world_mut());
+        sh.landed_body = Some(h_ent2);
+        sh.landed_local_normal = u_off_tip;
+        sup.0 = h_pos0 + (h_rot_at_t * u_off_tip).normalize() * r_off_tip;
+    }
+    for _ in 0..5 {
+        app2.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        app2.update();
+    }
+    let u_off = app2
+        .world()
+        .resource::<Assets<RelativisticPlanetMaterial>>()
+        .get(&h_mat2)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_off.cam_local_scaled_and_h.w > 0.0 && u_off.cam_local_scaled_and_h.w < 25.0,
+        "Landed on Haumea -X tip cap at lat=-2.36 deg, ray-traced h_s must be flush (~7-15 m, NEVER ~4,050 m!), got {}",
+        u_off.cam_local_scaled_and_h.w
+    );
+
+    // And verify scale invariance on a giant 100,000 km oblate body (1 / R^2 = 1e-16, 1 / R^4 = 1e-32):
+    let giant = EllipsoidRadii::new(100_000_000.0, 80_000_000.0, 100_000_000.0);
+    let u_45 = DVec3::new(0.70710678, 0.70710678, 0.0);
+    let r_giant = giant.surface_radius_in_local_dir(u_45);
+    let r_giant_exp = 1.0 / ((u_45.x / 100_000_000.0).powi(2) + (u_45.y / 80_000_000.0).powi(2)).sqrt();
+    assert!((r_giant - r_giant_exp).abs() < 1.0, "Giant oblate body must be exact, got {} vs {}", r_giant, r_giant_exp);
+    let n_giant = giant.surface_normal_in_local_dir(u_45);
+    assert!(n_giant.y > 0.80, "Giant oblate normal at 45 deg must tilt poleward, got {:?}", n_giant);
+}

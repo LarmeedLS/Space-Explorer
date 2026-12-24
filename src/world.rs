@@ -207,9 +207,16 @@ pub fn ship_flashlight_update_system(
     nav: Option<Res<crate::navigation::NavigationComputer>>,
     shuttle_query: Query<(&UniversalPosition, &Transform), (With<Shuttle>, Without<ShipFloodlight>, Without<ShipBellyFloodlight>)>,
     bodies_query: Query<
-        (Entity, &UniversalPosition, &crate::celestial::CelestialBody),
+        (
+            Entity,
+            &UniversalPosition,
+            &crate::celestial::CelestialBody,
+            Option<&crate::celestial::EllipsoidRadii>,
+            Option<&Transform>,
+        ),
         (
             Without<Shuttle>,
+            Without<ShipFloodlight>,
             Without<crate::celestial::PrimaryStar>,
             Without<crate::raytrace::GravitatingCompactObject>,
         ),
@@ -254,26 +261,37 @@ pub fn ship_flashlight_update_system(
             .normalize()
             .as_dvec3();
 
-        for (_ent, body_upos, body) in bodies_query.iter() {
+        for (_ent, body_upos, body, ellipsoid_opt, body_tf_opt) in bodies_query.iter() {
             let rel = body_upos.0 - shuttle_upos.0;
             let dist = rel.length();
             if dist < 1.0 {
                 continue;
             }
-            let r = body.physical_radius.max(1.0);
-            let alt = (dist - r).max(0.0);
+            let to_body = rel / dist;
+            // Exact directional surface radius for triaxial ellipsoids (e.g. Haumea 1161 x 513 x 852 km,
+            // Methone, Phobos, Deimos) so polar approaches don't prematurely clamp to 0 m altitude and
+            // equatorial tip/waist landings don't blast 15 km max floodlight glare on touchdown!
+            let surf_r = if let (Some(ellipsoid), Some(body_tf)) = (ellipsoid_opt, body_tf_opt) {
+                let local_dir = body_tf.rotation.as_dquat().inverse() * (-to_body);
+                ellipsoid.surface_radius_in_local_dir(local_dir).max(1.0)
+            } else {
+                body.physical_radius.max(1.0)
+            };
+            let r_size = ellipsoid_opt
+                .map(|e| e.radii.max_element().max(1.0))
+                .unwrap_or_else(|| body.physical_radius.max(1.0));
+            let alt = (dist - surf_r).max(0.0);
 
             // Check whether this body lies within High Beam's smooth falloff envelope
-            let reach = high_beam_max_reach_m(r);
-            let full_falloff = reach * 3.0 + r * 2.0;
+            let reach = high_beam_max_reach_m(r_size);
+            let full_falloff = reach * 3.0 + r_size * 2.0;
             if alt > full_falloff * 1.1 {
                 continue;
             }
 
-            let to_body = rel / dist;
             let cos_angle = to_body.dot(beam_world_dir).clamp(-1.0, 1.0);
             let angle = cos_angle.acos();
-            let ang_r = (r / dist).clamp(0.0, 1.0).asin();
+            let ang_r = (surf_r.max(r_size) / dist).clamp(0.0, 1.0).asin();
 
             // Must overlap the spotlight's outer cone
             if angle > cone_outer_rad + ang_r {
@@ -287,15 +305,15 @@ pub fn ship_flashlight_update_system(
 
             if resolved && in_center {
                 if best_center_resolved.map_or(true, |(b_alt, _, _)| alt < b_alt) {
-                    best_center_resolved = Some((alt, r, slant_alt));
+                    best_center_resolved = Some((alt, r_size, slant_alt));
                 }
             } else if resolved {
                 if best_cone_resolved.map_or(true, |(b_alt, _, _)| alt < b_alt) {
-                    best_cone_resolved = Some((alt, r, slant_alt));
+                    best_cone_resolved = Some((alt, r_size, slant_alt));
                 }
             } else if in_center {
                 if best_center_any.map_or(true, |(b_alt, _, _)| alt < b_alt) {
-                    best_center_any = Some((alt, r, slant_alt));
+                    best_center_any = Some((alt, r_size, slant_alt));
                 }
             }
         }
@@ -314,7 +332,7 @@ pub fn ship_flashlight_update_system(
             shuttle_query.get_single(),
             nav.as_ref().and_then(|n| n.closest_body_entity),
         ) {
-            if let Ok((_, body_upos, _)) = bodies_query.get(c_ent) {
+            if let Ok((_, body_upos, _, _, _)) = bodies_query.get(c_ent) {
                 let to_body = (body_upos.0 - shuttle_upos.0).normalize_or_zero().as_vec3();
                 if to_body.length_squared() > 0.5 {
                     let beam_world_dir = (shuttle_tf.rotation * bow_rot * Vec3::NEG_Z).normalize();
@@ -2529,6 +2547,82 @@ mod tests {
             c_lin.blue > c_lin.red,
             "28,500 K B0V Star S2 must illuminate the ship with icy blue-white light, got {:?}",
             c_lin
+        );
+    }
+
+    #[test]
+    fn test_triaxial_ellipsoid_haumea_flashlight_pole_waist_and_tip() {
+        let mut app = App::new();
+        app.insert_resource(ShipFlashlightState {
+            mode: FlashlightMode::HighBeam,
+        });
+        let haumea_ell = crate::celestial::EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+        app.world_mut().spawn((
+            UniversalPosition(DVec3::ZERO),
+            Transform::IDENTITY,
+            crate::celestial::CelestialBody {
+                physical_radius: 816_000.0,
+                mass_kg: 4.006e21,
+            },
+            haumea_ell,
+        ));
+
+        // 1. Approaching Haumea's flattened +Y pole (r = 513 km) at 256 km true altitude (dist = 769 km < 816 km mean radius!):
+        //    High Beam must see true polar altitude (~256 km), NOT clamp to 0 m (which collapsed brightness 40,000,000x!).
+        let shuttle_ent = app
+            .world_mut()
+            .spawn((
+                Shuttle::default(),
+                UniversalPosition(DVec3::new(0.0, 769_000.0, 0.0)),
+                Transform::IDENTITY.looking_at(Vec3::NEG_Y, Vec3::Z),
+            ))
+            .id();
+        let bow_ent = app
+            .world_mut()
+            .spawn((ShipFloodlight, SpotLight::default(), Transform::default()))
+            .id();
+        app.add_systems(Update, ship_flashlight_update_system);
+        app.update();
+
+        let (expected_pole_int, _, _, _) =
+            FlashlightMode::HighBeam.spotlight_params(256_000.0, 1_161_000.0);
+        let actual_pole_int = app.world().get::<SpotLight>(bow_ent).unwrap().intensity;
+        assert!(
+            actual_pole_int > expected_pole_int * 0.85,
+            "High Beam at 256 km over Haumea's 513 km pole must scale to 256 km (not 0 m!), got {actual_pole_int:.2e} vs expected {expected_pole_int:.2e}"
+        );
+
+        // 2. Landed on Haumea's +Z waist (r = 852 km > 816 km mean radius!) in Flood mode:
+        //    Floodlight must see 0 m true surface altitude (d_eff = 30 m), NOT 36 km -> 15 km blinding flare!
+        app.world_mut().resource_mut::<ShipFlashlightState>().mode = FlashlightMode::Flood;
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = DVec3::new(0.0, 0.0, 852_000.0);
+            let mut tf = app.world_mut().get_mut::<Transform>(shuttle_ent).unwrap();
+            *tf = Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+        }
+        app.update();
+        let (expected_landed_int, _, _, _) =
+            FlashlightMode::Flood.spotlight_params(0.0, 1_161_000.0);
+        let actual_waist_int = app.world().get::<SpotLight>(bow_ent).unwrap().intensity;
+        assert!(
+            (actual_waist_int - expected_landed_int).abs() / expected_landed_int < 0.01,
+            "Floodlight landed on Haumea's +Z waist must use 0 m (d_eff=30 m) power, got {actual_waist_int:.2e} vs {expected_landed_int:.2e}"
+        );
+
+        // 3. Landed on Haumea's +X tip (r = 1,161 km > 816 km mean radius!) in Flood mode:
+        //    Must also use gentle 0 m power (NOT 345 km -> 15 km blinding flare!).
+        {
+            let mut upos = app.world_mut().get_mut::<UniversalPosition>(shuttle_ent).unwrap();
+            upos.0 = DVec3::new(1_161_000.0, 0.0, 0.0);
+            let mut tf = app.world_mut().get_mut::<Transform>(shuttle_ent).unwrap();
+            *tf = Transform::from_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2));
+        }
+        app.update();
+        let actual_tip_int = app.world().get::<SpotLight>(bow_ent).unwrap().intensity;
+        assert!(
+            (actual_tip_int - expected_landed_int).abs() / expected_landed_int < 0.01,
+            "Floodlight landed on Haumea's +X tip must use 0 m (d_eff=30 m) power, got {actual_tip_int:.2e} vs {expected_landed_int:.2e}"
         );
     }
 }

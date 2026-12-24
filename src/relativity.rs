@@ -547,6 +547,116 @@ pub fn paczynski_wiita_gravity(
     dir * accel_mag
 }
 
+/// Phase 3 / Step 3.3: Outer evaluation cutoff for non-spherical $J_2$ / $C_{22}$ gravity harmonics (`10 R_ref`).
+pub const HARMONIC_GRAVITY_RANGE_MULT: f64 = 10.0;
+
+/// Exact conservative quadrupole gravitational potential $U_{J_2} + U_{C_{22}}$ (J/kg, positive-upward so
+/// $\mathbf{a} = +\nabla U$) in the body's rotating local frame (`+Y` spin pole, `+X` longest axis, `+Z` waist),
+/// evaluated exterior to the Brillouin sphere (`r >= brillouin_radius_m`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn non_spherical_gravity_potential_local(
+    pos_local: DVec3,
+    body_mass_kg: f64,
+    j2: f64,
+    c22: f64,
+    ref_radius_m: f64,
+) -> f64 {
+    let r2 = pos_local.length_squared();
+    if r2 < 1.0 || body_mass_kg <= 0.0 || ref_radius_m <= 0.0 {
+        return 0.0;
+    }
+    let r = r2.sqrt();
+    let r3 = r2 * r;
+    let r5 = r3 * r2;
+    let mu_rref2 = GRAVITATIONAL_CONSTANT * body_mass_kg * ref_radius_m * ref_radius_m;
+    let u_j2 = 0.5 * mu_rref2 * j2 * (1.0 / r3 - 3.0 * pos_local.y * pos_local.y / r5);
+    let u_c22 = 3.0 * mu_rref2 * c22 * (pos_local.x * pos_local.x - pos_local.z * pos_local.z) / r5;
+    u_j2 + u_c22
+}
+
+/// Phase 3 / Step 3.3: Analytical non-spherical gravitational perturbation $\mathbf{a}_{J_2} + \mathbf{a}_{C_{22}}$
+/// (m/s²) in world space for an oblate planet ($J_2$) or rotating triaxial ellipsoid ($J_2 + C_{22}$, e.g. Haumea).
+///
+/// - `rel_from_body_world`: displacement vector **from body center to ship** (`ship_pos - body_pos`, meters).
+/// - `body_rot`: body's instantaneous world-space orientation (`+Y` spin axis, `+X` longest equatorial axis).
+/// - Returns `DVec3::ZERO` outside `10 R_ref` (with a smooth $C^1$ cubic taper across `9.5..10.0 R_ref`).
+/// - Inside the circumscribing Brillouin sphere (`r < brillouin_radius_m`, e.g., descending onto Haumea's
+///   flattened `513 km` poles), smoothly tapers the multipole perturbation by `(r / r_brillouin)²` so net
+///   gravity remains strictly inward all the way to surface touchdown.
+pub fn non_spherical_gravity_harmonics(
+    rel_from_body_world: DVec3,
+    body_rot: DQuat,
+    body_mass_kg: f64,
+    j2: f64,
+    c22: f64,
+    ref_radius_m: f64,
+    brillouin_radius_m: f64,
+) -> DVec3 {
+    if body_mass_kg <= 0.0
+        || ref_radius_m <= 0.0
+        || (j2.abs() <= 1e-12 && c22.abs() <= 1e-12)
+    {
+        return DVec3::ZERO;
+    }
+
+    let r2_raw = rel_from_body_world.length_squared();
+    let max_r = HARMONIC_GRAVITY_RANGE_MULT * ref_radius_m;
+    if r2_raw >= max_r * max_r || r2_raw < 1.0 {
+        return DVec3::ZERO;
+    }
+
+    let r_raw = r2_raw.sqrt();
+    // Smooth C1 outer range fade across 9.5 .. 10.0 R_ref (0.00 ns outside 10 R_ref!)
+    let fade_start = (HARMONIC_GRAVITY_RANGE_MULT - 0.5) * ref_radius_m;
+    let outer_fade = if r_raw > fade_start {
+        let s = ((r_raw - fade_start) / (max_r - fade_start)).clamp(0.0, 1.0);
+        1.0 - s * s * (3.0 - 2.0 * s)
+    } else {
+        1.0
+    };
+
+    // Transform into body's rotating local frame (`+Y` spin pole, `+X` long equatorial axis, `+Z` waist)
+    let p_raw = body_rot.inverse() * rel_from_body_world;
+
+    // Safeguard multipole convergence inside the circumscribing Brillouin sphere (`r < max(a,b,c)`):
+    // evaluate the harmonic gradient on the Brillouin sphere along the same direction and taper smoothly
+    // by `(r / r_brillouin)²` so polar gravity on triaxial bodies (Haumea) never inverts!
+    let r_brill = brillouin_radius_m.max(ref_radius_m);
+    let (p, r, r2, inner_taper) = if r_raw < r_brill {
+        let scale = r_brill / r_raw;
+        let ratio = r_raw / r_brill;
+        (p_raw * scale, r_brill, r_brill * r_brill, ratio * ratio)
+    } else {
+        (p_raw, r_raw, r2_raw, 1.0)
+    };
+
+    let inv_r2 = 1.0 / r2;
+    let r5 = r2 * r2 * r;
+    let mu_rref2_inv_r5 = (GRAVITATIONAL_CONSTANT * body_mass_kg * ref_radius_m * ref_radius_m) / r5;
+
+    let mut a_local = DVec3::ZERO;
+
+    // 1. Zonal oblateness J2 gradient: a = ∇[ +0.5 * μ * J2 * R² * (1/r³ - 3*y²/r⁵) ]
+    if j2.abs() > 1e-12 {
+        let five_y2_r2 = 5.0 * p.y * p.y * inv_r2;
+        let k_j2 = -1.5 * j2 * mu_rref2_inv_r5;
+        a_local.x += k_j2 * p.x * (1.0 - five_y2_r2);
+        a_local.y += k_j2 * p.y * (3.0 - five_y2_r2);
+        a_local.z += k_j2 * p.z * (1.0 - five_y2_r2);
+    }
+
+    // 2. Sectorial triaxial quadrupole C22 gradient: a = ∇[ +3 * μ * C22 * R² * (x² - z²)/r⁵ ]
+    if c22.abs() > 1e-12 {
+        let diff_xz_r2 = (p.x * p.x - p.z * p.z) * inv_r2;
+        let k_c22 = 3.0 * c22 * mu_rref2_inv_r5;
+        a_local.x += k_c22 * p.x * (2.0 - 5.0 * diff_xz_r2);
+        a_local.y += k_c22 * p.y * (-5.0 * diff_xz_r2);
+        a_local.z += k_c22 * p.z * (-2.0 - 5.0 * diff_xz_r2);
+    }
+
+    (body_rot * a_local) * (outer_fade * inner_taper)
+}
+
 /// Integrates a 3-acceleration vector into the shuttle's relativistic rapidity vector over time dt.
 ///
 /// In Special Relativity, momentum is p = m * u = m * gamma * v.
@@ -3715,5 +3825,151 @@ mod tests {
             assert!(!src.contains("pow(d_pixel, 1.35)"), "{path} must not contain empirical pow(d, 1.35)");
             assert!(!src.contains("pow(d_pixel, 1.25)"), "{path} must not contain empirical pow(d, 1.25)");
         }
+    }
+
+    #[test]
+    fn test_step33_non_spherical_j2_and_c22_gravity_harmonics() {
+        // 1. Haumea exact uniform triaxial ellipsoid harmonics (1,161 x 513 x 852 km, R_ref = 816 km):
+        //    must match Ortiz et al. (2017) / Winter et al. (2019): J2 ~ 0.2324, C22 ~ 0.04671!
+        let h = crate::celestial::GravityHarmonics::from_uniform_ellipsoid(
+            1_161_000.0,
+            513_000.0,
+            852_000.0,
+            816_000.0,
+        );
+        assert!(
+            (h.j2 - 0.2324).abs() < 0.002,
+            "Haumea J2 must be ~0.2324, got {:.6}",
+            h.j2
+        );
+        assert!(
+            (h.c22 - 0.04671).abs() < 0.001,
+            "Haumea C22 must be ~0.04671, got {:.6}",
+            h.c22
+        );
+        assert_eq!(h.brillouin_radius_m, 1_161_000.0);
+
+        // 2. Exact analytical gradient verification a = +∇(U_J2 + U_C22) against central finite differences
+        //    at an arbitrary 3D off-axis point AND arbitrary rotated body orientation!
+        let mass = 4.006e21_f64;
+        let rot = DQuat::from_euler(bevy::math::EulerRot::XYZ, 0.48, 1.15, 0.22).normalize();
+        let p_local = DVec3::new(1_520_000.0, 640_000.0, -980_000.0); // r = 1,919 km > 1,161 km Brillouin
+        let p_world = rot * p_local;
+        let a_world = non_spherical_gravity_harmonics(
+            p_world,
+            rot,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        let a_local = rot.inverse() * a_world;
+
+        let eps = 1.0_f64; // 1 meter central difference
+        let mut grad_num = DVec3::ZERO;
+        for axis in 0..3 {
+            let mut dp = DVec3::ZERO;
+            dp[axis] = eps;
+            let u_p = non_spherical_gravity_potential_local(p_local + dp, mass, h.j2, h.c22, h.ref_radius_m);
+            let u_m = non_spherical_gravity_potential_local(p_local - dp, mass, h.j2, h.c22, h.ref_radius_m);
+            grad_num[axis] = (u_p - u_m) / (2.0 * eps);
+        }
+        let rel_err = (a_local - grad_num).length() / grad_num.length().max(1e-30);
+        assert!(
+            rel_err < 1e-9,
+            "Analytical J2+C22 acceleration must match ∇U to < 1e-9 (got rel_err={:.3e})",
+            rel_err
+        );
+
+        // 3. Physical sign & directional checks around Haumea at r = 2,000 km:
+        //    - Long equatorial tip (+X): strongest inward pull (both J2 & C22 pull inward!)
+        //    - Narrow equatorial waist (+Z): weaker than +X (C22 opposes J2!)
+        //    - Pole (+Y): weakest inward pull (J2 reduces polar gravity)
+        //    - 45 deg equatorial diagonal (+X/+Z): pure azimuthal torque pulling toward long axis (+X)!
+        let r_eq = 2_000_000.0;
+        let a_tip = non_spherical_gravity_harmonics(
+            DVec3::new(r_eq, 0.0, 0.0),
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        let a_waist = non_spherical_gravity_harmonics(
+            DVec3::new(0.0, 0.0, r_eq),
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        let a_pole = non_spherical_gravity_harmonics(
+            DVec3::new(0.0, r_eq, 0.0),
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        assert!(a_tip.x < 0.0 && a_tip.y.abs() < 1e-12 && a_tip.z.abs() < 1e-12, "Long tip must pull inward");
+        assert!(a_pole.y > 0.0, "Flattened pole must have outward J2 perturbation (weaker net pull)");
+        assert!(
+            (-a_tip.x) > (-a_waist.z),
+            "Long tip extra inward pull ({:.5}) must exceed narrow waist ({:.5})",
+            -a_tip.x,
+            -a_waist.z
+        );
+
+        let p_45 = DVec3::new(r_eq, 0.0, r_eq) * std::f64::consts::FRAC_1_SQRT_2;
+        let a_45 = non_spherical_gravity_harmonics(
+            p_45,
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        // Tangent vector pointing from 45 deg toward +X long axis is (+1, 0, -1)/sqrt(2)
+        let toward_long_axis = DVec3::new(1.0, 0.0, -1.0) * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            a_45.dot(toward_long_axis) > 1e-4,
+            "At 45 deg diagonal, C22 must exert azimuthal torque pulling toward long +X axis (got {:.6})",
+            a_45.dot(toward_long_axis)
+        );
+
+        // 4. Inside Brillouin sphere over Haumea's flattened 513 km pole: net gravity stays strictly inward!
+        let p_pole_surf = DVec3::new(0.0, 520_000.0, 0.0);
+        let g_sph_pole = paczynski_wiita_gravity(p_pole_surf, DVec3::ZERO, mass, 816_000.0, REAL_C);
+        let g_harm_pole = non_spherical_gravity_harmonics(
+            p_pole_surf,
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        assert!(
+            (g_sph_pole + g_harm_pole).y < -0.05,
+            "Net gravity over Haumea's 520 km pole must remain strictly inward (got {:.4} m/s²)",
+            (g_sph_pole + g_harm_pole).y
+        );
+
+        // 5. Outer 10 R_ref cutoff returns exact zero
+        let a_far = non_spherical_gravity_harmonics(
+            DVec3::new(10.01 * h.ref_radius_m, 0.0, 0.0),
+            DQuat::IDENTITY,
+            mass,
+            h.j2,
+            h.c22,
+            h.ref_radius_m,
+            h.brillouin_radius_m,
+        );
+        assert_eq!(a_far, DVec3::ZERO, "Harmonics outside 10 R_ref must early-out to exact zero");
     }
 }

@@ -1136,8 +1136,21 @@ pub fn celestial_optics_system(
             // Feed ship spotlights dynamically up to their true active range (e.g. 45 km Flood,
             // 8,000+ km orbital High Beam on Luna, up to 2.5M km on gas giants) while skipping
             // out-of-range worlds cleanly with zero f32 overflow at interstellar distances.
+            // Use true unscaled geometric altitude (NOT ellipsoid-stretched `h_s_f64`, which inflates
+            // altitude by 2.26x over Haumea's flattened 513 km poles!).
             let max_spot_alt = (ship_spots.max_range_m as f64) * 1.15;
-            let spots = if ship_spots.max_range_m > 0.0 && h_s_f64 < max_spot_alt {
+            let true_spot_alt_f64 = if let Some(ell) = ellipsoid_opt {
+                let ro_len = ro_body_f64.length();
+                let local_cam_dir = if ro_len > 1e-6 {
+                    (inv_rot_f64 * (ro_body_f64 / ro_len)).normalize()
+                } else {
+                    DVec3::Y
+                };
+                (ro_len - ell.surface_radius_in_local_dir(local_cam_dir)).max(0.0)
+            } else {
+                h_s_f64.max(0.0)
+            };
+            let spots = if ship_spots.max_range_m > 0.0 && true_spot_alt_f64 < max_spot_alt {
                 ship_spots
             } else {
                 ShipSpotlightsUniforms::ZERO

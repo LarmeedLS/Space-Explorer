@@ -8,7 +8,7 @@ use super::{
     BodyTextureStreamable, BodyVelocity, CelestialBody, CelestialMaterialAssets,
     CelestialModelMaterialConfigured, CelestialModelScene, EarthCloudLayer, EarthCloudsMaterial,
     EarthCloudsUniformData, EarthSurfaceBody, EarthSurfaceMaterial, EarthSurfaceUniformData,
-    EarthVolumetricAtmosphere, EllipsoidRadii, IrregularSurfaceGrid, KeplerOrbit, NavTarget,
+    EarthVolumetricAtmosphere, EllipsoidRadii, GravityHarmonics, IrregularSurfaceGrid, KeplerOrbit, NavTarget,
     PlanetLodTier, PlanetRaytraceUniformData, PlanetRingUniformData, PlanetaryAtmosphere,
     PlanetaryRing, PrimaryStar, RayTracedCelestialBody, RelativisticOpticsBody,
     RelativisticPlanetMaterial, RelativisticRingMaterial, SatelliteOrbit, SolarCorona,
@@ -994,6 +994,7 @@ pub fn spawn_realistic_solar_system(
             id: phobos_scene.id().untyped(),
         });
     }
+    let phobos_harmonics = GravityHarmonics::from_ellipsoid(&phobos_radii, phobos_radius);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(phobos_pos),
@@ -1003,6 +1004,7 @@ pub fn spawn_realistic_solar_system(
             mass_kg: 1.0659e16,
         },
         phobos_radii,
+        phobos_harmonics,
         phobos_orbit,
         SatelliteOrbit,
         AxialRotation {
@@ -1062,6 +1064,7 @@ pub fn spawn_realistic_solar_system(
             id: deimos_scene.id().untyped(),
         });
     }
+    let deimos_harmonics = GravityHarmonics::from_ellipsoid(&deimos_radii, deimos_radius);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(deimos_pos),
@@ -1071,6 +1074,7 @@ pub fn spawn_realistic_solar_system(
             mass_kg: 1.4762e15,
         },
         deimos_radii,
+        deimos_harmonics,
         deimos_orbit,
         SatelliteOrbit,
         AxialRotation {
@@ -1551,6 +1555,7 @@ pub fn spawn_realistic_solar_system(
     let (methone_rel_pos, methone_rel_vel) = methone_orbit.evaluate_state_at_time(0.0);
     let methone_pos = saturn_pos + methone_rel_pos;
     let methone_vel = saturn_vel + methone_rel_vel;
+    let methone_harmonics = GravityHarmonics::from_ellipsoid(&methone_radii, methone_radius);
     commands.spawn((
         UniverseEntity,
         UniversalPosition(methone_pos),
@@ -1560,6 +1565,7 @@ pub fn spawn_realistic_solar_system(
             mass_kg: 1.85e13,
         },
         methone_radii,
+        methone_harmonics,
         methone_orbit,
         SatelliteOrbit,
         AxialRotation {
@@ -2522,9 +2528,32 @@ pub fn spawn_realistic_solar_system(
             .with_scale(Vec3::splat(charon_radius as f32)),
     ));
 
+    // Phase 3 / Step 3.3: Attach exact NASA/JPL zonal J2 oblateness harmonics to oblate planets
+    // (evaluated analytically within 10 R_ref -> authentic nodal precession in low planetary orbits!)
+    commands
+        .entity(earth_entity)
+        .insert(GravityHarmonics::oblate(1.082_626_7e-3, 6_378_137.0));
+    commands
+        .entity(mars_entity)
+        .insert(GravityHarmonics::oblate(1.960_45e-3, 3_396_190.0));
+    commands
+        .entity(jupiter_entity)
+        .insert(GravityHarmonics::oblate(1.469_66e-2, 71_492_000.0));
+    commands
+        .entity(saturn_entity)
+        .insert(GravityHarmonics::oblate(1.629_07e-2, 60_268_000.0));
+    commands
+        .entity(uranus_entity)
+        .insert(GravityHarmonics::oblate(3.510_7e-3, 25_559_000.0));
+    commands
+        .entity(neptune_entity)
+        .insert(GravityHarmonics::oblate(3.536e-3, 24_764_000.0));
+
     // 11. HAUMEA (Fast-Spinning Ringed Triaxial Ellipsoid Dwarf Planet — Ortiz et al. 2017 ring at 2,287 km!)
     let haumea_mean_r = 816_000.0;
     let haumea_ellipsoid = EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+    // Exact uniform-ellipsoid quadrupole harmonics: J2 ~ 0.2324, C22 ~ 0.04671 (Ortiz et al. 2017 / Winter et al. 2019!)
+    let haumea_harmonics = GravityHarmonics::from_ellipsoid(&haumea_ellipsoid, haumea_mean_r);
     let haumea_scale = haumea_ellipsoid.shape_scale(haumea_mean_r) * (haumea_mean_r as f32);
     let haumea_semi_major = 6_465_300_000_000.0; // 43.218 AU
     // Real Haumea ring (Ortiz et al. 2017, Nature): 70 km dense crystalline water-ice ring centered at 2,287 km
@@ -2609,7 +2638,10 @@ pub fn spawn_realistic_solar_system(
         Transform::from_xyz(haumea_pos.x as f32, haumea_pos.y as f32, haumea_pos.z as f32)
             .with_rotation(haumea_init_rot)
             .with_scale(haumea_scale),
-    )).insert(RayTracedCelestialBody { envelope_multiplier: 2.15 }).with_children(|parent| {
+    )).insert((
+        RayTracedCelestialBody { envelope_multiplier: 2.15 },
+        haumea_harmonics,
+    )).with_children(|parent| {
         parent.spawn((
             PlanetaryRing {
                 inner_mult: haumea_ring_in_mult,

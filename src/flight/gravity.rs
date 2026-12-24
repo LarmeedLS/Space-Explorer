@@ -18,6 +18,44 @@ pub struct GravitatingSource {
     pub radius_m: f64,
     pub kerr_spin: f64,
     pub spin_axis: DVec3,
+    pub body_rot: DQuat,
+    pub spin_rad_s: f64,
+    pub harmonics: crate::celestial::GravityHarmonics,
+}
+
+/// Evaluates combined Paczyński–Wiita spherical gravity + rotating-frame non-spherical $J_2 / C_{22}$
+/// quadrupole harmonics for `source` at `rel_to_body = body_pos_sync - ship_pos` and substep offset `back_dt`.
+#[inline]
+pub fn eval_source_gravity(rel_to_body: DVec3, s: &GravitatingSource, back_dt: f64, c: f64) -> DVec3 {
+    let mut g = crate::relativity::paczynski_wiita_gravity(
+        DVec3::ZERO,
+        rel_to_body,
+        s.mass_kg,
+        s.radius_m,
+        c,
+    );
+    if s.harmonics.is_active() {
+        let q_sub = if s.spin_rad_s.abs() > 1e-12 && back_dt != 0.0 && s.spin_axis.length_squared() > 0.5 {
+            DQuat::from_axis_angle(s.spin_axis.normalize(), -s.spin_rad_s * back_dt) * s.body_rot
+        } else {
+            s.body_rot
+        };
+        let q_norm = if q_sub.length_squared() > 0.5 {
+            q_sub.normalize()
+        } else {
+            DQuat::IDENTITY
+        };
+        g += crate::relativity::non_spherical_gravity_harmonics(
+            -rel_to_body,
+            q_norm,
+            s.mass_kg,
+            s.harmonics.j2,
+            s.harmonics.c22,
+            s.harmonics.ref_radius_m,
+            s.harmonics.brillouin_radius_m,
+        );
+    }
+    g
 }
 
 /// Instantaneous gravitational acceleration, Schwarzschild emission redshift `g_emit`, and
@@ -55,13 +93,7 @@ pub fn evaluate_gravitational_field_at(
         let body_pos_sync = s.pos_hi - s.vel * back_dt;
         let rel_to_body = crate::coords::relative_pos_compensated(body_pos_sync, pos_hi, pos_lo);
         let r = rel_to_body.length();
-        let g = crate::relativity::paczynski_wiita_gravity(
-            DVec3::ZERO,
-            rel_to_body,
-            s.mass_kg,
-            s.radius_m,
-            c,
-        );
+        let g = eval_source_gravity(rel_to_body, s, back_dt, c);
         let g_mag = g.length();
         if g_mag > 1e-3 {
             let r_safe = r.max(1_000.0);
@@ -70,7 +102,14 @@ pub fn evaluate_gravitational_field_at(
             let omega_g = (g_mag / r_safe).sqrt();
             let omega_v = v_rel_mag / r_safe;
             let omega_a = g_mag / v_rel_mag;
-            max_omega = max_omega.max(omega_g).max(omega_v).max(omega_a);
+            let omega_triaxial = if s.harmonics.c22.abs() > 1e-6
+                && r_safe < crate::relativity::HARMONIC_GRAVITY_RANGE_MULT * s.harmonics.ref_radius_m
+            {
+                s.spin_rad_s.abs()
+            } else {
+                0.0
+            };
+            max_omega = max_omega.max(omega_g).max(omega_v).max(omega_a).max(omega_triaxial);
         }
         if inv_c2 > 0.0 && r > 1.0 {
             let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * s.mass_kg * inv_c2;
@@ -343,6 +382,8 @@ pub fn relativistic_kinematics_system(
             Option<&crate::celestial::BodyVelocity>,
             Option<&crate::raytrace::GravitatingCompactObject>,
             Option<&Transform>,
+            Option<&crate::celestial::AxialRotation>,
+            Option<&crate::celestial::GravityHarmonics>,
         ),
         Without<RelativisticKinematics>,
     >,
@@ -367,15 +408,21 @@ pub fn relativistic_kinematics_system(
     // Collect gravitating celestial sources once into a stack buffer (zero heap allocation!)
     let mut sources_buf = [GravitatingSource::default(); 64];
     let mut source_count = 0usize;
-    for (upos, body, vel_opt, compact_opt, tf_opt) in gravitating_query.iter() {
+    for (upos, body, vel_opt, compact_opt, tf_opt, rot_opt, harm_opt) in gravitating_query.iter() {
         if body.mass_kg <= 0.0 || source_count >= sources_buf.len() {
             continue;
         }
         let kerr_spin = compact_opt.map(|co| co.kerr_spin).unwrap_or(0.0);
-        let spin_axis = tf_opt
-            .map(|tf| (tf.rotation * Vec3::Y).as_dvec3().normalize_or_zero())
-            .filter(|v| v.length_squared() > 0.5)
-            .unwrap_or(DVec3::Y);
+        let body_rot = tf_opt
+            .map(|tf| tf.rotation.as_dquat().normalize())
+            .unwrap_or(DQuat::IDENTITY);
+        let spin_axis = (body_rot * DVec3::Y).normalize_or_zero();
+        let spin_axis = if spin_axis.length_squared() > 0.5 {
+            spin_axis
+        } else {
+            DVec3::Y
+        };
+        let spin_rad_s = rot_opt.map(|r| r.speed_rad_per_sec as f64).unwrap_or(0.0);
         sources_buf[source_count] = GravitatingSource {
             pos_hi: upos.0,
             vel: vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
@@ -383,6 +430,9 @@ pub fn relativistic_kinematics_system(
             radius_m: body.physical_radius,
             kerr_spin,
             spin_axis,
+            body_rot,
+            spin_rad_s,
+            harmonics: harm_opt.copied().unwrap_or_default(),
         };
         source_count += 1;
     }
@@ -443,7 +493,7 @@ pub(crate) fn step_gravity_and_position_integration(
     if shuttle.landed_body.is_none() && !in_guided_autopilot && dt_coordinate > 0.0 {
         let mut gp_candidate: Option<(Entity, DVec3, DVec3, f64, f64, f64, f64, DVec3, bool, f64)> =
             None;
-        for (b_ent, body_upos, body, body_vel_opt, _, b_tf_opt, _, _, compact_opt) in
+        for (b_ent, body_upos, body, body_vel_opt, _, b_tf_opt, _, _, compact_opt, _) in
             celestial_query.iter()
         {
             if body.mass_kg <= 0.0 {
@@ -586,7 +636,7 @@ pub(crate) fn step_gravity_and_position_integration(
             } else {
                 // Weak-field tidal perturbation from any secondary bodies (e.g., Star S2 near Sgr A*)
                 let mut ext_accel = DVec3::ZERO;
-                for (other_ent, o_upos, o_body, o_vel_opt, _, _, _, _, _) in celestial_query.iter() {
+                for (other_ent, o_upos, o_body, o_vel_opt, _, _, _, _, _, _) in celestial_query.iter() {
                     if other_ent == gp_ent || o_body.mass_kg <= 0.0 {
                         continue;
                     }
@@ -707,11 +757,33 @@ pub(crate) fn step_gravity_and_position_integration(
     let mut start_grav_accel = DVec3::ZERO;
     let mut min_start_r = f64::MAX;
     let mut max_start_omega = 0.0_f64;
-    for (_, body_upos, body, body_vel_opt, _, _, _, _, _) in celestial_query.iter() {
+    for (_, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, _, _, _, b_harm_opt) in
+        celestial_query.iter()
+    {
         if body.mass_kg <= 0.0 {
             continue;
         }
         let b_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+        let body_rot = b_tf_opt
+            .map(|tf| tf.rotation.as_dquat().normalize())
+            .unwrap_or(DQuat::IDENTITY);
+        let spin_axis = (body_rot * DVec3::Y).normalize_or_zero();
+        let spin_axis = if spin_axis.length_squared() > 0.5 {
+            spin_axis
+        } else {
+            DVec3::Y
+        };
+        let src = GravitatingSource {
+            pos_hi: body_upos.0,
+            vel: b_vel,
+            mass_kg: body.mass_kg,
+            radius_m: body.physical_radius,
+            kerr_spin: 0.0,
+            spin_axis,
+            body_rot,
+            spin_rad_s: b_rot_opt.map(|r| r.speed_rad_per_sec as f64).unwrap_or(0.0),
+            harmonics: b_harm_opt.copied().unwrap_or_default(),
+        };
         // 1) Midpoint gravity for single-step fallback (`leapfrog_substeps == 1`)
         let body_pos_sync = body_upos.0 - b_vel * body_back_dt;
         let rel_to_body = crate::coords::relative_pos_compensated(
@@ -719,13 +791,7 @@ pub(crate) fn step_gravity_and_position_integration(
             grav_ship_hi,
             grav_ship_lo,
         );
-        total_grav_accel += crate::relativity::paczynski_wiita_gravity(
-            DVec3::ZERO,
-            rel_to_body,
-            body.mass_kg,
-            body.physical_radius,
-            config.c,
-        );
+        total_grav_accel += eval_source_gravity(rel_to_body, &src, body_back_dt, config.c);
         // 2) Exact start-of-step gravity & orbital angular rate at TRUE ship position `(upos.0, residual)`!
         let body_pos_start = body_upos.0 - b_vel * dt_coordinate;
         let rel_start = crate::coords::relative_pos_compensated(
@@ -734,13 +800,7 @@ pub(crate) fn step_gravity_and_position_integration(
             shuttle.position_residual,
         );
         let r_start = rel_start.length().max(1_000.0);
-        let g_start = crate::relativity::paczynski_wiita_gravity(
-            DVec3::ZERO,
-            rel_start,
-            body.mass_kg,
-            body.physical_radius,
-            config.c,
-        );
+        let g_start = eval_source_gravity(rel_start, &src, dt_coordinate, config.c);
         let g_start_mag = g_start.length();
         if g_start_mag > 1e-3 {
             min_start_r = min_start_r.min(r_start);
@@ -748,17 +808,28 @@ pub(crate) fn step_gravity_and_position_integration(
             let omega_g = (g_start_mag / r_start).sqrt();
             let omega_v = v_rel_mag / r_start;
             let omega_a = g_start_mag / v_rel_mag;
-            max_start_omega = max_start_omega.max(omega_g).max(omega_v).max(omega_a);
+            let omega_triaxial = if src.harmonics.c22.abs() > 1e-6
+                && r_start < crate::relativity::HARMONIC_GRAVITY_RANGE_MULT * src.harmonics.ref_radius_m
+            {
+                src.spin_rad_s.abs()
+            } else {
+                0.0
+            };
+            max_start_omega = max_start_omega
+                .max(omega_g)
+                .max(omega_v)
+                .max(omega_a)
+                .max(omega_triaxial);
         }
         start_grav_accel += g_start;
     }
     let start_grav_mag = start_grav_accel.length();
     shuttle.current_grav_accel = start_grav_mag.max(total_grav_accel.length());
 
-    // Adaptive symplectic Leapfrog substepping for tight compact-object orbits:
-    // keeps Δθ <= 0.04 rad/substep (~2.3°) even when completing 20+ orbits per frame!
+    // Adaptive symplectic Leapfrog substepping for tight compact-object, oblate-planet, and spinning-triaxial orbits:
+    // keeps Δθ <= 0.04 rad/substep (~2.3°) even at 1000x fast-forward around Haumea, Saturn, or Neutron Stars!
     let leapfrog_substeps: usize =
-        if use_symplectic_leapfrog && start_grav_mag > 5.0 && dt_coordinate > 0.0 && min_start_r < f64::MAX {
+        if use_symplectic_leapfrog && start_grav_mag > 1e-3 && dt_coordinate > 0.0 && min_start_r < f64::MAX {
             ((max_start_omega * dt_coordinate) / 0.04)
                 .ceil()
                 .clamp(1.0, 2048.0) as usize
@@ -832,10 +903,11 @@ pub(crate) fn step_gravity_and_position_integration(
             }
         }
     } else if use_symplectic_leapfrog && leapfrog_substeps > 1 && !hold_prelaunch_station {
-        let mut active_bodies: [(DVec3, DVec3, f64, f64); 8] =
-            [(DVec3::ZERO, DVec3::ZERO, 0.0, 0.0); 8];
+        let mut active_bodies = [GravitatingSource::default(); 8];
         let mut active_count = 0usize;
-        for (_, body_upos, body, body_vel_opt, _, _, _, _, _) in celestial_query.iter() {
+        for (_, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, _, _, _, b_harm_opt) in
+            celestial_query.iter()
+        {
             if body.mass_kg <= 0.0 {
                 continue;
             }
@@ -853,12 +925,31 @@ pub(crate) fn step_gravity_and_position_integration(
             );
             if g0.length_squared() > 1e-8 && active_count < active_bodies.len() {
                 let b_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-                active_bodies[active_count] =
-                    (body_upos.0, b_vel, body.mass_kg, body.physical_radius);
+                let body_rot = b_tf_opt
+                    .map(|tf| tf.rotation.as_dquat().normalize())
+                    .unwrap_or(DQuat::IDENTITY);
+                let spin_axis = (body_rot * DVec3::Y).normalize_or_zero();
+                let spin_axis = if spin_axis.length_squared() > 0.5 {
+                    spin_axis
+                } else {
+                    DVec3::Y
+                };
+                active_bodies[active_count] = GravitatingSource {
+                    pos_hi: body_upos.0,
+                    vel: b_vel,
+                    mass_kg: body.mass_kg,
+                    radius_m: body.physical_radius,
+                    kerr_spin: 0.0,
+                    spin_axis,
+                    body_rot,
+                    spin_rad_s: b_rot_opt.map(|r| r.speed_rad_per_sec as f64).unwrap_or(0.0),
+                    harmonics: b_harm_opt.copied().unwrap_or_default(),
+                };
                 active_count += 1;
             }
         }
-        // Exact multi-substep symplectic Drift-Kick-Drift Leapfrog with 106-bit Knuth TwoSum!
+        // Exact multi-substep symplectic Drift-Kick-Drift Leapfrog with 106-bit Knuth TwoSum
+        // and phase-locked rotating J2/C22 gravity harmonics!
         let sub_dt = dt_coordinate / (leapfrog_substeps as f64);
         let sub_half = 0.5 * sub_dt;
         let mut cur_hi = upos.0;
@@ -872,20 +963,14 @@ pub(crate) fn step_gravity_and_position_integration(
             );
             let mid_back_dt = dt_coordinate - ((step_i as f64) + 0.5) * sub_dt;
             let mut g_sub = DVec3::ZERO;
-            for &(b_pos, b_vel, b_mass, b_rad) in &active_bodies[..active_count] {
-                let body_pos_sync = b_pos - b_vel * mid_back_dt;
+            for src in &active_bodies[..active_count] {
+                let body_pos_sync = src.pos_hi - src.vel * mid_back_dt;
                 let rel_to_body = crate::coords::relative_pos_compensated(
                     body_pos_sync,
                     cur_hi,
                     cur_lo,
                 );
-                g_sub += crate::relativity::paczynski_wiita_gravity(
-                    DVec3::ZERO,
-                    rel_to_body,
-                    b_mass,
-                    b_rad,
-                    config.c,
-                );
+                g_sub += eval_source_gravity(rel_to_body, src, mid_back_dt, config.c);
             }
             last_g_mag = g_sub.length();
             if g_sub.length_squared() > 1e-12 {
@@ -926,7 +1011,7 @@ pub(crate) fn step_gravity_and_position_integration(
     // If resting / landed on a celestial body, solidly lock position and velocity to surface
     if let Some(landed_ent) = shuttle.landed_body {
         let mut found = false;
-        for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _) in
+        for (b_ent, b_upos, b_body, b_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, _, _) in
             celestial_query.iter()
         {
             if b_ent == landed_ent {
@@ -1035,7 +1120,7 @@ pub(crate) fn resolve_surface_collisions(
     strafe_input: f32,
     vertical_input: f32,
 ) {
-    for (body_ent, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, compact_opt) in
+    for (body_ent, body_upos, body, body_vel_opt, b_rot_opt, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _) in
         celestial_query.iter()
     {
         if body.physical_radius <= 0.0 {

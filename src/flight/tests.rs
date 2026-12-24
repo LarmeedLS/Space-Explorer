@@ -7411,3 +7411,125 @@ fn test_directional_and_prograde_orbit_insertion_tangent_selection() {
         t_pole_center.dot(pole_perp_n) > 0.9999 && t_pole_center.dot(spin_axis).abs() < 1e-9
     );
 }
+
+#[test]
+fn test_step33_saturn_j2_nodal_precession_and_haumea_c22_orbit_perturbation() {
+    use crate::celestial::GravityHarmonics;
+    use crate::flight::gravity::{integrate_relativistic_kinematics_step, GravitatingSource};
+    use crate::relativity::{RelativisticKinematics, GRAVITATIONAL_CONSTANT, REAL_C};
+
+    // 1. Inclined low-Saturn orbit (a = 1.45 R_sat, i = 45 deg, J2 = 0.0162907):
+    //    must exhibit authentic retrograde nodal precession dΩ/dt = -(3/2) * J2 * (R/a)^2 * n * cos(i)!
+    let sat_mass = 5.6834e26_f64;
+    let sat_r = 60_268_000.0_f64;
+    let sat_j2 = 1.629_07e-2_f64;
+    let sat_src = GravitatingSource {
+        pos_hi: DVec3::ZERO,
+        vel: DVec3::ZERO,
+        mass_kg: sat_mass,
+        radius_m: sat_r,
+        kerr_spin: 0.0,
+        spin_axis: DVec3::Y,
+        body_rot: DQuat::IDENTITY,
+        spin_rad_s: 0.0,
+        harmonics: GravityHarmonics::oblate(sat_j2, sat_r),
+    };
+
+    let a_sat = 1.45 * sat_r;
+    let inc = 45.0_f64.to_radians();
+    let mu_sat = GRAVITATIONAL_CONSTANT * sat_mass;
+    let v_circ = (mu_sat / a_sat).sqrt();
+    let n_orb = (mu_sat / a_sat.powi(3)).sqrt();
+    let period_sat = std::f64::consts::TAU / n_orb;
+
+    // Launch at ascending node on +X with prograde velocity tilted by 45 deg toward +Y
+    // Prograde around +Y means angular momentum h = r x v has h_y > 0 -> v_z < 0 at +X!
+    let mut pos_hi = DVec3::new(a_sat, 0.0, 0.0);
+    let mut pos_lo = DVec3::ZERO;
+    let v0 = DVec3::new(0.0, v_circ * inc.sin(), -v_circ * inc.cos());
+    let mut kin = RelativisticKinematics::from_velocity(v0, REAL_C);
+
+    let h0 = pos_hi.cross(v0);
+    let node0 = DVec3::Y.cross(h0).normalize();
+    let total_t = 3.0 * period_sat;
+    let dt_step = 40.0_f64;
+    let steps = (total_t / dt_step).round() as usize;
+    for _ in 0..steps {
+        integrate_relativistic_kinematics_step(&mut kin, &mut pos_hi, &mut pos_lo, &[sat_src], dt_step, REAL_C);
+    }
+
+    let r_end = (pos_hi + pos_lo).length();
+    assert!(
+        (r_end - a_sat).abs() / a_sat < 0.03,
+        "Oblate Saturn orbit must remain tightly bound near a={:.0} km, got {:.0} km",
+        a_sat / 1000.0,
+        r_end / 1000.0
+    );
+    let h_end = (pos_hi + pos_lo).cross(kin.velocity);
+    let node_end = DVec3::Y.cross(h_end).normalize();
+    // Signed precession angle around +Y (prograde is +angle, retrograde nodal regression is NEGATIVE!)
+    let sin_domega = DVec3::Y.dot(node0.cross(node_end));
+    let cos_domega = node0.dot(node_end);
+    let domega_sim = sin_domega.atan2(cos_domega);
+    let domega_theory = -1.5 * sat_j2 * (sat_r / a_sat).powi(2) * n_orb * inc.cos() * (steps as f64 * dt_step);
+    assert!(
+        domega_sim < -0.10,
+        "Inclined prograde Saturn orbit must exhibit strong retrograde nodal precession, got {:.4} rad",
+        domega_sim
+    );
+    let nodal_err = ((domega_sim - domega_theory) / domega_theory).abs();
+    assert!(
+        nodal_err < 0.08,
+        "Simulated Saturn J2 nodal precession ({:.4} rad) must match analytical secular theory ({:.4} rad) within 8% (err={:.1}%)",
+        domega_sim,
+        domega_theory,
+        nodal_err * 100.0
+    );
+
+    // 2. Close equatorial orbit INSIDE Haumea's 2,287 km ring (r = 1,650 km) around rapidly spinning Haumea:
+    //    rotating triaxial C22 quadrupole (T_spin = 3.9155 h) must noticeably pump radial oscillation
+    //    compared to a spherical point-mass control!
+    let haumea_mass = 4.006e21_f64;
+    let haumea_r = 816_000.0_f64;
+    let haumea_spin = 4.456e-4_f64; // 3.9155 h
+    let haumea_harm = GravityHarmonics::from_uniform_ellipsoid(1_161_000.0, 513_000.0, 852_000.0, haumea_r);
+
+    let r0_h = 1_650_000.0_f64;
+    let v0_h = ((GRAVITATIONAL_CONSTANT * haumea_mass) / r0_h).sqrt();
+    let run_haumea = |harm: GravityHarmonics| -> f64 {
+        let mut ph = DVec3::new(r0_h, 0.0, 0.0);
+        let mut pl = DVec3::ZERO;
+        let mut k = RelativisticKinematics::from_velocity(DVec3::new(0.0, 0.0, -v0_h), REAL_C);
+        let mut min_r = r0_h;
+        let mut max_r = r0_h;
+        let dt_h = 60.0_f64;
+        for step in 0..450 {
+            let t_end = ((step + 1) as f64) * dt_h;
+            let src = GravitatingSource {
+                pos_hi: DVec3::ZERO,
+                vel: DVec3::ZERO,
+                mass_kg: haumea_mass,
+                radius_m: haumea_r,
+                kerr_spin: 0.0,
+                spin_axis: DVec3::Y,
+                body_rot: DQuat::from_rotation_y(haumea_spin * t_end),
+                spin_rad_s: haumea_spin,
+                harmonics: harm,
+            };
+            integrate_relativistic_kinematics_step(&mut k, &mut ph, &mut pl, &[src], dt_h, REAL_C);
+            let r_now = (ph + pl).length();
+            min_r = min_r.min(r_now);
+            max_r = max_r.max(r_now);
+        }
+        max_r - min_r
+    };
+
+    let dr_spherical = run_haumea(GravityHarmonics::default());
+    let dr_triaxial = run_haumea(haumea_harm);
+    assert!(
+        dr_spherical < 2_000.0 && dr_triaxial > 50_000.0,
+        "Spinning triaxial Haumea inside its 2,287 km ring must strongly perturb orbit (dr_triaxial={:.1} km vs dr_spherical={:.2} km)",
+        dr_triaxial / 1000.0,
+        dr_spherical / 1000.0
+    );
+}
