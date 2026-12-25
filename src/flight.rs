@@ -4,7 +4,7 @@ mod gravity;
 
 pub use attitude::{align_shuttle_to_surface, initiate_target_alignment, TARGET_ALIGN_SPEED_DEG};
 #[cfg_attr(not(test), allow(unused_imports))]
-pub use attitude::target_rotation_facing;
+pub use attitude::{parallel_transport_facing, target_rotation_facing};
 pub use autopilot::{
     calculate_exponential_brake_stopping_distance, choose_orbit_insertion_tangent,
     compute_autopilot_flight_plan, compute_live_autopilot_steer_dir,
@@ -2996,6 +2996,7 @@ pub fn shuttle_input_system(
             &mut shuttle,
             &mut transform,
             &upos,
+            &rel_state,
             &nav,
             &target_query,
             rot_dt_measured,

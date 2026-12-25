@@ -7785,3 +7785,220 @@ fn test_step34_kepler_substep_midpoint_accuracy_and_interstellar_orbit() {
         r_s2_probe / 1000.0
     );
 }
+
+#[test]
+fn test_ctrl_f_force_focus_roll_scales_past_5x_and_no_orbital_roll_freeze() {
+    // 1. Exact parallel-transport invariance: rotating the forward axis around an orbital plane
+    //    must preserve any existing roll angle phi relative to the orbital normal identically
+    //    across large single-frame orbital arcs (17 deg, 47 deg, 90 deg, 175 deg, 180 deg, 210 deg).
+    let orbit_normal = Vec3::Y;
+    let phi_init = 45.0_f32.to_radians();
+    let base_rot = Quat::from_rotation_z(phi_init); // fwd = -Z, up rolled 45 deg from +Y
+    for &arc_deg in &[17.0_f32, 47.0, 90.0, 175.0, 180.0, 210.0] {
+        let theta = arc_deg.to_radians();
+        let new_dir = Vec3::new(-theta.sin(), 0.0, -theta.cos());
+        let new_tangent = Vec3::new(theta.cos(), 0.0, -theta.sin());
+        let transported = parallel_transport_facing(base_rot, new_dir, Some(orbit_normal));
+        let fwd_out = transported * Vec3::NEG_Z;
+        assert!(
+            fwd_out.dot(new_dir) > 0.99999,
+            "parallel_transport_facing missed target dir at arc={arc_deg} deg"
+        );
+        let right_out = transported * Vec3::X;
+        let phi_after = right_out.dot(orbit_normal).atan2(right_out.dot(new_tangent));
+        assert!(
+            (phi_after - phi_init).abs() < 1e-4,
+            "parallel_transport_facing must preserve roll phi={:.3} rad across {arc_deg} deg arc, got {:.3} rad",
+            phi_init,
+            phi_after
+        );
+    }
+
+    // 2. Full ECS tight neutron star circular orbit (RX J1856 at r = 1248 km, Period ~ 0.64 s,
+    //    omega_orbit ~ 563 deg/s) with Ctrl+F Force-Focus and SAS OFF free roll:
+    //    Roll around the nose must NOT stall or freeze at 5x or 20x fast-forward, and must scale
+    //    linearly with time_scale relative to 1x while staying locked dead-center.
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(RelativisticConfig {
+        c: crate::relativity::REAL_C,
+        time_scale: 1.0,
+    });
+    app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    app.world_mut()
+        .spawn((Window::default(), bevy::window::PrimaryWindow));
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let ns_mass = 1.40 * 1.98847e30_f64;
+    let ns_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(DVec3::ZERO),
+            crate::celestial::CelestialBody {
+                physical_radius: 11_500.0,
+                mass_kg: ns_mass,
+            },
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+            crate::celestial::NavTarget {
+                name: "RX J1856.5-3754",
+                classification: "Neutron Star",
+                radius_m: 11_500.0,
+            },
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    let mut nav = crate::navigation::NavigationComputer::default();
+    nav.target_entity = Some(ns_ent);
+    nav.pending_target_entity = Some(ns_ent);
+    nav.target_name = "RX J1856.5-3754".to_string();
+    app.insert_resource(nav);
+
+    let r_ns = 1_248_000.0_f64;
+    let v_circ = compute_relativistic_circular_orbit_speed(
+        ns_mass,
+        r_ns,
+        11_500.0,
+        crate::relativity::REAL_C,
+    )
+    .unwrap();
+    let mut rel0 = RelativisticState::default();
+    rel0.rapidity = crate::relativity::rapidity_from_velocity(
+        DVec3::new(0.0, 0.0, v_circ),
+        crate::relativity::REAL_C,
+    );
+    rel0.update_from_rapidity(crate::relativity::REAL_C);
+
+    let mut shuttle0 = Shuttle::default();
+    shuttle0.flight_assist = false; // SAS OFF
+    shuttle0.force_align = true;
+    shuttle0.align_to_target = true;
+    shuttle0.align_locked = true;
+    shuttle0.autopilot_mode = AutopilotMode::AlignOnly;
+    shuttle0.last_aligned_target = Some(ns_ent);
+    shuttle0.angular_velocity = Vec3::new(0.0, 0.0, -1.5); // -86 deg/s proper roll
+
+    // Start at +X facing -X (toward NS at origin), orbit in XZ plane (normal = -Y).
+    let init_rot = target_rotation_facing(Vec3::NEG_X, Vec3::Y, Vec3::Z);
+    shuttle0.prev_rotation = init_rot;
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            shuttle0,
+            rel0,
+            UniversalPosition(DVec3::new(r_ns, 0.0, 0.0)),
+            Transform::from_rotation(init_rot),
+        ))
+        .id();
+
+    app.add_systems(
+        Update,
+        (
+            shuttle_time_system,
+            shuttle_input_system,
+            crate::navigation::navigation_targeting_system,
+        )
+            .chain(),
+    );
+
+    let measure_roll_angle_in_orbit_plane = |world: &World| -> f32 {
+        let tf = world.get::<Transform>(shuttle_ent).unwrap();
+        let upos = world.get::<UniversalPosition>(shuttle_ent).unwrap();
+        let rel = world.get::<RelativisticState>(shuttle_ent).unwrap();
+        let dir_to_ns = (-upos.0).normalize().as_vec3();
+        let n_orbit = (-upos.0).cross(rel.velocity).normalize().as_vec3();
+        let tangent = n_orbit.cross(dir_to_ns).normalize();
+        let ship_up = tf.up().as_vec3();
+        ship_up.dot(tangent).atan2(ship_up.dot(n_orbit))
+    };
+
+    let step_and_measure_delta_phi = |app: &mut App, scale: f64, frames: usize, dt_ms: u64| -> f32 {
+        app.world_mut().resource_mut::<RelativisticConfig>().time_scale = scale;
+        let mut total_dphi = 0.0_f32;
+        let mut prev_phi = measure_roll_angle_in_orbit_plane(app.world());
+        for _ in 0..frames {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(dt_ms));
+            app.update();
+            let cur_phi = measure_roll_angle_in_orbit_plane(app.world());
+            let mut dphi = cur_phi - prev_phi;
+            if dphi > std::f32::consts::PI {
+                dphi -= std::f32::consts::TAU;
+            } else if dphi < -std::f32::consts::PI {
+                dphi += std::f32::consts::TAU;
+            }
+            total_dphi += dphi;
+            prev_phi = cur_phi;
+        }
+        total_dphi
+    };
+
+    // Measure roll progress over 10 frames (6 ms wall each) at 1x, 5x, and 15x:
+    // Expected proper roll rate = -1.5 rad/s -> dphi_1x ~ 0.09 rad, dphi_5x ~ 0.45 rad, dphi_15x ~ 1.35 rad.
+    let dphi_1x = step_and_measure_delta_phi(&mut app, 1.0, 10, 6).abs();
+    let dphi_5x = step_and_measure_delta_phi(&mut app, 5.0, 10, 6).abs();
+    let dphi_15x = step_and_measure_delta_phi(&mut app, 15.0, 10, 6).abs();
+
+    assert!(
+        (dphi_1x - 1.5 * 0.06).abs() < 0.015,
+        "At 1x NS orbit, Ctrl+F roll must advance ~0.09 rad, got {:.4} rad",
+        dphi_1x
+    );
+    assert!(
+        (dphi_5x / dphi_1x - 5.0).abs() < 0.25,
+        "At 5x NS orbit, Ctrl+F roll must scale 5x (not freeze under orbital roll drag), got ratio {:.2}x (dphi_5x={:.4}, dphi_1x={:.4})",
+        dphi_5x / dphi_1x,
+        dphi_5x,
+        dphi_1x
+    );
+    assert!(
+        (dphi_15x / dphi_1x - 15.0).abs() < 0.75,
+        "At 15x NS orbit, Ctrl+F roll must scale 15x past the old 5x cap, got ratio {:.2}x (dphi_15x={:.4}, dphi_1x={:.4})",
+        dphi_15x / dphi_1x,
+        dphi_15x,
+        dphi_1x
+    );
+
+    // Nose must still be locked dead-center on RX J1856 throughout all time scales.
+    let nav_final = app.world().resource::<crate::navigation::NavigationComputer>();
+    assert!(
+        nav_final.bearing_deg < 0.2,
+        "Ctrl+F Force-Focus must keep nose dead-center (< 0.2 deg) during 15x NS roll, got {:.3} deg",
+        nav_final.bearing_deg
+    );
+
+    // 3. Verify SAS ON + holding KeyE at 5x vs 20x scales roll speed 4x (not capped at 5x):
+    app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap().flight_assist = true;
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyE);
+    // Warm up SAS angular_velocity.z to steady -2.8 rad/s
+    for _ in 0..40 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(10));
+        app.update();
+    }
+    let sas_5x = step_and_measure_delta_phi(&mut app, 5.0, 5, 6).abs();
+    let sas_20x = step_and_measure_delta_phi(&mut app, 20.0, 5, 6).abs();
+    assert!(
+        (sas_20x / sas_5x - 4.0).abs() < 0.2,
+        "With SAS ON holding E in Ctrl+F, 20x must roll 4x faster than 5x, got ratio {:.2}x (sas_5x={:.4}, sas_20x={:.4})",
+        sas_20x / sas_5x,
+        sas_5x,
+        sas_20x
+    );
+}

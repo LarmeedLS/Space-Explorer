@@ -17,6 +17,7 @@ pub(crate) fn quat_to_dquat(q: Quat) -> DQuat {
 /// Computes a stable, roll-neutral target orientation pointing towards `dir`.
 /// Unlike Quat::from_rotation_arc, this uses orthogonal vector cross-products
 /// which never suffer from near-zero cross-product jitter or axis singularities.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn target_rotation_facing(dir: Vec3, current_up: Vec3, current_right: Vec3) -> Quat {
     let mut right = dir.cross(current_up);
     if right.length_squared() < 0.0001 {
@@ -31,6 +32,43 @@ pub fn target_rotation_facing(dir: Vec3, current_up: Vec3, current_right: Vec3) 
     // In Bevy coordinate system: +X is right, +Y is up, -Z is forward (dir)
     let mat = Mat3::from_cols(right, up, -dir);
     Quat::from_mat3(&mat).normalize()
+}
+
+/// Rotates `current_rot` by the minimal-angle (zero-twist) swing so its local forward (`-Z`)
+/// aligns with `target_dir`, preserving existing roll around the forward axis identically across
+/// arbitrary per-frame orbital arcs (including high fast-forward around compact objects).
+pub fn parallel_transport_facing(
+    current_rot: Quat,
+    target_dir: Vec3,
+    antiparallel_axis_hint: Option<Vec3>,
+) -> Quat {
+    let dir = target_dir.as_dvec3().normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        return current_rot;
+    }
+    let q_cur = quat_to_dquat(current_rot).normalize();
+    let fwd = (q_cur * DVec3::NEG_Z).normalize_or_zero();
+    let dot = fwd.dot(dir).clamp(-1.0, 1.0);
+    if dot > 1.0 - 1e-12 {
+        return current_rot;
+    }
+    let swing = if dot < -1.0 + 1e-6 {
+        // Exact 180-degree reversal: pivot around the orbital plane normal when available
+        // (preserving roll angle relative to the orbital plane), else yaw around local +Y.
+        let fallback_axis = antiparallel_axis_hint
+            .map(|a| a.as_dvec3())
+            .filter(|a| a.length_squared() > 1e-8)
+            .and_then(|a| {
+                let perp = a - fwd * a.dot(fwd);
+                (perp.length_squared() > 1e-8).then(|| perp.normalize())
+            })
+            .unwrap_or_else(|| (q_cur * DVec3::Y).normalize());
+        DQuat::from_axis_angle(fallback_axis, std::f64::consts::PI)
+    } else {
+        DQuat::from_rotation_arc(fwd, dir)
+    };
+    let q_out = (swing * q_cur).normalize();
+    Quat::from_xyzw(q_out.x as f32, q_out.y as f32, q_out.z as f32, q_out.w as f32).normalize()
 }
 
 /// Aligns shuttle orientation so that local +Y points along the celestial surface normal
@@ -227,13 +265,19 @@ pub(crate) fn step_angular_dynamics(
                     shuttle.position_residual,
                 ) - sync_disp;
                 let to_target_dist = to_target.length();
+                let tgt_v = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+                let v_rel = rel_state.velocity - tgt_v;
+                let orbit_normal_hint = if to_target_dist > 1.0 {
+                    let n = to_target.cross(v_rel).normalize_or_zero().as_vec3();
+                    (n.length_squared() > 0.5).then_some(n)
+                } else {
+                    None
+                };
                 let omega_orbit_deg_s = if matches!(
                     shuttle.autopilot_mode,
                     AutopilotMode::AlignOnly | AutopilotMode::OrbitInsert
                 ) && to_target_dist > 1.0
                 {
-                    let tgt_v = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
-                    let v_rel = rel_state.velocity - tgt_v;
                     (to_target.cross(v_rel).length() / to_target.length_squared().max(1.0))
                         .to_degrees() as f32
                 } else {
@@ -251,9 +295,14 @@ pub(crate) fn step_angular_dynamics(
                     let fwd = transform.forward().as_vec3();
                     let t_dir = (to_target / to_target_dist).as_vec3();
                     let angle_to_t_deg = fwd.dot(t_dir).clamp(-1.0, 1.0).acos().to_degrees();
-                    let cur_speed_deg = shuttle.angular_velocity.length().to_degrees();
+                    let brake_omega = if shuttle.force_align {
+                        Vec3::new(shuttle.angular_velocity.x, shuttle.angular_velocity.y, 0.0)
+                    } else {
+                        shuttle.angular_velocity
+                    };
+                    let cur_speed_deg = brake_omega.length().to_degrees();
                     let needed_axis = fwd.cross(t_dir);
-                    let spin_world = transform.rotation * shuttle.angular_velocity;
+                    let spin_world = transform.rotation * brake_omega;
                     let turning_toward_target = needed_axis.length_squared() > 1e-6
                         && cur_speed_deg > 1.0
                         && spin_world.normalize().dot(needed_axis.normalize()) > 0.35;
@@ -262,13 +311,24 @@ pub(crate) fn step_angular_dynamics(
                         shuttle.tracking_brake_to_zero = false;
                         let acq_cap = omega_orbit_deg_s * 1.18 + TARGET_ALIGN_SPEED_DEG;
                         shuttle.active_track_speed_deg = cur_speed_deg.clamp(4.5, acq_cap);
-                        shuttle.angular_velocity = Vec3::ZERO;
+                        if shuttle.force_align {
+                            shuttle.angular_velocity.x = 0.0;
+                            shuttle.angular_velocity.y = 0.0;
+                        } else {
+                            shuttle.angular_velocity = Vec3::ZERO;
+                        }
                     }
                 }
 
                 if shuttle.tracking_braking {
-                    // PHASE 1: Gentle RCS retro-thrust braking along CURRENT spin direction
-                    let ang_speed = shuttle.angular_velocity.length();
+                    // PHASE 1: Gentle RCS retro-thrust braking along CURRENT spin direction.
+                    // In Force-Focus (`Ctrl+F`), only brake pitch/yaw and preserve Z-axis roll.
+                    let brake_vec = if shuttle.force_align {
+                        Vec3::new(shuttle.angular_velocity.x, shuttle.angular_velocity.y, 0.0)
+                    } else {
+                        shuttle.angular_velocity
+                    };
+                    let ang_speed = brake_vec.length();
                     let target_ang_speed = if shuttle.tracking_brake_to_zero {
                         0.0f32
                     } else {
@@ -288,7 +348,7 @@ pub(crate) fn step_angular_dynamics(
                     };
                     rot_dt_measured = rot_dt as f64;
                     if ang_speed > target_ang_speed + 0.02 {
-                        let axis = shuttle.angular_velocity / ang_speed;
+                        let axis = brake_vec / ang_speed;
                         // Scale retro-braking authority proportionally for extreme compact-object
                         // orbital spins (> 60°/s, e.g. 3,000°/s after Shift+F around a neutron star)
                         // while preserving the classic smooth 50°/s² feel for normal spins.
@@ -302,14 +362,25 @@ pub(crate) fn step_angular_dynamics(
                         };
                         let brake_accel = brake_accel_deg.to_radians();
                         let new_speed = (ang_speed - brake_accel * rot_dt).max(target_ang_speed);
-                        shuttle.angular_velocity = axis * new_speed;
+                        let new_vec = axis * new_speed;
+                        if shuttle.force_align {
+                            shuttle.angular_velocity.x = new_vec.x;
+                            shuttle.angular_velocity.y = new_vec.y;
+                        } else {
+                            shuttle.angular_velocity = new_vec;
+                        }
 
                         let delta_rot = Quat::from_axis_angle(axis, new_speed * rot_dt);
                         transform.rotation = (transform.rotation * delta_rot).normalize();
 
                         if new_speed <= target_ang_speed + 0.02 {
                             shuttle.tracking_braking = false;
-                            shuttle.angular_velocity = Vec3::ZERO;
+                            if shuttle.force_align {
+                                shuttle.angular_velocity.x = 0.0;
+                                shuttle.angular_velocity.y = 0.0;
+                            } else {
+                                shuttle.angular_velocity = Vec3::ZERO;
+                            }
                             shuttle.active_track_speed_deg = if shuttle.tracking_brake_to_zero {
                                 4.0
                             } else {
@@ -318,12 +389,42 @@ pub(crate) fn step_angular_dynamics(
                         }
                     } else {
                         shuttle.tracking_braking = false;
-                        shuttle.angular_velocity = Vec3::ZERO;
+                        if shuttle.force_align {
+                            shuttle.angular_velocity.x = 0.0;
+                            shuttle.angular_velocity.y = 0.0;
+                        } else {
+                            shuttle.angular_velocity = Vec3::ZERO;
+                        }
                         shuttle.active_track_speed_deg = if shuttle.tracking_brake_to_zero {
                             4.0
                         } else {
                             TARGET_ALIGN_SPEED_DEG
                         };
+                    }
+                    if shuttle.force_align {
+                        let roll_ctrl_dt = dt_f32.max(1e-5);
+                        if shuttle.flight_assist {
+                            if key_roll.abs() > 1e-4 {
+                                let decay = (-6.0 * roll_ctrl_dt).exp();
+                                shuttle.angular_velocity.z =
+                                    key_roll + (shuttle.angular_velocity.z - key_roll) * decay;
+                            } else {
+                                shuttle.angular_velocity.z *= (-8.0 * roll_ctrl_dt).exp();
+                                if shuttle.angular_velocity.z.abs() < 0.002 {
+                                    shuttle.angular_velocity.z = 0.0;
+                                }
+                            }
+                        } else {
+                            shuttle.angular_velocity.z += key_roll * 3.5 * roll_ctrl_dt;
+                        }
+                        let roll_rot_dt = if d_tau > 0.0 { d_tau } else { roll_ctrl_dt as f64 };
+                        if shuttle.angular_velocity.z.abs() > 1e-6 {
+                            let roll_angle = ((shuttle.angular_velocity.z as f64) * roll_rot_dt)
+                                % std::f64::consts::TAU;
+                            transform.rotation = (transform.rotation
+                                * Quat::from_rotation_z(roll_angle as f32))
+                                .normalize();
+                        }
                     }
                 } else {
                     // PHASE 2: Smooth roll-neutral steering using unified same-timestamp guidance direction.
@@ -346,10 +447,10 @@ pub(crate) fn step_angular_dynamics(
                             (to_target / to_target_dist).as_vec3()
                         };
 
-                        let target_rot = target_rotation_facing(
+                        let target_rot = parallel_transport_facing(
+                            transform.rotation,
                             dir,
-                            transform.up().as_vec3(),
-                            transform.right().as_vec3(),
+                            orbit_normal_hint,
                         );
 
                         let diff = transform.rotation.inverse() * target_rot;
@@ -416,28 +517,33 @@ pub(crate) fn step_angular_dynamics(
                             }
                         }
 
-                        // In Force-Focus (`Ctrl+F`), NEVER brake manual `A`/`E` roll.
+                        // In Force-Focus (`Ctrl+F`), preserve manual `A`/`E` roll and advance it
+                        // using exact simulated proper time `d_tau` so roll scales consistently
+                        // with orbital motion at all fast-forward multipliers (including >= 10x).
                         if shuttle.force_align {
                             shuttle.angular_velocity.x = 0.0;
                             shuttle.angular_velocity.y = 0.0;
-                            let roll_dt = dt_f32.max(1e-5);
+                            let roll_ctrl_dt = dt_f32.max(1e-5);
                             if shuttle.flight_assist {
                                 if key_roll.abs() > 1e-4 {
-                                    let decay = (-6.0 * roll_dt).exp();
+                                    let decay = (-6.0 * roll_ctrl_dt).exp();
                                     shuttle.angular_velocity.z =
                                         key_roll + (shuttle.angular_velocity.z - key_roll) * decay;
                                 } else {
-                                    shuttle.angular_velocity.z *= (-8.0 * roll_dt).exp();
+                                    shuttle.angular_velocity.z *= (-8.0 * roll_ctrl_dt).exp();
                                     if shuttle.angular_velocity.z.abs() < 0.002 {
                                         shuttle.angular_velocity.z = 0.0;
                                     }
                                 }
                             } else {
-                                shuttle.angular_velocity.z += key_roll * 3.5 * roll_dt;
+                                shuttle.angular_velocity.z += key_roll * 3.5 * roll_ctrl_dt;
                             }
+                            let roll_rot_dt = if d_tau > 0.0 { d_tau } else { roll_ctrl_dt as f64 };
                             if shuttle.angular_velocity.z.abs() > 1e-6 {
+                                let roll_angle = ((shuttle.angular_velocity.z as f64) * roll_rot_dt)
+                                    % std::f64::consts::TAU;
                                 transform.rotation = (transform.rotation
-                                    * Quat::from_rotation_z(shuttle.angular_velocity.z * roll_dt))
+                                    * Quat::from_rotation_z(roll_angle as f32))
                                     .normalize();
                             }
                         } else {
@@ -646,6 +752,7 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
     shuttle: &mut Shuttle,
     transform: &mut Transform,
     upos: &UniversalPosition,
+    rel_state: &RelativisticState,
     nav: &crate::navigation::NavigationComputer,
     target_query: &TargetFlightQuery,
     rot_dt_measured: f64,
@@ -653,7 +760,8 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
 ) {
     // Post-integration dead-center orbital target lock for `AlignOnly` (`F` / `Ctrl+F`):
     // Re-evaluates the exact compensated end-of-frame line-of-sight AFTER multi-substep
-    // curved Leapfrog integration so even ultra-tight compact-object orbits stay 100% dead-center.
+    // curved Leapfrog integration using zero-twist parallel transport so tight orbits at
+    // high fast-forward stay dead-center without inducing parasitic roll damping.
     if shuttle.align_to_target
         && shuttle.align_locked
         && shuttle.autopilot_mode == AutopilotMode::AlignOnly
@@ -661,7 +769,7 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
         && shuttle.landed_body.is_none()
     {
         if let Some(target_ent) = nav.target_entity {
-            if let Ok((target_upos, _, _, _)) = target_query.get(target_ent) {
+            if let Ok((target_upos, _, target_vel_opt, _)) = target_query.get(target_ent) {
                 let to_target_post = crate::coords::relative_pos_compensated(
                     target_upos.0,
                     upos.0,
@@ -670,10 +778,14 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
                 let dist_post = to_target_post.length();
                 if dist_post > 1.0 {
                     let dir_post = (to_target_post / dist_post).as_vec3();
-                    transform.rotation = target_rotation_facing(
+                    let tgt_v = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+                    let v_rel = rel_state.velocity - tgt_v;
+                    let n = to_target_post.cross(v_rel).normalize_or_zero().as_vec3();
+                    let orbit_normal_hint = (n.length_squared() > 0.5).then_some(n);
+                    transform.rotation = parallel_transport_facing(
+                        transform.rotation,
                         dir_post,
-                        transform.up().as_vec3(),
-                        transform.right().as_vec3(),
+                        orbit_normal_hint,
                     );
                 }
             }
