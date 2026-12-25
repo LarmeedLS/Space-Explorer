@@ -208,7 +208,9 @@ fn fragment(
     // 4. Physical Solar Day Geometry & Gated Texture Fetches (skip 16K night_tex on day side & 8K cloud shadow on night side)
     let r_atmo = r_earth + 100000.0;
     let ndotl_geom = dot(N_geom, sun_dir);
-    let night_mask = smoothstep(-0.025, -0.20, ndotl_geom);
+    // City lights ramp in smoothly through late golden hour / civil dusk (+3.7 deg -> -6.6 deg solar
+    // elevation) and linger past sunrise, without altering the physical solar terminator itself.
+    let night_mask = smoothstep(0.065, -0.115, ndotl_geom);
     let day_sky_vis = smoothstep(-0.08, 0.20, ndotl_geom);
 
     // Evaluate cheap spotlight cone/range geometry BEFORE cloud shadow & expensive D^2 spectral math
