@@ -696,17 +696,28 @@ pub fn shuttle_input_system(
         sens_change -= 0.20; // -20%
     }
 
-    // Camera Zoom via normal Scroll (when Ctrl is not held and cursor is locked for flight piloting)
-    // In Free Mouse mode (Tab, cursor unlocked), scroll wheel zooms the orbital radar map instead
-    // Sets target zoom distance for constant-speed smooth travel
+    // Camera Zoom via Scroll (when Ctrl is not held and cursor is locked for flight piloting):
+    // - Shift + Scroll: optical telephoto magnification (narrows PerspectiveProjection::fov, 1x..500x)
+    // - Plain Scroll: moves chase/cockpit camera distance relative to the shuttle
+    // In Free Mouse mode (Tab, cursor unlocked), scroll wheel zooms the orbital radar map instead.
     if is_cursor_locked && !ctrl_pressed && scroll_delta.abs() > 0.0 {
-        for mut cam in camera_query.iter_mut() {
-            match cam.mode {
-                CameraViewMode::Chase => {
-                    cam.target_chase_distance = (cam.target_chase_distance - scroll_delta * 8.0).clamp(60.0, 350.0);
-                }
-                CameraViewMode::Cockpit => {
-                    cam.target_cockpit_z = (cam.target_cockpit_z + scroll_delta * 0.5).clamp(14.0, 25.0);
+        if shift_pressed {
+            let zoom_factor = 1.25_f32.powf(scroll_delta);
+            for mut cam in camera_query.iter_mut() {
+                cam.target_optical_zoom = (cam.target_optical_zoom * zoom_factor).clamp(
+                    crate::camera::MIN_OPTICAL_ZOOM,
+                    crate::camera::MAX_OPTICAL_ZOOM,
+                );
+            }
+        } else {
+            for mut cam in camera_query.iter_mut() {
+                match cam.mode {
+                    CameraViewMode::Chase => {
+                        cam.target_chase_distance = (cam.target_chase_distance - scroll_delta * 8.0).clamp(60.0, 350.0);
+                    }
+                    CameraViewMode::Cockpit => {
+                        cam.target_cockpit_z = (cam.target_cockpit_z + scroll_delta * 0.5).clamp(14.0, 25.0);
+                    }
                 }
             }
         }
@@ -809,7 +820,19 @@ pub fn shuttle_input_system(
         numpad_yaw_dir -= 1.0;
     }
 
-    let numpad_center = keyboard.just_pressed(KeyCode::Numpad5);
+    // Numpad 5 camera controls:
+    // - Shift + Numpad5 (hold): smooth continuous optical zoom in
+    // - Ctrl + Numpad5 (hold): smooth continuous optical zoom out
+    // - Plain Numpad5 (tap): recenter view to front AND reset optical zoom to 1.0x
+    // - Shift + Middle-Click: reset optical zoom to 1.0x without altering camera orientation
+    let numpad5_pressed = keyboard.pressed(KeyCode::Numpad5);
+    let numpad5_just_pressed = keyboard.just_pressed(KeyCode::Numpad5);
+    let numpad_zoom_in = shift_pressed && !ctrl_pressed && numpad5_pressed;
+    let numpad_zoom_out = ctrl_pressed && !shift_pressed && numpad5_pressed;
+    let numpad_center = numpad5_just_pressed && !shift_pressed && !ctrl_pressed;
+    let shift_middle_zoom_reset =
+        shift_pressed && !ctrl_pressed && mouse_buttons.just_pressed(MouseButton::Middle);
+
     let numpad_look_back = keyboard.pressed(KeyCode::Numpad0) || keyboard.pressed(KeyCode::Insert);
     for mut cam in camera_query.iter_mut() {
         cam.rear_view_active = numpad_look_back;
@@ -818,14 +841,35 @@ pub fn shuttle_input_system(
     // Real wall-clock frame delta for camera viewport controls (unaffected by simulation slow-motion/warp)
     let dt_real = time.delta_secs().min(0.05);
 
+    if numpad_zoom_in || numpad_zoom_out {
+        let zoom_rate = 3.0_f32;
+        let factor = if numpad_zoom_in {
+            zoom_rate.powf(dt_real)
+        } else {
+            (1.0 / zoom_rate).powf(dt_real)
+        };
+        for mut cam in camera_query.iter_mut() {
+            cam.target_optical_zoom = (cam.target_optical_zoom * factor).clamp(
+                crate::camera::MIN_OPTICAL_ZOOM,
+                crate::camera::MAX_OPTICAL_ZOOM,
+            );
+        }
+    }
+
+    if shift_middle_zoom_reset {
+        for mut cam in camera_query.iter_mut() {
+            cam.target_optical_zoom = crate::camera::MIN_OPTICAL_ZOOM;
+        }
+    }
+
     let numpad_active = numpad_pitch_dir != 0.0 || numpad_yaw_dir != 0.0;
     if numpad_active {
         let len = (numpad_pitch_dir * numpad_pitch_dir + numpad_yaw_dir * numpad_yaw_dir).sqrt();
         let norm_pitch = numpad_pitch_dir / len;
         let norm_yaw = numpad_yaw_dir / len;
-        let numpad_pan_speed = 1.6f32; // rad/s (approx 90 deg/s)
 
         for mut cam in camera_query.iter_mut() {
+            let numpad_pan_speed = 1.6f32 / cam.optical_zoom.max(1.0);
             cam.free_look_active = true;
             cam.target_look_yaw += norm_yaw * numpad_pan_speed * dt_real;
             cam.target_look_pitch = (cam.target_look_pitch + norm_pitch * numpad_pan_speed * dt_real).clamp(-1.30, 1.30);
@@ -837,14 +881,20 @@ pub fn shuttle_input_system(
             cam.free_look_active = false;
             cam.target_look_yaw = 0.0;
             cam.target_look_pitch = 0.0;
+            cam.target_optical_zoom = crate::camera::MIN_OPTICAL_ZOOM;
         }
     }
 
-    // 4. Update Camera Orbit / Look if Free-Look is active, or smooth return to center if not
+    // 4. Update Camera Orbit / Look if Free-Look is active, or smooth return to center if not.
+    // Free orbit camera sensitivity uses the player's general calibrated sensitivity divided by
+    // optical_zoom so high-magnification telephoto views pan smoothly without sudden jumps.
     let shuttle_sens = query.iter().next().map(|(s, _, _, _, _)| s.mouse_sensitivity.x).unwrap_or(0.0004);
-    // Free orbit camera sensitivity matches the player's calibrated steering sensitivity 1:1,
-    // eliminating pixel jumps on micro-movements
-    let orbit_sens = shuttle_sens;
+    let active_optical_zoom = camera_query
+        .iter()
+        .next()
+        .map(|c| c.optical_zoom.max(1.0))
+        .unwrap_or(1.0);
+    let orbit_sens = shuttle_sens / active_optical_zoom;
 
     if is_free_look || numpad_active {
         let is_landed = query.iter().next().map_or(false, |(s, _, _, _, _)| s.landed_body.is_some());
@@ -948,7 +998,7 @@ pub fn shuttle_input_system(
             && (keyboard.just_pressed(KeyCode::KeyT)
                 || keyboard.just_pressed(KeyCode::KeyY)
                 || keyboard.just_pressed(KeyCode::KeyG)
-                || mouse_buttons.just_pressed(MouseButton::Middle))
+                || (mouse_buttons.just_pressed(MouseButton::Middle) && !shift_pressed))
         {
             shuttle.force_align = false;
             shuttle.align_to_target = false;
@@ -2621,15 +2671,14 @@ pub fn shuttle_input_system(
 
         // --- ROTATIONAL / ATTITUDE INPUTS ---
         let is_landed = shuttle.landed_body.is_some();
+        let steer_sens_x = shuttle.mouse_sensitivity.x / active_optical_zoom;
+        let steer_sens_y = shuttle.mouse_sensitivity.y / active_optical_zoom;
         let (mouse_pitch, mouse_yaw) = if is_free_look {
             (0.0f32, 0.0f32)
         } else if is_landed {
-            (0.0f32, -mouse_delta.x * shuttle.mouse_sensitivity.x)
+            (0.0f32, -mouse_delta.x * steer_sens_x)
         } else {
-            (
-                -mouse_delta.y * shuttle.mouse_sensitivity.y,
-                -mouse_delta.x * shuttle.mouse_sensitivity.x,
-            )
+            (-mouse_delta.y * steer_sens_y, -mouse_delta.x * steer_sens_x)
         };
 
         let mut key_pitch = 0.0f32;

@@ -8002,3 +8002,197 @@ fn test_ctrl_f_force_focus_roll_scales_past_5x_and_no_orbital_roll_freeze() {
         sas_20x
     );
 }
+
+#[test]
+fn test_optical_zoom_shortcuts_and_sensitivity_scaling() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(true)); // Paused mode exercises free-look & camera zoom cleanly
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(RelativisticConfig::default());
+    app.insert_resource(crate::relativity::RelativisticOpticsConfig::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut()
+        .spawn((win, bevy::window::PrimaryWindow));
+
+    let cam_ent = app
+        .world_mut()
+        .spawn((
+            SpaceCamera::default(),
+            Camera::default(),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+        ))
+        .id();
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState::default(),
+            UniversalPosition(DVec3::ZERO),
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    app.add_systems(Update, shuttle_input_system);
+
+    let step = |app: &mut App| {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(20));
+        app.update();
+    };
+
+    // 1. Shift + Scroll zooms optically without changing chase distance
+    let init_chase_dist = app.world().get::<SpaceCamera>(cam_ent).unwrap().target_chase_distance;
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ShiftLeft);
+    app.world_mut()
+        .resource_mut::<Events<MouseWheel>>()
+        .send(MouseWheel {
+            unit: MouseScrollUnit::Line,
+            x: 0.0,
+            y: 5.0,
+            window: Entity::PLACEHOLDER,
+        });
+    step(&mut app);
+    {
+        let cam = app.world().get::<SpaceCamera>(cam_ent).unwrap();
+        assert!(
+            cam.target_optical_zoom > 2.5,
+            "Shift + Scroll up must increase target_optical_zoom, got {:.3}",
+            cam.target_optical_zoom
+        );
+        assert!(
+            (cam.target_chase_distance - init_chase_dist).abs() < 1e-5,
+            "Shift + Scroll must not move chase camera distance"
+        );
+    }
+
+    // 2. Shift + Middle-Click resets optical zoom to 1.0 without altering look angles
+    app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap().target_look_yaw = 0.5;
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Middle);
+    step(&mut app);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Middle);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Middle);
+    {
+        let cam = app.world().get::<SpaceCamera>(cam_ent).unwrap();
+        assert!(
+            (cam.target_optical_zoom - 1.0).abs() < 1e-5,
+            "Shift + Middle-Click must reset target_optical_zoom to 1.0, got {:.3}",
+            cam.target_optical_zoom
+        );
+        assert!(
+            (cam.target_look_yaw - 0.5).abs() < 1e-5,
+            "Shift + Middle-Click must preserve camera look orientation"
+        );
+    }
+
+    // 3. Shift + Numpad5 zooms in, Ctrl + Numpad5 zooms out, plain Numpad5 resets both zoom & rotation
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Numpad5);
+    for _ in 0..10 {
+        step(&mut app);
+    }
+    let zoom_after_shift_num5 = app.world().get::<SpaceCamera>(cam_ent).unwrap().target_optical_zoom;
+    assert!(
+        zoom_after_shift_num5 > 1.15,
+        "Holding Shift + Numpad5 must smoothly zoom in, got {:.3}",
+        zoom_after_shift_num5
+    );
+
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::ShiftLeft);
+        kb.press(KeyCode::ControlLeft);
+    }
+    for _ in 0..5 {
+        step(&mut app);
+    }
+    let zoom_after_ctrl_num5 = app.world().get::<SpaceCamera>(cam_ent).unwrap().target_optical_zoom;
+    assert!(
+        zoom_after_ctrl_num5 < zoom_after_shift_num5 - 0.05,
+        "Holding Ctrl + Numpad5 must zoom back out ({:.3} -> {:.3})",
+        zoom_after_shift_num5,
+        zoom_after_ctrl_num5
+    );
+
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::ControlLeft);
+        kb.release(KeyCode::Numpad5);
+    }
+    step(&mut app);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Numpad5);
+    step(&mut app);
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::Numpad5);
+        kb.clear_just_pressed(KeyCode::Numpad5);
+    }
+    {
+        let cam = app.world().get::<SpaceCamera>(cam_ent).unwrap();
+        assert!(
+            (cam.target_optical_zoom - 1.0).abs() < 1e-5 && cam.target_look_yaw.abs() < 1e-5,
+            "Plain Numpad5 must reset both optical zoom and camera look angles"
+        );
+    }
+
+    // 4. Mouse look sensitivity scales by 1 / optical_zoom AND responds proportionally to general Ctrl+Scroll sensitivity
+    let base_sens = app.world().get::<Shuttle>(shuttle_ent).unwrap().mouse_sensitivity.x;
+    {
+        let mut cam = app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap();
+        cam.optical_zoom = 10.0;
+        cam.target_optical_zoom = 10.0;
+        cam.target_look_yaw = 0.0;
+    }
+    app.world_mut()
+        .resource_mut::<Events<MouseMotion>>()
+        .send(MouseMotion {
+            delta: Vec2::new(100.0, 0.0),
+        });
+    step(&mut app);
+    let yaw_zoomed_10x = app.world().get::<SpaceCamera>(cam_ent).unwrap().target_look_yaw.abs();
+    let expected_10x = 100.0 * base_sens / 10.0;
+    assert!(
+        (yaw_zoomed_10x - expected_10x).abs() < 1e-5,
+        "At 10x zoom, mouse pan must scale by 1/10 (expected {:.6}, got {:.6})",
+        expected_10x,
+        yaw_zoomed_10x
+    );
+
+    // Double general sensitivity via Shuttle (as Ctrl+Scroll does) and verify zoomed pan doubles proportionally
+    app.world_mut()
+        .get_mut::<Shuttle>(shuttle_ent)
+        .unwrap()
+        .mouse_sensitivity = Vec2::splat(base_sens * 2.0);
+    app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap().target_look_yaw = 0.0;
+    app.world_mut()
+        .resource_mut::<Events<MouseMotion>>()
+        .send(MouseMotion {
+            delta: Vec2::new(100.0, 0.0),
+        });
+    step(&mut app);
+    let yaw_zoomed_double_sens = app.world().get::<SpaceCamera>(cam_ent).unwrap().target_look_yaw.abs();
+    assert!(
+        (yaw_zoomed_double_sens - yaw_zoomed_10x * 2.0).abs() < 1e-5,
+        "General sensitivity change must scale zoomed camera sensitivity proportionally"
+    );
+}

@@ -334,9 +334,11 @@ pub fn navigation_targeting_system(
         }
 
         // G / Middle Click: Target Object Under Crosshairs (Point & Select) | Shift + G: Clear Target Lock
+        // Shift + Middle Click is reserved for resetting optical camera zoom without dropping target lock.
+        let key_g = keyboard.just_pressed(KeyCode::KeyG);
         let middle_click = mouse_buttons.as_ref().map(|m| m.just_pressed(MouseButton::Middle)).unwrap_or(false);
-        if keyboard.just_pressed(KeyCode::KeyG) || middle_click {
-            if shift {
+        if key_g || (middle_click && !shift) {
+            if key_g && shift {
                 nav.selected_index = None;
                 nav.target_entity = None;
             } else {

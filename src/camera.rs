@@ -10,6 +10,20 @@ pub enum CameraViewMode {
     Chase,
 }
 
+/// Baseline vertical field of view at 1.0x optical magnification (45 degrees).
+pub const BASE_CAMERA_FOV_RAD: f32 = std::f32::consts::FRAC_PI_4;
+/// Minimum optical camera zoom factor (normal 45-degree view).
+pub const MIN_OPTICAL_ZOOM: f32 = 1.0;
+/// Maximum optical telephoto magnification factor (~0.095-degree vertical FOV).
+pub const MAX_OPTICAL_ZOOM: f32 = 500.0;
+
+/// Converts an optical magnification factor (`1.0..=500.0`) into exact vertical perspective FOV
+/// so apparent linear angular size on screen scales proportionally with `zoom`.
+pub fn optical_zoom_to_fov(zoom: f32) -> f32 {
+    let z = zoom.clamp(MIN_OPTICAL_ZOOM, MAX_OPTICAL_ZOOM);
+    2.0 * ((BASE_CAMERA_FOV_RAD * 0.5).tan() / z).atan()
+}
+
 #[derive(Component)]
 pub struct SpaceCamera {
     pub mode: CameraViewMode,
@@ -18,6 +32,8 @@ pub struct SpaceCamera {
     pub chase_height: f32,
     pub cockpit_offset: Vec3,
     pub target_cockpit_z: f32,
+    pub optical_zoom: f32,
+    pub target_optical_zoom: f32,
     pub look_yaw: f32,
     pub target_look_yaw: f32,
     pub look_pitch: f32,
@@ -40,6 +56,8 @@ impl Default for SpaceCamera {
             chase_height: 32.0,
             cockpit_offset: Vec3::new(0.0, 15.0, 21.0),
             target_cockpit_z: 20.0,
+            optical_zoom: MIN_OPTICAL_ZOOM,
+            target_optical_zoom: MIN_OPTICAL_ZOOM,
             look_yaw: 0.0,
             target_look_yaw: 0.0,
             look_pitch: 0.0,
@@ -72,17 +90,24 @@ pub fn camera_toggle_system(
 pub fn camera_follow_system(
     time: Res<Time>,
     shuttle_query: Query<(&Transform, &Shuttle), (Without<SpaceCamera>, Without<ShipOverlayCamera>)>,
-    mut camera_query: Query<(&mut SpaceCamera, &mut Transform), Without<ShipOverlayCamera>>,
-    mut ship_overlay_query: Query<&mut Transform, (With<ShipOverlayCamera>, Without<SpaceCamera>)>,
+    mut camera_query: Query<
+        (&mut SpaceCamera, &mut Transform, Option<&mut Projection>),
+        Without<ShipOverlayCamera>,
+    >,
+    mut ship_overlay_query: Query<
+        (&mut Transform, Option<&mut Projection>),
+        (With<ShipOverlayCamera>, Without<SpaceCamera>),
+    >,
 ) {
     let Ok((shuttle_tf, shuttle)) = shuttle_query.get_single() else {
         return;
     };
     let dt = time.delta_secs();
     let mut synced_cam_tf: Option<Transform> = None;
+    let mut synced_fov: Option<f32> = None;
 
-    for (mut cam, mut cam_tf) in camera_query.iter_mut() {
-        // 1. Constant-speed smooth camera zoom towards target distance
+    for (mut cam, mut cam_tf, cam_proj_opt) in camera_query.iter_mut() {
+        // 1. Constant-speed smooth camera distance travel
         let chase_zoom_speed = 35.0f32; // m/s
         let dist_diff = cam.target_chase_distance - cam.chase_distance;
         let dist_step = chase_zoom_speed * dt;
@@ -101,6 +126,32 @@ pub fn camera_follow_system(
         } else {
             cam.cockpit_offset.z += z_diff.signum() * z_step;
         }
+
+        // 1b. Smooth log-space optical telephoto zoom (syncs PerspectiveProjection::fov)
+        cam.target_optical_zoom = cam
+            .target_optical_zoom
+            .clamp(MIN_OPTICAL_ZOOM, MAX_OPTICAL_ZOOM);
+        let cur_ln = cam
+            .optical_zoom
+            .clamp(MIN_OPTICAL_ZOOM, MAX_OPTICAL_ZOOM)
+            .ln();
+        let tgt_ln = cam.target_optical_zoom.ln();
+        let zoom_blend = (1.0 - (-14.0 * dt).exp()).clamp(0.0, 1.0);
+        let next_ln = cur_ln + (tgt_ln - cur_ln) * zoom_blend;
+        cam.optical_zoom = if (tgt_ln - next_ln).abs() < 1e-4 {
+            cam.target_optical_zoom
+        } else {
+            next_ln.exp().clamp(MIN_OPTICAL_ZOOM, MAX_OPTICAL_ZOOM)
+        };
+        let target_fov = optical_zoom_to_fov(cam.optical_zoom);
+        if let Some(mut proj) = cam_proj_opt {
+            if let Projection::Perspective(ref mut persp) = *proj {
+                if (persp.fov - target_fov).abs() > 1e-6 {
+                    persp.fov = target_fov;
+                }
+            }
+        }
+        synced_fov = Some(target_fov);
 
         // 2. Subpixel camera look smoothing (filters mouse packet discrete steps)
         let rot_blend = (1.0 - (-45.0 * dt).exp()).clamp(0.0, 1.0);
@@ -154,8 +205,15 @@ pub fn camera_follow_system(
     }
 
     if let Some(tf) = synced_cam_tf {
-        for mut overlay_tf in ship_overlay_query.iter_mut() {
+        for (mut overlay_tf, overlay_proj_opt) in ship_overlay_query.iter_mut() {
             *overlay_tf = tf;
+            if let (Some(fov), Some(mut proj)) = (synced_fov, overlay_proj_opt) {
+                if let Projection::Perspective(ref mut persp) = *proj {
+                    if (persp.fov - fov).abs() > 1e-6 {
+                        persp.fov = fov;
+                    }
+                }
+            }
         }
     }
 }
@@ -434,6 +492,70 @@ mod tests {
             cam_tf.translation.y >= -5.01,
             "Landed chase camera must stay safely above ground, got Y = {}",
             cam_tf.translation.y
+        );
+    }
+
+    #[test]
+    fn test_optical_zoom_fov_math_and_projection_sync() {
+        // Exact telephoto tangent scaling: tan(fov(z)/2) == tan(BASE_FOV/2) / z
+        let base_tan = (BASE_CAMERA_FOV_RAD * 0.5).tan();
+        assert!((optical_zoom_to_fov(1.0) - BASE_CAMERA_FOV_RAD).abs() < 1e-6);
+        for &z in &[2.0_f32, 10.0, 50.0, 200.0, 500.0] {
+            let fov = optical_zoom_to_fov(z);
+            let ratio = base_tan / (fov * 0.5).tan();
+            assert!(
+                (ratio - z).abs() < 1e-2,
+                "Optical zoom {z}x must scale linear angular magnification by {z}x, got {ratio:.5}x"
+            );
+        }
+
+        // Verify camera_follow_system smoothly updates optical_zoom and syncs FOV to both cameras
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.world_mut()
+            .spawn((Shuttle::default(), Transform::IDENTITY));
+        let mut cam = SpaceCamera::default();
+        cam.target_optical_zoom = 10.0;
+        let base_proj = Projection::Perspective(PerspectiveProjection {
+            fov: BASE_CAMERA_FOV_RAD,
+            ..default()
+        });
+        let main_cam = app
+            .world_mut()
+            .spawn((cam, Transform::IDENTITY, base_proj.clone()))
+            .id();
+        let overlay_cam = app
+            .world_mut()
+            .spawn((ShipOverlayCamera, Transform::IDENTITY, base_proj))
+            .id();
+
+        app.add_systems(Update, camera_follow_system);
+        for _ in 0..80 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        }
+
+        let cam_after = app.world().get::<SpaceCamera>(main_cam).unwrap();
+        assert!(
+            (cam_after.optical_zoom - 10.0).abs() < 0.05,
+            "optical_zoom should converge smoothly to 10.0x, got {:.3}x",
+            cam_after.optical_zoom
+        );
+        let expected_fov = optical_zoom_to_fov(cam_after.optical_zoom);
+        let main_fov = match app.world().get::<Projection>(main_cam).unwrap() {
+            Projection::Perspective(p) => p.fov,
+            _ => panic!("Expected PerspectiveProjection on SpaceCamera"),
+        };
+        let overlay_fov = match app.world().get::<Projection>(overlay_cam).unwrap() {
+            Projection::Perspective(p) => p.fov,
+            _ => panic!("Expected PerspectiveProjection on ShipOverlayCamera"),
+        };
+        assert!((main_fov - expected_fov).abs() < 1e-5);
+        assert!(
+            (overlay_fov - main_fov).abs() < 1e-6,
+            "ShipOverlayCamera FOV must stay identically synced to SpaceCamera FOV"
         );
     }
 }

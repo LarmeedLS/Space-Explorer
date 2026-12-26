@@ -180,7 +180,7 @@ pub fn setup_ui(
 
                     col.spawn((
                         Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [1 / 2] (& / é)         Decrease / Increase Boost Acceleration\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / Shift+U]           3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (8/2/4/6, 5 Center)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll]          Camera Mode • Zoom\n  [Tab]                   Mouse Locking"
+                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [1 / 2] (& / é)         Decrease / Increase Boost Acceleration\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / Shift+U]           3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (5 Reset • Shift/Ctrl+5 Zoom)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll/Shift+Sc] Camera Mode • Distance / Optical Zoom (Shift+MMB Reset)\n  [Tab]                   Mouse Locking"
                         ),
                         TextFont {
                             font: font_mono.clone(),
@@ -1485,19 +1485,27 @@ pub fn update_ui_system(
             format!("{} m/s [CUSTOM c]", format_number_with_commas_2(config.c))
         };
 
+        let zoom_suffix = if camera.optical_zoom >= 99.95 {
+            format!(" [{:.0}× ZOOM]", camera.optical_zoom)
+        } else if camera.optical_zoom > 1.01 {
+            format!(" [{:.1}× ZOOM]", camera.optical_zoom)
+        } else {
+            String::new()
+        };
+
         let view_str = match camera.mode {
             CameraViewMode::Cockpit => {
                 if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 {
-                    "COCKPIT [LOOK]".to_string()
+                    format!("COCKPIT [LOOK]{}", zoom_suffix)
                 } else {
-                    "COCKPIT [V]".to_string()
+                    format!("COCKPIT [V]{}", zoom_suffix)
                 }
             }
             CameraViewMode::Chase => {
                 if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 {
-                    format!("CHASE [ORBIT] ({:.0}m)", camera.chase_distance)
+                    format!("CHASE [ORBIT] ({:.0}m){}", camera.chase_distance, zoom_suffix)
                 } else {
-                    format!("CHASE [V] ({:.0}m)", camera.chase_distance)
+                    format!("CHASE [V] ({:.0}m){}", camera.chase_distance, zoom_suffix)
                 }
             }
         };
