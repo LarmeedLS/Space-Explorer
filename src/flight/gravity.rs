@@ -753,23 +753,15 @@ pub(crate) fn step_gravity_and_position_integration(
                 rel_start, r_s, kerr_spin, spin_axis, config.c,
             );
 
-            // Seamless entry into GP chart: convert current world coordinate velocity into exact
-            // local raindrop-frame rapidity with ZERO velocity jump.
+            // Seamless entry into GP chart: exact Lorentz inverse of `gp_compose_observed_rapidity`
+            // so `beta` and `gamma` have zero jump across `r = 100 r_s` at any relativistic speed.
             if shuttle.gp_active_body != Some(gp_ent) {
-                let v_coord_rel = rel_state.velocity - body_vel;
-                let raw_v_loc = v_coord_rel - v_river_start;
-                shuttle.gp_local_rapidity = if raw_v_loc.length() < 0.999_999 * config.c {
-                    crate::relativity::rapidity_from_velocity(raw_v_loc, config.c)
-                } else {
-                    crate::relativity::exact_relative_rapidity(
-                        rel_state.rapidity,
-                        rel_state.velocity,
-                        rel_state.beta,
-                        rel_state.gamma,
-                        body_vel + v_river_start,
-                        config.c,
-                    )
-                };
+                shuttle.gp_local_rapidity = crate::relativity::gp_decompose_observed_rapidity(
+                    rel_state.rapidity,
+                    v_river_start,
+                    body_vel,
+                    config.c,
+                );
                 shuttle.gp_active_body = Some(gp_ent);
                 shuttle.gp_singularity_warning = false;
             }
@@ -1481,6 +1473,16 @@ pub(crate) fn resolve_surface_collisions(
                         transform.rotation =
                             align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                         shuttle.angular_velocity = Vec3::ZERO;
+                        // Disengage stale approach target-tracking so liftoff keeps the flat
+                        // landed orientation instead of pitching nose-down back into the surface.
+                        shuttle.align_to_target = false;
+                        shuttle.align_locked = false;
+                        shuttle.force_align = false;
+                        shuttle.tracking_braking = false;
+                        if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
+                            shuttle.autopilot_mode = AutopilotMode::Off;
+                            shuttle.autopilot_phase = AutopilotPhase::Idle;
+                        }
                     }
                     rel_state.velocity = surface_vel;
                     rel_state.rapidity = crate::relativity::rapidity_from_velocity(surface_vel, config.c);
@@ -1496,6 +1498,14 @@ pub(crate) fn resolve_surface_collisions(
                     transform.rotation =
                         align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                     shuttle.angular_velocity = Vec3::ZERO;
+                    shuttle.align_to_target = false;
+                    shuttle.align_locked = false;
+                    shuttle.force_align = false;
+                    shuttle.tracking_braking = false;
+                    if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
+                        shuttle.autopilot_mode = AutopilotMode::Off;
+                        shuttle.autopilot_phase = AutopilotPhase::Idle;
+                    }
                 }
                 rel_state.velocity = surface_vel;
                 rel_state.rapidity = crate::relativity::rapidity_from_velocity(surface_vel, config.c);

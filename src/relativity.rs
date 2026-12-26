@@ -980,6 +980,34 @@ pub fn gp_compose_observed_rapidity(
     }
 }
 
+/// Exact Lorentz inverse of [`gp_compose_observed_rapidity`]: converts an external observed
+/// universal rapidity (`rel_state.rapidity`) into the local Gullstrand-Painleve raindrop-frame
+/// rapidity (`gp_local_rapidity`) on strong-field entry (`r < 100 r_s`) with zero velocity or
+/// Lorentz-factor discontinuity at any relativistic speed.
+pub fn gp_decompose_observed_rapidity(
+    obs_rapidity: DVec3,
+    v_river: DVec3,
+    body_vel: DVec3,
+    c: f64,
+) -> DVec3 {
+    if c <= 1.0 {
+        return obs_rapidity;
+    }
+    let rap_rel_body = if body_vel.length_squared() > 1e-12 {
+        let body_rap = rapidity_from_velocity(subluminal_body_velocity(body_vel, c), c);
+        compose_relative_lorentz_frame(obs_rapidity, body_rap).rel_rapidity_obs
+    } else {
+        obs_rapidity
+    };
+    let v_river_eff = gp_smooth_subluminal_river_vel(v_river, c);
+    if v_river_eff.length_squared() > 1e-12 {
+        let river_rap = rapidity_from_velocity(v_river_eff, c);
+        compose_relative_lorentz_frame(rap_rel_body, river_rap).rel_rapidity_obs
+    } else {
+        rap_rel_body
+    }
+}
+
 /// Adaptive 4th-order Runge–Kutta (RK4) Gullstrand–Painlevé / Kerr-Schild geodesic integrator
 /// operating on body-relative 106-bit coordinates `(rel_hi, rel_lo)` and local raindrop-frame
 /// 4-velocity `u_loc = γ_loc * v_loc` over GP time step `dt_gp`.
@@ -4077,5 +4105,28 @@ mod tests {
         let ship_vel = DVec3::new(0.5 * c, 0.0, 0.0);
         let ship_far = bound_orbit_aberration_velocity(ship_vel, 1_000.0 * ly, None, c);
         assert_eq!(ship_far, ship_vel);
+    }
+
+    #[test]
+    fn test_gp_decompose_compose_roundtrip_high_gamma() {
+        let c = REAL_C;
+        // Crossing r = 100 r_s inward at gamma = 45.13 with v_river = 0.10 c must preserve
+        // exact rapidity and Lorentz factor (never collapsing to gamma = 2.51 via Galilean subtraction).
+        let zeta_in = DVec3::new(0.0, 0.0, -45.13_f64.acosh());
+        let v_river = DVec3::new(0.0, 0.0, -0.10 * c);
+        let body_vel = DVec3::ZERO;
+        let loc_rap = gp_decompose_observed_rapidity(zeta_in, v_river, body_vel, c);
+        let roundtrip = gp_compose_observed_rapidity(loc_rap, v_river, body_vel, c);
+        assert!(
+            (roundtrip - zeta_in).length() < 1e-11,
+            "GP decompose->compose roundtrip must be exact at gamma=45.13: got {:?} vs {:?}",
+            roundtrip,
+            zeta_in
+        );
+        assert!(
+            (roundtrip.length().cosh() - 45.13).abs() < 1e-9,
+            "Lorentz factor must stay 45.13 across GP boundary, got {:.6}",
+            roundtrip.length().cosh()
+        );
     }
 }

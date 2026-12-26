@@ -438,14 +438,17 @@ pub fn floating_origin_system(
                     .map_or(false, |g| g.effective_kind == crate::gr::CompactObjectKind::NeutronStar);
                 const LIGHT_YEAR_M: f64 = 9.460_730_472_580_8e15;
                 let min_alpha_rad = if body.physical_radius > 100_000_000.0 {
-                    // Far-field optical diffraction PSF & CIE glare footprint ONLY while within
-                    // real naked-eye visibility (Sol: < 75 ly; 7 R_sol B0V Star S2 M_V=-2.5: < 2,500 ly).
-                    let is_super_luminous_star = body.physical_radius > 1.5e9;
-                    let max_vis_ly = if is_super_luminous_star { 2_500.0 } else { 75.0 };
-                    let glare_reach_m = if is_super_luminous_star {
-                        250.0 * 54.6 * 149_597_870_700.0
+                    // Far-field optical diffraction PSF & CIE glare footprint only while within
+                    // real naked-eye visibility:
+                    // - 7 R_sol B0V giant (Star S2, M_V=-2.5): < 2,500 ly, glare ~13,650 AU
+                    // - 2 R_sol A0V/B9V star (Star S4714, M_V=+1.0): < 450 ly, glare ~1,450 AU
+                    // - 1 R_sol G2V star (Sol, M_V=+4.83): < 75 ly, glare ~250 AU
+                    let (max_vis_ly, glare_reach_m) = if body.physical_radius > 3.0e9 {
+                        (2_500.0, 250.0 * 54.6 * 149_597_870_700.0)
+                    } else if body.physical_radius > 1.0e9 {
+                        (450.0, 250.0 * 5.8 * 149_597_870_700.0)
                     } else {
-                        250.0 * 149_597_870_700.0
+                        (75.0, 250.0 * 149_597_870_700.0)
                     };
                     if dist < glare_reach_m {
                         // Room for smooth CIE optical diffraction glare veil both far (0.026 rad)

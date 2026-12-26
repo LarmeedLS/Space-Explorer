@@ -73,33 +73,26 @@ fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3
     let beta_hat = rapidity / zeta;
     let d = normalize(obs_dir);
 
-    if (zeta < 6.0) {
-        let k = exp(-zeta);
-        let k2 = k * k;
-        let diff = d - beta_hat;
-        let one_minus_c = 0.5 * dot(diff, diff);
-        let d_perp = diff + beta_hat * one_minus_c;
-        let a = 2.0 * k2 - (1.0 + k2) * one_minus_c;
-        return normalize(beta_hat * a + d_perp * (2.0 * k));
-    }
+    // Unified cancellation-free Weierstrass half-angle algebra valid across all zeta in (0, 80]:
+    //   sin(theta'/2) = 0.5 * |d - beta_hat|  (full 24-bit f32 precision down to theta' ~ 1e-7 rad)
+    //   cos(theta'/2) = 0.5 * |d + beta_hat|  (full 24-bit f32 precision up to pi - 1e-7 rad)
+    //   tan(theta / 2) = sin(theta'/2) / (exp(-zeta) * cos(theta'/2)) = b / a
+    // Eliminates `acos(dot(d, beta_hat))` ULP quantization rings and X-axis moire at extreme
+    // optical zoom (200x..500x) along the forward apex when gamma > 200 (zeta > 6.0).
+    let diff_fwd = d - beta_hat;
+    let diff_bwd = d + beta_hat;
+    let sin_half_p = 0.5 * length(diff_fwd);
+    let cos_half_p = 0.5 * length(diff_bwd);
 
-    let cos_theta_p = clamp(dot(d, beta_hat), -1.0, 1.0);
-    let theta_p = acos(cos_theta_p);
-
-    if (theta_p < 1e-6) {
+    if (sin_half_p < 1e-7) {
         return beta_hat;
     }
-    if (theta_p > 3.14159265 - 1e-5) {
+    if (cos_half_p < 1e-7) {
         return -beta_hat;
     }
 
-    // Cancellation-free Weierstrass half-angle algebra for large zeta (zero `pi - theta` f32 ULP
-    // quantization at extreme gamma > 10^6, eliminating blocky radial slices on receding Sol):
-    //   tan(theta / 2) = sin(theta'/2) / (exp(-zeta) * cos(theta'/2)) = b / a
-    //   => cos(theta) = (a^2 - b^2) / (a^2 + b^2), sin(theta) = (2 * a * b) / (a^2 + b^2)
-    let half_p = theta_p * 0.5;
-    let a = exp(-min(zeta, 80.0)) * cos(half_p);
-    let b = sin(half_p);
+    let a = exp(-min(zeta, 80.0)) * cos_half_p;
+    let b = sin_half_p;
     let scale = max(a, b);
     let an = a / max(scale, 1e-38);
     let bn = b / max(scale, 1e-38);
@@ -107,12 +100,13 @@ fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3
     let cos_theta = (an * an - bn * bn) * inv_sum;
     let sin_theta = (2.0 * an * bn) * inv_sum;
 
-    let n_perp = d - beta_hat * cos_theta_p;
-    let len_perp = length(n_perp);
-    var u_perp = vec3<f32>(0.0);
-    if (len_perp > 1e-6) {
-        u_perp = n_perp / len_perp;
-    }
+    let d_perp = select(
+        diff_bwd - beta_hat * (2.0 * cos_half_p * cos_half_p),
+        diff_fwd + beta_hat * (2.0 * sin_half_p * sin_half_p),
+        sin_half_p < cos_half_p,
+    );
+    let len_perp = length(d_perp);
+    let u_perp = select(vec3<f32>(0.0), d_perp / len_perp, len_perp > 1e-8);
 
     return normalize(beta_hat * cos_theta + u_perp * sin_theta);
 }

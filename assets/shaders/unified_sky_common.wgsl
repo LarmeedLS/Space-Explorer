@@ -341,10 +341,8 @@ fn sample_unified_sky(
     let g_xy = dot(jx_n, jy_n);
     let g_yy = dot(jy_n, jy_n);
     let g_det = g_xx * g_yy - g_xy * g_xy;
-    let use_aniso_aa = has_jacobian && (g_det > 1e-10);
-    let jx_len_n = sqrt(max(g_xx, 1e-8));
-    let jy_len_n = sqrt(max(g_yy, 1e-8));
-    // Exact Liouville flux conservation in dimensionless pixel-ratio units (`~1.0` on flat sky at any zoom):
+    let use_aniso_aa = has_jacobian && (g_xx + g_yy > 1e-8);
+    // Exact Liouville flux conservation in dimensionless pixel-ratio units (~1.0 on flat sky at any zoom):
     let cos_cam = max((view.clip_from_world * vec4<f32>(normalize(obs_dir), 0.0)).w, 0.15);
     let obs_solid_n = cos_cam * cos_cam * cos_cam;
     let raw_solid_n = length(cross(d_lens_dx * px_per_rad, d_lens_dy * px_per_rad));
@@ -384,21 +382,24 @@ fn sample_unified_sky(
             var aa_flux = 1.0;
             if use_aniso_aa {
                 if dot(d, n0) > 0.9 {
+                    // Exact roll-invariant 2x2 Woodbury Gaussian convolution of the source star disk
+                    // (`s2 = natural_px^2`) with the screen-space anti-aliasing PSF (`p2 = 1.40^2`):
+                    //   Sigma = s2 * I + p2 * (J J^T),  A = s2 * I + p2 * (J^T J)
+                    //   dist_sq = (|diff_n|^2 - p2 * r^T A^-1 r) / s2
+                    // 100% invariant to camera roll and singularity-free even at Einstein rings (`g_det == 0`).
                     let diff_n = diff * px_per_rad;
                     let r_x = dot(diff_n, jx_n);
                     let r_y = dot(diff_n, jy_n);
-                    let inv_det = 1.0 / g_det;
-                    let px_x = (g_yy * r_x - g_xy * r_y) * inv_det;
-                    let px_y = (g_xx * r_y - g_xy * r_x) * inv_det;
-                    // True anisotropic screen-pixel radii matching `starfield.wgsl` 1:1 across 1x..500x zoom
-                    let nat_px_x = natural_px / jx_len_n;
-                    let nat_px_y = natural_px / jy_len_n;
-                    let r_px_x = max(nat_px_x, 1.40);
-                    let r_px_y = max(nat_px_y, 1.40);
-                    let ux = px_x / r_px_x;
-                    let uy = px_y / r_px_y;
-                    dist_sq = ux * ux + uy * uy;
-                    let area_ratio = clamp((nat_px_x * nat_px_y) / (r_px_x * r_px_y), 0.0025, 1.0);
+                    let s2 = max(natural_px * natural_px, 1e-6);
+                    let p2 = 1.40 * 1.40;
+                    let a_xx = s2 + p2 * g_xx;
+                    let a_xy = p2 * g_xy;
+                    let a_yy = s2 + p2 * g_yy;
+                    let det_a = max(a_xx * a_yy - a_xy * a_xy, 1e-12);
+                    let inv_det_a = 1.0 / det_a;
+                    let q_r = (a_yy * r_x * r_x - 2.0 * a_xy * r_x * r_y + a_xx * r_y * r_y) * inv_det_a;
+                    dist_sq = max(dot(diff_n, diff_n) - p2 * q_r, 0.0) / s2;
+                    let area_ratio = clamp(s2 * sqrt(inv_det_a), 0.0025, 1.0);
                     aa_flux = pow(area_ratio, 0.775) * demag_atten * rim_fade;
                 }
             } else {
@@ -581,15 +582,18 @@ fn eval_bh_disk_far_psf(
         let psf = exp(-2.75 * psf_u * psf_u) * smoothstep(1.45, 0.18, psf_u);
         lum += psf * intensity;
     }
-    // Tight star-like blueshifted diffraction shimmer ONLY when sub-resolved (`far_t > 0`) & blueshifted
+    // Tight star-like blueshifted diffraction shimmer only when sub-resolved (`far_t > 0`) & blueshifted;
+    // scaled by `1 / optical_zoom` with a cubic outer taper so telephoto zoom never inflates a white veil.
     let beam_glare_gate = smoothstep(1.45, 3.2, g_total);
     if beam_glare_gate > 1e-4 {
+        let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
         let obs_ang = ang_from_center / safe_aber;
-        let glare_bound = 0.015;
+        let glare_bound = 0.015 / optical_zoom;
         if obs_ang < glare_bound {
-            let u_g = obs_ang / 0.0018;
-            let edge_fade = smoothstep(glare_bound, glare_bound * 0.15, obs_ang);
-            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.45);
+            let u_g = obs_ang / (0.0018 / optical_zoom);
+            let edge_t = smoothstep(glare_bound, 0.0, obs_ang);
+            let edge_fade = edge_t * edge_t * edge_t;
+            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.65);
             lum += cie_veil * edge_fade * beam_glare_gate * (0.22 * clamp(intensity, 1.5, 16.0));
         }
     }
@@ -733,6 +737,7 @@ fn eval_curved_star_spectral_hdr(
 fn eval_curved_fg_star_on_ray(
     ray_orig_u: vec3<f32>,
     ray_dir_u: vec3<f32>,
+    ray_travel_prefix_u: f32,
     max_proj_u: f32,
     star_pos_r: vec4<f32>,
     star_col_temp: vec4<f32>,
@@ -752,26 +757,30 @@ fn eval_curved_fg_star_on_ray(
     if proj <= 0.0 || proj > max_proj_u {
         return vec4<f32>(0.0);
     }
-    let dist_sq = dot(to_star, to_star);
-    let dist_u = sqrt(max(dist_sq, 1e-12));
+    let total_proj_u = ray_travel_prefix_u + proj;
     let perp = to_star - ray_dir_u * proj;
     let perp_len = length(perp);
-    let psi = atan2(perp_len, proj);
+    let dist_u = sqrt(max(total_proj_u * total_proj_u + perp_len * perp_len, 1e-12));
+    let psi = atan2(perp_len, max(total_proj_u, 1e-6));
 
     let sin_star = clamp(star_r_u / dist_u, 0.0, 0.999999);
     let star_ang_rad = asin(sin_star);
     let hit_disk = (perp_len <= star_r_u) && (dist_u > star_r_u);
 
+    let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
     let safe_aber = max(d_aber, 1e-4);
     let star_cam_dist_u = max(star_params.y, 1e-4);
     let dist_ratio = clamp(star_cam_dist_u / dist_u, 0.5, 25.0);
     let lens_expand = 1.0 + 1.25 * smoothstep(0.45, 2.8, total_deflect);
 
+    // Match `sun.wgsl` 1:1 across 1x..500x optical zoom: scale unresolved far-star PSF and corneal
+    // glare veil by `1 / optical_zoom` with a cubic outer taper so zoomed stars stay crisp pinpoints
+    // with zero outer glow ring and zero pop when handing off to `sun.wgsl`.
     let apparent_rad_obs = (star_r_u / star_cam_dist_u) / safe_aber;
-    let far_t = 1.0 - smoothstep(0.0009, 0.0028, apparent_rad_obs);
-    let psf_rad_obs = max(0.00145, 1.45 / px_per_rad);
-    let psf_rad_src = clamp(psf_rad_obs * safe_aber * dist_ratio * lens_expand, 1e-6, 0.25);
+    let far_t = 1.0 - smoothstep(0.0009 / optical_zoom, 0.0028 / optical_zoom, apparent_rad_obs);
+    let psf_rad_obs = max(0.00145 / optical_zoom, 1.45 / px_per_rad);
+    let psf_rad_src = clamp(psf_rad_obs * safe_aber * dist_ratio * lens_expand, 1e-7, 0.25);
 
     var core_psf = 0.0;
     let psf_u = psi / psf_rad_src;
@@ -782,15 +791,19 @@ fn eval_curved_fg_star_on_ray(
     let glare_amp = star_params.x;
     var optical_glare = 0.0;
     if glare_amp > 0.001 {
-        let glare_bound_obs = clamp(max(0.022, apparent_rad_obs * 1.65), 0.022, 0.14);
-        let glare_bound_src = clamp(glare_bound_obs * safe_aber * dist_ratio, 1e-5, 0.65);
+        let veil_span_obs = 0.020 / optical_zoom;
+        let glare_bound_obs = min(max(apparent_rad_obs + veil_span_obs, apparent_rad_obs * 1.45), 0.14);
+        let glare_bound_src = clamp(glare_bound_obs * safe_aber * dist_ratio, 1e-6, 0.65);
         if psi < glare_bound_src {
             let limb_psi = max(psi - star_ang_rad * 0.96, 0.0);
-            let limb_span = max(glare_bound_src - star_ang_rad * 0.96, 0.003 * safe_aber * dist_ratio);
-            let edge_fade = smoothstep(limb_span, limb_span * 0.15, limb_psi);
-            let theta0 = max(0.0018, apparent_rad_obs * 0.14) * safe_aber * dist_ratio;
-            let u_g = limb_psi / max(theta0, 1e-6);
-            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.85);
+            let limb_span = max(glare_bound_src - star_ang_rad * 0.96, 1e-5 * safe_aber * dist_ratio);
+            let edge_t = smoothstep(limb_span, 0.0, limb_psi);
+            let edge_fade = edge_t * edge_t * edge_t;
+            let theta0 = max(0.0016 / optical_zoom, (apparent_rad_obs * 0.10) / sqrt(optical_zoom))
+                * safe_aber
+                * dist_ratio;
+            let u_g = limb_psi / max(theta0, 1e-7);
+            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 2.0);
             let close_atten = mix(0.16, 0.08, smoothstep(0.003, 0.025, apparent_rad_obs));
             optical_glare = (cie_veil * (close_atten * glare_amp) * edge_fade) / lens_expand;
         }
@@ -805,7 +818,7 @@ fn eval_curved_fg_star_on_ray(
     }
 
     let psf_contrib = core_psf * far_t + optical_glare + corona_glow;
-    if !hit_disk && psf_contrib <= 0.0004 {
+    if !hit_disk && psf_contrib <= 0.00001 {
         return vec4<f32>(0.0);
     }
 
@@ -826,6 +839,7 @@ fn eval_curved_fg_star_on_ray(
 fn eval_curved_fg_stars_both(
     ray_orig_u: vec3<f32>,
     ray_dir_u: vec3<f32>,
+    ray_travel_prefix_u: f32,
     max_proj_u: f32,
     g_obs_ray: f32,
     d_aber: f32,
@@ -839,6 +853,7 @@ fn eval_curved_fg_stars_both(
         let s0 = eval_curved_fg_star_on_ray(
             ray_orig_u,
             ray_dir_u,
+            ray_travel_prefix_u,
             max_proj_u,
             sky.fg_star0_pos_and_r,
             sky.fg_star0_col_and_temp,
@@ -856,6 +871,7 @@ fn eval_curved_fg_stars_both(
         let s1 = eval_curved_fg_star_on_ray(
             ray_orig_u,
             ray_dir_u,
+            ray_travel_prefix_u,
             max_proj_u,
             sky.fg_star1_pos_and_r,
             sky.fg_star1_col_and_temp,
@@ -1106,8 +1122,10 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         let b2_bh = dot(p_ca_bh, p_ca_bh);
         let b_bh = sqrt(max(b2_bh, 0.0));
 
-        // Skip expensive 3D volumetric torus sampling when heavily redshifted out of visible light
-        let disk_visible = has_disk && (g_ray_obs > 0.05);
+        // Skip expensive 3D volumetric torus sampling only once deeply redshifted out of visible light
+        // (`g_ray_obs <= 0.015`, where even 50,000 K plasma drops below 750 K) so receding at high gamma
+        // never introduces a sharp brightness or step-count dent on the horizon rim.
+        let disk_visible = has_disk && (g_ray_obs > 0.015);
         // Inside `weak_b_min` (or inside horizon), ALL 360° of pixels trace exact GP/Kerr RK4 geodesics;
         // everywhere outside -> 0-loop exact finite-distance Schwarzschild deflection.
         let use_rk4 = (dist_u <= weak_b_min) || (t_ca_bh > 0.0 && b_bh <= weak_b_min);
@@ -1134,6 +1152,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             fg_pre = eval_curved_fg_stars_both(
                 cam_pos_u,
                 coord_dir_local,
+                0.0,
                 t_front_limit,
                 g_ray_obs,
                 d_aber_bh,
@@ -1162,6 +1181,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         var min_r = b_bh;
         var escaped_dir_local = coord_dir_local;
         var exit_pos_u = select(cam_pos_u, p_ca_bh, t_ca_bh > 0.0);
+        var exit_travel_prefix_u = select(0.0, max(t_ca_bh, 0.0), t_ca_bh > 0.0);
 
         if fg_pre_hit {
             min_r = dist_u;
@@ -1215,7 +1235,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let torus_max_y = min(r_out_rs * 0.42, 5.2);
             // Smooth C1 step-size transition (eliminates sudden accretion-disk opacity jump at r = 16 r_s)
             let torus_dt_cap = mix(0.36, 0.48, smoothstep(10.0, 22.0, dist_u));
-            let max_steps = select(96, 112, disk_visible);
+            let max_steps = select(96, 112, has_disk);
             var last_dr_ds = 0.0;
 
             for (var step = 0; step < max_steps; step = step + 1) {
@@ -1354,6 +1374,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let w_exit = select(state.q_hat, normalize(w_exit_raw), dot(w_exit_raw, w_exit_raw) > 1e-8);
             escaped_dir_local = select(w_exit, apply_exit_weak_field_tail(state.pos, w_exit), !hit_horizon);
             exit_pos_u = state.pos;
+            exit_travel_prefix_u = t_entry_u + ray_travel_u;
             if !hit_horizon && !hit_fg_in_rk4 && t_ca_bh > 0.0 {
                 // Smooth C1 blend in BOTH impact parameter `b_bh` and distance `dist_u` so crossing
                 // `r = weak_b_min = 15 r_s` NEVER causes a 1-frame horizon/star pop.
@@ -1363,6 +1384,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     let wf_dir = weak_field_einstein_deflect_finite(coord_dir_local, p_ca_bh, b_bh, t_ca_bh, dist_u);
                     escaped_dir_local = normalize(mix(escaped_dir_local, wf_dir, collar_t));
                     exit_pos_u = mix(state.pos, p_ca_bh, collar_t);
+                    exit_travel_prefix_u = mix(exit_travel_prefix_u, max(t_ca_bh, 0.0), collar_t);
                 }
             }
             total_deflect = acos(clamp(dot(coord_dir_local, escaped_dir_local), -1.0, 1.0));
@@ -1410,6 +1432,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             fg_post = eval_curved_fg_stars_both(
                 exit_pos_u,
                 escaped_dir_local,
+                exit_travel_prefix_u,
                 1.0e20,
                 g_ray_obs,
                 d_aber_bh,
@@ -1622,6 +1645,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let fg_ns = eval_curved_fg_stars_both(
                 ns_exit_u,
                 escaped_dir_local,
+                select(0.0, max(t_ca_u, 0.0), t_ca_u > 0.0),
                 1.0e20,
                 d_sky_sr * g_obs,
                 d_aber_ns,
@@ -1719,6 +1743,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         let fg_wh = eval_curved_fg_stars_both(
             wh_exit_u,
             exit_dir_local,
+            select(0.0, max(t_ca_u, 0.0), t_ca_u > 0.0),
             1.0e20,
             d_sky_sr * g_obs,
             d_aber_wh,

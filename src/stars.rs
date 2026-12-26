@@ -2009,6 +2009,8 @@ pub fn unified_sky_update_system(
             Option<&crate::coords::UniversalPositionResidual>,
             &crate::celestial::CelestialBody,
             &crate::celestial::RelativisticOpticsBody,
+            Option<&crate::celestial::BodyVelocity>,
+            Option<&crate::celestial::KeplerOrbit>,
         ),
         With<MeshMaterial3d<crate::celestial::SolarPhotosphereMaterial>>,
     >,
@@ -2287,9 +2289,12 @@ pub fn unified_sky_update_system(
             );
         }
 
+        // Pure gravitational blueshift `1 / sqrt(1 - r_s / r)` for the exterior `d_sr * g_obs`
+        // channel (`dist > 4 r_s`). Inside `4 -> 1.8 r_s`, `unified_sky_common.wgsl` smoothly blends
+        // into the exact per-pixel GP raindrop tetrad `g_gp = d_loc / e_rain`, so we must NOT feed
+        // `gp_observer_sky_blueshift` (which already contains SR `gamma_loc`) into `g_obs` at `r = 95 r_s`.
         if params.optics.doppler_enabled
             && ac.effective_kind != crate::gr::CompactObjectKind::Wormhole
-            && shuttle.gp_active_body != Some(ac.entity)
         {
             grav_blueshift = crate::gr::gravitational_time_dilation(ac.cam_dist_f64, ac.metric_r)
                 .clamp(1.0, 20.0) as f32;
@@ -2375,7 +2380,9 @@ pub fn unified_sky_update_system(
         let inv_rot_d = ac.inv_rot_q.as_dquat().normalize();
         let inv_metric_r = 1.0 / ac.metric_r.max(1.0);
         let mut candidates: Vec<(f64, Vec4, Vec4, Vec4)> = Vec::new();
-        for (star_upos, star_res_opt, star_body, star_optics) in fg_star_query.iter() {
+        for (star_upos, star_res_opt, star_body, star_optics, star_vel_opt, star_orbit_opt) in
+            fg_star_query.iter()
+        {
             let star_lo = star_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let raw_rel_star = crate::coords::relative_pos_compensated(
                 star_upos.0,
@@ -2401,7 +2408,38 @@ pub fn unified_sky_update_system(
                 cam_dist_star,
                 params.visor.mode,
             );
-            let star_rel_bh = cam_to_star - cam_to_bh;
+            // Match `coords.rs` and `sun.wgsl` exact bound-orbit relativistic aberration / light-time
+            // retardation so fast orbiting S-stars (e.g. Star S4714 at 8.1% c) sit dead-center inside
+            // their apparent reticle whether comoving, at rest relative to Sgr A*, or relativistic.
+            let mut cam_to_star_render = cam_to_star;
+            if params.optics.aberration_enabled {
+                let star_vel = star_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+                let aber_vel = crate::relativity::bound_orbit_aberration_velocity(
+                    star_vel,
+                    cam_dist_star,
+                    star_orbit_opt.map(|o| o.semi_major_axis),
+                    c,
+                );
+                if aber_vel.length_squared() > 1e-6 {
+                    let dir_inst = cam_to_star / cam_dist_star;
+                    let rel_rap = crate::relativity::exact_relative_rapidity(
+                        rel_state.rapidity,
+                        rel_state.velocity,
+                        rel_state.beta,
+                        rel_state.gamma,
+                        aber_vel,
+                        c,
+                    );
+                    let obs_dir =
+                        crate::relativity::aberrate_direction_from_rapidity(dir_inst, rel_rap);
+                    let rd_world = crate::relativity::aberrate_direction_from_rapidity(
+                        obs_dir,
+                        -rel_state.rapidity,
+                    );
+                    cam_to_star_render = rd_world * cam_dist_star;
+                }
+            }
+            let star_rel_bh = cam_to_star_render - cam_to_bh;
             let star_pos_local_u = (inv_rot_d * star_rel_bh) * inv_metric_r;
             let star_r_u = (star_r_m * inv_metric_r).max(1.0e-6) as f32;
             let star_cam_dist_u = (cam_dist_star * inv_metric_r).max(1.0e-4) as f32;

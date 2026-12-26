@@ -349,20 +349,50 @@ pub fn navigation_targeting_system(
                 };
 
                 let aberration_on = optics.as_ref().map(|o| o.aberration_enabled).unwrap_or(false);
+                let c_val = config
+                    .as_ref()
+                    .map(|cfg| cfg.c)
+                    .unwrap_or(crate::relativity::REAL_C);
                 let mut best_idx = None;
                 let mut best_cos = 0.866; // Minimum 30° targeting cone around crosshairs
 
-                for (i, (_ent, _target, upos, ..)) in targets.iter().enumerate() {
+                for (i, (_ent, _target, upos, res_opt, _, vel_opt, _, _, orbit_opt, _)) in
+                    targets.iter().enumerate()
+                {
+                    let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
                     let to_target = crate::coords::relative_pos_compensated(
                         upos.0,
                         shuttle_upos.0,
-                        shuttle.position_residual,
+                        shuttle.position_residual - body_lo,
                     );
-                    if to_target.length_squared() > 1.0 {
-                        let apparent_dir = if aberration_on && rel_state.rapidity.length_squared() > 1e-10 {
-                            crate::relativity::aberrate_direction_from_rapidity(to_target, rel_state.rapidity)
+                    let dist = to_target.length();
+                    if dist > 1.0 {
+                        let apparent_dir = if aberration_on {
+                            let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
+                            let aber_vel = crate::relativity::bound_orbit_aberration_velocity(
+                                body_vel,
+                                dist,
+                                orbit_opt.map(|o| o.semi_major_axis),
+                                c_val,
+                            );
+                            let rel_rap = crate::relativity::exact_relative_rapidity(
+                                rel_state.rapidity,
+                                rel_state.velocity,
+                                rel_state.beta,
+                                rel_state.gamma,
+                                aber_vel,
+                                c_val,
+                            );
+                            if rel_rap.length_squared() > 1e-10 {
+                                crate::relativity::aberrate_direction_from_rapidity(
+                                    to_target / dist,
+                                    rel_rap,
+                                )
+                            } else {
+                                to_target / dist
+                            }
                         } else {
-                            to_target.normalize()
+                            to_target / dist
                         };
 
                         let cos_angle = cam_forward.dot(apparent_dir);
@@ -1857,6 +1887,7 @@ mod tests {
         let sol_ent = Entity::from_raw(1);
         let sgra_ent = Entity::from_raw(2);
         let s2_ent = Entity::from_raw(3);
+        let s4714_ent = Entity::from_raw(4);
         let s2_orbit = crate::celestial::KeplerOrbit::eccentric(
             Some(sgra_ent),
             970.0 * crate::celestial::ASTRONOMICAL_UNIT,
@@ -1867,12 +1898,23 @@ mod tests {
             16.05 * 365.25 * 86_400.0,
             0.0,
         );
+        let s4714_orbit = crate::celestial::KeplerOrbit::eccentric(
+            Some(sgra_ent),
+            852.14 * crate::celestial::ASTRONOMICAL_UNIT,
+            0.985,
+            0.0,
+            0.0,
+            0.0,
+            12.0 * 365.25 * 86_400.0,
+            0.0,
+        );
         let d_sgra = 26_670.0 * LIGHT_YEAR_METERS;
         let offset = 970.0 * crate::celestial::ASTRONOMICAL_UNIT;
 
         for &s2_dist in &[d_sgra - offset, d_sgra + offset] {
             let mut items: Vec<(Entity, &'static str, Option<&crate::celestial::KeplerOrbit>, f64)> = vec![
                 (s2_ent, "Star S2", Some(&s2_orbit), s2_dist),
+                (s4714_ent, "Star S4714", Some(&s4714_orbit), d_sgra - 0.5 * offset),
                 (sgra_ent, "Sagittarius A*", None, d_sgra),
                 (sol_ent, "Sol", None, 0.0),
             ];
@@ -1880,8 +1922,8 @@ mod tests {
             let order: Vec<&str> = items.iter().map(|t| t.1).collect();
             assert_eq!(
                 order,
-                vec!["Sol", "Sagittarius A*", "Star S2"],
-                "Star S2 must always sort deterministically after Sagittarius A* regardless of orbital phase"
+                vec!["Sol", "Sagittarius A*", "Star S4714", "Star S2"],
+                "Sgr A* S-stars must always sort deterministically by semi-major axis after Sagittarius A*"
             );
         }
     }

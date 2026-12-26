@@ -2688,3 +2688,67 @@ fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
     let n_giant = giant.surface_normal_in_local_dir(u_45);
     assert!(n_giant.y > 0.80, "Giant oblate normal at 45 deg must tilt poleward, got {:?}", n_giant);
 }
+
+#[test]
+fn test_star_s4714_extreme_eccentricity_kepler_and_1pn_precession() {
+    let sgra_mass_kg = 4.297e6 * crate::gr::SOLAR_MASS_KG;
+    let s4714_period_s = 12.0 * 365.25 * 86_400.0;
+    let s4714 = KeplerOrbit::eccentric(
+        None,
+        852.14 * ASTRONOMICAL_UNIT,
+        0.985,
+        127.7_f64.to_radians(),
+        129.3_f64.to_radians(),
+        357.2_f64.to_radians(),
+        s4714_period_s,
+        3.09,
+    )
+    .with_1pn_gr_precession(sgra_mass_kg);
+
+    // 1. Halley solver precision across all anomalies including tiny periapsis steps at e = 0.985
+    for &m in &[
+        0.0,
+        1e-8,
+        1e-5,
+        1e-3,
+        0.01,
+        0.05,
+        0.2,
+        1.0,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+        std::f64::consts::TAU - 1e-5,
+        std::f64::consts::TAU - 1e-8,
+    ] {
+        let e_anom = s4714.solve_eccentric_anomaly(m);
+        let residual = (e_anom - s4714.eccentricity * e_anom.sin() - m.rem_euclid(std::f64::consts::TAU)).abs();
+        assert!(
+            residual < 1e-13,
+            "Kepler solver residual at e=0.985, M={m} must be < 1e-13, got {residual:.3e}"
+        );
+    }
+
+    // 2. Pericenter radius (~12.78 AU ~ 150.7 r_s) and peak orbital velocity (~8.12% c)
+    let t_peri = (-s4714.initial_mean_anomaly / std::f64::consts::TAU) * s4714_period_s;
+    let (p_peri, v_peri) = s4714.evaluate_state_at_time(t_peri);
+    let r_peri_au = p_peri.length() / ASTRONOMICAL_UNIT;
+    assert!(
+        (r_peri_au - 12.782).abs() < 0.05,
+        "Star S4714 pericenter should be ~12.78 AU, got {:.3} AU",
+        r_peri_au
+    );
+    let beta_peri = v_peri.length() / crate::relativity::REAL_C;
+    assert!(
+        beta_peri > 0.079 && beta_peri < 0.083,
+        "Star S4714 peak pericenter speed should be ~8.1% c, got {:.2}% c",
+        beta_peri * 100.0
+    );
+
+    // 3. Exact 1PN Schwarzschild pericenter advance: +1.805 deg/orbit (+108.3 arcmin/orbit)
+    let deg_per_orbit = (s4714.gr_precession_rad_per_s * s4714_period_s).to_degrees();
+    assert!(
+        (deg_per_orbit - 1.805).abs() < 0.05,
+        "Star S4714 1PN precession should be ~1.805 deg/orbit, got {:.3} deg/orbit",
+        deg_per_orbit
+    );
+}

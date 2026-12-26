@@ -622,36 +622,64 @@ impl KeplerOrbit {
         self.argument_of_periapsis_rad + self.gr_precession_rad_per_s * t
     }
 
-    /// Solves Kepler's Equation M = E - e*sin(E) for Eccentric Anomaly E using Newton-Raphson iteration.
-    /// Converges rapidly (typically 3-6 iterations) even for extreme eccentricities up to 0.95.
+    /// Solves Kepler's Equation `M = E - e*sin(E)` for Eccentric Anomaly `E` using symmetry-reduced
+    /// third-order Halley iteration with a cubic periapsis starter. Converges to `< 1e-14` residual
+    /// across all anomalies even for extreme eccentricities (`e` up to `0.999`, e.g. Star S4714 at `0.985`).
     pub fn solve_eccentric_anomaly(&self, mean_anomaly: f64) -> f64 {
         let e = self.eccentricity;
         if e <= 1e-12 {
             return mean_anomaly;
         }
 
-        // Normalize mean anomaly to [0, 2π)
+        // Normalize mean anomaly to [0, 2π) and fold into [0, π] via odd symmetry E(2π - M) = 2π - E(M).
         let m = mean_anomaly.rem_euclid(2.0 * PI);
+        if m <= 1e-15 {
+            return 0.0;
+        }
+        if (m - PI).abs() <= 1e-15 {
+            return PI;
+        }
+        let mirror = m > PI;
+        let m_eff = if mirror { 2.0 * PI - m } else { m };
 
-        // High-accuracy initial guess
+        // Accurate starter on (0, π): series for moderate e, cubic periapsis root for high e.
         let mut e_anom = if e < 0.8 {
-            m + e * m.sin() + 0.5 * e * e * (2.0 * m).sin()
+            (m_eff + e * m_eff.sin() + 0.5 * e * e * (2.0 * m_eff).sin()).clamp(0.0, PI)
+        } else if m_eff < 0.25 {
+            (6.0 * m_eff / e).cbrt().clamp(0.0, PI)
         } else {
-            PI
+            (m_eff + 0.85 * e).clamp(0.0, PI)
         };
 
-        // Newton-Raphson iteration
-        for _ in 0..15 {
-            let f = e_anom - e * e_anom.sin() - m;
-            let f_prime = 1.0 - e * e_anom.cos();
-            let delta = f / f_prime;
-            e_anom -= delta;
-            if delta.abs() < 1e-12 {
+        // Halley's method (cubic convergence on convex f(E) = E - e*sin(E) - M on [0, π]).
+        for _ in 0..24 {
+            let sin_e = e_anom.sin();
+            let cos_e = e_anom.cos();
+            let f = e_anom - e * sin_e - m_eff;
+            if f.abs() < 1e-14 {
+                break;
+            }
+            let fp = (1.0 - e * cos_e).max(1e-15);
+            let fpp = e * sin_e;
+            let halley_denom = fp - 0.5 * f * fpp / fp;
+            let delta = if halley_denom.abs() > 1e-15 {
+                f / halley_denom
+            } else {
+                f / fp
+            };
+            let next = (e_anom - delta).clamp(0.0, PI);
+            let step = (next - e_anom).abs();
+            e_anom = next;
+            if step < 1e-14 {
                 break;
             }
         }
 
-        e_anom
+        if mirror {
+            2.0 * PI - e_anom
+        } else {
+            e_anom
+        }
     }
 
     /// Computes the 3D position vector relative to the central parent body at eccentric anomaly `e_anom`

@@ -717,6 +717,7 @@ mod tests {
             "RX J1856.5-3754",
             "Gaia BH1",
             "Sagittarius A*",
+            "Star S4714",
             "Star S2",
         ] {
             assert!(

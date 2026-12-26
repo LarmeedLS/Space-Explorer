@@ -277,6 +277,7 @@ pub fn planet_radar_color(name: &str) -> [u8; 4] {
         "Farfarout" => [160, 130, 140, 255], // Muted mauve
         "Planet Nine" => [140, 70, 210, 255], // Deep purple
         "Sagittarius A*" => [255, 130, 40, 255], // Accretion amber-orange
+        "Star S4714" => [205, 232, 255, 255],    // Fast A0V/B9V diamond blue-white
         "Star S2" => [145, 200, 255, 255],       // Hot B0V blue-white
         "Gaia BH1" => [225, 110, 255, 255],      // Relativistic violet
         "RX J1856.5-3754" => [120, 240, 255, 255], // Neutron cyan-white

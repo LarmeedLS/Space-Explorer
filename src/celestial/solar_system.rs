@@ -3090,11 +3090,15 @@ pub fn spawn_realistic_solar_system(
         ))
         .id();
 
-    // 21. STAR S2 (S0-2) — Famous Relativistic B0-2V Star Orbiting Sagittarius A*.
-    //     GRAVITY Collaboration (2018/2020): P = 16.0518 yr, a = 970 AU, e = 0.8846 (pericenter ~112 AU
-    //     at ~7,650 km/s = 2.55% c), M ≈ 14 M_sun, R ≈ 7.0 R_sun (4.87M km), T_eff ≈ 28,500 K.
+    // 21. STAR S2 (S0-2) — Relativistic B0-2V Star Orbiting Sagittarius A*.
+    //     GRAVITY Collaboration (2018/2020, A&A 636, L5): P = 16.0518 yr, a = 970 AU, e = 0.8846
+    //     (pericenter ~112 AU at ~7,650 km/s = 2.55% c), last pericenter t_p = 2018.379
+    //     (May 19, 2018 UTC, JD 2458257.9 = J2000 + 6712.9 d), M ~ 14 M_sun, R ~ 7.0 R_sun, T_eff ~ 28,500 K.
     let s2_radius = 7.0 * sol_radius; // ~4.87 million km B0V blue-white supergiant
     let s2_mass = 14.0 * crate::gr::SOLAR_MASS_KG;
+    let s2_period_days = 16.0518 * 365.25;
+    let s2_m0 = (((j2000_days - 6_712.9) / s2_period_days) * std::f64::consts::TAU)
+        .rem_euclid(std::f64::consts::TAU);
     let s2_orbit = KeplerOrbit::eccentric(
         Some(sgra_entity),
         970.0 * super::ASTRONOMICAL_UNIT,
@@ -3102,9 +3106,8 @@ pub fn spawn_realistic_solar_system(
         134.57_f64.to_radians(),
         228.17_f64.to_radians(),
         66.26_f64.to_radians(),
-        16.0518 * 365.25 * 86_400.0,
-        // Start near inbound leg (~18% past apocenter, heading toward dramatic 2.55% c pericenter plunge)
-        2.35,
+        s2_period_days * 86_400.0,
+        s2_m0,
     )
     // Exact 1PN Schwarzschild GR pericenter advance around Sagittarius A* (~13.0'/orbit, GRAVITY 2020 rosette)
     .with_1pn_gr_precession(sgra_mass);
@@ -3186,6 +3189,123 @@ pub fn spawn_realistic_solar_system(
                     base_emissive: LinearRgba::BLACK,
                     is_emissive_star: true,
                     rest_temperature_k: 28_500.0,
+                },
+                Transform::IDENTITY,
+            ));
+        });
+
+    // 22. STAR S4714 — Fastest Known Star Ever Discovered, Orbiting Sagittarius A*.
+    //     Peißker et al. (2020, ApJ 899, 50, Table 1): P = 12.0 yr, a = 852.14 AU (Kepler-consistent with
+    //     4.297M M_sun Sgr A*), e = 0.985 -> pericenter r_p = 12.78 AU (~150.7 r_s) at
+    //     ~24,335 km/s (~8.12% c), i = 127.7 deg, Omega = 129.3 deg, omega = 357.2 deg,
+    //     published pericenter epoch t_p = 2017.29 (April 16, 2017 UTC, JD 2457860.1 = J2000 + 6315.1 d).
+    //     Exact 1PN Schwarzschild GR pericenter advance: +1.81 deg/orbit (+108.3 arcmin/orbit).
+    //     M ~ 2.0 M_sun, R ~ 2.0 R_sun (~1.39M km), T_eff ~ 10,500 K (diamond blue-white A0V/B9V).
+    let s4714_radius = 2.0 * sol_radius;
+    let s4714_mass = 2.0 * crate::gr::SOLAR_MASS_KG;
+    let s4714_period_days = 12.0 * 365.25;
+    let s4714_m0 = (((j2000_days - 6_315.1) / s4714_period_days) * std::f64::consts::TAU)
+        .rem_euclid(std::f64::consts::TAU);
+    let s4714_orbit = KeplerOrbit::eccentric(
+        Some(sgra_entity),
+        852.14 * super::ASTRONOMICAL_UNIT,
+        0.985,
+        127.7_f64.to_radians(),
+        129.3_f64.to_radians(),
+        357.2_f64.to_radians(),
+        s4714_period_days * 86_400.0,
+        s4714_m0,
+    )
+    .with_1pn_gr_precession(sgra_mass);
+    let (s4714_rel_pos, s4714_rel_vel) = s4714_orbit.evaluate_state_at_time(0.0);
+    let (s4714_pos_hi, s4714_pos_lo) = crate::coords::two_sum_dvec3(sgra_pos, s4714_rel_pos);
+    let s4714_bb = crate::relativity::blackbody_temperature_to_linear_rgb(10_500.0);
+    let s4714_hdr = Vec4::new(
+        s4714_bb.red * 28.0,
+        s4714_bb.green * 28.0,
+        s4714_bb.blue * 28.0,
+        0.0,
+    );
+    let s4714_mat = celestial_mats.sun.add(SolarPhotosphereMaterial {
+        uniform_data: SolarUniformData {
+            hdr_color: s4714_hdr,
+            sol_radii_and_psf: Vec4::new(s4714_radius as f32, 0.001, 10_500.0, 0.0020),
+            inv_rot_quat: Vec4::W,
+            obs_center_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
+            ..default()
+        },
+        photosphere_texture: sun_texture.clone(),
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
+    });
+    let s4714_corona_hdr = LinearRgba::new(
+        s4714_bb.red * 2.1,
+        s4714_bb.green * 2.1,
+        s4714_bb.blue * 2.1,
+        1.0,
+    );
+    let s4714_corona_mat = celestial_mats.corona.add(SolarCoronaMaterial {
+        uniform_data: SolarCoronaUniformData {
+            hdr_color: Vec4::new(
+                s4714_corona_hdr.red,
+                s4714_corona_hdr.green,
+                s4714_corona_hdr.blue,
+                1.0,
+            ),
+            corona_radii_and_temp: Vec4::new(
+                s4714_radius as f32,
+                (s4714_radius as f32) * SOLAR_CORONA_SCALE,
+                0.0,
+                10_500.0,
+            ),
+            doppler_params: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            ..default()
+        },
+        atmo_transmittance_lut: atmo_luts.terra.transmittance_lut.clone(),
+        planck_lut: planck_lut.image.clone(),
+    });
+    commands
+        .spawn((
+            UniverseEntity,
+            UniversalPosition(s4714_pos_hi),
+            crate::coords::UniversalPositionResidual(s4714_pos_lo),
+            BodyVelocity(s4714_rel_vel),
+            s4714_orbit,
+            CelestialBody {
+                physical_radius: s4714_radius,
+                mass_kg: s4714_mass,
+            },
+            AxialRotation {
+                speed_rad_per_sec: (std::f64::consts::TAU / (1.2 * 86_400.0)) as f32,
+            },
+            RayTracedCelestialBody {
+                envelope_multiplier: 1.40,
+            },
+            RelativisticOpticsBody {
+                base_color: LinearRgba::rgb(s4714_hdr.x, s4714_hdr.y, s4714_hdr.z),
+                base_emissive: LinearRgba::BLACK,
+                is_emissive_star: true,
+                rest_temperature_k: 10_500.0,
+            },
+            NavTarget {
+                name: "Star S4714",
+                classification: "A0V/B9V Star (Sgr A* Orbit • e=0.985 • 8.12% c)",
+                radius_m: s4714_radius,
+            },
+            Mesh3d(sphere_mesh.clone()),
+            MeshMaterial3d(s4714_mat),
+            Transform::from_scale(Vec3::splat(s4714_radius as f32)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                SolarCorona,
+                Mesh3d(sphere_mesh.clone()),
+                MeshMaterial3d(s4714_corona_mat),
+                RelativisticOpticsBody {
+                    base_color: s4714_corona_hdr,
+                    base_emissive: LinearRgba::BLACK,
+                    is_emissive_star: true,
+                    rest_temperature_k: 10_500.0,
                 },
                 Transform::IDENTITY,
             ));

@@ -1684,7 +1684,7 @@ pub fn shuttle_input_system(
                         shuttle.brake_to_universal = false;
                         shuttle.align_to_target = true; // Allow Phase 1 RCS tracking_braking to decelerate spin smoothly.
 
-                        let ref_vel = if close_station_hop {
+                        let mut ref_vel = if close_station_hop {
                             target_vel_now
                         } else {
                             resolve_local_reference_velocity(
@@ -1695,6 +1695,17 @@ pub fn shuttle_input_system(
                                 false,
                             )
                         };
+                        // If the nearest body is a distant high-speed S-star far outside its local
+                        // well (`alt > 100 R` and `|ref_vel - target_vel| > 1,000 km/s`), brake to
+                        // the target's rest frame instead of chasing an accelerating star 20+ AU away.
+                        let distant_fast_local = !close_station_hop
+                            && (ref_vel - target_vel_now).length() > 1_000_000.0
+                            && nav.closest_altitude_m.map_or(false, |alt| {
+                                alt > (nav.closest_body_radius_m * 100.0).max(5.0e10)
+                            });
+                        if distant_fast_local {
+                            ref_vel = target_vel_now;
+                        }
 
                         let rel_speed_to_ref = (rel_state.velocity - ref_vel).length();
                         let is_angular_stopped = !shuttle.tracking_braking && shuttle.angular_velocity.length() < 0.05;
@@ -2436,6 +2447,47 @@ pub fn shuttle_input_system(
                                     ap_braking = false;
                                     let r_s = 2.0 * crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg
                                         / (config.c * config.c);
+                                    // When completing circular orbit insertion inside a compact object's
+                                    // Gullstrand-Painleve strong-field zone (`r < 100 r_s`), seed the GP
+                                    // chart directly with exact analytical `v_loc = v_circ - v_river` so
+                                    // the orbit transitions into free-fall RK4 with zero eccentricity.
+                                    if r_s > 1.0 && r_dist < r_s * crate::relativity::GP_STRONG_FIELD_RS_MULT {
+                                        if let Ok((_, _, _, _, _, b_tf_opt, _, _, compact_opt, _, _)) =
+                                            celestial_query.get(target_ent)
+                                        {
+                                            if compact_opt.map(|co| co.kind)
+                                                != Some(crate::gr::CompactObjectKind::Wormhole)
+                                            {
+                                                let kerr_spin =
+                                                    compact_opt.map(|co| co.kerr_spin).unwrap_or(0.0);
+                                                let spin_axis = b_tf_opt
+                                                    .map(|tf| {
+                                                        (tf.rotation * Vec3::Y)
+                                                            .as_dvec3()
+                                                            .normalize_or_zero()
+                                                    })
+                                                    .filter(|v| v.length_squared() > 0.5)
+                                                    .unwrap_or(DVec3::Y);
+                                                let v_river = crate::relativity::gp_river_velocity(
+                                                    rel_from_body,
+                                                    r_s,
+                                                    kerr_spin,
+                                                    spin_axis,
+                                                    config.c,
+                                                );
+                                                let v_loc = t_hat * v_circ - v_river;
+                                                if v_loc.length() < 0.999_999 * config.c {
+                                                    shuttle.gp_active_body = Some(target_ent);
+                                                    shuttle.gp_local_rapidity =
+                                                        crate::relativity::rapidity_from_velocity(
+                                                            v_loc,
+                                                            config.c,
+                                                        );
+                                                    shuttle.gp_singularity_warning = false;
+                                                }
+                                            }
+                                        }
+                                    }
                                     let period_s =
                                         (std::f64::consts::TAU * r_dist) / v_circ.max(1.0);
                                     info!(
@@ -2763,8 +2815,9 @@ pub fn shuttle_input_system(
         } else if shuttle.boost_active {
             shuttle.boost_accel_m_s2
         } else {
-            // Check closest celestial body altitude for fine landing RCS throttle
+            // Check closest celestial body altitude and surface gravity for fine landing RCS throttle
             let mut min_surface_alt = f64::MAX;
+            let mut closest_surface_g = 0.0_f64;
             for (_, b_upos, b_body, _, _, b_tf_opt, b_ellipsoid_opt, _, compact_opt, _, b_res_opt) in celestial_query.iter() {
                 if b_body.physical_radius <= 0.0
                     || matches!(
@@ -2774,32 +2827,41 @@ pub fn shuttle_input_system(
                 {
                     continue;
                 }
-                    let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
-                    let rel = -crate::coords::relative_pos_compensated_pair(
-                        b_upos.0,
-                        b_lo,
-                        upos.0,
-                        shuttle.position_residual,
-                    );
-                    let d = rel.length();
-                    let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
-                        let normal = if d > 0.001 { rel / d } else { DVec3::Y };
-                        let local_dir = b_tf.rotation.as_dquat().inverse() * normal;
-                        ellipsoid.surface_radius_in_local_dir(local_dir)
+                let b_lo = b_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
+                let rel = -crate::coords::relative_pos_compensated_pair(
+                    b_upos.0,
+                    b_lo,
+                    upos.0,
+                    shuttle.position_residual,
+                );
+                let d = rel.length();
+                let effective_r = if let (Some(ellipsoid), Some(b_tf)) = (b_ellipsoid_opt, b_tf_opt) {
+                    let normal = if d > 0.001 { rel / d } else { DVec3::Y };
+                    let local_dir = b_tf.rotation.as_dquat().inverse() * normal;
+                    ellipsoid.surface_radius_in_local_dir(local_dir)
+                } else {
+                    b_body.physical_radius
+                };
+                let alt = d - effective_r;
+                if alt < min_surface_alt {
+                    min_surface_alt = alt;
+                    closest_surface_g = if effective_r > 1.0 && b_body.mass_kg > 0.0 {
+                        crate::relativity::GRAVITATIONAL_CONSTANT * b_body.mass_kg
+                            / (effective_r * effective_r)
                     } else {
-                        b_body.physical_radius
+                        0.0
                     };
-                    let alt = d - effective_r;
-                    if alt < min_surface_alt {
-                        min_surface_alt = alt;
-                    }
+                }
             }
 
-            // If within 200 km of a planetary surface, scale smoothly down to fine landing thrust (30 m/s² ~ 3 Gs)
-            // so manual touchdown maneuvers under 1-2 m/s are effortless and precise.
+            // Within 200 km of a surface, scale smoothly down to fine landing thrust:
+            // stays 30 m/s^2 on low-g planets/moons (Terra, Luna, Mars, Haumea), and scales up
+            // above 2.2x local surface gravity on massive stars (Star S4714, Star S2, Sol) so
+            // standard Space/Z liftoff always overcomes surface gravity cleanly.
             if min_surface_alt < 200_000.0 {
+                let surface_floor = (closest_surface_g * 2.2).clamp(30.0, 1_800.0);
                 let t = (min_surface_alt.max(0.0) / 200_000.0).clamp(0.0, 1.0);
-                30.0 + (2_000.0 - 30.0) * t
+                surface_floor + (2_000.0 - surface_floor) * t
             } else {
                 2_000.0
             }
@@ -2997,18 +3059,47 @@ pub fn shuttle_input_system(
                     }
                 } else {
                     // Manual holding 'X' and PreBraking: brake relative to the dominant nearby celestial body
-                    // (co-rotating with surface below 0.5 R ONLY during manual 'X', never during PreBraking).
-                    resolve_local_reference_velocity(
+                    // (co-rotating with surface below 0.5 R only during manual 'X', never during PreBraking).
+                    let local_ref = resolve_local_reference_velocity(
                         &upos,
                         &shuttle,
                         nav.target_entity,
                         &celestial_query,
                         shuttle.autopilot_phase != AutopilotPhase::PreBraking,
-                    )
+                    );
+                    if shuttle.autopilot_phase == AutopilotPhase::PreBraking {
+                        let tgt_v = nav
+                            .target_entity
+                            .and_then(|te| target_query.get(te).ok())
+                            .and_then(|(_, _, bv_opt, _)| bv_opt.map(|bv| bv.0))
+                            .unwrap_or(DVec3::ZERO);
+                        let distant_fast_local = (local_ref - tgt_v).length() > 1_000_000.0
+                            && nav.closest_altitude_m.map_or(false, |alt| {
+                                alt > (nav.closest_body_radius_m * 100.0).max(5.0e10)
+                            });
+                        if distant_fast_local {
+                            tgt_v
+                        } else {
+                            local_ref
+                        }
+                    } else {
+                        local_ref
+                    }
                 };
 
                 let v_rel = rel_state.velocity - ref_vel;
-                let new_v_rel = v_rel * brake_factor;
+                let mut new_v_rel = v_rel * brake_factor;
+                // Add a minimum linear braking floor during PreBraking so strong background gravity
+                // (e.g. near Sagittarius A* at 20-150 m/s^2) cannot pin exponential decay above 5 m/s.
+                if shuttle.autopilot_phase == AutopilotPhase::PreBraking {
+                    let rem = new_v_rel.length();
+                    let linear_cut = 500.0 * d_tau;
+                    if rem <= linear_cut {
+                        new_v_rel = DVec3::ZERO;
+                    } else if rem > 1e-6 {
+                        new_v_rel *= (rem - linear_cut) / rem;
+                    }
+                }
                 let new_v_shuttle = ref_vel + new_v_rel;
                 rel_state.rapidity = crate::relativity::rapidity_from_velocity(new_v_shuttle, config.c);
             }
