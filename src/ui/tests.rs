@@ -627,6 +627,7 @@ fn test_format_time_scale_extreme_slow_mo_and_fast_forward() {
     assert_eq!(format_time_scale(0.25), "0.25×");
     assert_eq!(format_time_scale(1.0), "1.0×");
     assert_eq!(format_time_scale(100.0), "100.0×");
+    assert_eq!(format_time_scale(100000.0), "100000.0×");
     assert_eq!(format_time_scale(0.00000025), "0.00000025×");
     assert_eq!(format_time_scale(1e-12), "1.0e-12×");
 

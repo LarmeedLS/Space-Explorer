@@ -357,23 +357,24 @@ fn spectral_reflected_sunlight_rgb(albedo_rgb: vec3<f32>, total_doppler: f32) ->
     }
 }
 
-// Relativistic blueshifted intrinsic thermal emission for planets/moons (100 K..737 K)
-// using the same CIE 1931 spectral integration above the 800 K Draper incandescence threshold.
+// Relativistic blueshifted intrinsic thermal emission for planets/moons (100 K..1,380 K):
+// Uses Wien's visible-band radiance slope above the 800 K Draper incandescence threshold so real
+// 20-40 K regional temperature contrasts (Gulf Stream vs Labrador, India vs Tibet, deserts vs
+// tundra/poles, cold cloud tops vs warm ocean) render with authentic Planck radiance contrast
+// instead of flattening into a uniform orange glow under ACES tonemapping.
 fn spectral_planet_thermal_rgb(rest_temp_k: f32, total_doppler: f32) -> vec3<f32> {
     let t_eff = max(total_doppler, 0.0) * rest_temp_k;
     if (t_eff < 800.0) {
         return vec3<f32>(0.0);
     }
 
-    let u = clamp((t_eff - 800.0) / 2200.0, 0.0, 1.0);
-    let intensity_fade = u * u * (3.0 - 2.0 * u);
+    let onset = smoothstep(800.0, 1050.0, t_eff);
+    let wien_rel = exp(clamp(12500.0 * ((1.0 / 2100.0) - (1.0 / t_eff)), -12.0, 5.5));
+    let doppler_scale = 0.45 + 0.16 * min(total_doppler, 8.0) + min(max(total_doppler - 8.0, 0.0) * 0.85, 24.0);
+    let intensity = onset * wien_rel * doppler_scale;
+    let shaped = spectral_highlight_shoulder(intensity, 3.5, 18.0);
 
-    var beaming_mult = clamp(total_doppler * 0.5, 0.2, 4.0);
-    if (total_doppler > 8.0) {
-        beaming_mult = 4.0 + min((total_doppler - 8.0) * 1.5, 36.0);
-    }
-
-    return spectral_blackbody_rgb(t_eff) * (intensity_fade * beaming_mult);
+    return spectral_blackbody_rgb(t_eff) * shaped;
 }
 
 // Analytical per-pixel surface temperature (K) for planets, moons & irregular BVH bodies.
@@ -461,9 +462,21 @@ fn eval_local_planet_temperature(
     return max(t_local, 5.0);
 }
 
+// Antimeridian-safe smooth geographic Gaussian anomaly in (lat_deg, lon_deg East).
+fn terra_region_blob(lat_deg: f32, lon_deg: f32, lat0: f32, lon0: f32, dlat: f32, dlon: f32) -> f32 {
+    let dl_raw = lon_deg - lon0;
+    let dl = dl_raw - 360.0 * round(dl_raw * (1.0 / 360.0));
+    let u = (lat_deg - lat0) / dlat;
+    let v = dl / dlon;
+    return exp(-0.5 * (u * u + v * v));
+}
+
 // Analytical per-pixel surface temperature (K) for Terra:
-// Combines real-time seasonal axial tilt (`sun_local.y`), latitude gradient, high ocean thermal inertia,
-// scorching subtropical deserts (Sahara, Arabia, Outback), freezing polar snow/ice caps, and afternoon lag.
+// Combines continuous daily seasons from Terra's 23.44 deg axial obliquity (`sun_local.y`),
+// 16K albedo biomes (subtropical deserts, tropical rainforest, sub-arctic tundra, polar ice),
+// ocean thermal inertia, major warm/cold ocean currents (Gulf Stream / North Atlantic Drift,
+// Kuroshio, Indo-Pacific Warm Pool, Humboldt, Benguela, California, Labrador), high plateaus
+// (Tibetan Plateau, Andes), continental winter cold poles (Siberia, Canada), and afternoon lag.
 fn eval_terra_local_temperature(
     n_local: vec3<f32>,
     sun_local: vec3<f32>,
@@ -480,29 +493,114 @@ fn eval_terra_local_temperature(
     );
     let ndotl_lag = dot(n_local, sun_lag);
 
-    // Real astronomical seasons from Terra's 23.44 deg obliquity encoded in `sun_local.y`
+    // Exact body-local geographic coordinates matching `sphere_dir_to_uv`:
+    // +Y = North Pole (+90), -X = Prime Meridian (0 deg), +Z = +90 deg East, -Z = -90 deg West.
+    let lat_deg = asin(clamp(n_local.y, -1.0, 1.0)) * 57.29578;
+    let lon_deg = atan2(n_local.z, -n_local.x) * 57.29578;
     let lat_abs = abs(n_local.y);
-    let lat_eff = clamp(abs(n_local.y - 0.55 * sun_local.y), 0.0, 1.0);
 
-    // Oceans: high heat capacity -> smooth ~301 K tropical to ~272 K polar with tiny ±1.5 K diurnal swing
-    let lat_safe = max(lat_eff, 1e-5);
-    let ocean_t = mix(301.0, 272.0, pow(lat_safe, 1.65)) + 1.5 * ndotl_lag;
+    // Continuous daily season factor: +1.0 = Northern Summer Solstice, -1.0 = Northern Winter Solstice
+    let season = clamp(sun_local.y * 2.5144, -1.0, 1.0);
+    let nh_winter = clamp(-season, 0.0, 1.0);
+    let nh_summer = clamp(season, 0.0, 1.0);
 
-    // Land: strong latitude & seasonal gradient + biome classification from linear day albedo
+    // Separate ocean (high heat capacity, muted seasonal shift) vs land (strong seasonal shift)
+    let lat_eff_ocean = clamp(abs(n_local.y - 0.30 * sun_local.y), 0.0, 1.0);
+    let lat_eff_land = clamp(abs(n_local.y - 0.65 * sun_local.y), 0.0, 1.0);
+
+    // --- 1. Oceans & Major Thermohaline / Boundary Currents ---
+    let ocean_base = mix(300.5, 271.5, pow(max(lat_eff_ocean, 1e-5), 1.65)) + 1.2 * ndotl_lag;
+
+    // Warm currents: Gulf Stream, North Atlantic Drift (strongest warming anomaly in winter),
+    // Kuroshio, Indo-Pacific Warm Pool, and enclosed warm seas (Red Sea / Persian Gulf / Med)
+    let gulf_stream = terra_region_blob(lat_deg, lon_deg, 36.0, -64.0, 7.0, 16.0);
+    let na_drift = terra_region_blob(lat_deg, lon_deg, 58.0, -14.0, 9.0, 20.0)
+        + 0.75 * terra_region_blob(lat_deg, lon_deg, 66.0, 6.0, 7.5, 16.0);
+    let kuroshio = terra_region_blob(lat_deg, lon_deg, 32.0, 140.0, 7.0, 16.0);
+    let warm_pool = terra_region_blob(lat_deg, lon_deg, -2.0, 135.0, 12.0, 32.0);
+    let warm_seas = terra_region_blob(lat_deg, lon_deg, 25.0, 46.0, 6.5, 11.0)
+        + 0.55 * terra_region_blob(lat_deg, lon_deg, 35.0, 18.0, 4.5, 14.0);
+
+    // Cold eastern-boundary & polar outflow currents: Humboldt, Equatorial Cold Tongue,
+    // Benguela, California, and Labrador / East Greenland
+    let humboldt = terra_region_blob(lat_deg, lon_deg, -18.0, -79.0, 16.0, 9.0);
+    let eq_cold_tongue = terra_region_blob(lat_deg, lon_deg, -2.0, -108.0, 5.5, 24.0);
+    let benguela = terra_region_blob(lat_deg, lon_deg, -23.0, 10.0, 12.0, 8.0);
+    let california = terra_region_blob(lat_deg, lon_deg, 33.0, -124.0, 11.0, 8.0);
+    let labrador = terra_region_blob(lat_deg, lon_deg, 57.0, -52.0, 10.0, 12.0);
+
+    let na_warm_amp = mix(6.5, 11.5, nh_winter);
+    let ocean_current_delta = 7.5 * gulf_stream
+        + na_warm_amp * min(na_drift, 1.15)
+        + 5.5 * kuroshio
+        + 3.5 * warm_pool
+        + 5.0 * min(warm_seas, 1.0)
+        - 6.5 * humboldt
+        - 3.5 * eq_cold_tongue
+        - 5.5 * benguela
+        - 4.5 * california
+        - 8.5 * labrador;
+    let ocean_t = clamp(ocean_base + ocean_current_delta, 271.0, 306.5);
+
+    // --- 2. Land Biomes (16K Albedo + Latitude) ---
     let c_min = min(day_albedo.r, min(day_albedo.g, day_albedo.b));
     let c_max = max(day_albedo.r, max(day_albedo.g, day_albedo.b));
-    let snow_mask = smoothstep(0.28, 0.55, c_min) * smoothstep(0.24, 0.06, c_max - c_min);
-    let sub_tropic = smoothstep(0.06, 0.18, lat_abs) * smoothstep(0.70, 0.50, lat_abs);
-    let sand_chroma = smoothstep(0.01, 0.10, day_albedo.r - day_albedo.g)
-        * smoothstep(0.01, 0.08, day_albedo.g - day_albedo.b)
-        * smoothstep(0.05, 0.18, day_albedo.r);
-    let desert_mask = sub_tropic * sand_chroma * (1.0 - snow_mask);
+    let snow_mask = smoothstep(0.26, 0.52, c_min) * smoothstep(0.24, 0.06, c_max - c_min);
 
-    let land_base = mix(302.0, 226.0, pow(lat_safe, 1.45));
-    let diurnal_amp = mix(11.0, 20.0, desert_mask) * (1.0 - 0.45 * snow_mask);
-    let desert_day_boost = desert_mask * (18.0 * max(ndotl_lag, 0.0) - 4.0 * max(-ndotl_lag, 0.0));
-    let snow_cool = -18.0 * snow_mask;
-    let land_t = clamp(land_base + diurnal_amp * ndotl_lag + desert_day_boost + snow_cool, 205.0, 340.0);
+    // Subtropical & mid-latitude arid deserts (Sahara, Arabia, Outback, Atacama, Namib, Gobi)
+    let desert_lat = smoothstep(0.10, 0.22, lat_abs) * smoothstep(0.78, 0.56, lat_abs);
+    let sand_chroma = smoothstep(0.01, 0.09, day_albedo.r - day_albedo.g)
+        * smoothstep(0.01, 0.07, day_albedo.g - day_albedo.b)
+        * smoothstep(0.05, 0.17, day_albedo.r);
+    let desert_mask = desert_lat * sand_chroma * (1.0 - snow_mask);
+
+    // Tropical humid rainforest canopy (Amazon, Congo, Indonesia): warm with muted diurnal swing
+    let tropic_lat = smoothstep(0.32, 0.14, lat_abs);
+    let green_canopy = smoothstep(-0.02, 0.04, day_albedo.g - day_albedo.r * 0.90)
+        * smoothstep(0.005, 0.04, day_albedo.g - day_albedo.b)
+        * smoothstep(0.26, 0.10, c_max);
+    let rainforest_mask = tropic_lat * green_canopy * (1.0 - snow_mask) * (1.0 - desert_mask);
+
+    // Sub-arctic tundra & boreal taiga belt (high-latitude non-ice continents)
+    let tundra_mask = smoothstep(0.78, 0.88, lat_abs) * (1.0 - snow_mask) * (1.0 - desert_mask);
+
+    // --- 3. Regional Continental Extremes, Maritime Spillover & High Plateaus ---
+    // Warm North Atlantic maritime air moderates Western/Northern Europe in winter
+    let europe_maritime = terra_region_blob(lat_deg, lon_deg, 53.0, 5.0, 9.5, 16.0)
+        * mix(4.0, 10.5, nh_winter);
+    // Deep continental interior winter cold poles (Siberia / Yakutia & Northern Canada)
+    let siberia = terra_region_blob(lat_deg, lon_deg, 63.0, 118.0, 11.0, 34.0);
+    let canada_interior = terra_region_blob(lat_deg, lon_deg, 61.0, -98.0, 10.0, 24.0);
+    let continental_season = siberia * (-24.0 * nh_winter + 5.0 * nh_summer)
+        + canada_interior * (-16.0 * nh_winter + 4.0 * nh_summer);
+
+    // High-altitude topographic lapse cooling (Tibetan Plateau, Andes, Greenland, East Antarctica)
+    let tibet = terra_region_blob(lat_deg, lon_deg, 33.0, 88.0, 6.5, 14.0);
+    let andes = terra_region_blob(lat_deg, lon_deg, -20.0, -69.0, 16.0, 4.5);
+    let greenland = terra_region_blob(lat_deg, lon_deg, 72.0, -42.0, 8.0, 14.0);
+    let antarctica_dome = smoothstep(-65.0, -76.0, lat_deg);
+    let plateau_cool = -19.0 * tibet
+        - 14.0 * andes
+        - 14.0 * greenland
+        - mix(20.0, 8.0, nh_winter) * antarctica_dome;
+
+    let land_base = mix(301.5, 232.0, pow(max(lat_eff_land, 1e-5), 1.45));
+    let diurnal_amp = mix(11.0, 22.0, desert_mask)
+        * (1.0 - 0.52 * rainforest_mask)
+        * (1.0 - 0.45 * snow_mask);
+    let desert_day_boost = desert_mask * (19.0 * max(ndotl_lag, 0.0) - 6.0 * max(-ndotl_lag, 0.0));
+    let biome_offset = -11.0 * tundra_mask - 16.0 * snow_mask + 2.0 * rainforest_mask;
+    let land_t = clamp(
+        land_base
+            + diurnal_amp * ndotl_lag
+            + desert_day_boost
+            + biome_offset
+            + europe_maritime
+            + continental_season
+            + plateau_cool,
+        205.0,
+        342.0,
+    );
 
     return mix(land_t, ocean_t, clamp(ocean_mask, 0.0, 1.0));
 }

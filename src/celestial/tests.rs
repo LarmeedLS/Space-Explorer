@@ -2261,6 +2261,8 @@ fn test_per_pixel_surface_thermal_profiles_and_shaders() {
     let spectral = std::fs::read_to_string("assets/shaders/spectral.wgsl").unwrap();
     assert!(spectral.contains("fn eval_local_planet_temperature"));
     assert!(spectral.contains("fn eval_terra_local_temperature"));
+    assert!(spectral.contains("fn terra_region_blob"));
+    assert!(spectral.contains("gulf_stream") && spectral.contains("tundra_mask"));
 
     let earth_surf = std::fs::read_to_string("assets/shaders/earth_surface.wgsl").unwrap();
     assert!(earth_surf.contains("eval_terra_local_temperature"));
