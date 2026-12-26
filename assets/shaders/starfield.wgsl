@@ -130,8 +130,11 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     // Nyquist-safe screen-space anti-aliasing: enforce a minimum 1.40-pixel Gaussian radius
     // (`2.8 px` quad diameter) and conserve integrated flux via `aa_flux` so sub-pixel stars
     // NEVER pop, disappear, or strobe — neither at the aberration apex nor far off-axis.
+    // Distant stars are optical point sources whose diffraction PSF stays constant in screen pixels
+    // across 1x..500x optical telescope zoom while angular separation between stars magnifies.
+    let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
-    let natural_px = ang_rad * size_comp * px_per_rad;
+    let natural_px = (ang_rad / optical_zoom) * size_comp * px_per_rad;
     let clamped_px = max(natural_px, 1.40);
     let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
     let aa_flux = pow(aa_ratio, 1.55);

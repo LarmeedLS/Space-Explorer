@@ -245,6 +245,7 @@ pub struct CelestialOpticsQueries<'w, 's> {
             Option<&'static EllipsoidRadii>,
             Option<&'static Parent>,
             Option<&'static crate::relativity::RelativisticKinematics>,
+            Option<&'static super::KeplerOrbit>,
         ),
     >,
     pub compact_sources: Query<
@@ -333,7 +334,7 @@ pub fn celestial_optics_system(
             let Some(ent) = cursor else {
                 break;
             };
-            if let Ok((u_opt, res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p, _kin_opt)) =
+            if let Ok((u_opt, res_opt, tf_opt, body_opt, vel_opt, ell_opt, next_p, _kin_opt, _kep_opt)) =
                 parent_body_q.get(ent)
             {
                 if let Some(u) = u_opt {
@@ -541,46 +542,62 @@ pub fn celestial_optics_system(
     };
 
     // Helper: compute exact 3D relative Lorentz frame (rapidity, Thomas-Wigner rotation, aberration, Doppler).
-    // Strictly pairs `wigner_rot` with `use_full_body_frame` so `L(-v_body)` and `R_wigner` are
-    // NEVER split apart (preventing artificial sideways drift on Keplerian bodies at lowered `c`).
+    // Doppler ALWAYS uses the full instantaneous body velocity; aberration suppresses linear
+    // light-time extrapolation for bound Keplerian bodies beyond their orbital radius (e.g. Star S2 at 26.7 kly).
     let body_kinematics = |body_entity: Option<Entity>,
                            body_vel: DVec3,
+                           dist_m: f64,
                            use_full_body_frame: bool|
      -> (DVec3, bevy::math::DQuat, Vec3, Vec3, f32, f32) {
         let is_landed = body_entity.is_some() && shuttle.landed_body == body_entity;
-        let (rel_rapidity, wigner_rot) = if is_landed {
-            (DVec3::ZERO, bevy::math::DQuat::IDENTITY)
+        let orbit_a_m = body_entity
+            .and_then(|e| parent_body_q.get(e).ok())
+            .and_then(|t| t.8)
+            .map(|k| k.semi_major_axis);
+        let (aber_rel_rapidity, doppler_rel_rapidity, wigner_rot) = if is_landed {
+            (DVec3::ZERO, DVec3::ZERO, bevy::math::DQuat::IDENTITY)
         } else {
-            let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
-            let body_rapidity = crate::relativity::rapidity_from_velocity(body_vel_sub, c);
-            let frame = crate::relativity::compose_relative_lorentz_frame(
+            let doppler_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+            let doppler_body_rap = crate::relativity::rapidity_from_velocity(doppler_vel_sub, c);
+            let doppler_frame = crate::relativity::compose_relative_lorentz_frame(
                 rel_state.rapidity,
-                body_rapidity,
+                doppler_body_rap,
+            );
+
+            let aber_vel = crate::relativity::bound_orbit_aberration_velocity(
+                body_vel, dist_m, orbit_a_m, c,
+            );
+            let aber_vel_sub = crate::relativity::subluminal_body_velocity(aber_vel, c);
+            let aber_body_rap = crate::relativity::rapidity_from_velocity(aber_vel_sub, c);
+            let aber_frame = crate::relativity::compose_relative_lorentz_frame(
+                rel_state.rapidity,
+                aber_body_rap,
             );
             let wq = if optics.aberration_enabled && use_full_body_frame {
-                frame.wigner_rotation
+                aber_frame.wigner_rotation
             } else {
                 bevy::math::DQuat::IDENTITY
             };
-            (frame.rel_rapidity_obs, wq)
+            (aber_frame.rel_rapidity_obs, doppler_frame.rel_rapidity_obs, wq)
         };
-        let rel_zeta = rel_rapidity.length();
-        let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
-            rel_rapidity.as_vec3()
+        let aber_zeta = aber_rel_rapidity.length();
+        let aber_rapidity = if optics.aberration_enabled && aber_zeta > 1e-9 {
+            aber_rel_rapidity.as_vec3()
         } else {
             Vec3::ZERO
         };
+        let doppler_zeta = doppler_rel_rapidity.length();
         let (flight_dir, doppler_beta, doppler_gamma) =
-            if optics.doppler_enabled && rel_zeta > 1e-9 {
-                let dir = (rel_rapidity / rel_zeta).as_vec3();
-                let beta = rel_zeta.tanh() as f32;
-                let gamma = rel_zeta.cosh() as f32;
+            if optics.doppler_enabled && doppler_zeta > 1e-9 {
+                let dir = (doppler_rel_rapidity / doppler_zeta).as_vec3();
+                let beta = doppler_zeta.tanh() as f32;
+                let gamma = doppler_zeta.cosh() as f32;
                 (dir, beta, gamma)
             } else {
                 (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
             };
         (
-            rel_rapidity,
+            aber_rel_rapidity,
             wigner_rot,
             aber_rapidity,
             flight_dir,
@@ -687,8 +704,6 @@ pub fn celestial_optics_system(
             let body_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(sol_ent);
             let use_full_body_frame = kin_opt.is_some();
-            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(sol_ent), body_vel, use_full_body_frame);
 
             let r_sol_f64 = body.physical_radius.max(1.0);
             let raw_rel = crate::coords::relative_pos_compensated(
@@ -698,6 +713,8 @@ pub fn celestial_optics_system(
             );
             let ro_f64 = cam_pos.as_dvec3() - raw_rel;
             let cam_dist_f64 = ro_f64.length().max(1.0);
+            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(sol_ent), body_vel, cam_dist_f64, use_full_body_frame);
             let (ro_body_f64, eff_body_beta, eff_body_gamma) =
                 if optics.aberration_enabled && !is_landed {
                     crate::relativity::body_rest_frame_spatial_offset(
@@ -904,7 +921,7 @@ pub fn celestial_optics_system(
                 .and_then(|t| t.7);
             let use_full_body_frame = parent_kin_opt.is_some();
             let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, parent_vel, use_full_body_frame);
+                body_kinematics(parent_ent, parent_vel, cam_dist_f64, use_full_body_frame);
             let corona_grav_ratio = body_grav_freq_ratio(body_pos, parent_kin_opt);
             let is_landed = parent_ent.is_some() && shuttle.landed_body == parent_ent;
             let raw_star_dist_f64 = cam_dist_f64;
@@ -1062,8 +1079,6 @@ pub fn celestial_optics_system(
             let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let use_full_body_frame = kin_opt.is_some();
-            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
             let raw_rel = crate::coords::relative_pos_compensated_pair(
                 upos.0,
@@ -1071,6 +1086,9 @@ pub fn celestial_optics_system(
                 shuttle_upos.0,
                 shuttle.position_residual,
             );
+            let raw_dist_m = raw_rel.length().max(1.0);
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel, raw_dist_m, use_full_body_frame);
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1289,8 +1307,6 @@ pub fn celestial_optics_system(
             let body_lo = res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
             let is_landed = shuttle.landed_body == Some(entity);
             let use_full_body_frame = kin_opt.is_some();
-            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(Some(entity), body_vel, use_full_body_frame);
 
             let raw_rel = crate::coords::relative_pos_compensated_pair(
                 upos.0,
@@ -1298,6 +1314,9 @@ pub fn celestial_optics_system(
                 shuttle_upos.0,
                 shuttle.position_residual,
             );
+            let raw_dist_m = raw_rel.length().max(1.0);
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(Some(entity), body_vel, raw_dist_m, use_full_body_frame);
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1476,15 +1495,15 @@ pub fn celestial_optics_system(
                 .and_then(|e| parent_body_q.get(e).ok())
                 .and_then(|t| t.7)
                 .is_some();
-            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel, use_full_body_frame);
-
             let raw_rel = crate::coords::relative_pos_compensated_pair(
                 p_upos,
                 p_lo,
                 shuttle_upos.0,
                 shuttle.position_residual,
             );
+            let raw_dist_m = raw_rel.length().max(1.0);
+            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel, raw_dist_m, use_full_body_frame);
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
                 raw_rel / raw_dist
@@ -1675,8 +1694,9 @@ pub fn celestial_optics_system(
                 .and_then(|e| parent_body_q.get(e).ok())
                 .and_then(|t| t.7)
                 .is_some();
+            let atmo_dist_f64 = ro_f64.length().max(1.0);
             let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel, use_full_body_frame);
+                body_kinematics(parent_ent, p_vel, atmo_dist_f64, use_full_body_frame);
             let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
                 crate::relativity::body_rest_frame_spatial_offset(
                     ro_f64,
@@ -1956,32 +1976,45 @@ pub fn earth_optics_system(
         CanopyVisorMode::SolarFilter => 0.45_f32,
     };
 
-    // Relative rapidity between shuttle and Terra (Keplerian planet: exact `rel_rapidity_obs`,
-    // identity Wigner & unstretched `ro_univ` so lowered custom `c` stays C^inf smooth and flush)
-    let (rel_rapidity, earth_wigner_rot) = if is_landed_on_terra {
-        (DVec3::ZERO, bevy::math::DQuat::IDENTITY)
+    // Relative rapidity between shuttle and Terra: Doppler uses full instantaneous velocity;
+    // aberration suppresses linear light-time extrapolation beyond Terra's 1 AU orbit at interstellar range.
+    let earth_dist_approx = (earth_upos.0 - shuttle_upos.0).length();
+    let (aber_rel_rapidity, doppler_rel_rapidity, earth_wigner_rot) = if is_landed_on_terra {
+        (DVec3::ZERO, DVec3::ZERO, bevy::math::DQuat::IDENTITY)
     } else {
         let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
-        let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
-        let body_rapidity = crate::relativity::rapidity_from_velocity(body_vel_sub, c);
-        let frame =
-            crate::relativity::compose_relative_lorentz_frame(rel_state.rapidity, body_rapidity);
-        (frame.rel_rapidity_obs, bevy::math::DQuat::IDENTITY)
+        let doppler_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+        let doppler_body_rap = crate::relativity::rapidity_from_velocity(doppler_vel_sub, c);
+        let doppler_frame =
+            crate::relativity::compose_relative_lorentz_frame(rel_state.rapidity, doppler_body_rap);
+
+        let aber_vel = crate::relativity::bound_orbit_aberration_velocity(
+            body_vel,
+            earth_dist_approx,
+            Some(crate::celestial::ASTRONOMICAL_UNIT),
+            c,
+        );
+        let aber_vel_sub = crate::relativity::subluminal_body_velocity(aber_vel, c);
+        let aber_body_rap = crate::relativity::rapidity_from_velocity(aber_vel_sub, c);
+        let aber_frame =
+            crate::relativity::compose_relative_lorentz_frame(rel_state.rapidity, aber_body_rap);
+        (aber_frame.rel_rapidity_obs, doppler_frame.rel_rapidity_obs, bevy::math::DQuat::IDENTITY)
     };
     let earth_wigner_f32 = earth_wigner_rot.as_quat().normalize();
 
-    let rel_zeta = rel_rapidity.length();
-    let aber_rapidity = if optics.aberration_enabled && rel_zeta > 1e-9 {
-        rel_rapidity.as_vec3()
+    let aber_zeta = aber_rel_rapidity.length();
+    let aber_rapidity = if optics.aberration_enabled && aber_zeta > 1e-9 {
+        aber_rel_rapidity.as_vec3()
     } else {
         Vec3::ZERO
     };
 
+    let doppler_zeta = doppler_rel_rapidity.length();
     let (flight_dir, doppler_beta, doppler_gamma) =
-        if optics.doppler_enabled && rel_zeta > 1e-9 {
-            let dir = (rel_rapidity / rel_zeta).as_vec3();
-            let beta = rel_zeta.tanh() as f32;
-            let gamma = rel_zeta.cosh() as f32;
+        if optics.doppler_enabled && doppler_zeta > 1e-9 {
+            let dir = (doppler_rel_rapidity / doppler_zeta).as_vec3();
+            let beta = doppler_zeta.tanh() as f32;
+            let gamma = doppler_zeta.cosh() as f32;
             (dir, beta, gamma)
         } else {
             (Vec3::NEG_Z, 0.0_f32, 1.0_f32)
@@ -2063,7 +2096,7 @@ pub fn earth_optics_system(
         if rest_dir.length_squared() > 1e-12 {
             let doppler = crate::relativity::relativistic_doppler_factor_from_rapidity(
                 rest_dir,
-                rel_rapidity,
+                doppler_rel_rapidity,
             ) as f32;
             let (spectral_tint, _, _) =
                 crate::relativity::blackbody_reflected_sunlight_shift(doppler);

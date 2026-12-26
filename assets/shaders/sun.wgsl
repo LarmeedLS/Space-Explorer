@@ -131,32 +131,36 @@ fn fragment(
         ultra_gamma_penrose,
     );
 
-    // Smooth transition from resolved close-up disk (>= 0.0028 rad, ~1.7 AU) to crisp diffraction-limited
-    // pinpoint star PSF (<= 0.0009 rad, ~5 AU and beyond) so Sol shrinks naturally as you leave the inner system.
-    let far_t = 1.0 - smoothstep(0.0009, 0.0028, apparent_rad);
-    let psf_u = obs_perp / max(psf_rad, 1e-4);
+    // Optical telephoto zoom factor relative to 45-degree baseline FOV: keeps unresolved far-star
+    // PSF and corneal optical glare fixed in screen angle rather than inflating into giant rings on zoom.
+    let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
+    let psf_rad_eff = max(psf_rad / optical_zoom, 1e-6);
+
+    // Smooth transition from resolved close-up disk to crisp diffraction-limited pinpoint star PSF.
+    let far_t = 1.0 - smoothstep(0.0009 / optical_zoom, 0.0028 / optical_zoom, apparent_rad);
+    let psf_u = obs_perp / psf_rad_eff;
     let core_psf = select(0.0, exp(-2.85 * psf_u * psf_u) * smoothstep(1.45, 0.15, psf_u), obs_cos > 0.0 && psf_u < 1.45);
     // Physical CIE inverse-square corneal/lens diffraction glow around blazing stars (Sol & Star S2):
-    // stays crisp and tight around the pinpoint core from afar, and hugs the resolved photosphere limb
-    // closely at near range (where the real 3D volumetric `SolarCorona` + HDR Bloom take over so the star
-    // looks incandescent and razor-sharp rather than a diffuse cloud), turning off under [K] Solar Filter.
+    // scales in screen angle (`1 / optical_zoom`) and tapers cubically to exact 0.0 well inside the
+    // outer veil boundary so there is never an abrupt circular step against pitch-black space.
     let glare_amp = uniforms.atmo_radii_and_active.w;
     var optical_glare = 0.0;
     if glare_amp > 0.001 && obs_cos > 0.0 {
-        let glare_bound = clamp(max(0.022, apparent_rad * 1.65), 0.022, 0.14);
+        let veil_span = 0.020 / optical_zoom;
+        let glare_bound = min(max(apparent_rad + veil_span, apparent_rad * 1.45), 0.14);
         if obs_perp < glare_bound {
             let limb_perp = max(obs_perp - apparent_rad * 0.96, 0.0);
-            let limb_span = max(glare_bound - apparent_rad * 0.96, 0.003);
-            let edge_fade = smoothstep(limb_span, limb_span * 0.15, limb_perp);
-            let u_g = limb_perp / max(0.0018, apparent_rad * 0.14);
-            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 1.85);
-            // Smoothly hand off from wide far-field diffraction veil to tight close-up limb sheen
+            let limb_span = max(glare_bound - apparent_rad * 0.96, 1e-5);
+            let edge_t = smoothstep(limb_span, 0.0, limb_perp);
+            let edge_fade = edge_t * edge_t * edge_t;
+            let u_g = limb_perp / max(0.0016 / optical_zoom, (apparent_rad * 0.10) / sqrt(optical_zoom));
+            let cie_veil = 1.0 / pow(1.0 + u_g * u_g, 2.0);
             let close_atten = mix(0.16, 0.08, smoothstep(0.003, 0.025, apparent_rad));
             optical_glare = cie_veil * (close_atten * glare_amp) * edge_fade;
         }
     }
 
-    let hit_valid = (!bh_shadow_hit) && (hit_disk || (far_t > 0.01 && core_psf > 0.0004) || (optical_glare > 0.0004));
+    let hit_valid = (!bh_shadow_hit) && (hit_disk || (far_t > 0.01 && core_psf > 0.00005) || (optical_glare > 0.00001));
 
     // Seam-free equirectangular UV & gradients in 100% uniform control flow BEFORE discard
     let N_geom = hit.normal_near;
@@ -234,7 +238,7 @@ fn fragment(
     let detail = select(psf_contrib, max(disk_detail, psf_contrib), hit_disk);
     let alpha = select(0.0, 1.0, hit_disk);
     let peak_hdr = max(sol_hdr.r, max(sol_hdr.g, sol_hdr.b)) * detail;
-    if !hit_disk && peak_hdr < 0.002 {
+    if !hit_disk && peak_hdr < 0.00002 {
         discard;
     }
 

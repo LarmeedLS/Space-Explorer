@@ -1552,6 +1552,37 @@ pub fn subluminal_body_velocity(body_vel: DVec3, c: f64) -> DVec3 {
     }
 }
 
+/// Returns the effective body velocity to include in straight-line light-time aberration.
+/// - For an inertially coasting body (`orbit_semi_major_m == None`), straight-line extrapolation
+///   `x(t - d/c) = x(t) - v * d/c` holds at all distances (full `body_vel`).
+/// - For a gravitationally bound orbiting body (semi-major axis `a`), linear extrapolation holds
+///   when `d * (|v| / c) << a` (nearby or comoving, preserving zero aberration when comoving with
+///   Terra, Phobos, or Star S2). At interstellar distances (`d * (|v| / c) >> a`, e.g. viewing
+///   Star S2 from 26.7 kly where `v * d/c ~ 34 ly >> 970 AU`), the bound star stays inside its
+///   orbit at retarded time, so aberration is governed strictly by the observer's own velocity.
+#[inline]
+pub fn bound_orbit_aberration_velocity(
+    body_vel: DVec3,
+    dist_m: f64,
+    orbit_semi_major_m: Option<f64>,
+    c: f64,
+) -> DVec3 {
+    let Some(a_m) = orbit_semi_major_m else {
+        return body_vel;
+    };
+    if a_m <= 0.0 || c <= 0.0 {
+        return body_vel;
+    }
+    let speed = body_vel.length();
+    if speed <= 1e-9 {
+        return DVec3::ZERO;
+    }
+    let linear_shift_m = dist_m * (speed / c);
+    let ratio = linear_shift_m / (0.35 * a_m);
+    let weight = 1.0 / (1.0 + ratio * ratio);
+    body_vel * weight
+}
+
 /// Exact, cancellation-free quadratic solution for the retarded light-travel time offset `dt >= 0`
 /// (seconds) of a body moving at constant velocity `body_vel` whose instantaneous position relative
 /// to the observer at `t_now` is `rel_pos_now = x_body(t_now) - x_obs`:
@@ -4011,5 +4042,40 @@ mod tests {
             h.brillouin_radius_m,
         );
         assert_eq!(a_far, DVec3::ZERO, "Harmonics outside 10 R_ref must early-out to exact zero");
+    }
+
+    #[test]
+    fn test_bound_orbit_aberration_velocity_local_vs_interstellar() {
+        let c = REAL_C;
+        let au = 149_597_870_700.0_f64;
+        let ly = 9.460_730_472_580_8e15_f64;
+
+        // 1. Star S2 (a = 970 AU, v = 592 km/s) viewed from Solar System (26.67 kly) at rest:
+        //    Linear light-time extrapolation would be ~52 ly >> 970 AU, so body velocity must
+        //    vanish (< 1e-4) in aberration while remaining untouched for Doppler.
+        let s2_vel = DVec3::new(451_000.0, 0.0, 384_000.0);
+        let s2_aber_far = bound_orbit_aberration_velocity(s2_vel, 26_670.0 * ly, Some(970.0 * au), c);
+        assert!(
+            s2_aber_far.length() < 1.0,
+            "Bound Star S2 at 26.7 kly must not induce false rest-frame aberration, got {:.3} m/s",
+            s2_aber_far.length()
+        );
+
+        // 2. Star S2 viewed locally from Sgr A* (~500 AU): full comoving velocity preserved (> 99.9%)
+        let s2_aber_near = bound_orbit_aberration_velocity(s2_vel, 500.0 * au, Some(970.0 * au), c);
+        assert!(
+            (s2_aber_near - s2_vel).length() / s2_vel.length() < 1e-3,
+            "Local Star S2 must retain full comoving velocity for zero-aberration rendezvous"
+        );
+
+        // 3. Terra (a = 1 AU, v = 30 km/s) from LEO (10,000 km): exact comoving velocity preserved
+        let terra_vel = DVec3::new(0.0, 0.0, 30_000.0);
+        let terra_local = bound_orbit_aberration_velocity(terra_vel, 10_000_000.0, Some(au), c);
+        assert!((terra_local - terra_vel).length() < 1e-6);
+
+        // 4. Inertially coasting free-flying ship (orbit_semi_major_m = None): exact full velocity everywhere
+        let ship_vel = DVec3::new(0.5 * c, 0.0, 0.0);
+        let ship_far = bound_orbit_aberration_velocity(ship_vel, 1_000.0 * ly, None, c);
+        assert_eq!(ship_far, ship_vel);
     }
 }

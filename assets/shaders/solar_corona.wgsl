@@ -125,12 +125,13 @@ fn fragment(
         let sample_p = select(ro + rd * t, p_ca + rd * (t - t_ca_m), is_far_field);
         let r_norm = length(sample_p) / max(r_sol, 1.0);
         let d_limb = max(0.0, r_norm - 1.0);
-        let edge_fade = smoothstep(max_span, max_span * 0.15, d_limb);
+        let edge_t = smoothstep(max_span, 0.0, d_limb);
+        let edge_fade = edge_t * edge_t;
         optical_depth += exp(-9.5 * d_limb) * edge_fade * ds_norm;
     }
 
     let radial_glow = min(optical_depth * 1.15, 1.35);
-    if radial_glow <= 0.0005 {
+    if radial_glow <= 0.00002 {
         discard;
     }
 

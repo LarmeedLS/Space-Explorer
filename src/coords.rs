@@ -279,6 +279,7 @@ pub fn floating_origin_system(
             Option<&crate::raytrace::GravitatingCompactObject>,
             Option<&crate::gr::WormholePortal>,
             Option<&crate::relativity::RelativisticKinematics>,
+            Option<&crate::celestial::KeplerOrbit>,
         ),
         Without<Shuttle>,
     >,
@@ -306,6 +307,7 @@ pub fn floating_origin_system(
         compact_opt,
         wormhole_opt,
         rel_kin_opt,
+        kepler_opt,
     ) in world_query.iter_mut()
     {
         let body_lo = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
@@ -333,10 +335,15 @@ pub fn floating_origin_system(
 
             if let Some(envelope_mult) = rt_envelope_mult {
                 let body_vel = body_vel_opt.map(|bv| bv.0).unwrap_or(DVec3::ZERO);
+                let orbit_a_m = kepler_opt.map(|k| k.semi_major_axis);
+                let aber_body_vel = crate::relativity::bound_orbit_aberration_velocity(
+                    body_vel, dist, orbit_a_m, c,
+                );
                 let use_full_body_frame = rel_kin_opt.is_some();
                 let (rel_rapidity, body_dist, c_dir_pre_wigner) =
                     if optics.aberration_enabled && !is_landed_on_this_body {
-                        let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+                        let body_vel_sub =
+                            crate::relativity::subluminal_body_velocity(aber_body_vel, c);
                         let body_rapidity =
                             crate::relativity::rapidity_from_velocity(body_vel_sub, c);
                         let frame = crate::relativity::compose_relative_lorentz_frame(
@@ -347,7 +354,7 @@ pub fn floating_origin_system(
                         if use_full_body_frame {
                             let (ro_body, _, _) = crate::relativity::body_rest_frame_spatial_offset(
                                 -relative_pos,
-                                body_vel,
+                                aber_body_vel,
                                 true,
                                 c,
                             );

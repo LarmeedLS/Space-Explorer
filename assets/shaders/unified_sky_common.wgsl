@@ -313,10 +313,10 @@ fn sample_unified_sky(
 
     // 3. Exact hardware screen-space Jacobian (`dpdx`/`dpdy`) anisotropic star AA:
     //    Maps each catalog star's tangent offset `diff = d - n0` directly into exact screen pixels
-    //    `(px_x, px_y)` using the true 2x2 lensing Jacobian — eliminating ALL sub-pixel flicker near
-    //    the Event Horizon & photon sphere AND removing artificial `total_deflect` transition rings.
+    //    `(px_x, px_y)` using the true 2x2 lensing Jacobian in scale-invariant pixel-ratio units
+    //    so `g_det` and `demag_atten` remain exact across 1x..500x optical zoom without underflow.
+    let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
-    let px_rad_base = 1.0 / px_per_rad;
     // Match `starfield.wgsl` bit-for-bit across all 4 (Aberration x Doppler) toggle states:
     // tighten star radii ONLY when aberration is ON, using exact overflow-free `ln(cosh(zeta)) == ln(gamma)`.
     let aber_zeta = length(sky.aber_rapidity_and_beta.xyz);
@@ -330,32 +330,28 @@ fn sample_unified_sky(
     let dx_len_raw = length(d_lens_dx);
     let dy_len_raw = length(d_lens_dy);
     let raw_max_step = max(dx_len_raw, dy_len_raw);
-    let has_valid_deriv = (dx_len_raw > 1e-7) && (dy_len_raw > 1e-7);
+    let has_valid_deriv = (dx_len_raw > 1e-8) && (dy_len_raw > 1e-8);
     let has_jacobian = has_valid_deriv && (raw_max_step < 0.08);
-    // Clamp Jacobian step inside our 0.0155 rad cube-cell border padding so stars never clip across cells
-    let j_scale = select(1.0, min(1.0, 0.0135 / max(raw_max_step, 1e-7)), has_jacobian);
-    let jx = d_lens_dx * j_scale;
-    let jy = d_lens_dy * j_scale;
-    let g_xx = dot(jx, jx);
-    let g_xy = dot(jx, jy);
-    let g_yy = dot(jy, jy);
+    // Clamp Jacobian step inside our 0.0155 rad cube-cell border padding so stars never clip across cells.
+    // Scale by `px_per_rad` into dimensionless pixel-ratio space (~1.0 on flat sky at any zoom).
+    let j_scale = select(1.0, min(1.0, 0.0135 / max(raw_max_step, 1e-8)), has_jacobian);
+    let jx_n = d_lens_dx * (j_scale * px_per_rad);
+    let jy_n = d_lens_dy * (j_scale * px_per_rad);
+    let g_xx = dot(jx_n, jx_n);
+    let g_xy = dot(jx_n, jy_n);
+    let g_yy = dot(jy_n, jy_n);
     let g_det = g_xx * g_yy - g_xy * g_xy;
-    let use_aniso_aa = has_jacobian && (g_det > 1e-16);
-    let jx_len = sqrt(max(g_xx, 1e-14));
-    let jy_len = sqrt(max(g_yy, 1e-14));
-    // Exact Liouville flux conservation comparing the UNCLAMPED lensed sky solid angle `|dpdx x dpdy|`
-    // against this pixel's true unlensed perspective solid angle `px_rad_base^2 * cos^3(theta)`:
-    // - On a flat sky (at 5.5 ly or anywhere from center to 45 deg screen corners), `raw_solid_ang == obs_solid_ang`
-    //   so `demag_atten == 1.000` identically everywhere.
-    // - Inside Sgr A*'s tiny unresolved Einstein ring at 142..1,070 AU, `raw_solid_ang` is 50x..10,000x larger,
-    //   dimming demagnified background stars proportionally with zero fake sparkling dot cluster.
+    let use_aniso_aa = has_jacobian && (g_det > 1e-10);
+    let jx_len_n = sqrt(max(g_xx, 1e-8));
+    let jy_len_n = sqrt(max(g_yy, 1e-8));
+    // Exact Liouville flux conservation in dimensionless pixel-ratio units (`~1.0` on flat sky at any zoom):
     let cos_cam = max((view.clip_from_world * vec4<f32>(normalize(obs_dir), 0.0)).w, 0.15);
-    let obs_solid_ang = px_rad_base * px_rad_base * (cos_cam * cos_cam * cos_cam);
-    let raw_solid_ang = length(cross(d_lens_dx, d_lens_dy));
-    let px_solid_ang = select(obs_solid_ang, max(raw_solid_ang, 1e-16), has_valid_deriv);
+    let obs_solid_n = cos_cam * cos_cam * cos_cam;
+    let raw_solid_n = length(cross(d_lens_dx * px_per_rad, d_lens_dy * px_per_rad));
+    let px_solid_n = select(obs_solid_n, max(raw_solid_n, 1e-6), has_valid_deriv);
     let demag_atten = select(
         1.0,
-        clamp((obs_solid_ang * d_aber * d_aber) / max(px_solid_ang, 1e-12), 0.001, 1.0),
+        clamp((obs_solid_n * d_aber * d_aber) / px_solid_n, 0.001, 1.0),
         has_valid_deriv,
     );
     // Smoothly fade extreme sub-pixel compressed stars (`raw_max_step > 0.008 rad/px`) into the
@@ -379,7 +375,8 @@ fn sample_unified_sky(
                 continue;
             }
             let brightness = raw_brightness * smoothstep(0.002, 0.015, raw_brightness);
-            let natural_rad = mag_props.y * size_comp;
+            // Unresolved distant stars keep a constant screen-space diffraction PSF across 1x..500x zoom
+            let natural_rad = (mag_props.y * size_comp) / optical_zoom;
             let natural_px = natural_rad * px_per_rad;
             let clamped_px = max(natural_px, 1.45);
             let diff = d - n0;
@@ -387,16 +384,15 @@ fn sample_unified_sky(
             var aa_flux = 1.0;
             if use_aniso_aa {
                 if dot(d, n0) > 0.9 {
-                    let r_x = dot(diff, jx);
-                    let r_y = dot(diff, jy);
+                    let diff_n = diff * px_per_rad;
+                    let r_x = dot(diff_n, jx_n);
+                    let r_y = dot(diff_n, jy_n);
                     let inv_det = 1.0 / g_det;
                     let px_x = (g_yy * r_x - g_xy * r_y) * inv_det;
                     let px_y = (g_xx * r_y - g_xy * r_x) * inv_det;
-                    // True anisotropic screen-pixel radii: compare against this pixel's actual projected
-                    // natural radii `(nat_px_x, nat_px_y)` (not screen-center `natural_px`) so stars near
-                    // the outer edges of a wide perspective FOV match `starfield.wgsl` 1:1 across 5.5 ly.
-                    let nat_px_x = natural_rad / jx_len;
-                    let nat_px_y = natural_rad / jy_len;
+                    // True anisotropic screen-pixel radii matching `starfield.wgsl` 1:1 across 1x..500x zoom
+                    let nat_px_x = natural_px / jx_len_n;
+                    let nat_px_y = natural_px / jy_len_n;
                     let r_px_x = max(nat_px_x, 1.40);
                     let r_px_y = max(nat_px_y, 1.40);
                     let ux = px_x / r_px_x;
@@ -406,7 +402,7 @@ fn sample_unified_sky(
                     aa_flux = pow(area_ratio, 0.775) * demag_atten * rim_fade;
                 }
             } else {
-                let ang_rad_eff = clamp((clamped_px / px_per_rad) * d_aber, 1e-7, 0.015);
+                let ang_rad_eff = clamp((clamped_px / px_per_rad) * d_aber, 1e-8, 0.015);
                 dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
                 let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
                 aa_flux = pow(aa_ratio, 1.55);
