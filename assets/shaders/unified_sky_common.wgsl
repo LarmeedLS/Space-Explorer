@@ -17,6 +17,7 @@
 }
 #import space_explorer::cosmic_sky::{
     eval_cosmic_continuum,
+    eval_cosmic_continuum_ex,
     eval_diffuse_milky_way,
     apparent_mag_to_brightness_and_ang_rad,
     star_dir_to_cube_face_uv,
@@ -281,9 +282,9 @@ fn sample_unified_sky(
         sky.mw_vis_tilt_doppler_visor.y,
     );
 
-    // 2. 3-Band Cosmic Continuum (20 K CIB Dust + 2.7255 K CMB + Milky Way Synchrotron Radio)
-    if doppler_on && raw_doppler > 24.0 {
-        acc += eval_cosmic_continuum(d, raw_doppler, cmb_visor_scale);
+    // 2. 3-Band Cosmic Continuum (20 K CIB / 48 K Galactic Center CMZ Dust + 2.7255 K CMB + Synchrotron)
+    if doppler_on && raw_doppler > 9.5 {
+        acc += eval_cosmic_continuum_ex(d, raw_doppler, cmb_visor_scale, sky.mw_center_and_bulge.w);
     }
 
     // 2b. Extreme-gamma (> 120) forward optical diffraction glare for the relativistic CMB apex
@@ -330,31 +331,35 @@ fn sample_unified_sky(
     let dx_len_raw = length(d_lens_dx);
     let dy_len_raw = length(d_lens_dy);
     let raw_max_step = max(dx_len_raw, dy_len_raw);
+    let safe_d_aber = max(d_aber, 1e-4);
+    // Normalize derivatives by SR aberration Jacobian `d_aber` so `lens_step` measures PURE
+    // gravitational lensing compression (invariant to ship Lorentz factor gamma and optical zoom).
+    // Prevents `rim_fade`, `j_scale`, and `area_ratio` from blurring or blackening forward stars
+    // inside the relativistic cone at gamma >= 20 while still smoothing photon-sphere sparkles.
+    let lens_step = raw_max_step / safe_d_aber;
     let has_valid_deriv = (dx_len_raw > 1e-8) && (dy_len_raw > 1e-8);
-    let has_jacobian = has_valid_deriv && (raw_max_step < 0.08);
-    // Clamp Jacobian step inside our 0.0155 rad cube-cell border padding so stars never clip across cells.
-    // Scale by `px_per_rad` into dimensionless pixel-ratio space (~1.0 on flat sky at any zoom).
-    let j_scale = select(1.0, min(1.0, 0.0135 / max(raw_max_step, 1e-8)), has_jacobian);
-    let jx_n = d_lens_dx * (j_scale * px_per_rad);
-    let jy_n = d_lens_dy * (j_scale * px_per_rad);
+    let has_jacobian = has_valid_deriv && (lens_step < 0.08);
+    let j_scale = select(1.0, min(1.0, 0.0135 / max(lens_step, 1e-8)), has_jacobian);
+    let px_scale = px_per_rad / safe_d_aber;
+    let jx_n = d_lens_dx * (j_scale * px_scale);
+    let jy_n = d_lens_dy * (j_scale * px_scale);
     let g_xx = dot(jx_n, jx_n);
     let g_xy = dot(jx_n, jy_n);
     let g_yy = dot(jy_n, jy_n);
-    let g_det = g_xx * g_yy - g_xy * g_xy;
     let use_aniso_aa = has_jacobian && (g_xx + g_yy > 1e-8);
-    // Exact Liouville flux conservation in dimensionless pixel-ratio units (~1.0 on flat sky at any zoom):
+    // Exact Liouville flux conservation in pure lensing pixel-ratio units (~1.0 on flat sky at any gamma/zoom):
     let cos_cam = max((view.clip_from_world * vec4<f32>(normalize(obs_dir), 0.0)).w, 0.15);
     let obs_solid_n = cos_cam * cos_cam * cos_cam;
-    let raw_solid_n = length(cross(d_lens_dx * px_per_rad, d_lens_dy * px_per_rad));
+    let raw_solid_n = length(cross(d_lens_dx * px_scale, d_lens_dy * px_scale));
     let px_solid_n = select(obs_solid_n, max(raw_solid_n, 1e-6), has_valid_deriv);
     let demag_atten = select(
         1.0,
-        clamp((obs_solid_n * d_aber * d_aber) / px_solid_n, 0.001, 1.0),
+        clamp(obs_solid_n / px_solid_n, 0.001, 1.0),
         has_valid_deriv,
     );
-    // Smoothly fade extreme sub-pixel compressed stars (`raw_max_step > 0.008 rad/px`) into the
-    // continuous photon ring / far PSF so unresolved distant lenses never sparkle with aliased dots.
-    let rim_fade = select(1.0, smoothstep(0.025, 0.008, raw_max_step), has_valid_deriv);
+    // Smoothly fade extreme gravitational-lensing sub-pixel compression (`lens_step > 0.008 rad/px`)
+    // into the continuous photon ring / far PSF without ever dimming flat-sky high-gamma stars.
+    let rim_fade = select(1.0, smoothstep(0.025, 0.008, lens_step), has_valid_deriv);
 
     let cell_idx = star_dir_to_cube_cell_idx(d);
     let cell = star_cells[cell_idx];
@@ -386,8 +391,8 @@ fn sample_unified_sky(
                     // (`s2 = natural_px^2`) with the screen-space anti-aliasing PSF (`p2 = 1.40^2`):
                     //   Sigma = s2 * I + p2 * (J J^T),  A = s2 * I + p2 * (J^T J)
                     //   dist_sq = (|diff_n|^2 - p2 * r^T A^-1 r) / s2
-                    // 100% invariant to camera roll and singularity-free even at Einstein rings (`g_det == 0`).
-                    let diff_n = diff * px_per_rad;
+                    // 100% invariant to camera roll, gamma, and zoom, and singularity-free on Einstein rings.
+                    let diff_n = diff * px_scale;
                     let r_x = dot(diff_n, jx_n);
                     let r_y = dot(diff_n, jy_n);
                     let s2 = max(natural_px * natural_px, 1e-6);
@@ -954,8 +959,13 @@ fn eval_flat_unified_continuum(obs_dir: vec3<f32>) -> vec3<f32> {
         sky.mw_vis_tilt_doppler_visor.y,
     );
 
-    if doppler_on && raw_doppler > 24.0 {
-        acc += eval_cosmic_continuum(rd_world, raw_doppler, cmb_visor_scale);
+    if doppler_on && raw_doppler > 9.5 {
+        acc += eval_cosmic_continuum_ex(
+            rd_world,
+            raw_doppler,
+            cmb_visor_scale,
+            sky.mw_center_and_bulge.w,
+        );
     }
 
     if doppler_on {

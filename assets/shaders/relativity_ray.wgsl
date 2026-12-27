@@ -66,12 +66,17 @@ fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<
 // Guarantee: unaberrate_ray_from_rapidity(aberrate_dir_from_rapidity(d, r), r) == d.
 fn unaberrate_ray_from_rapidity(obs_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<f32> {
     let zeta_sq = dot(rapidity, rapidity);
-    if (zeta_sq < 2.5e-9) {
-        return normalize(obs_dir);
+    let d = normalize(obs_dir);
+    if (zeta_sq < 1.0e-16) {
+        return d;
+    }
+    // Smooth first-order exact inverse aberration below zeta = 1e-3 (O(zeta^2) < 1e-6 rad):
+    // eliminates the visible 36 px snap at 500x optical zoom when braking across beta = 0.00005.
+    if (zeta_sq < 1.0e-6) {
+        return normalize(d - rapidity + d * dot(d, rapidity));
     }
     let zeta = sqrt(zeta_sq);
     let beta_hat = rapidity / zeta;
-    let d = normalize(obs_dir);
 
     // Unified cancellation-free Weierstrass half-angle algebra valid across all zeta in (0, 80]:
     //   sin(theta'/2) = 0.5 * |d - beta_hat|  (full 24-bit f32 precision down to theta' ~ 1e-7 rad)

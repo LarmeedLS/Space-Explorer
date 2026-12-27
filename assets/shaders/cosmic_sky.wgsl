@@ -61,29 +61,45 @@ fn cmb_blackbody_hdr_radiance(temp_kelvin: f32) -> f32 {
     return onset * raw;
 }
 
-// Evaluates the unified 3-band cosmic electromagnetic continuum (20 K Galactic Dust CIB +
+// Evaluates the unified 3-band cosmic electromagnetic continuum (Interstellar Dust CIB/CMZ +
 // 2.7255 K CMB + Milky Way Synchrotron Radio) for a ray arriving from rest direction `rest_dir`
-// with total frequency shift `d_local = nu_obs / nu_emit`.
-fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) -> vec3<f32> {
-    if (d_local <= 24.0 || visor_scale <= 0.0) {
+// with total frequency shift `d_local = nu_obs / nu_emit` and Galactic Core proximity `bulge_wrap` [0..1].
+// - Outer Milky Way / Solar Neighborhood (`bulge_wrap = 0`): cold ~20 K ISM/CIB dust (145 um),
+//   igniting crimson-red at d_local > 24 (gamma ~ 13).
+// - Galactic Center Central Molecular Zone (`bulge_wrap = 1`): warmer ~48 K CMZ dust (60 um,
+//   Herschel/SOFIA), still completely dark at rest, shifting into visible crimson -> amber -> gold
+//   sooner under relativistic boost (d_local > 10, gamma ~ 5) and fading into UV once T_eff > 12,000 K.
+fn eval_cosmic_continuum_ex(
+    rest_dir: vec3<f32>,
+    d_local: f32,
+    visor_scale: f32,
+    bulge_wrap: f32,
+) -> vec3<f32> {
+    if (d_local <= 9.5 || visor_scale <= 0.0) {
         return vec3<f32>(0.0);
     }
     var total_hdr = vec3<f32>(0.0);
 
-    // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus diffuse CIB halo)
-    let gal_sin_b = abs(dot(normalize(rest_dir), GALACTIC_NORTH));
-    let gal_plane = 0.28 + 0.72 * exp(-gal_sin_b * gal_sin_b * 18.0);
+    let d_n = normalize(rest_dir);
+    let bw = clamp(bulge_wrap, 0.0, 1.0);
 
-    // 1. 20 K Warm Galactic Dust (Cosmic Infrared Background — CIB, lambda ~ 140 um)
-    //    Emerges at d_local ~ 25..180 (gamma ~ 15..100) before the 2.7255 K CMB ignites,
-    //    and naturally fades once the 140 um peak shifts past visible into far UV (d > 600).
-    let dust_temp_k = d_local * 20.0;
-    if (dust_temp_k > 480.0 && d_local < 1800.0) {
-        let dust_on = smoothstep(480.0, 1100.0, dust_temp_k);
-        let dust_uv_fade = 1.0 - smoothstep(450.0, 1600.0, d_local);
-        let dust_rgb = spectral_blackbody_rgb(min(dust_temp_k, 12000.0));
-        // Optically thin dust emissivity is ~30x dimmer than the optically thick CMB blackbody
-        total_hdr += dust_rgb * (0.78 * gal_plane * dust_on * dust_uv_fade * visor_scale);
+    // Galactic plane concentration (strongest within +/-16 deg of Milky Way equator, plus diffuse CIB halo)
+    let gal_sin_b = abs(dot(d_n, GALACTIC_NORTH));
+    let gal_plane = 0.22 + 0.78 * exp(-gal_sin_b * gal_sin_b * 18.0);
+
+    // 1. Interstellar Thermal Dust (20 K outer ISM/CIB -> 48 K Galactic Center CMZ)
+    let dust_rest_k = mix(20.0, 48.0, bw);
+    let dust_temp_k = d_local * dust_rest_k;
+    if (dust_temp_k > 480.0 && dust_temp_k < 36000.0) {
+        let dust_on = smoothstep(480.0, 1250.0, dust_temp_k);
+        let dust_uv_fade = 1.0 - smoothstep(8500.0, 32000.0, dust_temp_k);
+        let dust_rgb = spectral_blackbody_rgb(min(dust_temp_k, 14000.0));
+        // Subtle 3D wispy molecular-cloud filament modulation along the galactic plane
+        let dust_fil = mw_fbm3(d_n * 6.5 + vec3<f32>(2.3, -4.1, 1.7));
+        let fil_mod = mix(0.62, 0.42 + 0.96 * dust_fil, exp(-gal_sin_b * gal_sin_b * 10.0));
+        // Optically thin dust emissivity (~30x dimmer than optically thick CMB blackbody)
+        let cmz_gain = mix(0.72, 0.56, bw);
+        total_hdr += dust_rgb * (cmz_gain * gal_plane * fil_mod * dust_on * dust_uv_fade * visor_scale);
     }
 
     // 2. 2.7255 K Cosmic Microwave Background (CMB, lambda ~ 1.06 mm)
@@ -100,20 +116,24 @@ fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) ->
     }
 
     // 3. Milky Way Synchrotron Radio Continuum (free relativistic electrons spiraling in galactic B-field):
-    //    Broadband power-law spectrum `I_nu ~ nu^-0.7` spanning 10+ decades of radio (100 kHz . 100 GHz).
+    //    Broadband power-law spectrum `I_nu ~ nu^-0.7` spanning 10+ decades of radio (100 kHz .. 100 GHz).
     //    Unlike a single-temperature blackbody, a flat power-law shifted across visible wavelengths stays
-    //    brilliant broadband INCANDESCENT WHITE all the way from gamma ~ 3,000 to gamma = 10^10+.
+    //    brilliant broadband incandescent white all the way from gamma ~ 3,000 to gamma = 10^10+.
     let synch_onset_k = safe_d * 0.08;
     if (synch_onset_k > 450.0) {
         let synch_on = smoothstep(log(450.0), log(4500.0), log(max(synch_onset_k, 1.0)));
         let warm_to_white = smoothstep(log(450.0), log(8000.0), log(max(synch_onset_k, 1.0)));
-        // Transitions from deep warm amber onset into true flat-spectrum broadband diamond white.
         let synch_rgb = mix(vec3<f32>(1.0, 0.52, 0.18), vec3<f32>(1.0, 0.97, 0.93), warm_to_white);
         let synch_rad = 18.0 * synch_on * (0.45 + 0.55 * gal_plane) * visor_scale;
         total_hdr += synch_rgb * synch_rad;
     }
 
     return total_hdr;
+}
+
+// Convenience wrapper defaulting to Solar-neighborhood 20 K CIB dust (`bulge_wrap = 0.0`).
+fn eval_cosmic_continuum(rest_dir: vec3<f32>, d_local: f32, visor_scale: f32) -> vec3<f32> {
+    return eval_cosmic_continuum_ex(rest_dir, d_local, visor_scale, 0.0);
 }
 
 // Fast seam-free 3D value noise for procedural Milky Way star clouds and dark Great Rift dust lanes
@@ -213,11 +233,14 @@ fn eval_diffuse_milky_way(
     let star_clouds = 0.58 + 0.82 * cloud_n;
     let disk_energy = (0.58 * thin_disk + 0.42 * thick_disk) * band_edge * lon_profile * star_clouds * 0.036;
 
-    // 2. Warm golden Sagittarius Galactic Bulge (swells into 360 deg core aura near Sgr A*)
+    // 2. Warm golden Sagittarius Galactic Bulge (oblate spheroid of unresolved K/M giants wrapping
+    //    360 deg around the Galactic Center — soft warm beige-gold veil everywhere at rest, brighter
+    //    along the galactic plane, and kept bloom-safe under relativistic blueshift)
     let bulge_dir_profile = pow(max(cos_gc, 0.0), 5.5) * exp(-abs_b * abs_b * 22.0) * band_edge;
-    let bulge_shape = mix(bulge_dir_profile, 0.82 + 0.36 * cloud_n, bulge_wrap * 0.78);
-    let bulge_boost = 1.0 + 1.85 * bulge_wrap;
-    let bulge_energy = bulge_shape * (0.68 + 0.58 * cloud_n) * (0.052 * bulge_boost);
+    let bulge_plane_wrap = (0.58 + 0.42 * exp(-abs_b * abs_b * 5.0)) * (0.68 + 0.32 * cloud_n);
+    let bulge_shape = mix(bulge_dir_profile, bulge_plane_wrap, bulge_wrap * 0.80);
+    let bulge_boost = 1.0 + 1.55 * bulge_wrap;
+    let bulge_energy = bulge_shape * (0.68 + 0.58 * cloud_n) * (0.050 * bulge_boost);
 
     // 3. Dark Great Rift dust lane (Cygnus -> Aquila -> Sagittarius -> Scorpius + Coalsack wisps)
     //    Naturally clears as you fly inside the central bulge (`bulge_wrap -> 1`) past foreground dust.
@@ -229,13 +252,26 @@ fn eval_diffuse_milky_way(
     let outer_dust = exp(-abs_b * abs_b * 135.0) * smoothstep(0.48, 0.88, dust_n) * 0.36 * dust_open;
     let dust_trans = clamp(1.0 - 0.76 * rift_mask - outer_dust, 0.24, 1.0);
 
-    // 4. C1-continuous CIE 1931 Planckian color & relativistic beaming (ZERO threshold step at d = 1.0):
+    // 4. Smooth C1-continuous Planckian visible-band color & bloom-safe relativistic beaming:
     //    Disk ~7,400 K cool silver-white, Bulge ~4,600 K warm ivory-gold, with subtle dust reddening.
+    //    Avoids the hard `min(d^3, 4.2)` wall that created a sharp-edged bright blue-white blooming
+    //    sphere across the d = 1.0..1.6 locus in the Galactic Center and blurred resolved stars.
     let d_eff = select(1.0, max(d_local, 0.001), doppler_enabled);
     let disk_col = spectral_blackbody_rgb(clamp(7400.0 * d_eff, 300.0, 1.0e8));
     let bulge_col = spectral_blackbody_rgb(clamp(4600.0 * d_eff, 300.0, 1.0e8));
     let reddening = mix(vec3<f32>(1.0), vec3<f32>(1.10, 0.94, 0.78), rift_mask * 0.45);
-    let beaming = select(1.0, star_relativistic_beaming_ex(d_eff, 4.2, 0.35, 30.0, 120.0, 350.0), doppler_enabled);
+    var beaming = 1.0;
+    if (doppler_enabled) {
+        if (d_eff < 1.0) {
+            beaming = d_eff * d_eff * d_eff;
+        } else {
+            // Smooth logarithmic rise capped below the HDR bloom threshold, then genuine UV roll-off
+            // as 4,600..7,400 K stellar light shifts past visible wavelengths into extreme UV (d > 10).
+            let soft_rise = 1.0 + 0.85 * (1.0 - exp(-0.95 * (d_eff - 1.0)));
+            let uv_rolloff = 1.0 / (1.0 + pow(max(d_eff - 10.0, 0.0) / 38.0, 1.35));
+            beaming = soft_rise * uv_rolloff;
+        }
+    }
 
     let mw_hdr = (disk_col * disk_energy + bulge_col * bulge_energy) * (dust_trans * reddening * beaming);
     return mw_hdr * mw_vis;
