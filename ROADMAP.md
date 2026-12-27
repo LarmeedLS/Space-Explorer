@@ -4,13 +4,13 @@ This roadmap tracks completed milestones and planned future features for **Space
 
 ---
 
-## Completed Foundation (`v0.1` – `v0.7.4`)
+## Completed Foundation (`v0.1` – `v0.7.6`)
 
-- [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), continuously tunable boost acceleration (`1`/`2` or `&`/`é`), dual Ship ($\tau$) / Universe ($t$) clocks with live UTC respawn resync, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus, and `[Shift+F]` momentum-preserving release.
-- [x] **True 1:1 Floating-Origin Solar System & Galactic Landmarks**: Real-time J2000 ephemeris, all planets, major moons, ringed triaxial ellipsoid **Haumea** (`2,287 km` crystalline water-ice ring), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), smooth planetary touchdown/liftoff, and 106-bit TwoSum residual coordinates out to `26.7 kly`.
-- [x] **Per-Pixel Relativistic Ray-Tracing, Unified Shadows & Surface Thermal Maps (`v0.7.0` – `v0.7.4`)**: 16-band CIE 1931 wavelength-spectral Doppler optics, per-pixel planetary temperature maps (polar ice, deserts, thermal gradients, lava hotspots), Penrose apparent geometry, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs with directional twilight star visibility, unified physical eclipses & ring shadows (`lighting.rs`), per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`), Canopy Visor (`[K]`), and 3-band cosmic continuum up to $\gamma = 10^{12}$.
-- [x] **Single Unified Relativistic Sky, 3D Milky Way & Sagittarius A\* (`v0.7.0` – `v0.7.4`)**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`), closest Black Hole (**Gaia BH1**, `1,558 ly`), **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, 3D volumetric flared ADAF accretion torus), orbiting **Star S2** (`16.05 yr`, `2.55% c`), a **24,000-star** real Hipparcos + 3D Milky Way catalog with 3D light-year parallax, diffuse Milky Way/Great Rift dust lane, toggleable `[U]`/`[Shift+U]` 3D constellation lines & famous star labels, a **4,000-star** Nuclear Star Cluster with non-blocking async GR lensing re-bucketing, a Single Unified Relativistic Sky & Geodesic Pass (`unified_sky_*.wgsl`), and galactic Orbital Radar zoom (`40 kly`).
-- [x] **GPU/CPU Performance, Modular Architecture & Auto-Updater (`v0.7.1` – `v0.7.2`)**: Back-face proxy culling, change-gated GPU uniform updates, zero-trig algebraic Lorentz aberration & LUT Doppler, analytical weak-field GR lensing fast path, parallel `Update`/`PostUpdate` ECS DAGs, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, modular `flight/`/`celestial/`/`ui/` splits, and cross-platform GitHub Release auto-updater (`update.sh` / `update.bat` + in-game update panel).
+- [x] **6-DOF Relativistic Flight & Autopilot**: Rapidity-based proper acceleration ($\beta < 1$), exact 3D Lorentz boost composition & Thomas–Wigner rotation, continuously tunable boost acceleration (`1`/`2` or `&`/`é`), dual Ship ($\tau$) / Universe ($t$) clocks with live UTC respawn resync, `0.0001×–1000×` time scale, predictive `[H]` Hyperdrive & `[L]` Lorentz Brachistochrone autopilots, physical `[J]` circular orbit insertion, `[Ctrl+F]` Force-Focus with fast-forward roll sync, and `[Shift+F]` momentum-preserving release.
+- [x] **True 1:1 Floating-Origin Solar System & Galactic Landmarks (`47` Targets)**: Real-time J2000 ephemeris, all planets, major moons, 1PN General Relativistic perihelion precession (Mercury, Star S2 & Star S4714), $J_2$ oblateness & Haumea triaxial $C_{22}$ gravity harmonics, ringed triaxial ellipsoid **Haumea** (`2,287 km` crystalline water-ice ring), irregular 3D moon landing (Phobos & Deimos via GPU BVH ray-tracing), smooth planetary touchdown/liftoff, and automatic 106-bit TwoSum residual coordinates out to `26.7 kly`.
+- [x] **Per-Pixel Relativistic Ray-Tracing, Unified Shadows & Surface Thermal Maps (`v0.7.0` – `v0.7.6`)**: Startup-baked `256×1` CIE 1931 Planckian Spectral LUT & exact $D^3$ Liouville beaming, regional planetary surface temperature profiles (deserts, rainforests, high plateaus, polar caps, ocean currents, thermal gradients, lava hotspots), dusk/dawn Terra city lights, per-pixel Lorentz contraction & Terrell–Penrose rotation on 3D BVH meshes, 2D transmittance + multi-scattering Rayleigh/Mie atmospheric LUTs with directional twilight star visibility & far-field high-$\gamma$ precision, unified physical eclipses & ring shadows (`lighting.rs`), per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`), Canopy Visor (`[K]`), `1×–500×` optical telephoto zoom (`Shift+Scroll`), and 3-band cosmic continuum (**20 K–48 K ISM/CMZ Dust**, **2.7255 K CMB**, synchrotron radio) up to $\gamma = 10^{12}$.
+- [x] **Horizon-Penetrating Kerr GR, Unified Sky, 3D Milky Way & Sagittarius A\* (`v0.7.0` – `v0.7.6`)**: Closest real Neutron Star (**RX J1856.5-3754**, `401 ly`), closest Black Hole (**Gaia BH1**, `1,558 ly`), **Sagittarius A\*** (`4.30M M☉`, `26,670 ly`, 3D volumetric flared ADAF accretion torus), orbiting **Star S2** (`16.05 yr`, `2.55% c`) & **Star S4714** (`12.0 yr`, `e = 0.985`, `8.12% c`), Gullstrand–Painlevé / Kerr–Schild Event Horizon crossing (`r < r_s`), Lense–Thirring & geodetic (Schiff) gyroscopic precession, gravity-gradient tidal torque, a **24,000-star** real Hipparcos + 3D Milky Way catalog with 3D light-year parallax, diffuse Milky Way/Great Rift dust lane, toggleable `[U]`/`[Shift+U]` 3D constellation lines & famous star labels, a **4,000-star** Nuclear Star Cluster with non-blocking async GR lensing re-bucketing, a Single Unified Relativistic Sky & Geodesic Pass (`unified_sky_*.wgsl`), and galactic Orbital Radar zoom (`40 kly`, right-click target centering).
+- [x] **GPU/CPU Performance, Diagnostics, Modular Architecture & Auto-Updater (`v0.7.1` – `v0.7.6`)**: Back-face proxy culling, viewport FOV-gated dynamic texture streaming, change-gated GPU uniform updates, parallel `Update`/`PostUpdate` ECS DAGs, cached radar & guarded Full HUD, low-VRAM/iGPU Bloom mip cap, scrollable `[F9]` MFD overlay, opt-in `[F10]` / `--debug-collisions` 3D collision & GR boundary wireframes, windowless real-GPU `--self-test` runner, modular `flight/`/`celestial/`/`ui/` splits, reference guides under `docs/`, and cross-platform GitHub Release auto-updater (`update.sh` / `update.bat` + in-game update panel).
 
 ---
 
@@ -31,14 +31,14 @@ This roadmap tracks completed milestones and planned future features for **Space
   - Expand the existing Ellis–Morris–Thorne geodesic shader foundation into explorable inter-system wormhole portals.
 
 ### 2. Advanced General & Special Relativity Physics
-- [ ] **Lense–Thirring Frame Dragging**:
-  - Physically drag spacecraft orbits and gyroscopic orientation around fast-spinning Black Holes and Neutron Stars.
-- [ ] **Gravity-Gradient Tidal Torque**:
-  - Apply realistic differential tidal torque across the spacecraft hull near compact objects so an off-axis nose naturally pulls toward radial alignment.
+- [x] **Lense–Thirring Frame Dragging (`v0.7.5`)**:
+  - Physically drags spacecraft orbits and gyroscopic orientation (Schiff precession) around fast-spinning Black Holes and Neutron Stars.
+- [x] **Gravity-Gradient Tidal Torque (`v0.7.5`)**:
+  - Applies differential tidal torque across the spacecraft hull near compact objects so an off-axis nose naturally pulls toward radial alignment.
 - [ ] **Atmospheric Entry Friction & Plasma Heating**:
   - Model aerodynamic drag, incandescent hull plasma glow, and glowing re-entry trails when diving into planetary atmospheres at high speed.
-- [ ] **Terrell–Penrose Retarded-Time Visual Rotation**:
-  - Retarded-time photon arrival across extended 3D ships and stations for full optical rotation of non-spherical objects passing near $c$.
+- [ ] **Terrell–Penrose Retarded-Time Visual Rotation on Extended Ships & Stations**:
+  - Expand the existing per-pixel Lorentz contraction & retarded-time Terrell–Penrose rotation (`v0.7.5` on 3D BVH moons) to extended 3D spacecraft and stations passing near $c$.
 
 ### 3. Spacecraft, Probes & Living Solar System
 - [ ] **Historic Earth-Orbiting & Deep-Space Probes**:
@@ -67,7 +67,6 @@ This roadmap tracks completed milestones and planned future features for **Space
 ---
 
 ## Known Polish & Bug Backlog
-- [ ] Replace Paczyński–Wiita near-horizon singularity with smooth Gullstrand–Painlevé Event Horizon crossing physics (eliminating horizon-bounce slingshot when hovering slowly at `r = r_s`).
-- [ ] Sync `Ctrl+F` manual roll (`A`/`E`) integration with simulation speed at `10×–1000×` fast-forward.
-- [ ] Re-balance `20 K` Warm Galactic Dust visibility alongside heavily blueshifted aberrated stars.
-- [ ] Investigate occasional Linux `alsa::poll()` audio stream hiccups under PipeWire/EasyEffects when heavy background compiles run.
+- [x] Replace Paczyński–Wiita near-horizon singularity with smooth Gullstrand–Painlevé Event Horizon crossing physics (`v0.7.5`).
+- [x] Sync `Ctrl+F` manual roll (`A`/`E`) integration with simulation speed at `10×–1000×` fast-forward (`v0.7.6`).
+- [x] Re-balance `20 K`–`48 K` Warm Galactic & CMZ Dust visibility alongside heavily blueshifted aberrated stars (`v0.7.6`).

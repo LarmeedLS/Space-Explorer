@@ -3,6 +3,35 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.6] - 2026-12-27
+
+### Features
+- **Optical Telephoto Camera Zoom (`camera.rs`, `flight.rs`, `navigation.rs`, `ui/hud_full.rs`)**:
+  - Added smooth `1×` to `500×` optical zoom via `Shift + Scroll` and `Shift/Ctrl + Numpad 5` (syncing `PerspectiveProjection::fov` across `SpaceCamera` and `ShipOverlayCamera`), proportional `1 / zoom` mouse and Numpad sensitivity scaling tied to `Ctrl + Scroll`, live HUD magnification readout, and instant reset via plain `Numpad 5` or `Shift + Middle-Click`.
+- **Fastest Known S-Star Around Sagittarius A\* (`Star S4714`) (`celestial/solar_system.rs`, `celestial.rs`, `coords.rs`, `radar.rs`)**:
+  - Added **Star S4714** (Peißker et al. 2020: `P = 12.0 yr`, `a = 852.14 AU`, `e = 0.985`, `r_p ≈ 12.78 AU ≈ 150.7 r_s`, peak pericenter speed `~24,335 km/s ≈ 8.12% c`, `+1.81°/orbit` 1PN Schwarzschild GR precession, `2 R☉`, `10,500 K` A0V/B9V) with symmetry-reduced Halley Kepler iteration (accurate up to `e = 0.999`) and 2-slot curved-geodesic foreground lensing alongside Star S2.
+- **3D Collision & Physical Boundary Debug Wireframes (`[F10]` / `--debug-collisions`) (`debug_collisions.rs`, `main.rs`, `run.sh`)**:
+  - Added an opt-in 3D wireframe overlay (`--debug-collisions`, `SPACE_DEBUG_COLLISIONS=1`, or live `[F10]` toggle, zero cost when off) visualizing spherical solids, Haumea/Methone triaxial ellipsoids & principal semi-axes, Phobos/Deimos 3D heightmaps, Black Hole / Neutron Star Event Horizons (`r_s`), Photon Spheres (`1.5 r_s`), prograde ISCO rings, Singularity Core floors, planetary atmospheres, wormhole throats, fine local landing patches, and live contact normals.
+- **Scrollable `F9` Cockpit MFD Menu, Live Region Readout & Reference Docs (`ui.rs`, `ui/settings_overlay.rs`, `docs/`)**:
+  - Upgraded `F9` with scrollable columns, vertical scrollbar tracks with sliding thumbs and clickable `▲`/`▼` indicators, a live space-region indicator (matching the radar and Full HUD), an `[F10]` toggle button with a live Color Legend side panel, and full reference documentation in `docs/CELESTIAL_OBJECTS.md`, `docs/PHYSICS_AND_RELATIVITY.md`, and `docs/DEBUG_COLLISIONS.md`.
+- **Terra Dusk/Dawn City Lights & Regional Surface Temperatures (`earth_surface.wgsl`, `spectral.wgsl`)**:
+  - Widened Terra's solar terminator smoothstep so city lights illuminate during civil/nautical dusk and linger slightly past dawn.
+  - Refined `eval_terra_local_temperature` to differentiate deserts, rainforests, tundra/poles, high plateaus, continental winter cold poles, and major warm/cold ocean currents for more realistic blueshifted thermal emission.
+
+### Bug Fixes
+- **Telescope Optics & Galactic Center CMZ Space Dust (`starfield.wgsl`, `unified_sky_common.wgsl`, `cosmic_sky.wgsl`, `sun.wgsl`, `solar_corona.wgsl`, `coords.rs`)**:
+  - Kept distant background stars and the Nuclear Star Cluster as crisp zoom-invariant optical pinpoints at up to `500×` telephoto zoom, removed abrupt outer glare rings on Sol and S-stars, and eliminated false rest-frame aberration on bound orbiting stars (Star S2 & Star S4714).
+  - Replaced the abrupt Milky Way beaming cliff in the Galactic Core with a smooth bloom-safe Planckian UV-rolloff envelope and added a physically grounded `20 K` (outer ISM/CIB) to `48 K` (Galactic Center CMZ) space dust temperature gradient with 3D molecular-cloud filament modulation.
+- **Far-Field High-`γ` / Telephoto Planet Precision, Atmospheres & Frustum-Gated Texture Streaming (`relativity_ray.wgsl`, `earth_surface.wgsl`, `earth_clouds.wgsl`, `atmosphere.wgsl`, `planet_raytrace.wgsl`, `celestial/textures.rs`)**:
+  - Eliminated far-field planet jitter, flickering scanlines, and dark concentric atmosphere rings at extreme Lorentz factors and high optical zoom (`> 10 AU`, `γ ~ 10⁶`) via cancellation-free `f64` boost-pole differentials, closest-approach atmosphere ray-marching, and Reversed-Z depth biasing.
+  - Gated optical-zoom and aberration texture promotions to the camera's active FOV cone so off-screen planets no longer spike VRAM or stall frames while zooming in on distant targets.
+- **Reflections, Attitude, Landed Telemetry & Controls (`relativity.rs`, `world.rs`, `flight/attitude.rs`, `flight/gravity.rs`, `ui/formatting.rs`, `unified_sky_common.wgsl`)**:
+  - Aligned Sol and Star S2 hull reflection Doppler brightness and color 1:1 with the CIE 1931 Planckian Spectral LUT so receding reflections dim and extinguish in sync with the visible star.
+  - Fixed `Ctrl+F` manual roll (`A`/`E`) stalling at `≥ 10×` fast-forward.
+  - Preserved belly-aligned landing orientation on surface liftoff, fixed landed HUD gravity displaying `FREE-FALL` instead of real surface gravity (`[SURFACE]`), and unified SI acceleration/gravity units across the HUD.
+  - Fixed smooth Black Hole Event Horizon crossing with `[F4]` Aberration disabled and removed close-surface grazing star-popping around Neutron Stars.
+  - Removed `Numpad +/-` / `-` / `=` from speed-of-light `c` tuning so `Numpad +/-` exclusively adjusts mouse sensitivity (`O`/`P` tunes `c`).
+
 ## [v0.7.5] - 2026-12-24
 
 > [!IMPORTANT]

@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "space_explorer"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "bevy",
  "naga",
