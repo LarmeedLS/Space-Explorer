@@ -1,15 +1,17 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import space_explorer::relativity_ray::{
-    unaberrate_ray_from_rapidity,
+    unaberrate_ray_with_pole_delta,
+    perp_from_unit_delta,
     doppler_from_rest_dir,
-    intersect_ray_planet_exact,
+    intersect_ray_planet_exact_ex,
     quat_rotate,
     sphere_uv_and_grads,
     eval_ship_spotlight_geom,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
     apply_wigner_quat,
+    apply_wigner_quat_vec,
     body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
@@ -49,6 +51,8 @@ struct EarthCloudsUniformData {
     wigner_quat: vec4<f32>,
     // Effective Terra velocity boost for universal retarded depth: xyz = beta, w = gamma
     body_beta_and_gamma: vec4<f32>,
+    // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
+    center_delta_and_pole: vec4<f32>,
 }
 
 struct CloudFragOut {
@@ -73,8 +77,13 @@ fn fragment(
 ) -> CloudFragOut {
     // 1. Per-pixel ray un-aberration + exact Thomas-Wigner rotation in uniform control flow
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, clouds.aber_rapidity_and_beta.xyz);
+    let pole_sign = clouds.center_delta_and_pole.w;
+    let use_pole_delta = abs(pole_sign) > 0.5;
+    let unab = unaberrate_ray_with_pole_delta(obs_dir, clouds.aber_rapidity_and_beta.xyz, pole_sign);
+    let rest_dir = unab.dir;
     let body_world_dir = apply_wigner_quat(rest_dir, clouds.wigner_quat);
+    let delta_world = apply_wigner_quat_vec(unab.delta_pole - clouds.center_delta_and_pole.xyz, clouds.wigner_quat);
+    let perp_u_exact = perp_from_unit_delta(body_world_dir, delta_world);
 
     let r_earth = clouds.planet_radii_and_heights.x;
     let r_clouds = clouds.planet_radii_and_heights.y;
@@ -84,8 +93,26 @@ fn fragment(
     let dist_m = clouds.cam_rel_center_and_dist.w;
     let c_unit = clouds.center_unit_and_inside.xyz;
 
-    let hit_clouds = intersect_ray_planet_exact(ro, body_world_dir, r_clouds, h_clouds, c_unit, dist_m);
-    let hit_earth = intersect_ray_planet_exact(ro, body_world_dir, r_earth, h_earth, c_unit, dist_m);
+    let hit_clouds = intersect_ray_planet_exact_ex(
+        ro,
+        body_world_dir,
+        r_clouds,
+        h_clouds,
+        c_unit,
+        dist_m,
+        perp_u_exact,
+        use_pole_delta,
+    );
+    let hit_earth = intersect_ray_planet_exact_ex(
+        ro,
+        body_world_dir,
+        r_earth,
+        h_earth,
+        c_unit,
+        dist_m,
+        perp_u_exact,
+        use_pole_delta,
+    );
 
     let above_clouds = h_clouds >= 0.0;
     let t_cloud = select(hit_clouds.t_range.y, hit_clouds.t_range.x, above_clouds);

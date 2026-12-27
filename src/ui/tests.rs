@@ -155,24 +155,12 @@ fn test_settings_overlay_default_and_toggle() {
 
 #[test]
 fn test_acceleration_and_g_force_formatting() {
-    let format_accel = |a: f64| -> String {
-        let g = a / 9.80665;
-        if a <= 0.0 {
-            "0.0 m/s² (0.0 g) [INERTIAL]".to_string()
-        } else if a >= 1_000_000.0 {
-            format!("{:.1}M m/s² ({:.2}M g)", a / 1_000_000.0, g / 1_000_000.0)
-        } else if a >= 1_000.0 {
-            format!("{:.1} km/s² ({:.1} g)", a / 1_000.0, g)
-        } else {
-            format!("{:.1} m/s² ({:.1} g)", a, g)
-        }
-    };
-
-    assert_eq!(format_accel(0.0), "0.0 m/s² (0.0 g) [INERTIAL]");
-    assert_eq!(format_accel(120.0), "120.0 m/s² (12.2 g)");
-    assert_eq!(format_accel(600.0), "600.0 m/s² (61.2 g)");
-    assert_eq!(format_accel(2_000.0), "2.0 km/s² (203.9 g)");
-    assert_eq!(format_accel(25_000_000.0), "25.0M m/s² (2.55M g)");
+    assert_eq!(format_accel_with_g(9.80665), "9.81 m/s² (1.00 g)");
+    assert_eq!(format_accel_with_g(120.0), "120.00 m/s² (12.24 g)");
+    assert_eq!(format_accel_with_g(2_000.0), "2.0 km/s² (203.94 g)");
+    assert_eq!(format_accel_with_g(25_000_000.0), "25.0 Mm/s² (2.55 Mg)");
+    assert_eq!(format_accel_with_g(10_000_000_000.0), "10.00 Gm/s² (1.02 Gg)");
+    assert_eq!(format_accel_with_g(3.44e12), "3.44 Tm/s² (350.78 Gg)");
 }
 
 #[test]
@@ -180,6 +168,7 @@ fn test_settings_overlay_escape_dismiss_flag() {
     let mut overlay = SettingsOverlayState {
         visible: true,
         just_closed: false,
+        show_collision_legend: true,
     };
     // Simulating Escape key press handling:
     overlay.visible = false;
@@ -187,6 +176,60 @@ fn test_settings_overlay_escape_dismiss_flag() {
 
     assert!(!overlay.visible);
     assert!(overlay.just_closed);
+}
+
+#[test]
+fn test_describe_space_region_solar_and_interstellar_zones() {
+    use crate::celestial::ASTRONOMICAL_UNIT;
+    use crate::navigation::LIGHT_YEAR_METERS;
+    use crate::radar::describe_space_region;
+
+    assert_eq!(
+        describe_space_region(DVec3::new(ASTRONOMICAL_UNIT, 0.0, 0.0)),
+        "INNER SOLAR SYSTEM (TERRESTRIAL)"
+    );
+    assert_eq!(
+        describe_space_region(DVec3::new(5.2 * ASTRONOMICAL_UNIT, 0.0, 0.0)),
+        "JOVIAN SYSTEM (JUPITER)"
+    );
+    assert_eq!(
+        describe_space_region(DVec3::new(43.0 * ASTRONOMICAL_UNIT, 0.0, 0.0)),
+        "KUIPER BELT (PLUTO/HAUMEA)"
+    );
+    assert_eq!(
+        describe_space_region(DVec3::new(0.5 * LIGHT_YEAR_METERS, 0.0, 0.0)),
+        "OORT CLOUD"
+    );
+    assert_eq!(
+        describe_space_region(DVec3::new(20.0 * LIGHT_YEAR_METERS, 0.0, 0.0)),
+        "INTERSTELLAR SPACE (MILKY WAY)"
+    );
+
+    let rxj_pos = crate::ephemeris::icrs_j2000_to_bevy_position(
+        284.14754,
+        -37.90994,
+        401.17 * LIGHT_YEAR_METERS,
+    );
+    assert_eq!(
+        describe_space_region(rxj_pos + DVec3::new(1.0e12, 0.0, 0.0)),
+        "NEUTRON STAR VICINITY (RX J1856)"
+    );
+
+    let gaia_pos = crate::ephemeris::icrs_j2000_to_bevy_position(
+        262.17121,
+        -0.58097,
+        1_558.0 * LIGHT_YEAR_METERS,
+    );
+    assert_eq!(
+        describe_space_region(gaia_pos + DVec3::new(1.0e12, 0.0, 0.0)),
+        "BLACK HOLE VICINITY (GAIA BH1)"
+    );
+
+    let sgra_pos = crate::stars::sgra_universal_position_m();
+    assert_eq!(
+        describe_space_region(sgra_pos + DVec3::new(1.0e13, 0.0, 0.0)),
+        "GALACTIC CENTER (SAGITTARIUS A*)"
+    );
 }
 
 #[test]

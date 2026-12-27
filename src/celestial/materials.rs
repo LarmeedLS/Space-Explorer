@@ -417,6 +417,8 @@ mod solar_materials {
         pub wigner_quat: Vec4,
         /// Effective planet velocity boost for universal retarded depth: XYZ = beta, W = gamma
         pub body_beta_and_gamma: Vec4,
+        /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
+        pub center_delta_and_pole: Vec4,
     }
 
     /// Custom Bevy Material for per-pixel relativistic ray-traced physical planetary atmospheres
@@ -512,6 +514,8 @@ mod solar_materials {
         pub body_beta_and_gamma: Vec4,
         /// Per-object General Relativistic frequency shift: X = `g_emit * g_obs` (`<= 0.0` defaults to `1.0`)
         pub rel_gr_params: Vec4,
+        /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
+        pub center_delta_and_pole: Vec4,
     }
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
@@ -641,6 +645,8 @@ mod solar_materials {
         pub wigner_quat: Vec4,
         /// Effective Terra velocity boost for universal retarded depth: XYZ = beta, W = gamma
         pub body_beta_and_gamma: Vec4,
+        /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
+        pub center_delta_and_pole: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader
@@ -717,6 +723,8 @@ mod solar_materials {
         pub wigner_quat: Vec4,
         /// Effective Terra velocity boost for universal retarded depth: XYZ = beta, W = gamma
         pub body_beta_and_gamma: Vec4,
+        /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
+        pub center_delta_and_pole: Vec4,
     }
 
     /// Custom Bevy Material for Earth's drifting tropospheric cloud layer

@@ -618,6 +618,7 @@ pub struct OptionalFlightResources<'w> {
     pub epoch: Option<ResMut<'w, crate::ephemeris::RealTimeEpoch>>,
     pub step_state: Option<Res<'w, SimulationStepState>>,
     pub grav_field: Option<Res<'w, crate::gr::GravitationalFieldState>>,
+    pub settings_overlay: Option<Res<'w, crate::ui::SettingsOverlayState>>,
 }
 
 pub fn shuttle_input_system(
@@ -672,13 +673,19 @@ pub fn shuttle_input_system(
 
     let ctrl_pressed = keyboard.pressed(KeyCode::ControlLeft) || keyboard.pressed(KeyCode::ControlRight);
     let shift_pressed = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
+    let overlay_open = opt_res
+        .settings_overlay
+        .as_ref()
+        .map_or(false, |o| o.visible);
 
-    // Read mouse scroll wheel / trackpad 2-finger swipe
+    // Read mouse scroll wheel / trackpad 2-finger swipe (suppressed while F9 MFD menu is scrolling)
     let mut scroll_delta = 0.0f32;
     for ev in mouse_wheel.read() {
-        match ev.unit {
-            MouseScrollUnit::Line => scroll_delta += ev.y,
-            MouseScrollUnit::Pixel => scroll_delta += ev.y * 0.05,
+        if !overlay_open {
+            match ev.unit {
+                MouseScrollUnit::Line => scroll_delta += ev.y,
+                MouseScrollUnit::Pixel => scroll_delta += ev.y * 0.05,
+            }
         }
     }
 
@@ -2737,7 +2744,7 @@ pub fn shuttle_input_system(
         let mut key_yaw = 0.0f32;
         let mut key_roll = 0.0f32;
 
-        if !in_autonomous_flight {
+        if !in_autonomous_flight && !overlay_open {
             if !is_landed {
                 if keyboard.pressed(KeyCode::ArrowUp) {
                     key_pitch += 1.8;

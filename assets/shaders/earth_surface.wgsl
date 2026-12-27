@@ -1,9 +1,10 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import space_explorer::relativity_ray::{
-    unaberrate_ray_from_rapidity,
+    unaberrate_ray_with_pole_delta,
+    perp_from_unit_delta,
     doppler_from_rest_dir,
-    intersect_ray_planet_exact,
+    intersect_ray_planet_exact_ex,
     quat_rotate,
     sphere_uv_and_grads,
     apply_retarded_spin_twist,
@@ -11,6 +12,7 @@
     eval_celestial_eclipse_rgb,
     project_obs_depth,
     apply_wigner_quat,
+    apply_wigner_quat_vec,
     body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
@@ -66,6 +68,8 @@ struct EarthSurfaceUniformData {
     wigner_quat: vec4<f32>,
     // Effective Terra velocity boost for universal retarded depth: xyz = beta, w = gamma
     body_beta_and_gamma: vec4<f32>,
+    // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
+    center_delta_and_pole: vec4<f32>,
 }
 
 struct EarthFragOut {
@@ -146,8 +150,13 @@ fn fragment(
 ) -> EarthFragOut {
     // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into Terra's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, earth.aber_rapidity_and_inside.xyz);
+    let pole_sign = earth.center_delta_and_pole.w;
+    let use_pole_delta = abs(pole_sign) > 0.5;
+    let unab = unaberrate_ray_with_pole_delta(obs_dir, earth.aber_rapidity_and_inside.xyz, pole_sign);
+    let rest_dir = unab.dir;
     let body_world_dir = apply_wigner_quat(rest_dir, earth.wigner_quat);
+    let delta_world = apply_wigner_quat_vec(unab.delta_pole - earth.center_delta_and_pole.xyz, earth.wigner_quat);
+    let perp_u_exact = perp_from_unit_delta(body_world_dir, delta_world);
 
     let r_earth = earth.planet_center_and_radius.w;
     let ro = earth.cam_rel_center_and_h.xyz;
@@ -156,7 +165,16 @@ fn fragment(
     let dist_m = earth.center_unit_and_dist.w;
 
     // 2. Millimeter-exact analytical ray-sphere intersection at true 1:1 6,371 km radius
-    let hit = intersect_ray_planet_exact(ro, body_world_dir, r_earth, h_cam, c_unit, dist_m);
+    let hit = intersect_ray_planet_exact_ex(
+        ro,
+        body_world_dir,
+        r_earth,
+        h_cam,
+        c_unit,
+        dist_m,
+        perp_u_exact,
+        use_pole_delta,
+    );
     let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute exact body-local equirectangular UV & seam-free derivatives in uniform control flow

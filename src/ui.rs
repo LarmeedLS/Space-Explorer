@@ -7,7 +7,7 @@ mod update_prompt;
 
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use formatting::{
-    exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg,
+    exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg, format_accel_with_g,
     format_beta_tape_readout, format_delta_to_c, format_minimal_beta_pct, format_speed_near_c,
     format_time_scale,
 };
@@ -24,7 +24,8 @@ pub use loading::{
     fade_startup_credits_toast_system, setup_loading_screen, update_loading_screen_system,
 };
 pub use settings_overlay::{
-    settings_overlay_input_system, target_rolling_button_system, update_settings_overlay_system,
+    settings_overlay_input_system, settings_overlay_interaction_system,
+    target_rolling_button_system, update_settings_overlay_system,
 };
 pub use update_prompt::{setup_update_prompt_ui, update_prompt_ui_system};
 
@@ -298,15 +299,60 @@ pub struct MinimalAutopilotBannerText;
 pub struct SettingsOverlayState {
     pub visible: bool,
     pub just_closed: bool,
+    pub show_collision_legend: bool,
 }
 
 /// Root backdrop container for the Settings & Keybindings MFD Overlay
 #[derive(Component)]
 pub struct SettingsOverlayRoot;
 
+/// Scrollable column viewport inside the MFD Settings Overlay (mouse wheel + Up/Down arrows)
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsOverlayScrollArea(pub u8);
+
+/// Vertical scrollbar rail container paired with a `SettingsOverlayScrollArea(id)`
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsScrollbarTrack(pub u8);
+
+/// Sliding thumb inside a `SettingsScrollbarTrack(id)`
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsScrollThumb(pub u8);
+
+/// Up-arrow indicator & button at the top of a `SettingsScrollbarTrack(id)`
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsScrollArrowUp(pub u8);
+
+/// Down-arrow indicator & button at the bottom of a `SettingsScrollbarTrack(id)`
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsScrollArrowDown(pub u8);
+
 /// Live simulation telemetry text entity inside the MFD Settings Overlay
 #[derive(Component)]
 pub struct SettingsOverlayTelemetryText;
+
+/// Live space region text readout inside the MFD Settings Overlay bottom action bar
+#[derive(Component)]
+pub struct SettingsOverlayRegionText;
+
+/// Interactive MFD button toggling the 3D collision-model debug overlay (mirrors F10)
+#[derive(Component)]
+pub struct CollisionDebugToggleButton;
+
+/// Label text inside the MFD collision-debug toggle button
+#[derive(Component)]
+pub struct CollisionDebugToggleButtonText;
+
+/// Interactive MFD button toggling the Collision Wireframe Color Legend side panel beside F9
+#[derive(Component)]
+pub struct CollisionLegendToggleButton;
+
+/// Label text inside the MFD color-legend toggle button
+#[derive(Component)]
+pub struct CollisionLegendToggleButtonText;
+
+/// Separate side panel rendered beside the F9 MFD menu explaining collision wireframe colors
+#[derive(Component)]
+pub struct CollisionLegendPanel;
 
 
 #[inline]

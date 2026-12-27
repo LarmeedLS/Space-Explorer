@@ -1076,10 +1076,16 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         // - For `dist_u >= 4.0 r_s` (`gp_tetrad_w == 0`): uses `rd_local` (un-aberrated by `rel_state.rapidity`,
         //   matching the exterior sky AND HUD apparent reticle with 0.00 px jump across `r_rk4 = 31.5 r_s`),
         //   converted into exact GP `q_hat` via `gr_gp_coord_dir_to_q_hat`.
-        // - Smooth C1 blend across `4.0 -> 1.8 r_s` into pure singularity-free GP raindrop tetrad (`gp_tetrad_w == 1`)
-        //   for `dist_u <= 1.8 r_s` across and inside the Event Horizon `r <= 1.0 r_s`.
-        let gp_avail = (sky.gp_local_rapidity_and_active.w > 0.5) && (aber_on || dist_u <= 1.02);
-        let gp_tetrad_w = select(0.0, smoothstep(4.0, 1.8, dist_u), gp_avail);
+        // - With aberration enabled: smooth C1 blend across `4.0 -> 1.8 r_s` into the singularity-free GP raindrop
+        //   tetrad (`gp_tetrad_w == 1`) across and inside the Event Horizon `r <= 1.0 r_s`.
+        // - With aberration disabled (`F4` off): smooth C1 blend across `2.4 -> 1.06 r_s` into the horizon-penetrating
+        //   GP frame before `r = 1.0 r_s` so crossing the horizon never exhibits a discontinuous frame snap.
+        let gp_active = sky.gp_local_rapidity_and_active.w > 0.5;
+        let gp_tetrad_w = select(
+            0.0,
+            select(smoothstep(2.4, 1.06, dist_u), smoothstep(4.0, 1.8, dist_u), aber_on),
+            gp_active,
+        );
         let use_gp_tetrad = gp_tetrad_w > 1e-4;
 
         var q_world_cam = rd_world;
@@ -1554,7 +1560,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let inv_beam_scale = 1.0 / max(r_solid_u * 3.2, 1e-4);
             let beam_strength = clamp(0.65 + spin * 1.2, 0.65, 1.75);
 
-            for (var step = 0; step < 96; step = step + 1) {
+            let r_solid2 = r_solid_u * r_solid_u;
+            for (var step = 0; step < 120; step = step + 1) {
                 let prev_pos = state.pos;
                 min_r = min(min_r, r_cur);
 
@@ -1563,18 +1570,45 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     hit_pos = normalize(prev_pos) * r_solid_u;
                     break;
                 }
-                if r_cur > r_exit && dot(prev_pos, state.vel) > 0.0 {
+                let rdotv_cur = dot(prev_pos, state.vel);
+                if r_cur > r_exit && rdotv_cur > 0.0 {
                     break;
                 }
 
                 let alt_u = max(r_cur - r_solid_u, 0.0);
                 let dt_far = 0.08 * max(r_cur - 0.8, 0.35) + 0.14 * max(r_cur - 5.0, 0.0);
-                let dt = clamp(min(dt_far, 0.40 * alt_u + 0.0005), 0.0006, 5.5);
+                // Only tighten step size near the solid crust for inward or grazing rays.
+                // Outward rays immediately step at `dt_far` so grazing low-altitude paths exit
+                // `r_exit` cleanly without exhausting the RK4 step budget.
+                let dt_near = max(0.35 * alt_u, 0.035 * r_solid_u);
+                let dt_raw = select(min(dt_far, dt_near), dt_far, rdotv_cur >= 0.0);
+                let dt = clamp(dt_raw, 0.02, 5.5);
                 state = gr_rk4_step(state, dt, h2, spin);
                 state.vel = normalize(state.vel);
                 let r_next = length(state.pos);
+
+                // Exact chord-to-sphere intersection catches grazing rays that dip below `r_solid_u`
+                // mid-step without requiring tiny step sizes near the crust.
+                var seg_hit = false;
+                var t_hit = 1.0;
                 if r_next <= r_solid_u {
-                    let t_hit = clamp((r_cur - r_solid_u) / max(r_cur - r_next, 1e-6), 0.0, 1.0);
+                    seg_hit = true;
+                    t_hit = clamp((r_cur - r_solid_u) / max(r_cur - r_next, 1e-6), 0.0, 1.0);
+                } else if rdotv_cur < 0.0 {
+                    let seg = state.pos - prev_pos;
+                    let seg_len2 = dot(seg, seg);
+                    if seg_len2 > 1e-10 {
+                        let t_closest = clamp(-dot(prev_pos, seg) / seg_len2, 0.0, 1.0);
+                        let p_closest = prev_pos + seg * t_closest;
+                        let d2_closest = dot(p_closest, p_closest);
+                        if d2_closest <= r_solid2 {
+                            let half_chord_t = sqrt(max(r_solid2 - d2_closest, 0.0) / seg_len2);
+                            t_hit = clamp(t_closest - half_chord_t, 0.0, 1.0);
+                            seg_hit = true;
+                        }
+                    }
+                }
+                if seg_hit {
                     hit_surface = true;
                     hit_pos = normalize(mix(prev_pos, state.pos, t_hit)) * r_solid_u;
                     travel_u += dt * t_hit;
@@ -1603,6 +1637,10 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     }
                 }
                 r_cur = r_next;
+            }
+            if !hit_surface && r_cur <= r_solid_u * 1.5 && dot(state.pos, state.vel) <= 0.0 {
+                hit_surface = true;
+                hit_pos = normalize(state.pos) * r_solid_u;
             }
             escaped_dir_local = select(apply_exit_weak_field_tail(state.pos, state.vel), state.vel, hit_surface);
             if !hit_surface {

@@ -1,9 +1,9 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import space_explorer::relativity_ray::{
-    unaberrate_ray_from_rapidity,
+    unaberrate_ray_with_pole_delta,
     doppler_from_rest_dir,
-    intersect_ray_planet_exact,
+    intersect_ray_planet_exact_ex,
     quat_rotate,
     sphere_uv_and_grads,
     apply_retarded_spin_twist,
@@ -12,6 +12,7 @@
     eval_celestial_eclipse_rgb,
     project_obs_depth,
     apply_wigner_quat,
+    apply_wigner_quat_vec,
     body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::{
@@ -65,6 +66,8 @@ struct PlanetRaytraceUniformData {
     body_beta_and_gamma: vec4<f32>,
     // Per-object GR frequency shift: x = g_emit * g_obs (<= 0 defaults to 1.0)
     rel_gr_params: vec4<f32>,
+    // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
+    center_delta_and_pole: vec4<f32>,
 }
 
 struct PlanetFragOut {
@@ -85,8 +88,12 @@ fn fragment(
 ) -> PlanetFragOut {
     // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into the body's proper rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, planet.aber_rapidity_and_inside.xyz);
+    let pole_sign = planet.center_delta_and_pole.w;
+    let use_pole_delta = abs(pole_sign) > 0.5;
+    let unab = unaberrate_ray_with_pole_delta(obs_dir, planet.aber_rapidity_and_inside.xyz, pole_sign);
+    let rest_dir = unab.dir;
     let body_world_dir = apply_wigner_quat(rest_dir, planet.wigner_quat);
+    let delta_world = apply_wigner_quat_vec(unab.delta_pole - planet.center_delta_and_pole.xyz, planet.wigner_quat);
 
     // Transform rest ray into body-local scaled sphere space (handles spheres AND triaxial ellipsoids)
     let rd_local = normalize(quat_rotate(planet.inv_rot_quat, body_world_dir));
@@ -101,8 +108,23 @@ fn fragment(
     let c_s_unit = planet.center_unit_scaled_and_dist.xyz;
     let o_s_len = planet.center_unit_scaled_and_dist.w;
 
+    // Exact cancellation-free perpendicular offset in scaled body space (valid for spheres & ellipsoids)
+    let dv_s = quat_rotate(planet.inv_rot_quat, delta_world) * inv_scale;
+    let dv_perp = dv_s - c_s_unit * dot(dv_s, c_s_unit);
+    let cos_s = dot(c_s_unit, d_s);
+    let perp_u_s = (dv_perp * cos_s) / d_s_len - c_s_unit * (dot(dv_perp, dv_perp) / (d_s_len * d_s_len));
+
     // 2. Millimeter-exact analytical sphere / triaxial-ellipsoid intersection
-    let hit = intersect_ray_planet_exact(o_s, d_s, r_ref, h_s, c_s_unit, o_s_len);
+    let hit = intersect_ray_planet_exact_ex(
+        o_s,
+        d_s,
+        r_ref,
+        h_s,
+        c_s_unit,
+        o_s_len,
+        perp_u_s,
+        use_pole_delta,
+    );
     let hit_valid = (hit.t_range.y > 0.0) && (hit.t_range.x >= 0.0);
 
     // Compute equirectangular UV & seam-free mipmap gradients in 100% uniform control flow BEFORE discard

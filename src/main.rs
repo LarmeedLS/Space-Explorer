@@ -6,6 +6,7 @@ mod camera;
 mod celestial;
 mod constellations;
 mod coords;
+mod debug_collisions;
 mod ephemeris;
 mod flight;
 mod gr;
@@ -61,11 +62,12 @@ use stars::{
 };
 use ui::{
     canopy_visor_ui_system, crosshair_hover_system, fade_startup_credits_toast_system,
-    hud_display_input_system, hud_display_update_system, setup_loading_screen, setup_ui,
-    setup_update_prompt_ui, settings_overlay_input_system, ship_flashlight_ui_system,
-    target_rolling_button_system, update_autopilot_banner_system, update_loading_screen_system,
-    update_prompt_ui_system, update_relativistic_gauges_system, update_settings_overlay_system,
-    update_ui_system, HudDisplayState, SettingsOverlayState, StartupLoadingTracker,
+    hud_display_input_system, hud_display_update_system, settings_overlay_input_system,
+    settings_overlay_interaction_system, setup_loading_screen, setup_ui, setup_update_prompt_ui,
+    ship_flashlight_ui_system, target_rolling_button_system, update_autopilot_banner_system,
+    update_loading_screen_system, update_prompt_ui_system, update_relativistic_gauges_system,
+    update_settings_overlay_system, update_ui_system, HudDisplayState, SettingsOverlayState,
+    StartupLoadingTracker,
 };
 use world::{
     canopy_visor_glass_system, configure_ship_materials_system, pulse_beacons_system,
@@ -180,6 +182,7 @@ fn main() {
     }
 
     let self_test_cfg = self_test::SelfTestConfig::from_env_and_args();
+    let collision_debug_cfg = debug_collisions::CollisionDebugConfig::from_env_and_args();
     let self_test_enabled = self_test_cfg.enabled;
     let headless_gpu = self_test_enabled && !self_test_cfg.visible;
     let initial_present_mode = if self_test_enabled {
@@ -379,6 +382,9 @@ fn main() {
         // Optional 3D Constellation Lines & Famous Star Labels overlay ([U] to cycle)
         .init_resource::<constellations::ConstellationOverlayState>()
         .init_gizmo_group::<constellations::ConstellationGizmoGroup>()
+        // Opt-in 3D Collision & Physical Boundary Debug Wireframes (`--debug-collisions` / [F10])
+        .insert_resource(collision_debug_cfg)
+        .init_gizmo_group::<debug_collisions::CollisionDebugGizmoGroup>()
         // Startup systems
         .add_systems(
             Startup,
@@ -391,6 +397,7 @@ fn main() {
                 setup_ui,
                 setup_navigation_ui,
                 constellations::setup_constellation_overlay,
+                debug_collisions::setup_collision_debug_gizmos,
                 setup_loading_screen,
                 setup_update_prompt_ui,
                 setup_camera,
@@ -434,6 +441,7 @@ fn main() {
             (
                 hud_display_input_system,
                 constellations::constellation_overlay_input_system,
+                debug_collisions::collision_debug_input_system,
                 ship_flashlight_input_system,
                 ship_flashlight_update_system,
                 ship_flashlight_ui_system,
@@ -460,6 +468,7 @@ fn main() {
                 configure_celestial_model_materials_system,
                 canopy_visor_ui_system,
                 target_rolling_button_system,
+                settings_overlay_interaction_system,
                 update_settings_overlay_system,
                 fade_startup_credits_toast_system,
                 audio_mute_toggle_system,
@@ -549,6 +558,7 @@ fn main() {
                 update_navigation_reticle_system,
                 crosshair_hover_system,
                 constellations::update_constellation_overlay_system,
+                debug_collisions::draw_collision_debug_wireframes_system,
             )
                 .chain()
                 .in_set(PostSimSet::Reticle),

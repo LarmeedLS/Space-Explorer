@@ -1300,7 +1300,9 @@ pub(crate) fn step_gravity_and_position_integration(
                         align_shuttle_to_surface(transform.rotation, world_surface_normal.as_vec3());
                 }
 
-                shuttle.current_grav_accel = 0.0;
+                // Preserve exact local surface gravitational acceleration for HUD & MFD telemetry
+                // while landed (includes GR Paczynski-Wiita and J2/triaxial surface gravity).
+                shuttle.current_grav_accel = start_grav_mag;
                 shuttle.current_proper_accel = 0.0;
                 shuttle.angular_velocity.x = 0.0;
                 shuttle.angular_velocity.z = 0.0;

@@ -293,7 +293,10 @@ pub fn celestial_optics_system(
         ),
         With<crate::flight::Shuttle>,
     >,
-    camera_query: Query<&Transform, (With<crate::camera::SpaceCamera>, Without<crate::flight::Shuttle>)>,
+    camera_query: Query<
+        (&Transform, &crate::camera::SpaceCamera),
+        Without<crate::flight::Shuttle>,
+    >,
     optics: Res<crate::relativity::RelativisticOpticsConfig>,
     config: Option<Res<crate::relativity::RelativisticConfig>>,
     visor: Res<CanopyVisorState>,
@@ -311,10 +314,17 @@ pub fn celestial_optics_system(
         .as_ref()
         .map(|cfg| cfg.c)
         .unwrap_or(crate::relativity::REAL_C);
-    let (has_camera, cam_pos, cam_fwd) = camera_query
+    let (has_camera, cam_pos, cam_fwd, cam_optical_zoom) = camera_query
         .get_single()
-        .map(|tf| (true, tf.translation, tf.forward().as_vec3()))
-        .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z));
+        .map(|(tf, cam)| {
+            (
+                true,
+                tf.translation,
+                tf.forward().as_vec3(),
+                (cam.optical_zoom as f64).max(1.0),
+            )
+        })
+        .unwrap_or((false, Vec3::ZERO, Vec3::NEG_Z, 1.0));
     let shuttle_rot = shuttle_tf_opt.map(|tf| tf.rotation).unwrap_or(Quat::IDENTITY);
     let ship_spots = spotlights.collect(shuttle_rot);
 
@@ -1087,7 +1097,7 @@ pub fn celestial_optics_system(
                 shuttle.position_residual,
             );
             let raw_dist_m = raw_rel.length().max(1.0);
-            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
                 body_kinematics(Some(entity), body_vel, raw_dist_m, use_full_body_frame);
             let raw_dist = raw_rel.length();
             let raw_dir = if raw_dist > 1e-6 {
@@ -1188,6 +1198,13 @@ pub fn celestial_optics_system(
                 DVec3::ZERO,
                 &all_occluders,
             );
+            let c_world_unit_f64 = (-ro_body_f64) / ro_body_f64.length().max(1.0);
+            let planet_pole_delta = crate::relativity::compute_boost_pole_delta(
+                c_world_unit_f64,
+                wigner_rot,
+                rel_rapidity,
+                optics.aberration_enabled && !is_landed,
+            );
             let new_u = PlanetRaytraceUniformData {
                 sun_dir_and_intensity: Vec4::new(sun_dir.x, sun_dir.y, sun_dir.z, sun_scale),
                 base_color_and_roughness: Vec4::new(
@@ -1257,6 +1274,7 @@ pub fn celestial_optics_system(
                     eff_body_gamma as f32,
                 ),
                 rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
+                center_delta_and_pole: planet_pole_delta,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 planet_mats,
@@ -1663,11 +1681,48 @@ pub fn celestial_optics_system(
                 is_landed,
             );
             let ro_f64 = cam_pos.as_dvec3() - (raw_rel + belly_shift);
+            let use_full_body_frame = parent_ent
+                .and_then(|e| parent_body_q.get(e).ok())
+                .and_then(|t| t.7)
+                .is_some();
+            let atmo_dist_f64 = ro_f64.length().max(1.0);
+            let (rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
+                body_kinematics(parent_ent, p_vel, atmo_dist_f64, use_full_body_frame);
+            let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
+                crate::relativity::body_rest_frame_spatial_offset(
+                    ro_f64,
+                    p_vel,
+                    use_full_body_frame,
+                    c,
+                )
+            } else {
+                (ro_f64, DVec3::ZERO, 1.0)
+            };
             let cam_dist_f64 = ro_f64.length().max(1.0);
+            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
-            // Hide far-field atmosphere shells whose total outer radius is < 2 px (~0.0018 rad),
-            // where the thin atmospheric limb is strictly sub-pixel (< 0.05 px) and adds zero visual detail.
-            if p_tf.scale.x > 2.0 && (r_atmo_f64 / cam_dist_f64) < 0.0018 {
+            // Evaluate the *apparent* angular radius (including SR aberration expansion when
+            // receding at high gamma and optical telephoto zoom) so atmospheres stay visible
+            // whenever the planet itself is visually resolved on screen, while still culling
+            // truly sub-pixel far-field shells (< 2 px ~ 0.0018 rad).
+            let apparent_alpha_rad = if optics.aberration_enabled
+                && !is_landed
+                && rel_rapidity.length_squared() > 1e-18
+            {
+                let c_pre_wigner = (wigner_rot.inverse() * c_unit_f64).normalize_or_zero();
+                let (_, alpha_prime) = crate::relativity::exact_penrose_bounding_cone(
+                    r_atmo_f64,
+                    cam_dist_f64,
+                    c_pre_wigner,
+                    rel_rapidity,
+                );
+                alpha_prime
+            } else {
+                (r_atmo_f64 / cam_dist_f64).min(1.0).asin()
+            };
+            let magnified_alpha_rad = apparent_alpha_rad * cam_optical_zoom;
+
+            if p_tf.scale.x > 2.0 && magnified_alpha_rad < 0.0018 {
                 if let Some(vis) = vis_opt {
                     if *vis != Visibility::Hidden {
                         commands.entity(atmo_ent).insert(Visibility::Hidden);
@@ -1690,28 +1745,9 @@ pub fn celestial_optics_system(
                 continue;
             }
 
-            let use_full_body_frame = parent_ent
-                .and_then(|e| parent_body_q.get(e).ok())
-                .and_then(|t| t.7)
-                .is_some();
-            let atmo_dist_f64 = ro_f64.length().max(1.0);
-            let (_rel_rapidity, wigner_rot, aber_rapidity, flight_dir, doppler_beta, doppler_gamma) =
-                body_kinematics(parent_ent, p_vel, atmo_dist_f64, use_full_body_frame);
-            let (ro_f64, eff_body_beta, eff_body_gamma) = if optics.aberration_enabled && !is_landed {
-                crate::relativity::body_rest_frame_spatial_offset(
-                    ro_f64,
-                    p_vel,
-                    use_full_body_frame,
-                    c,
-                )
-            } else {
-                (ro_f64, DVec3::ZERO, 1.0)
-            };
-            let cam_dist_f64 = ro_f64.length().max(1.0);
             let wigner_f32 = wigner_rot.as_quat().normalize();
             let h_planet_f64 = cam_dist_f64 - r_planet_f64;
             let h_atmo_f64 = cam_dist_f64 - r_atmo_f64;
-            let c_unit_f64 = (-ro_f64) / cam_dist_f64;
 
             let to_sol_rest = (-body_pos).normalize_or_zero();
             let sun_dir = if to_sol_rest.length_squared() < 1e-12 {
@@ -1738,6 +1774,13 @@ pub fn celestial_optics_system(
                 body_pos.length() / ASTRONOMICAL_UNIT,
             );
             let gpu_profile = crate::atmosphere::AtmosphereGpuProfile::from(atmo_cfg.profile);
+
+            let atmo_pole_delta = crate::relativity::compute_boost_pole_delta(
+                c_unit_f64,
+                wigner_rot,
+                rel_rapidity,
+                optics.aberration_enabled && !is_landed,
+            );
 
             // Rest-frame physical SI profile + LUTs — `atmosphere.wgsl` applies per-pixel CIE 1931 spectral Doppler.
             let new_u = AtmosphereUniformData {
@@ -1798,6 +1841,7 @@ pub fn celestial_optics_system(
                     eff_body_beta.z as f32,
                     eff_body_gamma as f32,
                 ),
+                center_delta_and_pole: atmo_pole_delta,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 atmo_mats,
@@ -2201,6 +2245,13 @@ pub fn earth_optics_system(
         &earth_occ_bodies,
     );
 
+    let earth_pole_delta = crate::relativity::compute_boost_pole_delta(
+        c_unit_f64,
+        earth_wigner_rot,
+        aber_rel_rapidity,
+        optics.aberration_enabled && !is_landed_on_terra,
+    );
+
     // 1. Update Earth Surface Shader
     if let Some(ref mut mats) = surface_mats {
         if mats.get(&surf_mat_handle.0).is_some() {
@@ -2300,6 +2351,7 @@ pub fn earth_optics_system(
                     earth_eff_beta.z as f32,
                     earth_eff_gamma as f32,
                 ),
+                center_delta_and_pole: earth_pole_delta,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 mats,
@@ -2389,6 +2441,7 @@ pub fn earth_optics_system(
                         earth_eff_beta.z as f32,
                         earth_eff_gamma as f32,
                     ),
+                    center_delta_and_pole: earth_pole_delta,
                 };
                 crate::raytrace::update_material_uniform_if_changed(
                     mats,

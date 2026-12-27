@@ -524,6 +524,105 @@ fn test_dynamic_texture_streaming_logic() {
 }
 
 #[test]
+fn test_effective_streaming_distance_aberration_and_zoom() {
+    use super::textures::effective_streaming_distance;
+
+    let earth_r = 6_371_000.0;
+    let (earth_promote, earth_demote) = calculate_streaming_distances(earth_r);
+    let dist_033_au = 0.33 * 149_597_870_700.0; // ~49.37M km >> earth_demote (~3.82M km)
+    let base_fov = 45.0_f64.to_radians();
+
+    // 1. At rest, 1x zoom at 0.33 AU looking straight at Terra: stays at raw distance (> demote -> 2K)
+    let d_rest = effective_streaming_distance(
+        dist_033_au,
+        DVec3::NEG_Z,
+        earth_r,
+        DVec3::ZERO,
+        true,
+        1.0,
+        Some(DVec3::NEG_Z),
+        base_fov,
+    );
+    assert!(
+        d_rest > earth_demote,
+        "At rest 0.33 AU must remain beyond demote threshold"
+    );
+
+    // 2. Receding from Terra along +Z at gamma = 5000 while looking BACK at Terra (-Z):
+    //    effective distance drops well below promote_dist so Terra stays at max GPU texture resolution.
+    let zeta = 5000.0_f64.acosh();
+    let d_receding_in_view = effective_streaming_distance(
+        dist_033_au,
+        DVec3::NEG_Z,
+        earth_r,
+        DVec3::Z * zeta,
+        true,
+        1.0,
+        Some(DVec3::NEG_Z),
+        base_fov,
+    );
+    assert!(
+        d_receding_in_view < earth_promote,
+        "Receding at gamma=5000 while looking at Terra must keep Terra promoted (eff_dist={:.1} m, promote={:.1} m)",
+        d_receding_in_view,
+        earth_promote
+    );
+
+    // 3. Optical telephoto zoom (500x) looking DIRECTLY at Mars/Terra promotes it to max texture resolution
+    let zoomed_fov = base_fov / 500.0;
+    let d_zoomed_in_view = effective_streaming_distance(
+        dist_033_au,
+        DVec3::NEG_Z,
+        earth_r,
+        DVec3::ZERO,
+        false,
+        500.0,
+        Some(DVec3::NEG_Z),
+        zoomed_fov,
+    );
+    assert!(
+        d_zoomed_in_view < earth_promote,
+        "500x optical zoom aimed at Terra must promote Terra (eff_dist={:.1} m, promote={:.1} m)",
+        d_zoomed_in_view,
+        earth_promote
+    );
+
+    // 4. Optical telephoto zoom (500x) aimed AWAY from Terra (e.g. zooming into Mars while Terra is behind):
+    //    MUST NOT promote Terra (stays at raw_dist > demote -> 2K, zero VRAM spike or stutter).
+    let d_zoomed_behind = effective_streaming_distance(
+        dist_033_au,
+        DVec3::NEG_Z,
+        earth_r,
+        DVec3::ZERO,
+        false,
+        500.0,
+        Some(DVec3::Z),
+        zoomed_fov,
+    );
+    assert_eq!(
+        d_zoomed_behind, dist_033_au,
+        "Off-screen body behind 500x zoomed camera must stay at raw distance (2K)"
+    );
+
+    // 5. Even 10 deg off-axis at 500x zoom (outside the narrow 0.09 deg telescope FOV) must stay 2K
+    let off_axis_dir = DVec3::new(10.0_f64.to_radians().sin(), 0.0, -10.0_f64.to_radians().cos());
+    let d_zoomed_off_axis = effective_streaming_distance(
+        dist_033_au,
+        off_axis_dir,
+        earth_r,
+        DVec3::ZERO,
+        false,
+        500.0,
+        Some(DVec3::NEG_Z),
+        zoomed_fov,
+    );
+    assert_eq!(
+        d_zoomed_off_axis, dist_033_au,
+        "Body outside narrow 500x telescope FOV must not promote"
+    );
+}
+
+#[test]
 fn test_calculate_streaming_distances_scaling() {
     // Test Earth: R = 6,371 km
     let (earth_p, earth_d) = calculate_streaming_distances(6_371_000.0);
@@ -2080,7 +2179,10 @@ fn test_step3_raytraced_sol_planets_ellipsoids_rings_and_atmospheres() {
         let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Missing shader {path}: {e}"));
         assert!(src.contains("space_explorer::relativity_ray"), "{path} must import relativity_ray");
         assert!(src.contains("space_explorer::spectral"), "{path} must import spectral");
-        assert!(src.contains("unaberrate_ray_from_rapidity"), "{path} must un-aberrate rays per pixel");
+        assert!(
+            src.contains("unaberrate_ray_from_rapidity") || src.contains("unaberrate_ray_with_pole_delta"),
+            "{path} must un-aberrate rays per pixel"
+        );
     }
 }
 

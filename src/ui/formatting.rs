@@ -24,13 +24,46 @@ pub fn format_autopilot_duration(seconds: f64) -> String {
 
 /// Compact proper-acceleration formatting for the predictive autopilot readout
 pub fn format_autopilot_accel(accel_m_s2: f64) -> String {
-    if accel_m_s2 >= 1_000_000.0 {
-        format!("{:.1} Mm/s²", accel_m_s2 / 1_000_000.0)
-    } else if accel_m_s2 >= 1_000.0 {
-        format!("{:.1} km/s²", accel_m_s2 / 1_000.0)
+    if accel_m_s2 >= 1.0e12 {
+        format!("{:.2} Tm/s²", accel_m_s2 / 1.0e12)
+    } else if accel_m_s2 >= 1.0e9 {
+        format!("{:.2} Gm/s²", accel_m_s2 / 1.0e9)
+    } else if accel_m_s2 >= 1.0e6 {
+        format!("{:.1} Mm/s²", accel_m_s2 / 1.0e6)
+    } else if accel_m_s2 >= 1.0e3 {
+        format!("{:.1} km/s²", accel_m_s2 / 1.0e3)
     } else {
         format!("{:.0} m/s²", accel_m_s2)
     }
+}
+
+/// Consistent SI-prefixed acceleration + g-force formatter (`[Number] [Prefix][unit]`)
+/// used across Full HUD `ACCEL`, `GRAVITY`, `TIDAL`, and F9 MFD telemetry.
+pub fn format_accel_with_g(a: f64) -> String {
+    let g = a / 9.80665;
+    let a_str = if a >= 1.0e12 {
+        format!("{:.2} Tm/s²", a / 1.0e12)
+    } else if a >= 1.0e9 {
+        format!("{:.2} Gm/s²", a / 1.0e9)
+    } else if a >= 1.0e6 {
+        format!("{:.1} Mm/s²", a / 1.0e6)
+    } else if a >= 1.0e3 {
+        format!("{:.1} km/s²", a / 1.0e3)
+    } else {
+        format!("{:.2} m/s²", a)
+    };
+    let g_str = if g >= 1.0e12 {
+        format!("{:.2} Tg", g / 1.0e12)
+    } else if g >= 1.0e9 {
+        format!("{:.2} Gg", g / 1.0e9)
+    } else if g >= 1.0e6 {
+        format!("{:.2} Mg", g / 1.0e6)
+    } else if g >= 1.0e3 {
+        format!("{:.1} kg", g / 1.0e3)
+    } else {
+        format!("{:.2} g", g)
+    };
+    format!("{} ({})", a_str, g_str)
 }
 
 

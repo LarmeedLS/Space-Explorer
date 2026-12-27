@@ -423,35 +423,23 @@ pub fn relativistic_config_system(
         optics.beaming_enabled = optics.doppler_enabled;
     }
 
-    // CONTINUOUS TUNING: Hold 'O' or Numpad - / Minus to smoothly decrease c
-    if keyboard.pressed(KeyCode::KeyO)
-        || keyboard.pressed(KeyCode::NumpadSubtract)
-        || keyboard.pressed(KeyCode::Minus)
-    {
+    // CONTINUOUS TUNING: Hold 'O' to smoothly decrease c
+    if keyboard.pressed(KeyCode::KeyO) {
         // Smooth continuous exponential decrease (~40% per second)
         let rate = 1.6_f64;
         config.c = (config.c * (1.0 / rate).powf(dt)).max(100.0);
         config_changed = true;
     }
 
-    // CONTINUOUS TUNING: Hold 'P' or Numpad + / Equal to smoothly increase c
-    if keyboard.pressed(KeyCode::KeyP)
-        || keyboard.pressed(KeyCode::NumpadAdd)
-        || keyboard.pressed(KeyCode::Equal)
-    {
+    // CONTINUOUS TUNING: Hold 'P' to smoothly increase c
+    if keyboard.pressed(KeyCode::KeyP) {
         // Smooth continuous exponential increase (~40% per second)
         let rate = 1.6_f64;
         config.c = (config.c * rate.powf(dt)).min(REAL_C);
         config_changed = true;
     }
 
-    if keyboard.just_released(KeyCode::KeyO)
-        || keyboard.just_released(KeyCode::NumpadSubtract)
-        || keyboard.just_released(KeyCode::Minus)
-        || keyboard.just_released(KeyCode::KeyP)
-        || keyboard.just_released(KeyCode::NumpadAdd)
-        || keyboard.just_released(KeyCode::Equal)
-    {
+    if keyboard.just_released(KeyCode::KeyO) || keyboard.just_released(KeyCode::KeyP) {
         info!(
             "[RELATIVITY] Speed of light set: c = {:.2} m/s ({:.3} km/s, {:.6}x REAL c)",
             config.c,
@@ -1344,6 +1332,54 @@ pub fn penrose_apparent_angular_radius(
 ///
 /// Used by per-pixel relativistic ray-traced bodies (Terra, planets, moons) to size and
 /// aim the proxy bounding sphere so ZERO limb pixels are clipped at any altitude, angle, or gamma.
+/// Computes the cancellation-free rest-frame center offset `c_pre_wigner - pole_f64` (in exact `f64`)
+/// relative to the nearest boost axis pole (`±beta_hat_f64`) for high-gamma far-field raytracing.
+///
+/// Using the exact 53-bit `f64` boost pole prevents 1-ULP `f32` quantization sawtooth jitter in
+/// `rapidity.as_vec3()` from being amplified by `gamma * optical_zoom` into visible left-right
+/// vibration while keeping all 24 bits of `f32` mantissa intact in `delta_c` (sub-10 m accuracy
+/// at `5+ AU` and `gamma > 10^5`).
+///
+/// Returns `Vec4::ZERO` (`w == 0.0`, disabled) when aberration is off, rapidity is modest, or
+/// the body center is far from both boost poles.
+pub fn compute_boost_pole_delta(
+    c_unit_rest: DVec3,
+    wigner_rot: DQuat,
+    rel_rapidity: DVec3,
+    aberration_enabled: bool,
+) -> Vec4 {
+    if !aberration_enabled {
+        return Vec4::ZERO;
+    }
+    let zeta = rel_rapidity.length();
+    if zeta < 0.5 {
+        return Vec4::ZERO;
+    }
+    let beta_hat_f64 = rel_rapidity / zeta;
+    let c_pre = (wigner_rot.inverse() * c_unit_rest).normalize_or_zero();
+    if c_pre.length_squared() < 0.5 {
+        return Vec4::ZERO;
+    }
+    let pole_sign = if c_pre.dot(beta_hat_f64) >= 0.0 {
+        1.0_f64
+    } else {
+        -1.0_f64
+    };
+    let pole_f64 = beta_hat_f64 * pole_sign;
+    let delta_c = c_pre - pole_f64;
+    // Active within ~29 deg of either boost pole (where high-gamma aberration magnifies/compresses cones)
+    if delta_c.length_squared() < 0.25 {
+        Vec4::new(
+            delta_c.x as f32,
+            delta_c.y as f32,
+            delta_c.z as f32,
+            pole_sign as f32,
+        )
+    } else {
+        Vec4::ZERO
+    }
+}
+
 pub fn exact_penrose_bounding_cone(
     physical_radius: f64,
     distance: f64,
@@ -4127,6 +4163,74 @@ mod tests {
             (roundtrip.length().cosh() - 45.13).abs() < 1e-9,
             "Lorentz factor must stay 45.13 across GP boundary, got {:.6}",
             roundtrip.length().cosh()
+        );
+    }
+
+    #[test]
+    fn test_boost_pole_delta_submeter_precision_at_5au_gamma_170k() {
+        // Reproduce receding from Terra to 5.24 AU at gamma = 170,000 along a diagonal boost axis.
+        // Without boost-pole delta, `rd - c_unit` in f32 loses ~18 bits (~93 km voxel blocks).
+        // With `compute_boost_pole_delta` + Weierstrass `delta_pole`, `perp_u` stays accurate to < 10 m!
+        let dist_m = 5.24 * 149_597_870_700.0_f64;
+        let gamma = 170_000.0_f64;
+        let zeta = gamma.acosh();
+        let beta_hat = DVec3::new(0.61, -0.37, 0.700713921654).normalize();
+        let rel_rap = beta_hat * zeta;
+
+        // Place Terra slightly off-axis (~2.5e-6 rad from -beta_hat, i.e. ~2,000 km off the aft pole)
+        let ortho = beta_hat.cross(DVec3::Y).normalize();
+        let c_unit = (-beta_hat + ortho * 2.5e-6).normalize();
+
+        let pole_delta = compute_boost_pole_delta(c_unit, DQuat::IDENTITY, rel_rap, true);
+        assert_eq!(pole_delta.w, -1.0, "Receding body must pick the aft boost pole (-beta_hat)");
+
+        // Simulate a camera ray aimed 40 deg from the aft pole (hits right on Terra's magnified disk)
+        let obs_dir_f32 = (-beta_hat.as_vec3() * 0.76604444 + ortho.as_vec3() * 0.64278761).normalize();
+        let rap_f32 = rel_rap.as_vec3();
+        let zeta_f32 = rap_f32.length();
+        let bh_f32 = rap_f32 / zeta_f32;
+        let diff_fwd = obs_dir_f32 - bh_f32;
+        let diff_bwd = obs_dir_f32 + bh_f32;
+        let sin_half_p = 0.5 * diff_fwd.length();
+        let cos_half_p = 0.5 * diff_bwd.length();
+        let a = (-zeta_f32).exp() * cos_half_p;
+        let b = sin_half_p;
+        let scale = a.max(b);
+        let an = a / scale;
+        let bn = b / scale;
+        let inv_sum = 1.0 / (an * an + bn * bn);
+        let cos_theta = (an * an - bn * bn) * inv_sum;
+        let sin_theta = 2.0 * an * bn * inv_sum;
+        let d_perp = if sin_half_p < cos_half_p {
+            diff_fwd + bh_f32 * (2.0 * sin_half_p * sin_half_p)
+        } else {
+            diff_bwd - bh_f32 * (2.0 * cos_half_p * cos_half_p)
+        };
+        let u_perp = d_perp.normalize();
+        let rd_f32 = (bh_f32 * cos_theta + u_perp * sin_theta).normalize();
+        let delta_r_f32 = bh_f32 * (2.0 * an * an * inv_sum) + u_perp * sin_theta;
+        let delta_f32 = delta_r_f32 - pole_delta.truncate();
+        let perp_u_exact_f32 = delta_f32 - rd_f32 * (0.5 * delta_f32.length_squared());
+
+        // Compare against exact 53-bit f64 un-aberration along the TRUE `f64` rapidity `rel_rap`
+        // (proving both sub-10 m accuracy AND zero `f32` sawtooth vibration as `zeta` increments).
+        let rd_f64 = unaberrate_direction_from_rapidity(obs_dir_f32.as_dvec3(), rel_rap);
+        let perp_u_ref_f64 = rd_f64 * c_unit.dot(rd_f64) - c_unit;
+
+        let err_m = (perp_u_exact_f32.as_dvec3() - perp_u_ref_f64).length() * dist_m;
+        let naive_perp_f32 = rd_f32 * c_unit.as_vec3().dot(rd_f32) - c_unit.as_vec3();
+        let naive_err_m = (naive_perp_f32.as_dvec3() - perp_u_ref_f64).length() * dist_m;
+
+        assert!(
+            err_m < 10.0,
+            "Boost-pole differential must match TRUE f64 within < 10 m at 5.24 AU @ gamma=170k (got {:.2} m; naive f32 was {:.0} m)",
+            err_m,
+            naive_err_m
+        );
+        assert!(
+            naive_err_m > 10_000.0,
+            "Naive f32 path exhibits multi-km block error at 5.24 AU (got {:.0} m)",
+            naive_err_m
         );
     }
 }

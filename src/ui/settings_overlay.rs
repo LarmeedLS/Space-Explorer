@@ -1,13 +1,18 @@
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, PrimaryWindow};
 use crate::coords::UniversalPosition;
 use crate::flight::{Shuttle, SimulationPause};
 use crate::relativity::{RelativisticConfig, RelativisticState};
 
-use super::formatting::{format_number_with_commas_2, format_time_scale};
+use super::formatting::{format_accel_with_g, format_number_with_commas_2, format_time_scale};
 use super::{
-    set_text_if_changed, HudDisplayState, SettingsOverlayRoot, SettingsOverlayState,
-    SettingsOverlayTelemetryText, TargetNextButton, TargetPrevButton,
+    set_text_if_changed, CollisionDebugToggleButton, CollisionDebugToggleButtonText,
+    CollisionLegendPanel, CollisionLegendToggleButton, CollisionLegendToggleButtonText,
+    HudDisplayState, SettingsOverlayRegionText, SettingsOverlayRoot, SettingsOverlayScrollArea,
+    SettingsOverlayState, SettingsOverlayTelemetryText, SettingsScrollArrowDown,
+    SettingsScrollArrowUp, SettingsScrollThumb, SettingsScrollbarTrack, TargetNextButton,
+    TargetPrevButton,
 };
 
 /// Listens for F9 to toggle the Cockpit MFD Settings & Help Overlay, and Escape to dismiss.
@@ -57,15 +62,39 @@ pub fn update_settings_overlay_system(
         Option<Res<crate::celestial::TextureQualityConfig>>,
         Option<Res<crate::constellations::ConstellationOverlayState>>,
     ),
-    texture_streaming: Option<Res<crate::celestial::DynamicTextureStreamingConfig>>,
-    ram_cache: Option<Res<crate::celestial::PlanetTextureRamCache>>,
+    (texture_streaming, ram_cache, collision_debug): (
+        Option<Res<crate::celestial::DynamicTextureStreamingConfig>>,
+        Option<Res<crate::celestial::PlanetTextureRamCache>>,
+        Option<Res<crate::debug_collisions::CollisionDebugConfig>>,
+    ),
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut root_query: Query<&mut Node, With<SettingsOverlayRoot>>,
-    mut telemetry_query: Query<&mut Text, With<SettingsOverlayTelemetryText>>,
+    mut root_query: Query<&mut Node, (With<SettingsOverlayRoot>, Without<CollisionLegendPanel>)>,
+    mut legend_panel_query: Query<
+        &mut Node,
+        (With<CollisionLegendPanel>, Without<SettingsOverlayRoot>),
+    >,
+    mut telemetry_query: Query<
+        &mut Text,
+        (With<SettingsOverlayTelemetryText>, Without<SettingsOverlayRegionText>),
+    >,
+    mut region_query: Query<
+        &mut Text,
+        (With<SettingsOverlayRegionText>, Without<SettingsOverlayTelemetryText>),
+    >,
 ) {
-    // 1. Sync overlay modal backdrop visibility
+    // 1. Sync overlay modal backdrop and optional side Color Legend visibility
     for mut node in root_query.iter_mut() {
         let target_display = if overlay.visible {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != target_display {
+            node.display = target_display;
+        }
+    }
+    for mut node in legend_panel_query.iter_mut() {
+        let target_display = if overlay.visible && overlay.show_collision_legend {
             Display::Flex
         } else {
             Display::None
@@ -79,7 +108,7 @@ pub fn update_settings_overlay_system(
         return;
     }
 
-    let Ok((shuttle, rel_state, _upos)) = shuttle_query.get_single() else {
+    let Ok((shuttle, rel_state, upos)) = shuttle_query.get_single() else {
         return;
     };
     let Ok(window) = windows.get_single() else {
@@ -92,7 +121,15 @@ pub fn update_settings_overlay_system(
         "NONE (Press T/Y)"
     };
 
-    let universe_str = format!("{} [More Star Systems Planned]", crate::celestial::ACTIVE_SECTOR_LABEL);
+    let space_region = crate::radar::describe_space_region(upos.0);
+    for mut region_text in region_query.iter_mut() {
+        set_text_if_changed(&mut region_text, format!("REGION: {}", space_region));
+    }
+    let collision_debug_str = if collision_debug.as_ref().map_or(false, |d| d.enabled) {
+        "ENABLED (F10)"
+    } else {
+        "DISABLED (F10)"
+    };
 
     let c_str = if (config.c - crate::relativity::REAL_C).abs() < 1.0 {
         format!("{} m/s [REAL VACUUM c]", format_number_with_commas_2(config.c))
@@ -210,13 +247,14 @@ pub fn update_settings_overlay_system(
     };
 
     let grav_mag = shuttle.current_grav_accel;
-    let grav_g = grav_mag / 9.80665;
-    let grav_str = if grav_mag >= 1_000_000.0 {
-        format!("{:.1}M m/s² ({:.2}M g)", grav_mag / 1_000_000.0, grav_g / 1_000_000.0)
-    } else if grav_mag >= 1_000.0 {
-        format!("{:.1} km/s² ({:.1} g)", grav_mag / 1_000.0, grav_g)
+    let grav_str = if shuttle.landed_body.is_some() {
+        if grav_mag >= 0.01 {
+            format!("{} [SURFACE]", format_accel_with_g(grav_mag))
+        } else {
+            format!("{:.4} m/s² ({:.4} g) [SURFACE]", grav_mag, grav_mag / 9.80665)
+        }
     } else if grav_mag >= 0.01 {
-        format!("{:.2} m/s² ({:.2} g)", grav_mag, grav_g)
+        format_accel_with_g(grav_mag)
     } else {
         "0.00 m/s² [ZERO-G / FREE-FALL]".to_string()
     };
@@ -225,7 +263,7 @@ pub fn update_settings_overlay_system(
         set_text_if_changed(
             &mut text,
             format!(
-                "ACTIVE UNIVERSE:     {}\n\
+                "SPACE REGION:         {}\n\
                  SPEED OF LIGHT (c):   {}\n\
                  SHIP SPEED (v):       {} m/s ({:.2} km/s)\n\
                  VELOCITY RATIO (β):   {:.4}c ({:.2}% c)\n\
@@ -252,10 +290,11 @@ pub fn update_settings_overlay_system(
                  NAVIGATION LOCK:      {}\n\
                  BOW FLOODLIGHTS:      {}\n\
                  CONSTELLATION CHART:  {}\n\
+                 COLLISION DEBUG:      {}\n\
                  HUD DISPLAY MODE:     {}\n\
                  AUDIO SOUNDTRACK:     {}\n\
                  DISPLAY REFRESH:      {}",
-                universe_str,
+                space_region,
                 c_str,
                 format_number_with_commas_2(rel_state.velocity.length()),
                 rel_state.velocity.length() / 1_000.0,
@@ -282,11 +321,346 @@ pub fn update_settings_overlay_system(
                 target_name,
                 format!("{} (B)", flashlight_state.as_ref().map_or("OFF", |f| f.mode.label())),
                 constellation_state.as_ref().map_or("OFF (Press U)", |c| c.mode.label()),
+                collision_debug_str,
                 format!("{} (I / Shift+I / Ctrl+I)", hud_state.as_ref().map_or("MINIMAL", |h| h.mode.label())),
                 audio_str,
                 vsync_str,
             ),
         );
+    }
+}
+
+/// Bundled scrollbar visual queries for the F9 MFD columns (track visibility, thumb geometry, arrows).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SettingsScrollbarQueries<'w, 's> {
+    pub tracks: Query<
+        'w,
+        's,
+        (&'static SettingsScrollbarTrack, &'static mut Node),
+        (Without<SettingsScrollThumb>, Without<SettingsOverlayScrollArea>),
+    >,
+    pub thumbs: Query<
+        'w,
+        's,
+        (&'static SettingsScrollThumb, &'static mut Node),
+        (Without<SettingsScrollbarTrack>, Without<SettingsOverlayScrollArea>),
+    >,
+    pub arrows_up: Query<
+        'w,
+        's,
+        (
+            &'static SettingsScrollArrowUp,
+            &'static Interaction,
+            &'static mut TextColor,
+        ),
+        Without<SettingsScrollArrowDown>,
+    >,
+    pub arrows_down: Query<
+        'w,
+        's,
+        (
+            &'static SettingsScrollArrowDown,
+            &'static Interaction,
+            &'static mut TextColor,
+        ),
+        Without<SettingsScrollArrowUp>,
+    >,
+}
+
+/// Handles scrolling (mouse wheel + Up/Down/PageUp/PageDown/Home/End + scrollbar arrows)
+/// inside the F9 MFD columns, updates visual scrollbar tracks/thumbs/arrows, and handles
+/// clicking the Collision Debug & Color Legend toggle buttons.
+pub fn settings_overlay_interaction_system(
+    time: Res<Time>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut mouse_wheel: EventReader<MouseWheel>,
+    mut overlay: ResMut<SettingsOverlayState>,
+    mut collision_debug: Option<ResMut<crate::debug_collisions::CollisionDebugConfig>>,
+    mut scroll_query: Query<
+        (
+            &SettingsOverlayScrollArea,
+            &mut ScrollPosition,
+            &ComputedNode,
+            &Interaction,
+            &Children,
+        ),
+        (Without<SettingsScrollbarTrack>, Without<SettingsScrollThumb>),
+    >,
+    child_nodes: Query<&ComputedNode, Without<SettingsOverlayScrollArea>>,
+    mut scrollbars: SettingsScrollbarQueries,
+    mut debug_btn_query: Query<
+        (&Interaction, &mut BackgroundColor, &mut BorderColor),
+        (With<CollisionDebugToggleButton>, Without<CollisionLegendToggleButton>),
+    >,
+    mut legend_btn_query: Query<
+        (&Interaction, &mut BackgroundColor, &mut BorderColor),
+        (With<CollisionLegendToggleButton>, Without<CollisionDebugToggleButton>),
+    >,
+    mut debug_btn_text_query: Query<
+        &mut Text,
+        (With<CollisionDebugToggleButtonText>, Without<CollisionLegendToggleButtonText>),
+    >,
+    mut legend_btn_text_query: Query<
+        &mut Text,
+        (With<CollisionLegendToggleButtonText>, Without<CollisionDebugToggleButtonText>),
+    >,
+    mut prev_debug_pressed: Local<bool>,
+    mut prev_legend_pressed: Local<bool>,
+) {
+    if !overlay.visible {
+        // Drain any stale scroll events while closed so opening F9 never jumps unexpectedly
+        mouse_wheel.clear();
+        *prev_debug_pressed = false;
+        *prev_legend_pressed = false;
+        return;
+    }
+
+    // 1. Collect vertical scroll input (mouse wheel + Up/Down/PageUp/PageDown/Home/End + arrow buttons)
+    let mut wheel_px = 0.0f32;
+    for ev in mouse_wheel.read() {
+        match ev.unit {
+            MouseScrollUnit::Line => wheel_px -= ev.y * 34.0,
+            MouseScrollUnit::Pixel => wheel_px -= ev.y,
+        }
+    }
+
+    let dt = time.delta_secs().min(0.05);
+    let mut key_px = 0.0f32;
+    if keyboard.pressed(KeyCode::ArrowDown) {
+        key_px += 340.0 * dt;
+    }
+    if keyboard.pressed(KeyCode::ArrowUp) {
+        key_px -= 340.0 * dt;
+    }
+    if keyboard.just_pressed(KeyCode::PageDown) {
+        key_px += 220.0;
+    }
+    if keyboard.just_pressed(KeyCode::PageUp) {
+        key_px -= 220.0;
+    }
+    let jump_home = keyboard.just_pressed(KeyCode::Home);
+    let jump_end = keyboard.just_pressed(KeyCode::End);
+
+    // Per-column click/hold on the visual scrollbar up/down arrows
+    let mut arrow_btn_delta = [0.0f32; 4];
+    for (arrow, inter, _) in scrollbars.arrows_up.iter() {
+        if *inter == Interaction::Pressed && (arrow.0 as usize) < arrow_btn_delta.len() {
+            arrow_btn_delta[arrow.0 as usize] -= 340.0 * dt;
+        }
+    }
+    for (arrow, inter, _) in scrollbars.arrows_down.iter() {
+        if *inter == Interaction::Pressed && (arrow.0 as usize) < arrow_btn_delta.len() {
+            arrow_btn_delta[arrow.0 as usize] += 340.0 * dt;
+        }
+    }
+
+    let total_delta_px = wheel_px + key_px;
+    let any_hovered = scroll_query
+        .iter()
+        .any(|(_, _, _, inter, _)| matches!(*inter, Interaction::Hovered | Interaction::Pressed));
+
+    // Per-column scroll bar metrics: (can_scroll, can_up, can_down, thumb_top_pct, thumb_height_pct)
+    let mut bar_metrics = [(false, false, false, 0.0f32, 100.0f32); 4];
+
+    for (area, mut scroll_pos, computed, inter, children) in scroll_query.iter_mut() {
+        let id = area.0 as usize;
+        let content_h: f32 = children
+            .iter()
+            .filter_map(|&c| child_nodes.get(c).ok().map(|n| n.size().y))
+            .sum();
+        let viewport_h = computed.size().y;
+        let max_y = ((content_h - viewport_h) * computed.inverse_scale_factor()).max(0.0);
+        let targeted = !any_hovered || matches!(*inter, Interaction::Hovered | Interaction::Pressed);
+        let btn_px = if id < arrow_btn_delta.len() {
+            arrow_btn_delta[id]
+        } else {
+            0.0
+        };
+        if targeted {
+            if jump_home {
+                scroll_pos.offset_y = 0.0;
+            } else if jump_end {
+                scroll_pos.offset_y = max_y;
+            } else if (total_delta_px + btn_px).abs() > 0.0 {
+                scroll_pos.offset_y = (scroll_pos.offset_y + total_delta_px + btn_px).clamp(0.0, max_y);
+            } else if scroll_pos.offset_y > max_y {
+                scroll_pos.offset_y = max_y;
+            }
+        } else if btn_px.abs() > 0.0 {
+            scroll_pos.offset_y = (scroll_pos.offset_y + btn_px).clamp(0.0, max_y);
+        } else if scroll_pos.offset_y > max_y {
+            scroll_pos.offset_y = max_y;
+        }
+
+        if id < bar_metrics.len() {
+            let can_scroll = max_y > 1.0 && viewport_h > 1.0 && content_h > viewport_h;
+            let can_up = can_scroll && scroll_pos.offset_y > 1.5;
+            let can_down = can_scroll && scroll_pos.offset_y < (max_y - 1.5);
+            let thumb_frac = if can_scroll {
+                (viewport_h / content_h.max(1.0)).clamp(0.14, 0.92)
+            } else {
+                1.0
+            };
+            let scroll_frac = if can_scroll {
+                (scroll_pos.offset_y / max_y).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let top_pct = scroll_frac * (1.0 - thumb_frac) * 100.0;
+            let height_pct = thumb_frac * 100.0;
+            bar_metrics[id] = (can_scroll, can_up, can_down, top_pct, height_pct);
+        }
+    }
+
+    // Sync visual scrollbar tracks, sliding thumbs, and directional up/down arrows
+    for (track, mut node) in scrollbars.tracks.iter_mut() {
+        let id = track.0 as usize;
+        let desired = if id < bar_metrics.len() && bar_metrics[id].0 {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != desired {
+            node.display = desired;
+        }
+    }
+    for (thumb, mut node) in scrollbars.thumbs.iter_mut() {
+        let id = thumb.0 as usize;
+        if id < bar_metrics.len() && bar_metrics[id].0 {
+            let new_top = Val::Percent(bar_metrics[id].3);
+            let new_height = Val::Percent(bar_metrics[id].4);
+            if node.top != new_top {
+                node.top = new_top;
+            }
+            if node.height != new_height {
+                node.height = new_height;
+            }
+        }
+    }
+    for (arrow, inter, mut color) in scrollbars.arrows_up.iter_mut() {
+        let id = arrow.0 as usize;
+        let can_up = id < bar_metrics.len() && bar_metrics[id].1;
+        let desired = if !can_up {
+            Color::srgba(0.25, 0.42, 0.58, 0.35)
+        } else if matches!(*inter, Interaction::Hovered | Interaction::Pressed) {
+            Color::srgb(1.0, 0.90, 0.35)
+        } else {
+            Color::srgb(0.35, 0.92, 1.0)
+        };
+        if color.0 != desired {
+            color.0 = desired;
+        }
+    }
+    for (arrow, inter, mut color) in scrollbars.arrows_down.iter_mut() {
+        let id = arrow.0 as usize;
+        let can_down = id < bar_metrics.len() && bar_metrics[id].2;
+        let desired = if !can_down {
+            Color::srgba(0.25, 0.42, 0.58, 0.35)
+        } else if matches!(*inter, Interaction::Hovered | Interaction::Pressed) {
+            Color::srgb(1.0, 0.95, 0.45)
+        } else {
+            Color::srgb(1.0, 0.80, 0.30)
+        };
+        if color.0 != desired {
+            color.0 = desired;
+        }
+    }
+
+    // 2. Interactive Collision Debug Toggle Button (mirrors F10)
+    let mut debug_enabled = collision_debug.as_ref().map_or(false, |d| d.enabled);
+    for (interaction, mut bg, mut border) in debug_btn_query.iter_mut() {
+        let is_pressed = *interaction == Interaction::Pressed;
+        if is_pressed && !*prev_debug_pressed {
+            if let Some(ref mut cfg) = collision_debug {
+                cfg.enabled = !cfg.enabled;
+                debug_enabled = cfg.enabled;
+                info!(
+                    "[DEBUG] Collision wireframes: {} (F9 Menu Button)",
+                    if debug_enabled { "ENABLED" } else { "DISABLED" }
+                );
+            }
+        }
+        *prev_debug_pressed = is_pressed;
+
+        match *interaction {
+            Interaction::Pressed => {
+                *bg = BackgroundColor(Color::srgba(0.10, 0.42, 0.56, 0.95));
+                *border = BorderColor(Color::srgb(1.0, 0.9, 0.3));
+            }
+            Interaction::Hovered => {
+                *bg = if debug_enabled {
+                    BackgroundColor(Color::srgba(0.08, 0.34, 0.30, 0.92))
+                } else {
+                    BackgroundColor(Color::srgba(0.08, 0.24, 0.38, 0.90))
+                };
+                *border = BorderColor(Color::srgb(0.45, 0.95, 1.0));
+            }
+            Interaction::None => {
+                *bg = if debug_enabled {
+                    BackgroundColor(Color::srgba(0.05, 0.26, 0.22, 0.85))
+                } else {
+                    BackgroundColor(Color::srgba(0.04, 0.12, 0.20, 0.80))
+                };
+                *border = if debug_enabled {
+                    BorderColor(Color::srgb(0.25, 0.95, 0.65))
+                } else {
+                    BorderColor(Color::srgb(0.25, 0.65, 0.85))
+                };
+            }
+        }
+    }
+    for mut text in debug_btn_text_query.iter_mut() {
+        let label = if debug_enabled {
+            "COLLISION DEBUG: ON  [F10]"
+        } else {
+            "COLLISION DEBUG: OFF [F10]"
+        };
+        set_text_if_changed(&mut text, label.to_string());
+    }
+
+    // 3. Interactive Color Legend Side Panel Toggle Button
+    for (interaction, mut bg, mut border) in legend_btn_query.iter_mut() {
+        let is_pressed = *interaction == Interaction::Pressed;
+        if is_pressed && !*prev_legend_pressed {
+            overlay.show_collision_legend = !overlay.show_collision_legend;
+        }
+        *prev_legend_pressed = is_pressed;
+
+        let open = overlay.show_collision_legend;
+        match *interaction {
+            Interaction::Pressed => {
+                *bg = BackgroundColor(Color::srgba(0.10, 0.42, 0.56, 0.95));
+                *border = BorderColor(Color::srgb(1.0, 0.9, 0.3));
+            }
+            Interaction::Hovered => {
+                *bg = if open {
+                    BackgroundColor(Color::srgba(0.10, 0.30, 0.48, 0.92))
+                } else {
+                    BackgroundColor(Color::srgba(0.08, 0.24, 0.38, 0.90))
+                };
+                *border = BorderColor(Color::srgb(0.45, 0.95, 1.0));
+            }
+            Interaction::None => {
+                *bg = if open {
+                    BackgroundColor(Color::srgba(0.06, 0.22, 0.36, 0.88))
+                } else {
+                    BackgroundColor(Color::srgba(0.04, 0.12, 0.20, 0.80))
+                };
+                *border = if open {
+                    BorderColor(Color::srgb(0.40, 0.95, 1.0))
+                } else {
+                    BorderColor(Color::srgb(0.35, 0.78, 1.0))
+                };
+            }
+        }
+    }
+    for mut text in legend_btn_text_query.iter_mut() {
+        let label = if overlay.show_collision_legend {
+            "HIDE LEGEND ◂"
+        } else {
+            "COLOR LEGEND ▸"
+        };
+        set_text_if_changed(&mut text, label.to_string());
     }
 }
 

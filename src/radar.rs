@@ -536,6 +536,59 @@ fn draw_offscreen_arrow(buf: &mut [u8], rim_x: f32, rim_y: f32, phi: f32, color:
     put_pixel(buf, rim_x.round() as i32, rim_y.round() as i32, pip_color);
 }
 
+/// Returns a human-readable galactic or solar-system region name for the given universal position.
+/// Matches the orbital radar scale tiers while also recognizing deep-space compact-object vicinities.
+pub fn describe_space_region(ship_pos_m: DVec3) -> &'static str {
+    let ly = crate::navigation::LIGHT_YEAR_METERS;
+
+    let rxj_pos = crate::ephemeris::icrs_j2000_to_bevy_position(284.14754, -37.90994, 401.17 * ly);
+    if ship_pos_m.distance(rxj_pos) <= 15.0 * ly {
+        return "NEUTRON STAR VICINITY (RX J1856)";
+    }
+
+    let gaia_pos = crate::ephemeris::icrs_j2000_to_bevy_position(262.17121, -0.58097, 1_558.0 * ly);
+    if ship_pos_m.distance(gaia_pos) <= 25.0 * ly {
+        return "BLACK HOLE VICINITY (GAIA BH1)";
+    }
+
+    let sgra_pos = crate::stars::sgra_universal_position_m();
+    let dist_sgra = ship_pos_m.distance(sgra_pos);
+    if dist_sgra <= 50.0 * ly {
+        return "GALACTIC CENTER (SAGITTARIUS A*)";
+    }
+    if dist_sgra <= 3_000.0 * ly {
+        return "GALACTIC BULGE / CORE";
+    }
+
+    let dist_sol_m = ship_pos_m.length();
+    let dist_au = dist_sol_m / ASTRONOMICAL_UNIT;
+    if dist_au <= 1.8 {
+        "INNER SOLAR SYSTEM (TERRESTRIAL)"
+    } else if dist_au <= 3.8 {
+        "ASTEROID BELT (CERES)"
+    } else if dist_au <= 7.5 {
+        "JOVIAN SYSTEM (JUPITER)"
+    } else if dist_au <= 14.5 {
+        "SATURNIAN SYSTEM (SATURN)"
+    } else if dist_au <= 24.0 {
+        "URANIAN SYSTEM (URANUS)"
+    } else if dist_au <= 35.0 {
+        "NEPTUNIAN SYSTEM (NEPTUNE)"
+    } else if dist_au <= 60.0 {
+        "KUIPER BELT (PLUTO/HAUMEA)"
+    } else if dist_au <= 110.0 {
+        "SCATTERED DISC (ERIS)"
+    } else if dist_au <= 2_000.0 {
+        "TRANS-NEPTUNIAN SPACE"
+    } else if dist_sol_m < ly {
+        "OORT CLOUD"
+    } else if dist_sol_m < 15_000.0 * ly {
+        "INTERSTELLAR SPACE (MILKY WAY)"
+    } else {
+        "DEEP MILKY WAY / OUTER GALAXY"
+    }
+}
+
 /// Primary system updating the Orbital Radar Map:
 /// - Handles [N] visibility toggle and [Shift+N] / [Ctrl+N] Target Focus Zoom toggle
 /// - Automatic zoom: ShipAuto tracks ship distance, TargetFocus scales strictly to target distance
@@ -553,7 +606,10 @@ pub fn update_orbital_radar_system(
     all_targets_query: Query<(Entity, &NavTarget, &UniversalPosition)>,
     orbiting_bodies_query: Query<(Entity, &NavTarget, &UniversalPosition, &KeplerOrbit, Option<&SatelliteOrbit>)>,
     mut nav: ResMut<NavigationComputer>,
-    hud_state: Option<Res<crate::ui::HudDisplayState>>,
+    (hud_state, settings_overlay): (
+        Option<Res<crate::ui::HudDisplayState>>,
+        Option<Res<crate::ui::SettingsOverlayState>>,
+    ),
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -640,7 +696,8 @@ pub fn update_orbital_radar_system(
         }
     }
 
-    if cursor_unlocked && scroll_delta.abs() > 0.0 {
+    let overlay_open = settings_overlay.as_ref().map_or(false, |o| o.visible);
+    if cursor_unlocked && !overlay_open && scroll_delta.abs() > 0.0 {
         radar.zoom_mode = RadarZoomMode::Manual;
         // Smooth logarithmic scroll zoom: brisker steps past 1,000 AU so zooming out to interstellar
         // targets (RX J1856 at 401 ly, Gaia BH1 at 1,558 ly) takes only a few scroll ticks.

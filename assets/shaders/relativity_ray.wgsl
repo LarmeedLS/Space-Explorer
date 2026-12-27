@@ -57,6 +57,92 @@ fn aberrate_dir_from_rapidity(rest_dir: vec3<f32>, rapidity: vec3<f32>) -> vec3<
     return normalize(beta_hat * cos(theta_prime) + u_perp * sin(theta_prime));
 }
 
+struct UnaberratedRay {
+    dir: vec3<f32>,
+    delta_pole: vec3<f32>,
+}
+
+// Cancellation-free ray un-aberration that also outputs `dir - pole_sign * beta_hat`
+// directly from Weierstrass half-angle terms (full 24-bit f32 mantissa even when
+// `|dir - pole| ~ 1e-6 rad` at gamma > 10^5 and 5+ AU).
+fn unaberrate_ray_with_pole_delta(
+    obs_dir: vec3<f32>,
+    rapidity: vec3<f32>,
+    pole_sign: f32,
+) -> UnaberratedRay {
+    var out: UnaberratedRay;
+    out.delta_pole = vec3<f32>(0.0);
+    let zeta_sq = dot(rapidity, rapidity);
+    let d = normalize(obs_dir);
+    if (zeta_sq < 1.0e-16) {
+        out.dir = d;
+        return out;
+    }
+    if (zeta_sq < 1.0e-6) {
+        out.dir = normalize(d - rapidity + d * dot(d, rapidity));
+        return out;
+    }
+    let zeta = sqrt(zeta_sq);
+    let beta_hat = rapidity / zeta;
+
+    let diff_fwd = d - beta_hat;
+    let diff_bwd = d + beta_hat;
+    let sin_half_p = 0.5 * length(diff_fwd);
+    let cos_half_p = 0.5 * length(diff_bwd);
+
+    if (sin_half_p < 1e-7) {
+        out.dir = beta_hat;
+        if (pole_sign != 0.0) {
+            out.delta_pole = select(beta_hat * 2.0, vec3<f32>(0.0), pole_sign > 0.0);
+        }
+        return out;
+    }
+    if (cos_half_p < 1e-7) {
+        out.dir = -beta_hat;
+        if (pole_sign != 0.0) {
+            out.delta_pole = select(vec3<f32>(0.0), -beta_hat * 2.0, pole_sign > 0.0);
+        }
+        return out;
+    }
+
+    let a = exp(-min(zeta, 80.0)) * cos_half_p;
+    let b = sin_half_p;
+    let scale = max(a, b);
+    let an = a / max(scale, 1e-38);
+    let bn = b / max(scale, 1e-38);
+    let inv_sum = 1.0 / max(an * an + bn * bn, 1e-38);
+    let cos_theta = (an * an - bn * bn) * inv_sum;
+    let sin_theta = (2.0 * an * bn) * inv_sum;
+
+    let d_perp = select(
+        diff_bwd - beta_hat * (2.0 * cos_half_p * cos_half_p),
+        diff_fwd + beta_hat * (2.0 * sin_half_p * sin_half_p),
+        sin_half_p < cos_half_p,
+    );
+    let len_perp = length(d_perp);
+    let u_perp = select(vec3<f32>(0.0), d_perp / len_perp, len_perp > 1e-8);
+
+    out.dir = normalize(beta_hat * cos_theta + u_perp * sin_theta);
+    if (pole_sign != 0.0) {
+        // Exact Weierstrass identity without `1.0 - 1.0` cancellation:
+        //   cos_theta - 1 = -2*bn^2 / (an^2 + bn^2)   (forward pole +beta_hat)
+        //   cos_theta + 1 = +2*an^2 / (an^2 + bn^2)   (aft pole -beta_hat)
+        let radial_delta = select(
+            2.0 * an * an * inv_sum,
+            -2.0 * bn * bn * inv_sum,
+            pole_sign > 0.0,
+        );
+        out.delta_pole = beta_hat * radial_delta + u_perp * sin_theta;
+    }
+    return out;
+}
+
+// Exact perpendicular offset `perp_u = (c_unit · rd) * rd - c_unit` from `delta = rd - c_unit`
+// with zero `1.0 - 1.0` cancellation (`perp_u = delta - 0.5 * |delta|^2 * rd`, exact to all orders).
+fn perp_from_unit_delta(rd: vec3<f32>, delta: vec3<f32>) -> vec3<f32> {
+    return delta - rd * (0.5 * dot(delta, delta));
+}
+
 // Exact Inverse Relativistic Aberration (observed camera screen ray -> rest-frame direction):
 // - Below 15 km/s (`zeta < 5e-5`, < 0.08 px shift): identity fast-out.
 // - For `zeta < 6.0` (gamma < 201): exact zero-trig Lorentz algebraic inverse using `k = exp(-zeta)`
@@ -189,26 +275,36 @@ struct PlanetRayHit {
 // - `h_shell`: exact CPU f64 altitude `|ro| - r_shell` (positive outside, negative inside)
 // - `c_unit`: exact CPU f64 unit vector from camera toward planet center (`-ro / |ro|`)
 // - `dist_m`: exact CPU f64 distance `|ro|` (meters)
-fn intersect_ray_planet_exact(
+fn intersect_ray_planet_exact_ex(
     ro: vec3<f32>,
     rd: vec3<f32>,
     r_shell: f32,
     h_shell: f32,
     c_unit: vec3<f32>,
     dist_m: f32,
+    perp_u_override: vec3<f32>,
+    use_perp_override: bool,
 ) -> PlanetRayHit {
     var out: PlanetRayHit;
     out.t_range = vec2<f32>(-1.0, -1.0);
 
     // Closest point unit normal fallback (continuous across limb silhouette for clean mipmap gradients)
-    let t_ca_u = dot(c_unit, rd);
-    let perp_u = rd * t_ca_u - c_unit;
+    let t_ca_raw = dot(c_unit, rd);
+    let perp_u = select(rd * t_ca_raw - c_unit, perp_u_override, use_perp_override);
     let perp_len_sq = dot(perp_u, perp_u);
+    let t_ca_u = select(
+        t_ca_raw,
+        select(t_ca_raw, sqrt(max(1.0 - perp_len_sq, 0.0)), t_ca_raw >= 0.0),
+        use_perp_override,
+    );
     let limb_fallback = select(-c_unit, perp_u * inverseSqrt(max(perp_len_sq, 1e-18)), perp_len_sq > 1e-14);
     out.normal_near = limb_fallback;
     out.normal_far = limb_fallback;
 
-    if (dist_m >= 50.0 * r_shell) {
+    if (dist_m >= 50.0 * r_shell || (use_perp_override && dist_m >= 5.0 * r_shell)) {
+        if (t_ca_u <= 0.0) {
+            return out;
+        }
         // Far-field unit-distance Hearn-Baker formulation (zero cancellation out to 100 AU+):
         let r_u = r_shell / max(dist_m, 1.0);
         let r2 = r_u * r_u;
@@ -264,6 +360,26 @@ fn intersect_ray_planet_exact(
     out.normal_near = normalize(ro + rd * t_near);
     out.normal_far = normalize(ro + rd * t_far);
     return out;
+}
+
+fn intersect_ray_planet_exact(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    r_shell: f32,
+    h_shell: f32,
+    c_unit: vec3<f32>,
+    dist_m: f32,
+) -> PlanetRayHit {
+    return intersect_ray_planet_exact_ex(
+        ro,
+        rd,
+        r_shell,
+        h_shell,
+        c_unit,
+        dist_m,
+        vec3<f32>(0.0),
+        false,
+    );
 }
 
 // Precision-safe analytical Ray-Ring-Plane intersection in planet body-local equatorial coordinates (y = 0):
@@ -462,6 +578,15 @@ fn apply_wigner_quat(rest_dir: vec3<f32>, wigner_quat: vec4<f32>) -> vec3<f32> {
         return rest_dir;
     }
     return normalize(quat_rotate(wigner_quat, rest_dir));
+}
+
+// Rotates a non-unit differential vector (e.g. `delta_pole - delta_c`) by the Thomas-Wigner
+// quaternion WITHOUT normalizing it, preserving its exact small magnitude.
+fn apply_wigner_quat_vec(v: vec3<f32>, wigner_quat: vec4<f32>) -> vec3<f32> {
+    if dot(wigner_quat, wigner_quat) < 0.5 {
+        return v;
+    }
+    return quat_rotate(wigner_quat, v);
 }
 
 // Converts a body-rest-frame backward null ray distance `t_hit_body` into the exact universal-frame

@@ -140,11 +140,12 @@ print_help() {
     echo -e "  ${CYAN}help${RESET}           Show this help information"
     echo ""
     echo -e "${BOLD}Examples:${RESET}"
-    echo -e "  ./run.sh               # Run fully-optimized native game"
-    echo -e "  ./run.sh dev           # Fast iteration build while modifying code"
-    echo -e "  ./run.sh test          # Run automated unit tests (physics + WGSL Naga validation + headless boot)"
-    echo -e "  ./run.sh self-test     # Run full game with zero window until loaded + 60 GPU frames, then exit"
-    echo -e "  ./run.sh self-test release # Same real-GPU self-test using the peak -O3 + ThinLTO release build"
+    echo -e "  ./run.sh                       # Run fully-optimized native game"
+    echo -e "  ./run.sh --debug-collisions    # Launch with 3D collision wireframes enabled (toggle with F10)"
+    echo -e "  ./run.sh dev                   # Fast iteration build while modifying code"
+    echo -e "  ./run.sh test                  # Run automated unit tests (physics + WGSL Naga validation + headless boot)"
+    echo -e "  ./run.sh self-test             # Run full game with zero window until loaded + 60 GPU frames, then exit"
+    echo -e "  ./run.sh self-test release     # Same real-GPU self-test using the peak -O3 + ThinLTO release build"
     echo ""
 }
 
@@ -222,13 +223,20 @@ main() {
     configure_optimizations
 
     case "${command}" in
-        run|release|native)
+        run|release|native|--*)
+            if [ "${command}" = "run" ] || [ "${command}" = "release" ] || [ "${command}" = "native" ]; then
+                shift || true
+            fi
             if [ ! -f "${XDG_DATA_HOME:-${HOME}/.local/share}/applications/space-explorer.desktop" ]; then
                 log_info "Tip: Run './run.sh desktop' once to register the taskbar/titlebar icon on Linux Wayland."
             fi
             # Default & Run: Single unified maximum-performance release build tailored to the host CPU
             log_info "Building and launching Space-Explorer (Peak Performance: Release -O3 + ThinLTO + Native CPU)..."
-            SPACE_PERF="${SPACE_PERF:-1}" RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release
+            if [ $# -gt 0 ]; then
+                SPACE_PERF="${SPACE_PERF:-1}" RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release -- "$@"
+            else
+                SPACE_PERF="${SPACE_PERF:-1}" RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo run --release
+            fi
             ;;
         build|build-release)
             log_info "Compiling peak native release binary (-O3, ThinLTO, Native CPU)..."
@@ -236,8 +244,13 @@ main() {
             log_success "Build complete! Binary located in ${CARGO_TARGET_DIR:-target}/release/space_explorer"
             ;;
         dev)
+            shift || true
             log_info "Building and launching Space-Explorer (fast dev profile for quick iteration)..."
-            SPACE_PERF="${SPACE_PERF:-1}" cargo run
+            if [ $# -gt 0 ]; then
+                SPACE_PERF="${SPACE_PERF:-1}" cargo run -- "$@"
+            else
+                SPACE_PERF="${SPACE_PERF:-1}" cargo run
+            fi
             ;;
         test)
             log_info "Running test suites (physics, WGSL shader validation, assets & headless boot)..."

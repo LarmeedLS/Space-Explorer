@@ -8196,3 +8196,64 @@ fn test_optical_zoom_shortcuts_and_sensitivity_scaling() {
         "General sensitivity change must scale zoomed camera sensitivity proportionally"
     );
 }
+
+#[test]
+fn test_landed_surface_gravity_telemetry_nonzero() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    app.init_resource::<ButtonInput<KeyCode>>();
+    app.init_resource::<ButtonInput<MouseButton>>();
+    app.add_event::<MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    app.insert_resource(RelativisticConfig::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn((win, bevy::window::PrimaryWindow));
+
+    let terra_r = 6_371_000.0;
+    let terra_m = 5.9722e24;
+    let terra_ent = app
+        .world_mut()
+        .spawn((
+            UniversalPosition(DVec3::ZERO),
+            crate::celestial::CelestialBody {
+                physical_radius: terra_r,
+                mass_kg: terra_m,
+            },
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+            Transform::default(),
+        ))
+        .id();
+
+    let mut shuttle = Shuttle::default();
+    shuttle.landed_body = Some(terra_ent);
+    shuttle.landed_local_normal = DVec3::Y;
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            shuttle,
+            RelativisticState::default(),
+            UniversalPosition(DVec3::new(0.0, terra_r, 0.0)),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+        ))
+        .id();
+
+    app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
+    app.update();
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
+    app.update();
+
+    let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+    assert_eq!(s.landed_body, Some(terra_ent));
+    assert!(
+        s.current_grav_accel > 9.5 && s.current_grav_accel < 10.2,
+        "Landed shuttle on Terra must report real surface gravity (~9.82 m/s²), got {:.3} m/s²",
+        s.current_grav_accel
+    );
+}

@@ -7,22 +7,94 @@ use crate::flight::{FpsTracker, Shuttle, SimulationPause};
 use crate::relativity::{RelativisticConfig, RelativisticState, REAL_C};
 
 use super::formatting::{
-    exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg,
+    exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg, format_accel_with_g,
     format_beta_tape_readout, format_delta_to_c, format_number_with_commas_2, format_speed_near_c,
     format_time_scale, format_timestamp_aligned,
 };
 use super::{
     clear_text_if_nonempty, set_node_width_if_changed, set_text_color_if_changed,
     set_text_if_changed, AberrationConeFill, AberrationConeText, AutopilotBannerDetailText,
-    AutopilotBannerRoot, AutopilotBannerTitleText, BetaTapeFill, BetaTapeText, CrosshairHoverText,
+    AutopilotBannerRoot, AutopilotBannerTitleText, BetaTapeFill, BetaTapeText,
+    CollisionDebugToggleButton, CollisionDebugToggleButtonText, CollisionLegendPanel,
+    CollisionLegendToggleButton, CollisionLegendToggleButtonText, CrosshairHoverText,
     FlashlightStatusText, FlightCrosshairUi, FlightModeText, FullHudElement, FullNavTargetPanel,
     GammaAlertBadge, GammaAlertText, GammaTapeFill, HudDisplayMode, HudDisplayState,
     MinimalAutopilotBannerRoot, MinimalAutopilotBannerText, MinimalHudRoot, MinimalKinematicsText,
     MinimalMetricsText, MinimalTargetBox, MinimalTargetText, NavTargetLockNameText,
-    NavTelemetryText, SettingsOverlayRoot, SettingsOverlayTelemetryText, SpacetimeClocksText,
-    StartupCreditsToast, TargetNextButton, TargetPrevButton, TelemetryText, VisorScreenOverlay,
-    VisorStatusText,
+    NavTelemetryText, SettingsOverlayRegionText, SettingsOverlayRoot, SettingsOverlayScrollArea,
+    SettingsOverlayTelemetryText, SettingsScrollArrowDown, SettingsScrollArrowUp,
+    SettingsScrollThumb, SettingsScrollbarTrack, SpacetimeClocksText, StartupCreditsToast,
+    TargetNextButton, TargetPrevButton, TelemetryText, VisorScreenOverlay, VisorStatusText,
 };
+
+/// Spawns a compact vertical MFD scrollbar rail (top `▲`, track + sliding cyan thumb, bottom `▼`)
+/// paired with `SettingsOverlayScrollArea(scroll_id)`. Automatically hides when content fits.
+fn spawn_mfd_scrollbar(parent: &mut ChildBuilder, scroll_id: u8, font: &Handle<Font>) {
+    parent
+        .spawn((
+            SettingsScrollbarTrack(scroll_id),
+            Node {
+                width: Val::Px(12.0),
+                height: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(2.0),
+                display: Display::None,
+                ..default()
+            },
+        ))
+        .with_children(|bar| {
+            bar.spawn((
+                Button,
+                SettingsScrollArrowUp(scroll_id),
+                Text::new("▲"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 9.0,
+                    ..default()
+                },
+                TextColor(Color::srgba(0.25, 0.42, 0.58, 0.35)),
+            ));
+
+            bar.spawn((
+                Node {
+                    width: Val::Px(6.0),
+                    flex_grow: 1.0,
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.05, 0.14, 0.24, 0.65)),
+                BorderColor(Color::srgba(0.20, 0.55, 0.80, 0.35)),
+            ))
+            .with_children(|rail| {
+                rail.spawn((
+                    SettingsScrollThumb(scroll_id),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.0),
+                        top: Val::Percent(0.0),
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(40.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.35, 0.88, 1.0, 0.88)),
+                ));
+            });
+
+            bar.spawn((
+                Button,
+                SettingsScrollArrowDown(scroll_id),
+                Text::new("▼"),
+                TextFont {
+                    font: font.clone(),
+                    font_size: 9.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.80, 0.30)),
+            ));
+        });
+}
 
 pub fn setup_ui(
     mut commands: Commands,
@@ -47,7 +119,7 @@ pub fn setup_ui(
         ZIndex(-1),
     ));
 
-    // Cockpit MFD Settings & Help Overlay Modal (Toggled by F9)
+    // Cockpit MFD Settings & Help Overlay Modal (Toggled by F9) + optional side Color Legend panel
     commands.spawn((
         SettingsOverlayRoot,
         Node {
@@ -56,8 +128,11 @@ pub fn setup_ui(
             top: Val::Px(0.0),
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
+            flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
+            column_gap: Val::Px(14.0),
+            padding: UiRect::all(Val::Px(18.0)),
             display: Display::None, // Hidden by default
             ..default()
         },
@@ -67,7 +142,9 @@ pub fn setup_ui(
         backdrop.spawn((
             Node {
                 width: Val::Px(940.0),
+                max_width: Val::Percent(92.0),
                 height: Val::Px(670.0),
+                max_height: Val::Percent(90.0),
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::all(Val::Px(16.0)),
                 row_gap: Val::Px(10.0),
@@ -100,23 +177,24 @@ pub fn setup_ui(
                 ));
 
                 header.spawn((
-                    Text::new("[PRESS F9 OR ESC TO CLOSE]"),
+                    Text::new("[SCROLL / ↑↓ • F9 OR ESC TO CLOSE]"),
                     TextFont {
                         font: font_mono.clone(),
-                        font_size: 11.5,
+                        font_size: 11.0,
                         ..default()
                     },
                     TextColor(Color::srgb(1.0, 0.75, 0.2)),
                 ));
             });
 
-            // Two-Column Content Area
+            // Two-Column Scrollable Content Area
             panel.spawn((
                 Node {
                     width: Val::Percent(100.0),
                     flex_grow: 1.0,
+                    min_height: Val::Px(0.0),
                     flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(16.0),
+                    column_gap: Val::Px(14.0),
                     ..default()
                 },
             )).with_children(|row| {
@@ -124,6 +202,8 @@ pub fn setup_ui(
                 row.spawn((
                     Node {
                         width: Val::Percent(50.0),
+                        height: Val::Percent(100.0),
+                        min_height: Val::Px(0.0),
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(6.0),
                         padding: UiRect::all(Val::Px(10.0)),
@@ -144,21 +224,59 @@ pub fn setup_ui(
                     ));
 
                     col.spawn((
-                        SettingsOverlayTelemetryText,
-                        Text::new("INITIALIZING MFD TELEMETRY..."),
-                        TextFont {
-                            font: font_mono.clone(),
-                            font_size: 10.5,
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_grow: 1.0,
+                            min_height: Val::Px(0.0),
+                            flex_direction: FlexDirection::Row,
+                            column_gap: Val::Px(6.0),
                             ..default()
                         },
-                        TextColor(Color::srgb(0.85, 0.92, 1.0)),
-                    ));
+                    )).with_children(|body| {
+                        body.spawn((
+                            SettingsOverlayScrollArea(0),
+                            Node {
+                                flex_grow: 1.0,
+                                height: Val::Percent(100.0),
+                                min_height: Val::Px(0.0),
+                                flex_direction: FlexDirection::Column,
+                                overflow: Overflow::scroll_y(),
+                                padding: UiRect::right(Val::Px(2.0)),
+                                ..default()
+                            },
+                            ScrollPosition::default(),
+                            Interaction::None,
+                        )).with_children(|scroll| {
+                            scroll.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    padding: UiRect::bottom(Val::Px(8.0)),
+                                    ..default()
+                                },
+                            )).with_children(|inner| {
+                                inner.spawn((
+                                    SettingsOverlayTelemetryText,
+                                    Text::new("INITIALIZING MFD TELEMETRY..."),
+                                    TextFont {
+                                        font: font_mono.clone(),
+                                        font_size: 10.5,
+                                        ..default()
+                                    },
+                                    TextColor(Color::srgb(0.85, 0.92, 1.0)),
+                                ));
+                            });
+                        });
+
+                        spawn_mfd_scrollbar(body, 0, &font_sans);
+                    });
                 });
 
                 // Right Column: Flight Controls & Commands Reference Manual
                 row.spawn((
                     Node {
                         width: Val::Percent(50.0),
+                        height: Val::Percent(100.0),
+                        min_height: Val::Px(0.0),
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(6.0),
                         padding: UiRect::all(Val::Px(10.0)),
@@ -179,41 +297,70 @@ pub fn setup_ui(
                     ));
 
                     col.spawn((
-                        Text::new(
-                            "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [1 / 2] (& / é)         Decrease / Increase Boost Acceleration\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / Shift+U]           3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (5 Reset • Shift/Ctrl+5 Zoom)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll/Shift+Sc] Camera Mode • Distance / Optical Zoom (Shift+MMB Reset)\n  [Tab]                   Mouse Locking"
-                        ),
-                        TextFont {
-                            font: font_mono.clone(),
-                            font_size: 10.5,
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_grow: 1.0,
+                            min_height: Val::Px(0.0),
+                            flex_direction: FlexDirection::Row,
+                            column_gap: Val::Px(6.0),
                             ..default()
                         },
-                        TextColor(Color::srgb(0.85, 0.90, 0.95)),
-                    ));
+                    )).with_children(|body| {
+                        body.spawn((
+                            SettingsOverlayScrollArea(1),
+                            Node {
+                                flex_grow: 1.0,
+                                height: Val::Percent(100.0),
+                                min_height: Val::Px(0.0),
+                                flex_direction: FlexDirection::Column,
+                                overflow: Overflow::scroll_y(),
+                                padding: UiRect::right(Val::Px(2.0)),
+                                ..default()
+                            },
+                            ScrollPosition::default(),
+                            Interaction::None,
+                        )).with_children(|scroll| {
+                            scroll.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    padding: UiRect::bottom(Val::Px(8.0)),
+                                    ..default()
+                                },
+                            )).with_children(|inner| {
+                                inner.spawn((
+                                    Text::new(
+                                        "FLIGHT & ATTITUDE:\n  [↑ / ↓] / Mouse         Pitch Down / Up (Scroll Menu in F9)\n  [← / →] / Mouse         Yaw Port / Starboard\n  [A / E]                 Roll Port / Starboard\n  [Z / Left-Click]        Main Plasma Thrusters\n  [S / Right-Click]       Reverse Retro-Thrusters\n  [Q / D]                 Lateral Strafe Port/Starboard\n  [Shift]                 Afterburner Boost Thruster\n  [1 / 2] (& / é)         Decrease / Increase Boost Acceleration\n  [X]                     Emergency Retro-Brake\n  [W]                     Toggle SAS Attitude Assist\n  [B]                     Bow Floodlights (Off/Flood/High)\n  [Shift+R / Num .]       Reset Ship to Terra Orbit\n\nTARGETING, AUTOPILOT & RADAR:\n  [T / Y]                 Cycle Target / Lock Nearest\n  [G / MMB]               Point & Select Target (Shift+G Clear)\n  [F / Ctrl+F / Shift+F]  Auto-Aim / Force-Focus / Free-Spin Release\n  [J]                     Physical Circular Orbit Insertion\n  [H]                     Sci-Fi Warp Autopilot (Instant Drop)\n  [L]                     Lorentz Autopilot (Midcourse Flip)\n  [N]                     Toggle Orbital Radar Map (Shift+N Mode)\n\nOPTICS, HUD, TIME & SYSTEM:\n  [I / Shift+I / Ctrl+I]  HUD Next / Prev (Simple/Hide/Full) / Toggle Hide\n  [U / Shift+U]           3D Constellation Lines & Star Labels (Off/Full/Lines)\n  [K]                     Canopy Visor (Clear/Pol/H-α)\n  [M]                     Mute\n  [F1 / Return]           Pause\n  [F2]                    VSync\n  [Alt / F3]              Free-Look\n  [Num 8/2/4/6/5]         Numpad Look (5 Reset • Shift/Ctrl+5 Zoom)\n  [F4 / F5]               Toggle Aberration / Doppler\n  [F6 / F7 / F8]          Slow-Mo / Time-Warp / Reset (0.0001×-1000×)\n  [F9]                    Info and Controls Menu\n  [F10]                   Toggle 3D Collision & GR Boundary Wireframes\n  [F11]                   Toggle Fullscreen (Borderless / Windowed)\n  [F12 / Shift+F12]       Texture Profile (16K/8K/4K/2K) / Toggle Dynamic Streaming\n  [O / P]                 Adjust Light Constant c\n  [V] • [Scroll/Shift+Sc] Camera Mode • Distance / Optical Zoom (Shift+MMB Reset)\n  [Tab]                   Mouse Locking"
+                                    ),
+                                    TextFont {
+                                        font: font_mono.clone(),
+                                        font_size: 10.5,
+                                        ..default()
+                                    },
+                                    TextColor(Color::srgb(0.85, 0.90, 0.95)),
+                                ));
+                            });
+                        });
+
+                        spawn_mfd_scrollbar(body, 1, &font_sans);
+                    });
                 });
             });
 
-            // Footer Status Line & Universe Switcher
+            // Bottom Action Bar: Live Space Region + Collision Debug & Color Legend Buttons
             panel.spawn((
                 Node {
                     width: Val::Percent(100.0),
                     justify_content: JustifyContent::SpaceBetween,
                     align_items: AlignItems::Center,
-                    padding: UiRect::top(Val::Px(4.0)),
+                    padding: UiRect::top(Val::Px(6.0)),
+                    border: UiRect::top(Val::Px(1.0)),
                     ..default()
                 },
+                BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.30)),
             )).with_children(|footer| {
                 footer.spawn((
-                    Text::new("STATUS: ALL SYSTEMS NOMINAL • SPACETIME SENSORS ONLINE"),
-                    TextFont {
-                        font: font_mono.clone(),
-                        font_size: 10.5,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.3, 0.8, 0.5)),
-                ));
-
-                footer.spawn((
-                    Text::new("ACTIVE SECTOR: 1:1 SOLAR SYSTEM"),
+                    SettingsOverlayRegionText,
+                    Text::new("REGION: INNER SOLAR SYSTEM (TERRESTRIAL)"),
                     TextFont {
                         font: font_mono.clone(),
                         font_size: 10.5,
@@ -223,14 +370,269 @@ pub fn setup_ui(
                 ));
 
                 footer.spawn((
-                    Text::new("SPACE EXPLORER // AVIONICS SUITE V1.0"),
-                    TextFont {
-                        font: font_mono.clone(),
-                        font_size: 10.0,
+                    Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(8.0),
                         ..default()
                     },
-                    TextColor(Color::srgba(0.5, 0.7, 0.9, 0.6)),
+                )).with_children(|actions| {
+                    actions.spawn((
+                        Button,
+                        CollisionDebugToggleButton,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.04, 0.12, 0.20, 0.80)),
+                        BorderColor(Color::srgb(0.25, 0.65, 0.85)),
+                    )).with_children(|btn| {
+                        btn.spawn((
+                            CollisionDebugToggleButtonText,
+                            Text::new("COLLISION DEBUG: OFF [F10]"),
+                            TextFont {
+                                font: font_mono.clone(),
+                                font_size: 10.5,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.85, 0.95, 1.0)),
+                        ));
+                    });
+
+                    actions.spawn((
+                        Button,
+                        CollisionLegendToggleButton,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.04, 0.12, 0.20, 0.80)),
+                        BorderColor(Color::srgb(0.35, 0.78, 1.0)),
+                    )).with_children(|btn| {
+                        btn.spawn((
+                            CollisionLegendToggleButtonText,
+                            Text::new("COLOR LEGEND ▸"),
+                            TextFont {
+                                font: font_mono.clone(),
+                                font_size: 10.5,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.85, 0.95, 1.0)),
+                        ));
+                    });
+                });
+            });
+        });
+
+        // Separate Side Window beside F9: Collision Wireframe Color Legend
+        backdrop.spawn((
+            CollisionLegendPanel,
+            Node {
+                width: Val::Px(330.0),
+                max_width: Val::Percent(36.0),
+                height: Val::Px(670.0),
+                max_height: Val::Percent(90.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(14.0)),
+                row_gap: Val::Px(8.0),
+                border: UiRect::all(Val::Px(1.5)),
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.015, 0.03, 0.07, 0.96)),
+            BorderColor(Color::srgba(0.3, 0.8, 1.0, 0.75)),
+        )).with_children(|legend| {
+            legend.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    padding: UiRect::bottom(Val::Px(6.0)),
+                    border: UiRect::bottom(Val::Px(1.0)),
+                    ..default()
+                },
+                BorderColor(Color::srgba(0.2, 0.6, 1.0, 0.40)),
+            )).with_children(|hdr| {
+                hdr.spawn((
+                    Text::new("COLLISION WIREFRAME LEGEND"),
+                    TextFont {
+                        font: font_sans.clone(),
+                        font_size: 12.5,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.35, 0.90, 1.0)),
                 ));
+                hdr.spawn((
+                    Text::new("Toggle: [F10] • Ref: docs/DEBUG_COLLISIONS.md"),
+                    TextFont {
+                        font: font_mono.clone(),
+                        font_size: 9.5,
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.65, 0.80, 0.95)),
+                ));
+            });
+
+            legend.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    flex_grow: 1.0,
+                    min_height: Val::Px(0.0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(6.0),
+                    ..default()
+                },
+            )).with_children(|body| {
+                body.spawn((
+                    SettingsOverlayScrollArea(2),
+                    Node {
+                        flex_grow: 1.0,
+                        height: Val::Percent(100.0),
+                        min_height: Val::Px(0.0),
+                        flex_direction: FlexDirection::Column,
+                        overflow: Overflow::scroll_y(),
+                        padding: UiRect::right(Val::Px(2.0)),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                    Interaction::None,
+                )).with_children(|scroll| {
+                    scroll.spawn((
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(7.0),
+                            padding: UiRect::bottom(Val::Px(8.0)),
+                            ..default()
+                        },
+                    )).with_children(|list| {
+                let legend_entries: [(&str, &str, Color); 12] = [
+                    (
+                        "Spherical Surface",
+                        "Planets, moons, stars, Station Alpha, and Neutron Star solid crust",
+                        Color::srgba(0.20, 0.90, 1.0, 0.95),
+                    ),
+                    (
+                        "Triaxial Ellipsoid",
+                        "Analytic 3-axis collision shell (Haumea egg, Methone)",
+                        Color::srgba(0.15, 0.95, 0.68, 0.95),
+                    ),
+                    (
+                        "Ellipsoid Axes (R/B/Y)",
+                        "Principal semi-axes: Red = X major, Blue = Y polar, Yellow = Z waist",
+                        Color::srgba(1.0, 0.35, 0.35, 0.95),
+                    ),
+                    (
+                        "Irregular 3D Mesh",
+                        "Baked glTF terrain heightmap (Phobos, Deimos)",
+                        Color::srgba(0.55, 1.0, 0.25, 0.95),
+                    ),
+                    (
+                        "Atmosphere Shell",
+                        "Outer planetary atmosphere boundary rings",
+                        Color::srgba(0.35, 0.72, 1.0, 0.85),
+                    ),
+                    (
+                        "Event Horizon (r_s)",
+                        "Black hole horizon & live custom-c Neutron Star r_s preview",
+                        Color::srgba(1.0, 0.16, 0.22, 0.95),
+                    ),
+                    (
+                        "Photon Sphere (1.5 r_s)",
+                        "Unstable circular photon orbit radius around black holes",
+                        Color::srgba(1.0, 0.80, 0.22, 0.95),
+                    ),
+                    (
+                        "Prograde ISCO Ring",
+                        "Innermost stable circular orbit (Kerr spin or 3.0 r_s)",
+                        Color::srgba(1.0, 0.48, 0.12, 0.95),
+                    ),
+                    (
+                        "Singularity Core",
+                        "Infall termination floor (0.08 r_s inside Event Horizon)",
+                        Color::srgba(1.0, 0.15, 0.95, 0.95),
+                    ),
+                    (
+                        "Wormhole Throat",
+                        "Traversable Ellis-Morris-Thorne portal throat radius b_0",
+                        Color::srgba(0.75, 0.35, 1.0, 0.95),
+                    ),
+                    (
+                        "Local Landing Patch",
+                        "High-density tangent terrain grid beneath ship at low altitude",
+                        Color::srgba(0.30, 1.0, 0.85, 0.90),
+                    ),
+                    (
+                        "Contact & Normal",
+                        "Exact collision touchdown point and outward surface normal",
+                        Color::srgba(1.0, 0.95, 0.20, 0.95),
+                    ),
+                ];
+
+                for (title, desc, swatch_color) in legend_entries {
+                    list.spawn((
+                        Node {
+                            width: Val::Percent(100.0),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::FlexStart,
+                            column_gap: Val::Px(8.0),
+                            ..default()
+                        },
+                    )).with_children(|item| {
+                        item.spawn((
+                            Node {
+                                width: Val::Px(12.0),
+                                height: Val::Px(12.0),
+                                margin: UiRect::top(Val::Px(2.0)),
+                                flex_shrink: 0.0,
+                                border: UiRect::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BackgroundColor(swatch_color),
+                            BorderColor(Color::srgba(1.0, 1.0, 1.0, 0.45)),
+                        ));
+
+                        item.spawn((
+                            Text::new(format!("{}\n{}", title, desc)),
+                            TextFont {
+                                font: font_mono.clone(),
+                                font_size: 9.8,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.86, 0.93, 1.0)),
+                        ));
+                    });
+                }
+
+                list.spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        margin: UiRect::top(Val::Px(4.0)),
+                        padding: UiRect::all(Val::Px(8.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.03, 0.06, 0.12, 0.85)),
+                    BorderColor(Color::srgba(1.0, 0.72, 0.25, 0.45)),
+                )).with_children(|note| {
+                    note.spawn((
+                        Text::new(
+                            "GR OPTICAL NOTE:\nWireframes show true coordinate geometry. A black hole's visual shadow appears ~2.60 r_s wide (near the orange ISCO ring) because curved light rays with impact parameter b < 2.60 r_s fall into the red 1.0 r_s horizon."
+                        ),
+                        TextFont {
+                            font: font_mono.clone(),
+                            font_size: 9.5,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(1.0, 0.86, 0.55)),
+                    ));
+                });
+                });
+                });
+
+                spawn_mfd_scrollbar(body, 2, &font_sans);
             });
         });
     });
@@ -1233,32 +1635,11 @@ pub fn update_ui_system(
             format!("{:>5.1}°/s ({:.2} rot/s)", ang_deg_s, ang_rot_s)
         };
 
-        let format_compact_accel = |a: f64| -> String {
-            let g = a / 9.80665;
-            let a_str = if a >= 1.0e9 {
-                format!("{:.2} Gm/s²", a / 1.0e9)
-            } else if a >= 1.0e6 {
-                format!("{:.1} Mm/s²", a / 1.0e6)
-            } else if a >= 1.0e3 {
-                format!("{:.1} km/s²", a / 1.0e3)
-            } else {
-                format!("{:.2} m/s²", a)
-            };
-            let g_str = if g >= 1.0e9 {
-                format!("{:.2} Gg", g / 1.0e9)
-            } else if g >= 1.0e6 {
-                format!("{:.2} Mg", g / 1.0e6)
-            } else if g >= 1.0e3 {
-                format!("{:.1} kg", g / 1.0e3)
-            } else {
-                format!("{:.2} g", g)
-            };
-            format!("{} ({})", a_str, g_str)
-        };
-
         let boost_tag = {
             let b = shuttle.boost_accel_m_s2;
-            if b >= 1.0e9 {
+            if b >= 1.0e12 {
+                format!("{:.2} Tm/s²", b / 1.0e12)
+            } else if b >= 1.0e9 {
                 format!("{:.2} Gm/s²", b / 1.0e9)
             } else if b >= 1.0e6 {
                 format!("{:.1} Mm/s²", b / 1.0e6)
@@ -1270,27 +1651,22 @@ pub fn update_ui_system(
         };
 
         let accel_str = if pause.0 {
-            format!("0.0 m/s² (0.0 g) [FROZEN • BOOST {}]", boost_tag)
+            format!("0.00 m/s² (0.00 g) [FROZEN • BOOST {}]", boost_tag)
         } else if shuttle.current_proper_accel <= 0.0 {
-            format!("0.0 m/s² (0.0 g) [INERTIAL • BOOST {}]", boost_tag)
+            format!("0.00 m/s² (0.00 g) [INERTIAL • BOOST {}]", boost_tag)
         } else {
-            let a = shuttle.current_proper_accel;
-            let g = a / 9.80665;
-            let live = if a >= 1_000_000_000.0 {
-                format!("{:.2}G m/s² ({:.2}G g)", a / 1_000_000_000.0, g / 1_000_000_000.0)
-            } else if a >= 1_000_000.0 {
-                format!("{:.1}M m/s² ({:.2}M g)", a / 1_000_000.0, g / 1_000_000.0)
-            } else if a >= 1_000.0 {
-                format!("{:.1} km/s² ({:.1} g)", a / 1_000.0, g)
-            } else {
-                format!("{:.1} m/s² ({:.1} g)", a, g)
-            };
-            format!("{} [BOOST {}]", live, boost_tag)
+            format!("{} [BOOST {}]", format_accel_with_g(shuttle.current_proper_accel), boost_tag)
         };
 
         let grav_mag = shuttle.current_grav_accel;
-        let mut grav_str = if grav_mag >= 0.01 {
-            format_compact_accel(grav_mag)
+        let mut grav_str = if shuttle.landed_body.is_some() {
+            if grav_mag >= 0.01 {
+                format!("{} [SURFACE]", format_accel_with_g(grav_mag))
+            } else {
+                format!("{:.4} m/s² ({:.4} g) [SURFACE]", grav_mag, grav_mag / 9.80665)
+            }
+        } else if grav_mag >= 0.01 {
+            format_accel_with_g(grav_mag)
         } else {
             "0.00 m/s² [FREE-FALL]".to_string()
         };
@@ -1328,7 +1704,7 @@ pub fn update_ui_system(
                         v_esc_pct,
                         lt_tag,
                         gyro_tag,
-                        format_compact_accel(gf.tidal_accel_m_s2),
+                        format_accel_with_g(gf.tidal_accel_m_s2),
                     ));
                 } else {
                     grav_str.push_str(&format!(
@@ -1339,12 +1715,12 @@ pub fn update_ui_system(
             }
         }
 
-        let sector_label = crate::celestial::ACTIVE_SECTOR_LABEL;
+        let sector_label = crate::radar::describe_space_region(upos.0);
 
         set_text_if_changed(
             &mut text,
             format!(
-                "SECTOR:    {}\n{}{}\n{}\nANGULAR:   {}\nCOORDS:    X: {} | Y: {} | Z: {}\nTHRUST:    {}\nACCEL:     {}\nGRAVITY:   {}",
+                "REGION:    {}\n{}{}\n{}\nANGULAR:   {}\nCOORDS:    X: {} | Y: {} | Z: {}\nTHRUST:    {}\nACCEL:     {}\nGRAVITY:   {}",
                 sector_label,
                 speed_line,
                 rel_speed_line,

@@ -17,6 +17,7 @@ use std::f64::consts::PI;
 pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
 
 /// Active simulated sector display label (1:1 astronomical-scale Solar System)
+#[cfg_attr(not(test), allow(dead_code))]
 pub const ACTIVE_SECTOR_LABEL: &str = "1:1 REAL SOLAR SYSTEM (Astronomical Scale)";
 
 /// Tag component marking any entity that belongs to the active solar system sector.

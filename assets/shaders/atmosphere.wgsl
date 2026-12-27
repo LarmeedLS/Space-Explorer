@@ -1,11 +1,13 @@
 #import bevy_pbr::forward_io::VertexOutput
 #import bevy_pbr::mesh_view_bindings::view
 #import space_explorer::relativity_ray::{
-    unaberrate_ray_from_rapidity,
+    unaberrate_ray_with_pole_delta,
+    perp_from_unit_delta,
     doppler_from_rest_dir,
-    intersect_ray_planet_exact,
+    intersect_ray_planet_exact_ex,
     project_obs_depth,
     apply_wigner_quat,
+    apply_wigner_quat_vec,
     body_rest_t_to_univ_depth,
 }
 #import space_explorer::spectral::spectral_reflected_sunlight_rgb
@@ -43,6 +45,8 @@ struct AtmosphereUniformData {
     wigner_quat: vec4<f32>,
     // Effective planet velocity boost for universal retarded depth: xyz = beta, w = gamma
     body_beta_and_gamma: vec4<f32>,
+    // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
+    center_delta_and_pole: vec4<f32>,
 }
 
 struct AtmoShellFragOut {
@@ -79,31 +83,88 @@ fn fragment(
 
     // 1. Per-pixel camera ray un-aberration + exact Thomas-Wigner rotation into the planet's rest frame
     let obs_dir = normalize(in.world_position.xyz - view.world_position.xyz);
-    let rest_dir = unaberrate_ray_from_rapidity(obs_dir, atmo.aber_rapidity_and_beta.xyz);
+    let pole_sign = atmo.center_delta_and_pole.w;
+    let use_pole_delta = abs(pole_sign) > 0.5;
+    let unab = unaberrate_ray_with_pole_delta(obs_dir, atmo.aber_rapidity_and_beta.xyz, pole_sign);
+    let rest_dir = unab.dir;
     let rd = apply_wigner_quat(rest_dir, atmo.wigner_quat);
+    let delta_world = apply_wigner_quat_vec(unab.delta_pole - atmo.center_delta_and_pole.xyz, atmo.wigner_quat);
+    let perp_u_exact = perp_from_unit_delta(rd, delta_world);
 
     // 2. Millimeter-exact analytical intersections with outer atmosphere and inner solid planet
-    let hit_atmo = intersect_ray_planet_exact(ro, rd, r_atmo, h_atmo, c_unit, dist_m);
+    let hit_atmo = intersect_ray_planet_exact_ex(
+        ro,
+        rd,
+        r_atmo,
+        h_atmo,
+        c_unit,
+        dist_m,
+        perp_u_exact,
+        use_pole_delta,
+    );
     if hit_atmo.t_range.y <= 0.0 {
         discard;
     }
 
-    let t_start = max(hit_atmo.t_range.x, 0.0);
-    var t_end = hit_atmo.t_range.y;
-    let hit_planet = intersect_ray_planet_exact(ro, rd, r_planet, h_planet, c_unit, dist_m);
-    let hits_ground = hit_planet.t_range.y > 0.0 && hit_planet.t_range.x > 0.0;
-    if hits_ground {
-        t_end = min(t_end, hit_planet.t_range.x);
-    }
-    if t_end <= t_start {
-        discard;
-    }
-
-    let is_far_field = dist_m >= 50.0 * r_atmo;
+    let is_far_field = (dist_m >= 50.0 * r_atmo) || (use_pole_delta && dist_m >= 5.0 * r_atmo);
     let t_ca_u = dot(c_unit, rd);
     let t_ca_m = t_ca_u * dist_m;
-    let p_ca = (rd * t_ca_u - c_unit) * dist_m;
+    let p_ca = select(rd * t_ca_u - c_unit, perp_u_exact, use_pole_delta) * dist_m;
     let outside_atmo = h_atmo >= 0.0;
+
+    let t_start = max(hit_atmo.t_range.x, 0.0);
+    var t_end = hit_atmo.t_range.y;
+    var hits_ground = false;
+    var march_t_start = t_start;
+    var march_t_end = t_end;
+    var march_t_ca_m = t_ca_m;
+
+    if is_far_field {
+        // In far-field (e.g. 0.1–100 AU receding at high gamma or under telephoto zoom), evaluate
+        // ground hit and ray-march bounds directly in closest-approach-centered meters
+        // (`s = t - t_ca_m ∈ [-r_atmo, +r_atmo]`). Never compare `hit_atmo.t_range.x` against
+        // `hit_planet.t_range.x` in `f32`, which otherwise quantizes to identical values across
+        // concentric multi-AU ULP rings and falsely discards the atmosphere shell.
+        let p_ca_len2 = dot(p_ca, p_ca);
+        let r_atmo2 = r_atmo * r_atmo;
+        if p_ca_len2 >= r_atmo2 {
+            discard;
+        }
+        let s_hc_atmo = sqrt(max(r_atmo2 - p_ca_len2, 0.0));
+        let r_planet2 = r_planet * r_planet;
+        hits_ground = p_ca_len2 < r_planet2;
+        march_t_start = -s_hc_atmo;
+        if hits_ground {
+            let s_hc_planet = sqrt(max(r_planet2 - p_ca_len2, 0.0));
+            march_t_end = -s_hc_planet;
+        } else {
+            march_t_end = s_hc_atmo;
+        }
+        march_t_ca_m = 0.0;
+        if march_t_end <= march_t_start {
+            discard;
+        }
+    } else {
+        let hit_planet = intersect_ray_planet_exact_ex(
+            ro,
+            rd,
+            r_planet,
+            h_planet,
+            c_unit,
+            dist_m,
+            perp_u_exact,
+            use_pole_delta,
+        );
+        hits_ground = hit_planet.t_range.y > 0.0 && hit_planet.t_range.x > 0.0;
+        if hits_ground {
+            t_end = min(t_end, hit_planet.t_range.x);
+        }
+        if t_end <= t_start {
+            discard;
+        }
+        march_t_start = t_start;
+        march_t_end = t_end;
+    }
 
     // 3. Exact physical Bruneton/Hillaire Rayleigh + Mie + Absorption + Multi-Scattering integration
     var params: PhysicalAtmoParams;
@@ -123,14 +184,14 @@ fn fragment(
 
     // Distance-adaptive ray-march step count:
     // - High-detail profile (`abs_width_sun_rad_scale.w > 14.0`, e.g. Terra): 16 steps inside/low orbit
-    //   (< 500 km), 10–12 medium (500..25,000 km), 8–10 high (25,000..300,000 km), 6 far.
-    // - Standard planetary profiles (Mars, Venus, Titan, Uranus, Neptune): 12 inside/low, 8–10 medium, 6 far.
+    //   (< 500 km), 10–12 medium (500..25,000 km), 8–10 high (25,000..300,000 km), 6–10 far.
+    // - Standard planetary profiles (Mars, Venus, Titan, Uranus, Neptune): 12 inside/low, 8–10 medium, 6–8 far.
     var num_steps: i32 = 12;
     if atmo.abs_width_sun_rad_scale.w > 14.0 {
         num_steps = 16;
         if outside_atmo {
             if h_planet >= 300000000.0 {
-                num_steps = 6;
+                num_steps = select(10, 6, hits_ground);
             } else if h_planet >= 25000000.0 {
                 num_steps = select(10, 8, hits_ground);
             } else if h_planet >= 500000.0 {
@@ -139,7 +200,7 @@ fn fragment(
         }
     } else if outside_atmo {
         if dist_m >= r_planet * 6.0 {
-            num_steps = 6;
+            num_steps = select(8, 6, hits_ground);
         } else if dist_m >= r_planet * 1.15 {
             num_steps = select(10, 8, hits_ground);
         }
@@ -154,11 +215,11 @@ fn fragment(
         ro,
         rd,
         sun_dir,
-        t_start,
-        t_end,
+        march_t_start,
+        march_t_end,
         is_far_field,
         p_ca,
-        t_ca_m,
+        march_t_ca_m,
         outside_atmo,
         hits_ground,
         sun_intensity,
@@ -201,8 +262,11 @@ fn fragment(
         discard;
     }
 
-    // 6. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres
-    let t_depth_raw = select(t_end * 0.995, t_start, outside_atmo);
+    // 6. Read-only Reversed-Z depth test so moons cleanly occlude/pass behind planetary atmospheres.
+    // Bias `t_start` by 0.9995 (strictly in front of clouds `0.9999` and surface `1.0000`) so
+    // `f32` `t_near_u` quantization at multi-AU distances never causes concentric depth-test rings
+    // between the outer 100 km atmosphere shell and the solid planet surface.
+    let t_depth_raw = select(t_end * 0.995, t_start * 0.9995, outside_atmo);
     let t_depth_univ = body_rest_t_to_univ_depth(t_depth_raw, rd, atmo.body_beta_and_gamma);
     var out: AtmoShellFragOut;
     out.color = vec4<f32>(color, opacity);

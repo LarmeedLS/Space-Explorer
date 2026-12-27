@@ -1221,19 +1221,88 @@ pub fn texture_quality_input_system(
     }
 }
 
+/// Computes the effective texture-streaming distance for a celestial body, accounting for
+/// physical proximity plus apparent angular magnification from Special Relativistic
+/// aberration or optical telephoto zoom (`Shift + Scroll`) ONLY when the body's apparent
+/// disk actually intersects the camera's active field-of-view cone.
+///
+/// - Physically close bodies always use `raw_dist` so looking away while in orbit never thrashes VRAM.
+/// - Distant bodies magnified by aberration or `500x` telephoto zoom promote ONLY if visible in view,
+///   preventing off-screen planets (e.g. Terra behind the ship while zooming into Mars) from loading.
+pub fn effective_streaming_distance(
+    raw_dist: f64,
+    dir_to_body: bevy::math::DVec3,
+    radius_m: f64,
+    rel_rapidity: bevy::math::DVec3,
+    aberration_enabled: bool,
+    optical_zoom: f64,
+    cam_fwd: Option<bevy::math::DVec3>,
+    cam_fov_y_rad: f64,
+) -> f64 {
+    if raw_dist <= radius_m || radius_m <= 0.0 {
+        return raw_dist;
+    }
+    let (apparent_dir, apparent_alpha) = if aberration_enabled && rel_rapidity.length_squared() > 1e-18 {
+        crate::relativity::exact_penrose_bounding_cone(
+            radius_m,
+            raw_dist,
+            dir_to_body,
+            rel_rapidity,
+        )
+    } else {
+        (dir_to_body, (radius_m / raw_dist).min(1.0).asin())
+    };
+
+    // Gate optical-zoom and far-field aberration magnification strictly to bodies intersecting
+    // the camera's current viewport cone (widescreen diagonal + small pan buffer).
+    if let Some(fwd) = cam_fwd {
+        let half_v = (0.5 * cam_fov_y_rad).clamp(1e-4, std::f64::consts::FRAC_PI_2);
+        let view_half_cone = (half_v * 1.45 + (half_v * 0.5).min(0.04))
+            .min(std::f64::consts::FRAC_PI_2);
+        let angle_from_cam = fwd.dot(apparent_dir).clamp(-1.0, 1.0).acos();
+        if angle_from_cam > view_half_cone + apparent_alpha {
+            return raw_dist;
+        }
+    }
+
+    let magnified_alpha = (apparent_alpha * optical_zoom.max(1.0))
+        .min(std::f64::consts::FRAC_PI_2);
+    if magnified_alpha > 1e-7 {
+        let apparent_dist = radius_m / magnified_alpha.sin();
+        raw_dist.min(apparent_dist)
+    } else {
+        raw_dist
+    }
+}
+
 /// Periodic background streaming system:
-/// Evaluates physical distance from shuttle to celestial bodies with high-resolution textures.
-/// Dynamically scales promotion and demotion physical thresholds based on each object's physical radius.
-/// Promotes close bodies to 8K/4K (instant ~2ms RAM restore if RAM cache is enabled, or background disk reload).
-/// Demotes distant bodies to 2K, saving ~168MB VRAM per body.
-/// HUD targeting intentionally does NOT reload textures, ensuring buttery-smooth 60+ FPS when cycling targets.
+/// Evaluates physical and in-view apparent (aberration + optical zoom) distance from shuttle to
+/// celestial bodies with high-resolution textures. Promotes close or visible magnified bodies up
+/// to the GPU's active texture profile (instant ~2 ms RAM restore if RAM cache is enabled, or
+/// background disk reload), and demotes truly distant or off-screen bodies to 2K to conserve VRAM.
 pub fn planet_distance_texture_streaming_system(
     time: Res<Time>,
     mut streaming: ResMut<DynamicTextureStreamingConfig>,
     quality_config: Res<TextureQualityConfig>,
     ram_cache: Res<PlanetTextureRamCache>,
-    shuttle_query: Query<&UniversalPosition, With<Shuttle>>,
-    mut streamables: Query<(Entity, &UniversalPosition, &mut BodyTextureStreamable, &NavTarget)>,
+    shuttle_query: Query<
+        (&UniversalPosition, Option<&crate::relativity::RelativisticState>),
+        With<Shuttle>,
+    >,
+    camera_query: Query<(
+        &crate::camera::SpaceCamera,
+        Option<&Transform>,
+        Option<&Projection>,
+    )>,
+    optics_cfg: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
+    rel_cfg: Option<Res<crate::relativity::RelativisticConfig>>,
+    mut streamables: Query<(
+        Entity,
+        &UniversalPosition,
+        Option<&super::BodyVelocity>,
+        &mut BodyTextureStreamable,
+        &NavTarget,
+    )>,
     mut images: ResMut<Assets<Image>>,
     asset_server: Res<AssetServer>,
     mut fps_tracker: Option<ResMut<crate::flight::FpsTracker>>,
@@ -1297,16 +1366,61 @@ pub fn planet_distance_texture_streaming_system(
         return;
     }
 
-    let Ok(shuttle_pos) = shuttle_query.get_single() else {
+    let Ok((shuttle_pos, shuttle_rel_opt)) = shuttle_query.get_single() else {
         return;
     };
+    let (optical_zoom, cam_fwd, cam_fov_y_rad) = camera_query
+        .get_single()
+        .map(|(cam, tf_opt, proj_opt)| {
+            let zoom = (cam.optical_zoom as f64).max(1.0);
+            let fwd = tf_opt.map(|tf| tf.forward().as_dvec3());
+            let fov_y = match proj_opt {
+                Some(Projection::Perspective(p)) => p.fov as f64,
+                _ => (45.0_f64.to_radians()) / zoom,
+            };
+            (zoom, fwd, fov_y)
+        })
+        .unwrap_or((1.0, None, 45.0_f64.to_radians()));
+    let aber_on = optics_cfg.as_ref().map_or(true, |o| o.aberration_enabled);
+    let c = rel_cfg.as_ref().map_or(crate::relativity::REAL_C, |cfg| cfg.c);
+    let ship_rapidity = shuttle_rel_opt
+        .map(|r| r.rapidity)
+        .unwrap_or(bevy::math::DVec3::ZERO);
 
-    for (_entity, body_pos, mut streamable, nav_target) in streamables.iter_mut() {
-        let dist = (body_pos.0 - shuttle_pos.0).length();
+    for (_entity, body_pos, body_vel_opt, mut streamable, nav_target) in streamables.iter_mut() {
+        let rel_vec = body_pos.0 - shuttle_pos.0;
+        let raw_dist = rel_vec.length();
+        let dir_to_body = if raw_dist > 1e-6 {
+            rel_vec / raw_dist
+        } else {
+            bevy::math::DVec3::NEG_Z
+        };
+        let rel_rapidity = if aber_on && ship_rapidity.length_squared() > 1e-18 {
+            let body_vel = body_vel_opt
+                .map(|v| v.0)
+                .unwrap_or(bevy::math::DVec3::ZERO);
+            let body_vel_sub = crate::relativity::subluminal_body_velocity(body_vel, c);
+            let body_rap = crate::relativity::rapidity_from_velocity(body_vel_sub, c);
+            crate::relativity::compose_relative_lorentz_frame(ship_rapidity, body_rap)
+                .rel_rapidity_obs
+        } else {
+            bevy::math::DVec3::ZERO
+        };
+
+        let dist = effective_streaming_distance(
+            raw_dist,
+            dir_to_body,
+            nav_target.radius_m,
+            rel_rapidity,
+            aber_on,
+            optical_zoom,
+            cam_fwd,
+            cam_fov_y_rad,
+        );
         let (promote_dist, demote_dist) = calculate_streaming_distances(nav_target.radius_m);
 
-        // Desired Tier Calculation with Physical Radius Hysteresis (Strictly Proximity-Driven):
-        // HUD targeting lock intentionally does NOT reload textures to guarantee zero stuttering when cycling targets.
+        // Desired Tier Calculation with Physical/Apparent Radius Hysteresis:
+        // HUD targeting lock intentionally does NOT reload textures to avoid stutter when cycling targets.
         let desired_tier = if dist < promote_dist {
             PlanetLodTier::HighRes
         } else if dist > demote_dist {
