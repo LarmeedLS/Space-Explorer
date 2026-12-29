@@ -23,6 +23,53 @@ pub struct PulsingBeacon {
     pub frequency: f32,
 }
 
+/// User-toggleable & hardware-adaptive ship self-shadow quality setting.
+/// - `raytraced_shadows = true` (default on discrete GPUs): per-pixel software SAH BVH2 ray-traced
+///   ship self-shadows (~13.7 MB VRAM, zero sawtooth at any zoom, zero cascade splits or leaks).
+/// - `raytraced_shadows = false` (default on integrated / low-VRAM GPUs): lightweight 4-cascade
+///   raster shadow maps.
+#[derive(Resource, Debug, Clone)]
+pub struct ShipShadowSettings {
+    pub raytraced_shadows: bool,
+    pub auto_configured: bool,
+}
+
+impl Default for ShipShadowSettings {
+    fn default() -> Self {
+        Self {
+            raytraced_shadows: true,
+            auto_configured: false,
+        }
+    }
+}
+
+/// Marker on the Station Alpha orbital anchor entity (`hub_anchor`)
+#[derive(Component)]
+pub struct StationAlphaAnchor;
+
+/// Marker on Station Alpha's rotating habitat core (central hub + torus ring + solar wings)
+#[derive(Component)]
+pub struct StationAlphaCore;
+
+/// Marker on each of the 20 tumbling ellipsoidal asteroids orbiting near Station Alpha
+#[derive(Component)]
+pub struct StationAlphaAsteroid;
+
+/// GPU storage-buffer handles and asynchronous worker state for the Federal Corvette's 200,952-tri
+/// shadow-only SAH BVH2 (`~12.1 MB` VRAM total, built once on a background thread at startup)
+/// plus the compact `1 KB` local analytical occluder buffer (Station Alpha & nearby asteroids).
+#[derive(Resource)]
+pub struct ShipShadowBvhGpu {
+    pub nodes_handle: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    pub tris_handle: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    pub local_occluders_handle: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    pub build_started: bool,
+    pub ready: bool,
+    pub tri_count: usize,
+    pub pending_rx:
+        Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<crate::bvh::ShadowBvh>>>>,
+}
+
 /// Single unified physical solar ray light (`RenderLayers::from_layers(&[0, 1])`):
 /// illuminates local 3D meshes (ship hull, cockpit, Station Alpha) with exact analytical finite-disk
 /// eclipses, Bruneton/Hillaire atmospheric RGB transmittance, planetary ring shadows, relativistic
@@ -498,6 +545,36 @@ pub fn spawn_world(
         &mut storage_buffers,
         &planck_lut,
     );
+
+    // 3b. Initialize placeholder GPU storage buffers for the Corvette's software-BVH shadow pass.
+    //     Populated in-place once the background BVH builder finishes (~0.4 s during startup load).
+    let ship_bvh_nodes = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![crate::bvh::GpuBvhNode {
+            aabb_min: Vec3::ZERO,
+            left_first: 1,
+            aabb_max: Vec3::ZERO,
+            tri_count: 0,
+        }]),
+    );
+    let ship_bvh_tris = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuShadowTriangle::default(),
+        ]),
+    );
+    let local_occluders_handle = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::lighting::GpuLocalShadowOccluder::default(),
+        ]),
+    );
+    commands.insert_resource(ShipShadowBvhGpu {
+        nodes_handle: ship_bvh_nodes,
+        tris_handle: ship_bvh_tris,
+        local_occluders_handle,
+        build_started: false,
+        ready: false,
+        tri_count: 0,
+        pending_rx: None,
+    });
 
     // 4. Spawn 1:1 Scale Authentic Solar System at real-world UTC epoch (Default Universe Mode)
     crate::celestial::spawn_realistic_solar_system(
@@ -1039,9 +1116,8 @@ pub fn spawn_terra_orbital_hub(
     });
 
     let beacon_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
+        base_color: Color::BLACK,
         emissive: LinearRgba::rgb(0.4, 3.5, 5.0),
-        unlit: true,
         ..default()
     });
 
@@ -1067,6 +1143,7 @@ pub fn spawn_terra_orbital_hub(
     // Non-rotating orbital anchor carrying the entire Legacy Demo Sector park in Terra orbit
     let hub_anchor = commands
         .spawn((
+            StationAlphaAnchor,
             crate::celestial::UniverseEntity,
             UniversalPosition(station_upos),
             crate::celestial::BodyVelocity(station_vel),
@@ -1131,6 +1208,7 @@ pub fn spawn_terra_orbital_hub(
     commands.entity(hub_anchor).with_children(|park| {
         // 1. STATION ALPHA ROTATING HABITAT CORE
         park.spawn((
+            StationAlphaCore,
             RotatingLandmark {
                 rotation_axis: Vec3::Y,
                 speed: 0.12,
@@ -1152,7 +1230,7 @@ pub fn spawn_terra_orbital_hub(
                 Transform::IDENTITY,
             ));
 
-            // Rotating Ring Habitat
+            // Rotating Ring Habitat (lies flat in XZ plane, spinning around Y axis like a centrifuge)
             station.spawn((
                 Mesh3d(hub_ring_mesh),
                 MeshMaterial3d(station_metal),
@@ -1162,10 +1240,10 @@ pub fn spawn_terra_orbital_hub(
                     is_emissive_star: false,
                     rest_temperature_k: 290.0,
                 },
-                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                Transform::IDENTITY,
             ));
 
-            // Large Solar Array Left & Right
+            // Large Solar Array Left & Right (mounted on upper hub collar clear above the ring)
             for x_wing in [-45.0_f32, 45.0_f32] {
                 station.spawn((
                     Mesh3d(solar_array_mesh.clone()),
@@ -1176,7 +1254,7 @@ pub fn spawn_terra_orbital_hub(
                         is_emissive_star: false,
                         rest_temperature_k: 290.0,
                     },
-                    Transform::from_xyz(x_wing, 0.0, 0.0),
+                    Transform::from_xyz(x_wing, 13.0, 0.0),
                 ));
             }
 
@@ -1253,9 +1331,8 @@ pub fn spawn_terra_orbital_hub(
                     };
 
                     let light_mat = materials.add(StandardMaterial {
-                        base_color: Color::WHITE,
+                        base_color: Color::BLACK,
                         emissive: base_emissive,
-                        unlit: true,
                         ..default()
                     });
 
@@ -1284,7 +1361,6 @@ pub fn spawn_terra_orbital_hub(
                 let grid_mat = materials.add(StandardMaterial {
                     base_color: Color::BLACK,
                     emissive: LinearRgba::rgb(2.5, 0.4, 0.1),
-                    unlit: true,
                     ..default()
                 });
                 park.spawn((
@@ -1309,6 +1385,7 @@ pub fn spawn_terra_orbital_hub(
             let scale = 3.0 + (((i as f32) * 7.0) % 12.0);
 
             park.spawn((
+                StationAlphaAsteroid,
                 RotatingLandmark {
                     rotation_axis: Vec3::new(
                         (i as f32 * 0.3).sin(),
@@ -1475,6 +1552,110 @@ pub fn update_ship_shadow_cascades_system(
     }
 }
 
+/// Auxiliary resources & local-occluder queries bundled into one `SystemParam` so
+/// `sun_light_tracking_system` stays well below Bevy's 16-parameter limit.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SunLightAuxRes<'w, 's> {
+    pub lensing_state: Option<Res<'w, crate::stars::StarCatalogLensingState>>,
+    pub shadow_settings: Option<Res<'w, ShipShadowSettings>>,
+    pub ship_bvh_gpu: Option<Res<'w, ShipShadowBvhGpu>>,
+    pub storage_buffers: Option<ResMut<'w, Assets<bevy::render::storage::ShaderStorageBuffer>>>,
+    pub station_anchor: Query<
+        'w,
+        's,
+        (&'static UniversalPosition, &'static Transform),
+        (
+            With<StationAlphaAnchor>,
+            Without<Shuttle>,
+            Without<SunDirectionalLight>,
+            Without<CosmicSearchlightDirectionalLight>,
+            Without<StationAlphaCore>,
+            Without<StationAlphaAsteroid>,
+        ),
+    >,
+    pub station_core: Query<
+        'w,
+        's,
+        &'static Transform,
+        (
+            With<StationAlphaCore>,
+            Without<Shuttle>,
+            Without<SunDirectionalLight>,
+            Without<CosmicSearchlightDirectionalLight>,
+            Without<StationAlphaAnchor>,
+            Without<StationAlphaAsteroid>,
+        ),
+    >,
+    pub station_asteroids: Query<
+        'w,
+        's,
+        &'static Transform,
+        (
+            With<StationAlphaAsteroid>,
+            Without<Shuttle>,
+            Without<SunDirectionalLight>,
+            Without<CosmicSearchlightDirectionalLight>,
+            Without<StationAlphaAnchor>,
+            Without<StationAlphaCore>,
+        ),
+    >,
+}
+
+/// Synchronizes Corvette hull shadow casting (`NotShadowCaster`) and `DirectionalLightShadowMap::size`
+/// whenever Ray-Traced Ship Self-Shadows become ready or are toggled in `[F9]` Settings:
+/// - Ray-Traced ON & ready: removes Corvette from raster shadow maps and shrinks `DirectionalLightShadowMap`
+///   to `1024 px` (Station Alpha only), saving `~240 MB` VRAM.
+/// - Raster fallback: restores Corvette shadow casting and hardware-adaptive `2048`/`4096 px` cascades.
+pub fn sync_ship_shadow_mode_system(
+    mut commands: Commands,
+    shadow_settings: Option<Res<ShipShadowSettings>>,
+    ship_bvh_gpu: Option<Res<ShipShadowBvhGpu>>,
+    tex_quality: Option<Res<crate::celestial::TextureQualityConfig>>,
+    mut shadow_map: Option<ResMut<bevy::pbr::DirectionalLightShadowMap>>,
+    hull_meshes: Query<Entity, With<ShipMaterialConfigured>>,
+    mut last_applied_rt: Local<Option<bool>>,
+    mut last_hull_count: Local<usize>,
+) {
+    let rt_active = shadow_settings
+        .as_ref()
+        .map_or(false, |s| s.raytraced_shadows)
+        && ship_bvh_gpu.as_ref().map_or(false, |b| b.ready);
+    let hull_count = hull_meshes.iter().count();
+    if hull_count == 0 {
+        return;
+    }
+    if *last_applied_rt == Some(rt_active) && *last_hull_count == hull_count {
+        return;
+    }
+    *last_applied_rt = Some(rt_active);
+    *last_hull_count = hull_count;
+
+    for ent in hull_meshes.iter() {
+        if rt_active {
+            commands.entity(ent).insert(NotShadowCaster);
+        } else {
+            commands.entity(ent).remove::<NotShadowCaster>();
+        }
+    }
+
+    if let Some(ref mut sm) = shadow_map {
+        let desired_size = if rt_active {
+            1024
+        } else if let Some(ref tq) = tex_quality {
+            crate::celestial::choose_directional_shadow_map_size(
+                tq.is_discrete_gpu,
+                tq.detected_vram_gb,
+                tq.hardware_max_texture_dimension,
+            )
+        } else {
+            2048
+        };
+        if sm.size != desired_size {
+            sm.size = desired_size;
+        }
+    }
+}
+
 /// Dynamically aligns the single unified physical `SunDirectionalLight` using
 /// `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
 /// atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity,
@@ -1496,7 +1677,19 @@ pub fn sun_light_tracking_system(
         ),
         Without<Shuttle>,
     >,
-    shuttle_query: Query<(&UniversalPosition, Option<&RelativisticState>, Option<&Shuttle>), With<Shuttle>>,
+    shuttle_query: Query<
+        (
+            &UniversalPosition,
+            Option<&RelativisticState>,
+            Option<&Shuttle>,
+            Option<&Transform>,
+        ),
+        (
+            With<Shuttle>,
+            Without<SunDirectionalLight>,
+            Without<CosmicSearchlightDirectionalLight>,
+        ),
+    >,
     occluders_query: Query<
         (
             Entity,
@@ -1531,15 +1724,23 @@ pub fn sun_light_tracking_system(
     >,
     ambient_light: Option<ResMut<AmbientLight>>,
     mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
-    lensing_state: Option<Res<crate::stars::StarCatalogLensingState>>,
+    mut aux: SunLightAuxRes,
 ) {
     let Ok(sol_upos) = sol_query.get_single() else {
         return;
     };
-    let Ok((shuttle_upos, rel_state_opt, shuttle_opt)) = shuttle_query.get_single() else {
+    let Ok((shuttle_upos, rel_state_opt, shuttle_opt, shuttle_tf_opt)) = shuttle_query.get_single() else {
         return;
     };
     let shuttle_residual = shuttle_opt.map(|s| s.position_residual).unwrap_or(DVec3::ZERO);
+    let inv_ship_rot = shuttle_tf_opt
+        .map(|tf| tf.rotation.inverse())
+        .unwrap_or(Quat::IDENTITY);
+    let rt_shadows_active = aux
+        .shadow_settings
+        .as_ref()
+        .map_or(false, |s| s.raytraced_shadows)
+        && aux.ship_bvh_gpu.as_ref().map_or(false, |b| b.ready);
     let Ok((mut light_tf, mut light)) = light_query.get_single_mut() else {
         return;
     };
@@ -1629,6 +1830,11 @@ pub fn sun_light_tracking_system(
                 } else {
                     nav_opt.map(|n| n.name)
                 };
+                // Station Alpha casts exact per-pixel hollow-ring + hub + solar-wing shadows via
+                // `local_shadow_occluders` rather than a coarse solid 80 m sphere.
+                if body_name == Some("Station Alpha") {
+                    return None;
+                }
                 refl_candidates.push((
                     body_pos,
                     body.physical_radius,
@@ -1691,8 +1897,8 @@ pub fn sun_light_tracking_system(
             .as_ref()
             .map(|cfg| cfg.c)
             .unwrap_or(crate::relativity::REAL_C);
-        // (unit_dir_rest, base_lux, prox_factor, rest_color, rest_temp_k, max_lux_cap)
-        let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32)> = None;
+        // (unit_dir_rest, base_lux, prox_factor, rest_color, rest_temp_k, max_lux_cap, sin_ang_r)
+        let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32, f32)> = None;
 
         // 3a. Orbiting luminous main-sequence/giant stars (e.g. Star S2: 7 R_sol, 28,500 K B0V):
         //     Exact Planck visible-band (550 nm) luminosity ratio L_V / L_V,sol.
@@ -1739,8 +1945,9 @@ pub fn sun_light_tracking_system(
                     }
                 }
                 let eff_lux = star_lux * shadow_vis;
-                if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| eff_lux > prev) {
+                if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| eff_lux > prev) {
                     let rest_col = crate::relativity::blackbody_temperature_to_linear_rgb(star_temp_k);
+                    let sin_r = (star_r / d_star).clamp(0.0, 0.85) as f32;
                     best_alt_star = Some((
                         dir_rest,
                         eff_lux,
@@ -1748,6 +1955,7 @@ pub fn sun_light_tracking_system(
                         rest_col,
                         star_temp_k,
                         12_000.0,
+                        sin_r,
                     ));
                 }
             }
@@ -1774,7 +1982,8 @@ pub fn sun_light_tracking_system(
                     let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
                     let ns_lux = (4_500.0 * visor_dim * ns_prox * grav_dim).clamp(0.0, 5_800.0);
                     if ns_lux > sol_lux && ns_lux > 1.0 {
-                        if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| ns_lux > prev) {
+                        if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| ns_lux > prev) {
+                            let sin_r = (r_crust / d_ns).clamp(0.0, 0.85) as f32;
                             best_alt_star = Some((
                                 to_c / d_ns,
                                 ns_lux,
@@ -1782,6 +1991,7 @@ pub fn sun_light_tracking_system(
                                 LinearRgba::new(0.40, 0.70, 1.0, 1.0),
                                 28_000.0,
                                 6_500.0,
+                                sin_r,
                             ));
                         }
                     }
@@ -1800,10 +2010,13 @@ pub fn sun_light_tracking_system(
                             let disk_prox = solar_proximity_illuminance_factor(disk_eq_au);
                             let disk_lux = (4_500.0 * visor_dim * disk_prox * horizon_fade).clamp(0.0, 6_500.0);
                             if disk_lux > sol_lux && disk_lux > 1.0 {
-                                if best_alt_star.map_or(true, |(_, prev, _, _, _, _)| disk_lux > prev) {
+                                if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| disk_lux > prev) {
                                     let disk_temp = 3_800.0_f32;
                                     let disk_col =
                                         crate::relativity::blackbody_temperature_to_linear_rgb(disk_temp);
+                                    let sin_r = (compact.accretion_outer_m / d_bh.max(1.0))
+                                        .clamp(0.0, 0.85)
+                                        as f32;
                                     best_alt_star = Some((
                                         to_c / d_bh,
                                         disk_lux,
@@ -1811,6 +2024,7 @@ pub fn sun_light_tracking_system(
                                         disk_col,
                                         disk_temp,
                                         7_500.0,
+                                        sin_r,
                                     ));
                                 }
                             }
@@ -1821,13 +2035,14 @@ pub fn sun_light_tracking_system(
             }
         }
 
-        let (active_star_dir_rest, active_star_prox) = if let Some((
+        let (active_star_dir_rest, active_star_prox, active_star_sin_r) = if let Some((
             star_dir_rest,
             star_base_lux,
             star_prox,
             star_rest_col,
             star_temp_k,
             lux_cap,
+            star_sin_r,
         )) = best_alt_star
         {
             let apparent_to_star = if aberration_on {
@@ -1870,7 +2085,7 @@ pub fn sun_light_tracking_system(
             *light_tf = light_tf.looking_to(star_ray_dir, Vec3::Y);
             light.color = Color::LinearRgba(star_col);
             light.illuminance = (star_base_lux * star_beaming).clamp(0.0, lux_cap);
-            (star_dir_rest, star_prox)
+            (star_dir_rest, star_prox, star_sin_r)
         } else {
             light_tf.translation = -solar_ray_dir * 150.0;
             *light_tf = light_tf.looking_to(solar_ray_dir, Vec3::Y);
@@ -1887,7 +2102,9 @@ pub fn sun_light_tracking_system(
                 ));
                 light.illuminance = sol_lux;
             }
-            (sun_dir_rest, proximity_factor)
+            let sol_sin_r = (crate::lighting::SOLAR_RADIUS_M / dist_to_sol.max(1.0))
+                .clamp(0.0, 0.85) as f32;
+            (sun_dir_rest, proximity_factor, sol_sin_r)
         };
 
         // 4. Physically Integrated & Planet-Occluded Relativistic Sky Illumination on the Ship:
@@ -1996,11 +2213,59 @@ pub fn sun_light_tracking_system(
                 crate::lighting::pack_ship_reflection_occluders(shuttle_upos.0, &refl_candidates);
             let sun_dir_f32 = active_star_dir_rest.as_vec3();
             let ship_pos_ly = shuttle_upos.0 / crate::gr::LIGHT_YEAR_METERS;
-            let bucket_origin_ly = lensing_state
+            let bucket_origin_ly = aux
+                .lensing_state
                 .as_deref()
                 .map(|s| s.last_bucket_origin_ly)
                 .unwrap_or(DVec3::ZERO);
             let ship_off_ly = (ship_pos_ly - bucket_origin_ly).as_vec3();
+            // 5a. Pack exact Station Alpha core + 20 tumbling asteroids into the 1 KB GPU local
+            //     shadow occluder buffer whenever the Corvette is within 130 km of Station Alpha.
+            //     Note: `floating_origin_system` scales `StationAlphaAnchor` by `physical_radius` (80x),
+            //     so all child offsets & radii are multiplied by `st_anchor_tf.scale.x`.
+            let mut local_occ_count: u32 = 0;
+            if let (Ok((st_upos, st_anchor_tf)), Some(ref bvh_gpu), Some(ref mut storage_assets)) = (
+                aux.station_anchor.get_single(),
+                aux.ship_bvh_gpu.as_ref(),
+                aux.storage_buffers.as_mut(),
+            ) {
+                let d_station_sq = (st_upos.0 - shuttle_upos.0).length_squared();
+                if d_station_sq <= 130_000.0 * 130_000.0 {
+                    let st_pos = st_anchor_tf.translation;
+                    let st_rot = st_anchor_tf.rotation;
+                    let st_scale = st_anchor_tf.scale.x.max(1.0);
+                    let mut packed: Vec<crate::lighting::GpuLocalShadowOccluder> =
+                        Vec::with_capacity(24);
+                    if let Ok(core_tf) = aux.station_core.get_single() {
+                        let world_rot = st_rot * core_tf.rotation;
+                        let inv_r = world_rot.inverse();
+                        packed.push(crate::lighting::GpuLocalShadowOccluder {
+                            pos_and_kind: st_pos.extend(2.0),
+                            inv_rot: Vec4::new(inv_r.x, inv_r.y, inv_r.z, inv_r.w),
+                            params: Vec4::new(st_scale, 0.0, 0.0, 76.0 * st_scale),
+                        });
+                    }
+                    for ast_tf in aux.station_asteroids.iter() {
+                        let ast_pos = st_pos + (st_rot * (ast_tf.translation * st_scale));
+                        let world_rot = st_rot * ast_tf.rotation;
+                        let inv_r = world_rot.inverse();
+                        let s = (ast_tf.scale * st_scale).max(Vec3::splat(0.1));
+                        packed.push(crate::lighting::GpuLocalShadowOccluder {
+                            pos_and_kind: ast_pos.extend(1.0),
+                            inv_rot: Vec4::new(inv_r.x, inv_r.y, inv_r.z, inv_r.w),
+                            params: Vec4::new(1.0 / s.x, 1.0 / s.y, 1.0 / s.z, s.max_element()),
+                        });
+                    }
+                    if !packed.is_empty() {
+                        local_occ_count = packed.len() as u32;
+                        if let Some(buf) = storage_assets.get_mut(&bvh_gpu.local_occluders_handle) {
+                            buf.set_data(packed);
+                        }
+                    }
+                }
+            }
+
+            let eclipse_on = best_alt_star.is_none() && ship_eclipse_term.active;
             let new_u = crate::lighting::ShipSkyReflectionUniform {
                 aber_rapidity_and_beta: Vec4::new(
                     aber_rap_f32.x,
@@ -2031,23 +2296,31 @@ pub fn sun_light_tracking_system(
                 occ1_dir_and_sin_r: occ1_dir_sin,
                 occ1_albedo_and_lit: occ1_alb,
                 ship_offset_ly: ship_off_ly.extend(0.0),
-                eclipse_plane_and_offset: if best_alt_star.is_none() && ship_eclipse_term.active {
+                eclipse_plane_and_offset: if eclipse_on {
                     ship_eclipse_term
                         .plane_dir
                         .extend(ship_eclipse_term.center_offset_m)
                 } else {
                     Vec4::ZERO
                 },
-                eclipse_params: if best_alt_star.is_none() && ship_eclipse_term.active {
-                    Vec4::new(
-                        ship_eclipse_term.penumbra_half_m,
-                        ship_eclipse_term.hull_max_rgb.max_element(),
-                        1.0,
-                        0.0,
-                    )
-                } else {
-                    Vec4::ZERO
-                },
+                eclipse_params: Vec4::new(
+                    if eclipse_on { ship_eclipse_term.penumbra_half_m } else { 0.0 },
+                    if eclipse_on { ship_eclipse_term.hull_max_rgb.max_element() } else { 0.0 },
+                    if eclipse_on { 1.0 } else { 0.0 },
+                    if rt_shadows_active { 1.0 } else { 0.0 },
+                ),
+                inv_ship_rot: Vec4::new(
+                    inv_ship_rot.x,
+                    inv_ship_rot.y,
+                    inv_ship_rot.z,
+                    inv_ship_rot.w,
+                ),
+                star_disk_and_local_occ: Vec4::new(
+                    active_star_sin_r,
+                    local_occ_count as f32,
+                    0.0,
+                    0.0,
+                ),
             };
             let any_changed = sky_mats
                 .iter()
@@ -2106,12 +2379,17 @@ pub struct ShipMaterialConfigured;
 ///   textures (such as Material 4: Sides) to LinearRgba::BLACK so they never render as glowing flat white panels.
 pub fn configure_ship_materials_system(
     mut commands: Commands,
-    ship_root_query: Query<Entity, With<ShipSceneRoot>>,
+    ship_root_query: Query<(Entity, Option<&Transform>), With<ShipSceneRoot>>,
     children_query: Query<&Children>,
+    node_tf_query: Query<&Transform>,
+    mesh3d_query: Query<&Mesh3d>,
     unconfigured_meshes: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Without<ShipMaterialConfigured>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
     star_catalog_gpu: Option<Res<crate::stars::StarCatalogGpuBuffers>>,
+    mut ship_bvh_gpu: Option<ResMut<ShipShadowBvhGpu>>,
+    meshes: Option<Res<Assets<Mesh>>>,
+    mut storage_buffers: Option<ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>>,
     mut upgraded_cache: Local<
         std::collections::HashMap<
             AssetId<StandardMaterial>,
@@ -2119,7 +2397,42 @@ pub fn configure_ship_materials_system(
         >,
     >,
 ) {
-    for root in ship_root_query.iter() {
+    // 1. Poll background Corvette shadow-BVH build if in flight; upload buffers in-place when ready
+    if let (Some(ref mut bvh_gpu), Some(ref mut bufs)) = (ship_bvh_gpu.as_mut(), storage_buffers.as_mut()) {
+        if !bvh_gpu.ready {
+            let received = bvh_gpu
+                .pending_rx
+                .as_ref()
+                .and_then(|rx| rx.lock().ok().and_then(|g| g.try_recv().ok()));
+            if let Some(built_opt) = received {
+                bvh_gpu.pending_rx = None;
+                if let Some(bvh) = built_opt {
+                    let tri_count = bvh.tris.len();
+                    let node_count = bvh.nodes.len();
+                    let max_d = bvh.max_depth;
+                    let vram_mb = ((node_count * std::mem::size_of::<crate::bvh::GpuBvhNode>())
+                        + (tri_count * std::mem::size_of::<crate::bvh::GpuShadowTriangle>()))
+                        as f64
+                        / (1024.0 * 1024.0);
+                    if let Some(nbuf) = bufs.get_mut(&bvh_gpu.nodes_handle) {
+                        *nbuf = bevy::render::storage::ShaderStorageBuffer::from(bvh.nodes);
+                    }
+                    if let Some(tbuf) = bufs.get_mut(&bvh_gpu.tris_handle) {
+                        *tbuf = bevy::render::storage::ShaderStorageBuffer::from(bvh.tris);
+                    }
+                    bvh_gpu.tri_count = tri_count;
+                    bvh_gpu.ready = true;
+                    info!(
+                        "[ShipShadowBVH] Built {} tri / {} node Corvette shadow BVH2 (depth {}, {:.1} MB VRAM)",
+                        tri_count, node_count, max_d, vram_mb
+                    );
+                }
+            }
+        }
+    }
+
+    let mut configured_any = false;
+    for (root, root_tf_opt) in ship_root_query.iter() {
         let mut stack = vec![root];
         while let Some(entity) = stack.pop() {
             if let Ok(children) = children_query.get(entity) {
@@ -2129,6 +2442,7 @@ pub fn configure_ship_materials_system(
             }
 
             if let Ok((mesh_entity, mat_handle)) = unconfigured_meshes.get(entity) {
+                configured_any = true;
                 let mut cloned_base: Option<StandardMaterial> = None;
                 if let Some(mat) = materials.get_mut(&mat_handle.0) {
                     mat.double_sided = true;
@@ -2150,11 +2464,12 @@ pub fn configure_ship_materials_system(
                 }
 
                 // Upgrade hull StandardMaterial -> ExtendedMaterial with per-pixel ray-traced
-                // relativistic sky, star catalog, CMB & planetshine reflections (`ship_sky_ibl.wgsl`).
-                if let (Some(base), Some(ref mut sky_mats), Some(ref star_gpu)) = (
+                // relativistic sky, star catalog, CMB, planetshine reflections, and software-BVH shadows.
+                if let (Some(base), Some(ref mut sky_mats), Some(ref star_gpu), Some(ref bvh_gpu)) = (
                     cloned_base,
                     ship_sky_mats.as_mut(),
                     star_catalog_gpu.as_ref(),
+                    ship_bvh_gpu.as_ref(),
                 ) {
                     let ext_handle = upgraded_cache
                         .entry(mat_handle.0.id())
@@ -2166,10 +2481,14 @@ pub fn configure_ship_materials_system(
                                         flight_dir_and_gamma: Vec4::new(0.0, 0.0, -1.0, 1.0),
                                         sun_dir_and_intensity: Vec4::new(-1.0, 0.0, 0.0, 1.0),
                                         flags_and_visor: Vec4::new(1.0, 1.0, 1.0, 1.0),
+                                        inv_ship_rot: Vec4::W,
                                         ..default()
                                     },
                                     star_cells: star_gpu.star_cells.clone(),
                                     star_entries: star_gpu.star_entries.clone(),
+                                    ship_bvh_nodes: bvh_gpu.nodes_handle.clone(),
+                                    ship_bvh_tris: bvh_gpu.tris_handle.clone(),
+                                    local_shadow_occluders: bvh_gpu.local_occluders_handle.clone(),
                                 },
                             })
                         })
@@ -2186,6 +2505,51 @@ pub fn configure_ship_materials_system(
                     commands
                         .entity(mesh_entity)
                         .insert((ShipMaterialConfigured, RenderLayers::layer(1)));
+                }
+            }
+        }
+
+        // 2. Once Corvette meshes have finished loading, extract all ship-local triangles and build
+        //    the flat SAH BVH2 asynchronously on a background worker thread (0 ms startup stall).
+        if configured_any {
+            if let (Some(ref mut bvh_gpu), Some(ref mesh_assets)) =
+                (ship_bvh_gpu.as_mut(), meshes.as_ref())
+            {
+                if !bvh_gpu.build_started {
+                    let root_mat = root_tf_opt
+                        .map(|t| t.compute_matrix())
+                        .unwrap_or(Mat4::IDENTITY);
+                    let mut raw_tris: Vec<[Vec3; 3]> = Vec::new();
+                    let mut tf_stack: Vec<(Entity, Mat4)> = vec![(root, root_mat)];
+                    while let Some((ent, acc_mat)) = tf_stack.pop() {
+                        if let Ok(mesh3d) = mesh3d_query.get(ent) {
+                            if let Some(m) = mesh_assets.get(&mesh3d.0) {
+                                crate::bvh::ShadowBvh::extract_transformed_triangles(
+                                    m,
+                                    acc_mat,
+                                    &mut raw_tris,
+                                );
+                            }
+                        }
+                        if let Ok(children) = children_query.get(ent) {
+                            for &child in children.iter() {
+                                let child_mat = node_tf_query
+                                    .get(child)
+                                    .map(|t| t.compute_matrix())
+                                    .unwrap_or(Mat4::IDENTITY);
+                                tf_stack.push((child, acc_mat * child_mat));
+                            }
+                        }
+                    }
+                    if !raw_tris.is_empty() {
+                        bvh_gpu.build_started = true;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        bvh_gpu.pending_rx = Some(std::sync::Mutex::new(rx));
+                        std::thread::spawn(move || {
+                            let built = crate::bvh::ShadowBvh::from_triangles(&raw_tris);
+                            let _ = tx.send(built);
+                        });
+                    }
                 }
             }
         }
@@ -3043,5 +3407,47 @@ mod tests {
         app.update();
         let near_cfg = app.world().get::<CascadeShadowConfig>(sun_ent).unwrap();
         assert!((near_cfg.minimum_distance - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_sync_ship_shadow_mode_toggles_not_shadow_caster_and_map_size() {
+        let mut app = App::new();
+        app.insert_resource(bevy::pbr::DirectionalLightShadowMap { size: 4096 });
+        app.insert_resource(ShipShadowSettings {
+            raytraced_shadows: true,
+            auto_configured: true,
+        });
+        app.insert_resource(crate::celestial::TextureQualityConfig {
+            is_discrete_gpu: true,
+            detected_vram_gb: Some(12.0),
+            hardware_max_texture_dimension: 32768,
+            ..default()
+        });
+        let bvh_gpu = ShipShadowBvhGpu {
+            nodes_handle: Handle::default(),
+            tris_handle: Handle::default(),
+            local_occluders_handle: Handle::default(),
+            build_started: true,
+            ready: true,
+            tri_count: 100,
+            pending_rx: None,
+        };
+        app.insert_resource(bvh_gpu);
+        let hull_ent = app.world_mut().spawn(ShipMaterialConfigured).id();
+
+        app.add_systems(Update, sync_ship_shadow_mode_system);
+        app.update();
+
+        // RT active -> Corvette meshes skip raster shadow pass & shadow map shrinks to 1024 px
+        assert!(app.world().get::<bevy::pbr::NotShadowCaster>(hull_ent).is_some());
+        assert_eq!(app.world().resource::<bevy::pbr::DirectionalLightShadowMap>().size, 1024);
+
+        // Toggle back to Raster -> NotShadowCaster removed & 4096 px shadow map restored
+        app.world_mut()
+            .resource_mut::<ShipShadowSettings>()
+            .raytraced_shadows = false;
+        app.update();
+        assert!(app.world().get::<bevy::pbr::NotShadowCaster>(hull_ent).is_none());
+        assert_eq!(app.world().resource::<bevy::pbr::DirectionalLightShadowMap>().size, 4096);
     }
 }

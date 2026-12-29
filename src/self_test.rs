@@ -389,8 +389,58 @@ mod tests {
                     clip_from_view: mat4x4<f32>,
                     world_position: vec3<f32>,
                     viewport: vec4<f32>,
+                    exposure: f32,
+                };
+                struct DirectionalLight {
+                    color: vec4<f32>,
+                    direction_to_light: vec3<f32>,
+                    skip: u32,
+                };
+                struct Lights {
+                    directional_lights: array<DirectionalLight, 10>,
+                    n_directional_lights: u32,
                 };
                 @group(0) @binding(0) var<uniform> view: View;
+                @group(0) @binding(1) var<uniform> lights: Lights;
+                "#,
+            ),
+            (
+                "bevy_pbr::mesh_types",
+                r#"
+                #define_import_path bevy_pbr::mesh_types
+                const MESH_FLAGS_SHADOW_RECEIVER_BIT: u32 = 1u;
+                "#,
+            ),
+            (
+                "bevy_pbr::lighting",
+                r#"
+                #define_import_path bevy_pbr::lighting
+                const LAYER_BASE: u32 = 0u;
+                struct LayerLightingInput {
+                    NdotV: f32,
+                    N: vec3<f32>,
+                    R: vec3<f32>,
+                    perceptual_roughness: f32,
+                    roughness: f32,
+                };
+                struct LightingInput {
+                    layers: array<LayerLightingInput, 1>,
+                    P: vec3<f32>,
+                    V: vec3<f32>,
+                    diffuse_color: vec3<f32>,
+                    F0_: vec3<f32>,
+                    F_ab: vec2<f32>,
+                };
+                fn perceptualRoughnessToRoughness(perceptual_roughness: f32) -> f32 {
+                    let clamped = clamp(perceptual_roughness, 0.089, 1.0);
+                    return clamped * clamped;
+                }
+                fn F_AB(perceptual_roughness: f32, NdotV: f32) -> vec2<f32> {
+                    return vec2<f32>(1.0, 0.0);
+                }
+                fn directional_light(light_id: u32, input: ptr<function, LightingInput>) -> vec3<f32> {
+                    return (*input).diffuse_color * 0.5;
+                }
                 "#,
             ),
             (
@@ -435,6 +485,9 @@ mod tests {
                 };
                 struct PbrInput {
                     material: StandardMaterial,
+                    flags: u32,
+                    world_position: vec4<f32>,
+                    world_normal: vec3<f32>,
                     N: vec3<f32>,
                     V: vec3<f32>,
                 };
@@ -456,6 +509,9 @@ mod tests {
                     mat.flags = 0u;
                     var out: PbrInput;
                     out.material = mat;
+                    out.flags = 1u;
+                    out.world_position = in.world_position;
+                    out.world_normal = in.world_normal;
                     out.N = normalize(in.world_normal);
                     out.V = vec3<f32>(0.0, 0.0, 1.0);
                     return out;
@@ -469,6 +525,12 @@ mod tests {
                 #import bevy_pbr::pbr_types::{PbrInput, StandardMaterial}
                 fn alpha_discard(material: StandardMaterial, output_color: vec4<f32>) -> vec4<f32> {
                     return output_color;
+                }
+                fn calculate_diffuse_color(base_color: vec3<f32>, metallic: f32, specular_transmission: f32, diffuse_transmission: f32) -> vec3<f32> {
+                    return base_color * (1.0 - metallic);
+                }
+                fn calculate_F0(base_color: vec3<f32>, metallic: f32, reflectance: f32) -> vec3<f32> {
+                    return mix(vec3<f32>(0.16 * reflectance * reflectance), base_color, metallic);
                 }
                 fn apply_pbr_lighting(in: PbrInput) -> vec4<f32> {
                     return in.material.base_color;

@@ -23,7 +23,8 @@ use super::{
     MinimalMetricsText, MinimalTargetBox, MinimalTargetText, NavTargetLockNameText,
     NavTelemetryText, SettingsOverlayRegionText, SettingsOverlayRoot, SettingsOverlayScrollArea,
     SettingsOverlayTelemetryText, SettingsScrollArrowDown, SettingsScrollArrowUp,
-    SettingsScrollThumb, SettingsScrollbarTrack, SpacetimeClocksText, StartupCreditsToast,
+    SettingsScrollThumb, SettingsScrollbarTrack, ShipShadowModeToggleButton,
+    ShipShadowModeToggleButtonText, SpacetimeClocksText, StartupCreditsToast,
     TargetNextButton, TargetPrevButton, TelemetryText, VisorScreenOverlay, VisorStatusText,
 };
 
@@ -377,6 +378,29 @@ pub fn setup_ui(
                         ..default()
                     },
                 )).with_children(|actions| {
+                    actions.spawn((
+                        Button,
+                        ShipShadowModeToggleButton,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.05, 0.24, 0.22, 0.84)),
+                        BorderColor(Color::srgb(0.25, 0.90, 0.65)),
+                    )).with_children(|btn| {
+                        btn.spawn((
+                            ShipShadowModeToggleButtonText,
+                            Text::new("SHIP SHADOWS: RAY-TRACED"),
+                            TextFont {
+                                font: font_mono.clone(),
+                                font_size: 10.5,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.85, 0.98, 1.0)),
+                        ));
+                    });
+
                     actions.spawn((
                         Button,
                         CollisionDebugToggleButton,

@@ -54,6 +54,15 @@ mod gpu_bvh_types {
         pub n2_v2: Vec4,
     }
 
+    /// 48-byte shadow-only Möller–Trumbore triangle (`v0`, `e1 = v1 - v0`, `e2 = v2 - v0`, 3 × `vec4<f32>`).
+    /// Half the VRAM footprint of `GpuBvhTriangle` (~9.6 MB for all 200,952 Corvette triangles).
+    #[derive(Clone, Copy, Debug, Default, ShaderType)]
+    pub struct GpuShadowTriangle {
+        pub v0: Vec4,
+        pub e1: Vec4,
+        pub e2: Vec4,
+    }
+
     /// GPU Uniform data for per-pixel software-BVH relativistic ray-traced irregular meshes
     /// (`assets/shaders/bvh_mesh_raytrace.wgsl` — Phobos, Deimos, and future `.glb` bodies).
     #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
@@ -109,7 +118,7 @@ mod gpu_bvh_types {
     }
 }
 
-pub use gpu_bvh_types::{BvhRaytraceUniformData, GpuBvhNode, GpuBvhTriangle};
+pub use gpu_bvh_types::{BvhRaytraceUniformData, GpuBvhNode, GpuBvhTriangle, GpuShadowTriangle};
 
 /// Axis-aligned bounding box helper for SAH BVH construction
 #[derive(Clone, Copy, Debug)]
@@ -692,6 +701,316 @@ impl MeshBvh {
     }
 }
 
+/// Compact shadow-only flat SAH BVH2 built once in ship-local meters for per-pixel ray-traced
+/// self-shadows on the 200k-triangle Federal Corvette (`~13.7 MB` VRAM total).
+#[derive(Clone, Debug)]
+pub struct ShadowBvh {
+    pub nodes: Vec<GpuBvhNode>,
+    pub tris: Vec<GpuShadowTriangle>,
+    pub max_depth: usize,
+}
+
+impl ShadowBvh {
+    /// Extracts transformed world/ship-local triangle triplets `[v0, v1, v2]` from a Bevy `Mesh`
+    /// so the SAH BVH2 builder can execute asynchronously on a background worker thread.
+    pub fn extract_transformed_triangles(mesh: &Mesh, xform: Mat4, out: &mut Vec<[Vec3; 3]>) {
+        let Some(VertexAttributeValues::Float32x3(pos_raw)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return;
+        };
+        if pos_raw.len() < 3 {
+            return;
+        }
+        let positions: Vec<Vec3> = pos_raw
+            .iter()
+            .map(|p| xform.transform_point3(Vec3::from_array(*p)))
+            .collect();
+        let raw_indices: Vec<usize> = match mesh.indices() {
+            Some(Indices::U32(idx)) => idx.iter().map(|&i| i as usize).collect(),
+            Some(Indices::U16(idx)) => idx.iter().map(|&i| i as usize).collect(),
+            None => (0..positions.len()).collect(),
+        };
+        out.reserve(raw_indices.len() / 3);
+        for chunk in raw_indices.chunks_exact(3) {
+            let (i0, i1, i2) = (chunk[0], chunk[1], chunk[2]);
+            if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                continue;
+            }
+            let v0 = positions[i0];
+            let v1 = positions[i1];
+            let v2 = positions[i2];
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            if e1.cross(e2).length_squared() > 1e-12 {
+                out.push([v0, v1, v2]);
+            }
+        }
+    }
+
+    /// Builds a cache-friendly flat SAH BVH2 directly from raw `[v0, v1, v2]` triangles.
+    pub fn from_triangles(raw_tris: &[[Vec3; 3]]) -> Option<Self> {
+        if raw_tris.is_empty() {
+            return None;
+        }
+        struct ShadowBuildTri {
+            gpu: GpuShadowTriangle,
+            bounds: Aabb,
+            centroid: Vec3,
+        }
+        let mut build_tris: Vec<ShadowBuildTri> = Vec::with_capacity(raw_tris.len());
+        for &[v0, v1, v2] in raw_tris {
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let mut bounds = Aabb::EMPTY;
+            bounds.grow_point(v0);
+            bounds.grow_point(v1);
+            bounds.grow_point(v2);
+            build_tris.push(ShadowBuildTri {
+                gpu: GpuShadowTriangle {
+                    v0: v0.extend(0.0),
+                    e1: e1.extend(0.0),
+                    e2: e2.extend(0.0),
+                },
+                bounds,
+                centroid: (v0 + v1 + v2) * (1.0 / 3.0),
+            });
+        }
+
+        let tri_count = build_tris.len();
+        let mut tri_indices: Vec<usize> = (0..tri_count).collect();
+        let mut nodes: Vec<GpuBvhNode> = Vec::with_capacity(tri_count * 2);
+
+        const SHADOW_MAX_LEAF_TRIS: usize = 6;
+
+        fn compute_bounds(tris: &[ShadowBuildTri], indices: &[usize]) -> Aabb {
+            let mut b = Aabb::EMPTY;
+            for &idx in indices {
+                b.grow_aabb(tris[idx].bounds);
+            }
+            b
+        }
+
+        // Builds a stackless DFS-preorder threaded BVH2:
+        // - Internal node (`tri_count == 0`): left child is always `my_idx + 1`; `left_first` stores
+        //   `miss_idx` (the node index immediately after this entire subtree).
+        // - Leaf node (`tri_count > 0`): `left_first` stores `first_tri`, and after testing triangles
+        //   traversal simply advances to `my_idx + 1`.
+        // This eliminates runtime traversal stacks (`var stack: array<u32, 32>`) in WGSL so GPU
+        // shaders avoid local-memory spilling while keeping exact triangle intersections.
+        fn build_dfs(
+            first: usize,
+            count: usize,
+            depth: usize,
+            tris: &[ShadowBuildTri],
+            indices: &mut [usize],
+            nodes: &mut Vec<GpuBvhNode>,
+            max_depth: &mut usize,
+        ) {
+            if depth > *max_depth {
+                *max_depth = depth;
+            }
+            let my_idx = nodes.len();
+            nodes.push(GpuBvhNode::default());
+
+            let node_aabb = compute_bounds(tris, &indices[first..first + count]);
+            nodes[my_idx].aabb_min = node_aabb.min;
+            nodes[my_idx].aabb_max = node_aabb.max;
+
+            if count <= SHADOW_MAX_LEAF_TRIS || depth >= 28 {
+                nodes[my_idx].left_first = first as u32;
+                nodes[my_idx].tri_count = count as u32;
+                return;
+            }
+
+            let mut centroid_aabb = Aabb::EMPTY;
+            for &idx in &indices[first..first + count] {
+                centroid_aabb.grow_point(tris[idx].centroid);
+            }
+            let c_ext = centroid_aabb.max - centroid_aabb.min;
+
+            let parent_cost = (count as f32) * node_aabb.half_area();
+            let mut best_axis = 0usize;
+            let mut best_split = 0.0_f32;
+            let mut best_cost = parent_cost;
+            let mut found_split = false;
+
+            for axis in 0..3 {
+                let axis_len = c_ext[axis];
+                if axis_len <= 1e-6 {
+                    continue;
+                }
+                let mut bin_bounds = [Aabb::EMPTY; SAH_BINS];
+                let mut bin_counts = [0usize; SAH_BINS];
+                let scale = (SAH_BINS as f32) / axis_len;
+                let c_min = centroid_aabb.min[axis];
+
+                for &idx in &indices[first..first + count] {
+                    let b = (((tris[idx].centroid[axis] - c_min) * scale) as usize)
+                        .min(SAH_BINS - 1);
+                    bin_counts[b] += 1;
+                    bin_bounds[b].grow_aabb(tris[idx].bounds);
+                }
+
+                let mut left_area = [0.0_f32; SAH_BINS - 1];
+                let mut left_count = [0usize; SAH_BINS - 1];
+                let mut run_box = Aabb::EMPTY;
+                let mut run_cnt = 0usize;
+                for i in 0..(SAH_BINS - 1) {
+                    run_cnt += bin_counts[i];
+                    run_box.grow_aabb(bin_bounds[i]);
+                    left_count[i] = run_cnt;
+                    left_area[i] = run_box.half_area();
+                }
+
+                let mut right_box = Aabb::EMPTY;
+                let mut right_cnt = 0usize;
+                for i in (0..(SAH_BINS - 1)).rev() {
+                    right_cnt += bin_counts[i + 1];
+                    right_box.grow_aabb(bin_bounds[i + 1]);
+                    let l_cnt = left_count[i];
+                    if l_cnt == 0 || right_cnt == 0 {
+                        continue;
+                    }
+                    let cost =
+                        (l_cnt as f32) * left_area[i] + (right_cnt as f32) * right_box.half_area();
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_split = c_min + ((i + 1) as f32) * (axis_len / (SAH_BINS as f32));
+                        found_split = true;
+                    }
+                }
+            }
+
+            let mid_local = if found_split {
+                let mut i = first;
+                let mut j = first + count;
+                while i < j {
+                    if tris[indices[i]].centroid[best_axis] < best_split {
+                        i += 1;
+                    } else {
+                        j -= 1;
+                        indices.swap(i, j);
+                    }
+                }
+                i - first
+            } else {
+                0
+            };
+
+            let left_count = if mid_local == 0 || mid_local == count {
+                let axis = if c_ext.x >= c_ext.y && c_ext.x >= c_ext.z {
+                    0
+                } else if c_ext.y >= c_ext.z {
+                    1
+                } else {
+                    2
+                };
+                if c_ext[axis] <= 1e-6 {
+                    nodes[my_idx].left_first = first as u32;
+                    nodes[my_idx].tri_count = count as u32;
+                    return;
+                }
+                let mid = count / 2;
+                indices[first..first + count].select_nth_unstable_by(mid, |&a, &b| {
+                    tris[a].centroid[axis].total_cmp(&tris[b].centroid[axis])
+                });
+                mid
+            } else {
+                mid_local
+            };
+
+            build_dfs(first, left_count, depth + 1, tris, indices, nodes, max_depth);
+            build_dfs(
+                first + left_count,
+                count - left_count,
+                depth + 1,
+                tris,
+                indices,
+                nodes,
+                max_depth,
+            );
+
+            // Store subtree exit index as `miss_idx` for stackless O(1) subtree skip
+            nodes[my_idx].left_first = nodes.len() as u32;
+            nodes[my_idx].tri_count = 0;
+        }
+
+        let mut max_depth = 0usize;
+        build_dfs(0, tri_count, 0, &build_tris, &mut tri_indices, &mut nodes, &mut max_depth);
+
+        let tris: Vec<GpuShadowTriangle> =
+            tri_indices.iter().map(|&idx| build_tris[idx].gpu).collect();
+        Some(Self {
+            nodes,
+            tris,
+            max_depth,
+        })
+    }
+
+    /// CPU reference stackless early-out shadow ray test (exact match to `ship_sky_ibl.wgsl`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn trace_any_hit(&self, ro: Vec3, rd: Vec3) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_rd = Vec3::new(
+            if rd.x.abs() > 1e-8 { 1.0 / rd.x } else { 1e8_f32.copysign(rd.x) },
+            if rd.y.abs() > 1e-8 { 1.0 / rd.y } else { 1e8_f32.copysign(rd.y) },
+            if rd.z.abs() > 1e-8 { 1.0 / rd.z } else { 1e8_f32.copysign(rd.z) },
+        );
+        let node_count = self.nodes.len();
+        let mut idx = 0usize;
+        while idx < node_count {
+            let node = self.nodes[idx];
+            let hit_box = MeshBvh::intersect_aabb(
+                ro,
+                inv_rd,
+                node.aabb_min,
+                node.aabb_max,
+                f32::INFINITY,
+            ) < f32::INFINITY;
+            if node.tri_count == 0 {
+                idx = if hit_box { idx + 1 } else { node.left_first as usize };
+            } else {
+                if hit_box {
+                    let first = node.left_first as usize;
+                    let end = first + node.tri_count as usize;
+                    for ti in first..end {
+                        let tri = self.tris[ti];
+                        let v0 = tri.v0.truncate();
+                        let e1 = tri.e1.truncate();
+                        let e2 = tri.e2.truncate();
+                        let pvec = rd.cross(e2);
+                        let det = e1.dot(pvec);
+                        if det.abs() <= 1e-8 {
+                            continue;
+                        }
+                        let inv_det = 1.0 / det;
+                        let tvec = ro - v0;
+                        let u = tvec.dot(pvec) * inv_det;
+                        if !(0.0..=1.0).contains(&u) {
+                            continue;
+                        }
+                        let qvec = tvec.cross(e1);
+                        let v = rd.dot(qvec) * inv_det;
+                        if v < 0.0 || u + v > 1.0 {
+                            continue;
+                        }
+                        let t = e2.dot(qvec) * inv_det;
+                        if t > 0.005 {
+                            return true;
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+        false
+    }
+}
+
 /// Custom Bevy Material for per-pixel software-BVH relativistic ray-tracing of irregular 3D meshes
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 pub struct BvhMeshRaytraceMaterial {
@@ -781,5 +1100,28 @@ mod tests {
             );
             assert!(hit.normal.dot(-dir) > 0.99, "Outward normal must face incoming ray");
         }
+    }
+
+    #[test]
+    fn test_shadow_bvh_extract_and_any_hit() {
+        let cube = Mesh::from(Cuboid::new(2.0, 2.0, 2.0));
+        let mut tris = Vec::new();
+        ShadowBvh::extract_transformed_triangles(
+            &cube,
+            Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+            &mut tris,
+        );
+        assert_eq!(tris.len(), 12);
+
+        let bvh = ShadowBvh::from_triangles(&tris).expect("ShadowBvh must build");
+        assert_eq!(bvh.tris.len(), 12);
+        assert!(bvh.max_depth <= 28);
+
+        // Ray straight up from origin hits the cube centered at Y = +5 m
+        assert!(bvh.trace_any_hit(Vec3::ZERO, Vec3::Y));
+        // Ray straight down misses
+        assert!(!bvh.trace_any_hit(Vec3::ZERO, Vec3::NEG_Y));
+        // Ray past the side misses
+        assert!(!bvh.trace_any_hit(Vec3::new(3.0, 0.0, 0.0), Vec3::Y));
     }
 }

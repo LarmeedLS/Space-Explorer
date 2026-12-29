@@ -691,26 +691,20 @@ pub fn navigation_targeting_system(
 ///   so hovering near Terra's surface is never beaten by an orbiting station thousands of km away.
 /// - Excludes tiny low-mass satellites/asteroid moons (`effective_r < 50 km && mass_kg < 1e20`, e.g.
 ///   Station Alpha `R = 80 m`, Phobos `R = 11 km`, Deimos `R = 6 km`) until genuinely within local
-///   close-approach / docking distance (`max(25 * R, 20 km)`, or `100 km` when explicitly locked with `[T]`),
-///   so Station Alpha passing underneath Terra spawn at 100x+ fast-forward never hijacks `[X]` braking at
-///   7.26 km/s, while stellar-mass compact objects (Neutron Star `R = 11.5 km`, Black Hole `R = 28.4 km`)
-///   always remain dominant reference bodies.
+///   close-approach / docking distance (`max(25 * R, 130 km)` — covers the full Station Alpha slalom
+///   park without interfering with Terra spawn 2,300 km above or low Terra orbit), while stellar-mass
+///   compact objects (Neutron Star `R = 11.5 km`, Black Hole `R = 28.4 km`) always remain dominant.
 #[inline]
 pub fn local_reference_priority_distance(
-    entity: Entity,
+    _entity: Entity,
     surface_alt_m: f64,
     effective_radius_m: f64,
     mass_kg: f64,
-    locked_target: Option<Entity>,
+    _locked_target: Option<Entity>,
 ) -> Option<f64> {
     if effective_radius_m < 50_000.0 && mass_kg < 1e20 {
-        let local_zone = (effective_radius_m * 25.0).max(20_000.0);
-        let limit = if locked_target == Some(entity) {
-            local_zone.max(100_000.0)
-        } else {
-            local_zone
-        };
-        if surface_alt_m > limit {
+        let local_zone = (effective_radius_m * 25.0).max(130_000.0);
+        if surface_alt_m > local_zone {
             return None;
         }
     }

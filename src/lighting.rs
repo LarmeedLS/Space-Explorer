@@ -264,28 +264,22 @@ pub fn eval_solar_ray_at_point(
                     let max_t = (dist_to_sol.min(dist_body + bound_r * 2.0)) as f32;
                     let r_ang = r_sun_ang as f32;
 
-                    // 19-ray equal-area concentric solar disk (1 center + 6 inner + 12 outer)
+                    // 61-ray equal-area Vogel golden-angle spiral over Sol's circular disk:
+                    // smooth 1.6% granularity with zero concentric ring banding on jagged crater rims.
+                    const VOGEL_RAYS: u32 = 61;
+                    const GOLDEN_ANGLE: f32 = 2.399_963_2; // pi * (3 - sqrt(5))
                     let mut unblocked = 0u32;
-                    if !bvh.trace_any_hit(ro_local, rd_local, max_t) {
-                        unblocked += 1;
-                    }
-                    let r_inner = r_ang * 0.50;
-                    for k in 0..6 {
-                        let a = (k as f32) * (std::f32::consts::TAU / 6.0);
-                        let dir = (rd_local + (t1 * a.cos() + t2 * a.sin()) * r_inner).normalize();
+                    for k in 0..VOGEL_RAYS {
+                        let frac = ((k as f32) + 0.5) / (VOGEL_RAYS as f32);
+                        let rad = r_ang * frac.sqrt();
+                        let theta = (k as f32) * GOLDEN_ANGLE;
+                        let dir = (rd_local + (t1 * theta.cos() + t2 * theta.sin()) * rad)
+                            .normalize();
                         if !bvh.trace_any_hit(ro_local, dir, max_t) {
                             unblocked += 1;
                         }
                     }
-                    let r_outer = r_ang * 0.86;
-                    for k in 0..12 {
-                        let a = ((k as f32) + 0.5) * (std::f32::consts::TAU / 12.0);
-                        let dir = (rd_local + (t1 * a.cos() + t2 * a.sin()) * r_outer).normalize();
-                        if !bvh.trace_any_hit(ro_local, dir, max_t) {
-                            unblocked += 1;
-                        }
-                    }
-                    let disk_vis = (unblocked as f64) / 19.0;
+                    let disk_vis = (unblocked as f64) / (VOGEL_RAYS as f64);
                     rgb_total *= disk_vis;
                     geom_vis_total = geom_vis_total.min(disk_vis);
                 }
@@ -597,8 +591,51 @@ pub fn eval_ship_eclipse_terminator(
     .unwrap_or(center_eval.rgb_transmittance);
 
     let plane_dir = (grad_world / slope).as_vec3();
-    let penumbra_half_m = (0.5 / slope).clamp(8.0, 400.0) as f32;
-    let center_offset_m = (((v0 as f64) - 0.5) / slope).clamp(-500.0, 500.0) as f32;
+    let mut penumbra_half_m = (0.5 / slope).clamp(8.0, 400.0) as f32;
+    let mut center_offset_m = (((v0 as f64) - 0.5) / slope).clamp(-500.0, 500.0) as f32;
+
+    // Continuous 10-step single-ray bisection for BVH moons (Phobos / Deimos):
+    // Locates the exact 50% solar-center shadow edge along `plane_dir` to ~0.23 m precision
+    // (zero 1/N ray-discretization jumps as the terminator glides pixel-by-pixel across the hull).
+    let plane_dir_d = plane_dir.as_dvec3();
+    for occ in occluders {
+        let Some((ell, inv_rot)) = occ.ellipsoid else {
+            continue;
+        };
+        let Some(ref bvh) = ell.mesh_bvh else {
+            continue;
+        };
+        let to_body = occ.position - ship_pos;
+        let proj = to_body.dot(sun_dir);
+        let bound_r = (bvh.bounding_radius_m as f64).max(occ.radius_m) * 1.15;
+        if proj <= -bound_r || proj >= dist_to_sol {
+            continue;
+        }
+        let rd_local = (inv_rot * sun_dir).normalize().as_vec3();
+        let max_t = (dist_to_sol.min(to_body.length() + bound_r * 2.0)) as f32;
+        let is_shadowed = |s: f64| -> bool {
+            let p_rel = (ship_pos + plane_dir_d * s) - occ.position;
+            let ro_local = (inv_rot * p_rel).as_vec3();
+            bvh.trace_any_hit(ro_local, rd_local, max_t)
+        };
+        let mut lo = -120.0_f64;
+        let mut hi = 120.0_f64;
+        if is_shadowed(lo) && !is_shadowed(hi) {
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi);
+                if is_shadowed(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let edge_s = 0.5 * (lo + hi);
+            // Signed offset of ship center (`s = 0`) relative to the exact 50% edge (`s = edge_s`)
+            center_offset_m = (-edge_s) as f32;
+            penumbra_half_m = ((proj.max(500.0) * r_sun_ang) as f32).clamp(6.0, 400.0);
+            break;
+        }
+    }
 
     ShipEclipseTerminator {
         plane_dir,
@@ -1100,12 +1137,29 @@ mod ship_sky_material {
         /// Per-pixel progressive planet/moon shadow terminator across the 168 m Corvette hull:
         /// xyz = unit world-space normal pointing from shadow into sunlight, w = signed center offset (m).
         pub eclipse_plane_and_offset: Vec4,
-        /// x = penumbra half-width (m), y = hull max solar visibility (0..1), z = active flag (1/0), w = unused.
+        /// x = penumbra half-width (m), y = hull max solar visibility (0..1), z = eclipse active (1/0), w = RT self-shadows active (1/0).
         pub eclipse_params: Vec4,
+        /// Unit inverse ship rotation quaternion (`world -> ship-local`) for per-pixel BVH self-shadow ray-tracing.
+        pub inv_ship_rot: Vec4,
+        /// x = active star angular radius `sin(R_star / dist)` (0..0.85), y = local occluder count (0..32)
+        pub star_disk_and_local_occ: Vec4,
     }
 
-    /// `MaterialExtension` adding real per-pixel ray-traced relativistic sky, star catalog, CMB, and
-    /// planet-occluded planetshine reflections directly onto Bevy's `StandardMaterial` PBR ship hull.
+    /// Compact 48-byte analytical local shadow occluder in Corvette world space (meters):
+    /// - `kind == 1.0` (`pos_and_kind.w`): Tumbling ellipsoid asteroid (`inv_rot` world -> local,
+    ///   `params.xyz = 1.0 / half_axes_m`, `params.w = max_radius_m`).
+    /// - `kind == 2.0`: Station Alpha rotating core (central cylinder + hollow XZ torus habitat ring
+    ///   + dual upper solar wings, `inv_rot` world -> station-local, `params.w = 76.0`).
+    #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+    pub struct GpuLocalShadowOccluder {
+        pub pos_and_kind: Vec4,
+        pub inv_rot: Vec4,
+        pub params: Vec4,
+    }
+
+    /// `MaterialExtension` adding real per-pixel ray-traced relativistic sky, star catalog, CMB,
+    /// planet-occluded planetshine reflections, exact software-BVH ray-traced ship self-shadows,
+    /// and local Station Alpha / asteroid shadows onto Bevy's `StandardMaterial` PBR ship hull.
     #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
     pub struct ShipRelativisticSkyExtension {
         #[uniform(100)]
@@ -1114,6 +1168,12 @@ mod ship_sky_material {
         pub star_cells: Handle<ShaderStorageBuffer>,
         #[storage(102, read_only)]
         pub star_entries: Handle<ShaderStorageBuffer>,
+        #[storage(103, read_only)]
+        pub ship_bvh_nodes: Handle<ShaderStorageBuffer>,
+        #[storage(104, read_only)]
+        pub ship_bvh_tris: Handle<ShaderStorageBuffer>,
+        #[storage(105, read_only)]
+        pub local_shadow_occluders: Handle<ShaderStorageBuffer>,
     }
 
     impl MaterialExtension for ShipRelativisticSkyExtension {
@@ -1123,7 +1183,9 @@ mod ship_sky_material {
     }
 }
 
-pub use ship_sky_material::{ShipRelativisticSkyExtension, ShipSkyReflectionUniform};
+pub use ship_sky_material::{
+    GpuLocalShadowOccluder, ShipRelativisticSkyExtension, ShipSkyReflectionUniform,
+};
 
 /// Type alias for the shuttle's extended PBR material with per-pixel ray-traced sky & planetshine reflections.
 pub type ShipRelativisticSkyMaterial = ExtendedMaterial<StandardMaterial, ShipRelativisticSkyExtension>;

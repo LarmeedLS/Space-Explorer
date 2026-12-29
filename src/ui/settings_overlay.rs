@@ -11,8 +11,8 @@ use super::{
     CollisionLegendPanel, CollisionLegendToggleButton, CollisionLegendToggleButtonText,
     HudDisplayState, SettingsOverlayRegionText, SettingsOverlayRoot, SettingsOverlayScrollArea,
     SettingsOverlayState, SettingsOverlayTelemetryText, SettingsScrollArrowDown,
-    SettingsScrollArrowUp, SettingsScrollThumb, SettingsScrollbarTrack, TargetNextButton,
-    TargetPrevButton,
+    SettingsScrollArrowUp, SettingsScrollThumb, SettingsScrollbarTrack, ShipShadowModeToggleButton,
+    ShipShadowModeToggleButtonText, TargetNextButton, TargetPrevButton,
 };
 
 /// Listens for F9 to toggle the Cockpit MFD Settings & Help Overlay, and Escape to dismiss.
@@ -62,10 +62,11 @@ pub fn update_settings_overlay_system(
         Option<Res<crate::celestial::TextureQualityConfig>>,
         Option<Res<crate::constellations::ConstellationOverlayState>>,
     ),
-    (texture_streaming, ram_cache, collision_debug): (
+    (texture_streaming, ram_cache, collision_debug, ship_shadows): (
         Option<Res<crate::celestial::DynamicTextureStreamingConfig>>,
         Option<Res<crate::celestial::PlanetTextureRamCache>>,
         Option<Res<crate::debug_collisions::CollisionDebugConfig>>,
+        Option<Res<crate::world::ShipShadowSettings>>,
     ),
     windows: Query<&Window, With<PrimaryWindow>>,
     mut root_query: Query<&mut Node, (With<SettingsOverlayRoot>, Without<CollisionLegendPanel>)>,
@@ -129,6 +130,11 @@ pub fn update_settings_overlay_system(
         "ENABLED (F10)"
     } else {
         "DISABLED (F10)"
+    };
+    let ship_shadows_str = if ship_shadows.as_ref().map_or(false, |s| s.raytraced_shadows) {
+        "RAY-TRACED BVH [EXACT PER-PIXEL]"
+    } else {
+        "RASTER SHADOW MAPS [CASCADE FALLBACK]"
     };
 
     let c_str = if (config.c - crate::relativity::REAL_C).abs() < 1.0 {
@@ -275,6 +281,7 @@ pub fn update_settings_overlay_system(
                  GPU / ADAPTER:        {}\n\
                  TEXTURE RES CAP:      {}\n\
                  TEXTURE STREAMING:    {}\n\
+                 SHIP SELF-SHADOWS:    {}\n\
                  TEXTURE FILTERING:    16× ANISOTROPIC TRILINEAR MIPMAPS\n\
                  ANTI-ALIASING:        FXAA ACTIVE [EDGE SMOOTHING]\n\
                  DISPLAY MODE:         {}\n\
@@ -308,6 +315,7 @@ pub fn update_settings_overlay_system(
                 gpu_str,
                 format!("{} [F12]", tex_str),
                 streaming_str,
+                ship_shadows_str,
                 display_mode_str,
                 if optics.aberration_enabled { "ENABLED (F4)" } else { "BYPASSED (F4)" },
                 if optics.doppler_enabled { "ENABLED (F5)" } else { "BYPASSED (F5)" },
@@ -367,15 +375,81 @@ pub struct SettingsScrollbarQueries<'w, 's> {
     >,
 }
 
+/// Bundled footer action-button queries for the F9 MFD overlay.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SettingsFooterButtons<'w, 's> {
+    pub shadow_btn: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<ShipShadowModeToggleButton>,
+            Without<CollisionDebugToggleButton>,
+            Without<CollisionLegendToggleButton>,
+        ),
+    >,
+    pub shadow_btn_text: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<ShipShadowModeToggleButtonText>,
+            Without<CollisionDebugToggleButtonText>,
+            Without<CollisionLegendToggleButtonText>,
+        ),
+    >,
+    pub debug_btn: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<CollisionDebugToggleButton>,
+            Without<CollisionLegendToggleButton>,
+            Without<ShipShadowModeToggleButton>,
+        ),
+    >,
+    pub debug_btn_text: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CollisionDebugToggleButtonText>,
+            Without<CollisionLegendToggleButtonText>,
+            Without<ShipShadowModeToggleButtonText>,
+        ),
+    >,
+    pub legend_btn: Query<
+        'w,
+        's,
+        (&'static Interaction, &'static mut BackgroundColor, &'static mut BorderColor),
+        (
+            With<CollisionLegendToggleButton>,
+            Without<CollisionDebugToggleButton>,
+            Without<ShipShadowModeToggleButton>,
+        ),
+    >,
+    pub legend_btn_text: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CollisionLegendToggleButtonText>,
+            Without<CollisionDebugToggleButtonText>,
+            Without<ShipShadowModeToggleButtonText>,
+        ),
+    >,
+}
+
 /// Handles scrolling (mouse wheel + Up/Down/PageUp/PageDown/Home/End + scrollbar arrows)
 /// inside the F9 MFD columns, updates visual scrollbar tracks/thumbs/arrows, and handles
-/// clicking the Collision Debug & Color Legend toggle buttons.
+/// clicking the Ship Shadow Mode, Collision Debug, and Color Legend toggle buttons.
 pub fn settings_overlay_interaction_system(
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mut mouse_wheel: EventReader<MouseWheel>,
     mut overlay: ResMut<SettingsOverlayState>,
     mut collision_debug: Option<ResMut<crate::debug_collisions::CollisionDebugConfig>>,
+    mut ship_shadows: Option<ResMut<crate::world::ShipShadowSettings>>,
     mut scroll_query: Query<
         (
             &SettingsOverlayScrollArea,
@@ -388,28 +462,15 @@ pub fn settings_overlay_interaction_system(
     >,
     child_nodes: Query<&ComputedNode, Without<SettingsOverlayScrollArea>>,
     mut scrollbars: SettingsScrollbarQueries,
-    mut debug_btn_query: Query<
-        (&Interaction, &mut BackgroundColor, &mut BorderColor),
-        (With<CollisionDebugToggleButton>, Without<CollisionLegendToggleButton>),
-    >,
-    mut legend_btn_query: Query<
-        (&Interaction, &mut BackgroundColor, &mut BorderColor),
-        (With<CollisionLegendToggleButton>, Without<CollisionDebugToggleButton>),
-    >,
-    mut debug_btn_text_query: Query<
-        &mut Text,
-        (With<CollisionDebugToggleButtonText>, Without<CollisionLegendToggleButtonText>),
-    >,
-    mut legend_btn_text_query: Query<
-        &mut Text,
-        (With<CollisionLegendToggleButtonText>, Without<CollisionDebugToggleButtonText>),
-    >,
+    mut footer_btns: SettingsFooterButtons,
+    mut prev_shadow_pressed: Local<bool>,
     mut prev_debug_pressed: Local<bool>,
     mut prev_legend_pressed: Local<bool>,
 ) {
     if !overlay.visible {
         // Drain any stale scroll events while closed so opening F9 never jumps unexpectedly
         mouse_wheel.clear();
+        *prev_shadow_pressed = false;
         *prev_debug_pressed = false;
         *prev_legend_pressed = false;
         return;
@@ -566,9 +627,66 @@ pub fn settings_overlay_interaction_system(
         }
     }
 
-    // 2. Interactive Collision Debug Toggle Button (mirrors F10)
+    // 2. Interactive Ship Self-Shadow Mode Toggle Button (Ray-Traced BVH <-> Raster Cascades)
+    let mut rt_enabled = ship_shadows.as_ref().map_or(false, |s| s.raytraced_shadows);
+    for (interaction, mut bg, mut border) in footer_btns.shadow_btn.iter_mut() {
+        let is_pressed = *interaction == Interaction::Pressed;
+        if is_pressed && !*prev_shadow_pressed {
+            if let Some(ref mut cfg) = ship_shadows {
+                cfg.raytraced_shadows = !cfg.raytraced_shadows;
+                cfg.auto_configured = true;
+                rt_enabled = cfg.raytraced_shadows;
+                info!(
+                    "[SHADOWS] Ship self-shadows switched to {} (F9 Menu Button)",
+                    if rt_enabled {
+                        "Ray-Traced BVH"
+                    } else {
+                        "Raster Cascades"
+                    }
+                );
+            }
+        }
+        *prev_shadow_pressed = is_pressed;
+
+        match *interaction {
+            Interaction::Pressed => {
+                *bg = BackgroundColor(Color::srgba(0.10, 0.42, 0.56, 0.95));
+                *border = BorderColor(Color::srgb(1.0, 0.9, 0.3));
+            }
+            Interaction::Hovered => {
+                *bg = if rt_enabled {
+                    BackgroundColor(Color::srgba(0.08, 0.34, 0.30, 0.92))
+                } else {
+                    BackgroundColor(Color::srgba(0.08, 0.24, 0.38, 0.90))
+                };
+                *border = BorderColor(Color::srgb(0.45, 0.95, 1.0));
+            }
+            Interaction::None => {
+                *bg = if rt_enabled {
+                    BackgroundColor(Color::srgba(0.05, 0.26, 0.22, 0.85))
+                } else {
+                    BackgroundColor(Color::srgba(0.04, 0.12, 0.20, 0.80))
+                };
+                *border = if rt_enabled {
+                    BorderColor(Color::srgb(0.25, 0.95, 0.65))
+                } else {
+                    BorderColor(Color::srgb(0.25, 0.65, 0.85))
+                };
+            }
+        }
+    }
+    for mut text in footer_btns.shadow_btn_text.iter_mut() {
+        let label = if rt_enabled {
+            "SHIP SHADOWS: RAY-TRACED"
+        } else {
+            "SHIP SHADOWS: RASTER"
+        };
+        set_text_if_changed(&mut text, label.to_string());
+    }
+
+    // 3. Interactive Collision Debug Toggle Button (mirrors F10)
     let mut debug_enabled = collision_debug.as_ref().map_or(false, |d| d.enabled);
-    for (interaction, mut bg, mut border) in debug_btn_query.iter_mut() {
+    for (interaction, mut bg, mut border) in footer_btns.debug_btn.iter_mut() {
         let is_pressed = *interaction == Interaction::Pressed;
         if is_pressed && !*prev_debug_pressed {
             if let Some(ref mut cfg) = collision_debug {
@@ -609,7 +727,7 @@ pub fn settings_overlay_interaction_system(
             }
         }
     }
-    for mut text in debug_btn_text_query.iter_mut() {
+    for mut text in footer_btns.debug_btn_text.iter_mut() {
         let label = if debug_enabled {
             "COLLISION DEBUG: ON  [F10]"
         } else {
@@ -618,8 +736,8 @@ pub fn settings_overlay_interaction_system(
         set_text_if_changed(&mut text, label.to_string());
     }
 
-    // 3. Interactive Color Legend Side Panel Toggle Button
-    for (interaction, mut bg, mut border) in legend_btn_query.iter_mut() {
+    // 4. Interactive Color Legend Side Panel Toggle Button
+    for (interaction, mut bg, mut border) in footer_btns.legend_btn.iter_mut() {
         let is_pressed = *interaction == Interaction::Pressed;
         if is_pressed && !*prev_legend_pressed {
             overlay.show_collision_legend = !overlay.show_collision_legend;
@@ -654,7 +772,7 @@ pub fn settings_overlay_interaction_system(
             }
         }
     }
-    for mut text in legend_btn_text_query.iter_mut() {
+    for mut text in footer_btns.legend_btn_text.iter_mut() {
         let label = if overlay.show_collision_legend {
             "HIDE LEGEND ◂"
         } else {

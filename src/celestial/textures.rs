@@ -772,6 +772,7 @@ pub fn gpu_texture_quality_init_system(
     asset_server: Res<AssetServer>,
     mut bloom_query: Query<&mut bevy::core_pipeline::bloom::Bloom>,
     mut shadow_map: Option<ResMut<bevy::pbr::DirectionalLightShadowMap>>,
+    mut ship_shadows: Option<ResMut<crate::world::ShipShadowSettings>>,
 ) {
     if config.detected {
         return;
@@ -815,6 +816,16 @@ pub fn gpu_texture_quality_init_system(
                 sm.size = shadow_size;
             }
         }
+        // Auto-enable per-pixel software-BVH Ray-Traced Ship Self-Shadows on discrete GPUs
+        // (~13.7 MB VRAM, zero sawtooth at any zoom); integrated / low-VRAM GPUs default to
+        // lightweight 2048px raster shadow cascades (user-toggleable anytime in [F9] Settings).
+        let rt_ship_default = is_discrete;
+        if let Some(ref mut ss) = ship_shadows {
+            if !ss.auto_configured {
+                ss.raytraced_shadows = rt_ship_default;
+                ss.auto_configured = true;
+            }
+        }
 
         let vram_desc = match vram_gb {
             Some(v) => format!("{:.1} GiB", v),
@@ -822,13 +833,14 @@ pub fn gpu_texture_quality_init_system(
         };
 
         info!(
-            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | Shadow Map: {}px | Bloom Mip: {}px | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
+            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | Ship Shadows: {} | Shadow Map: {}px | Bloom Mip: {}px | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
             config.gpu_name,
             device_type_str,
             config.hardware_max_texture_dimension,
             vram_desc,
             config.max_texture_dimension,
             config.quality_label,
+            if rt_ship_default { "Ray-Traced BVH" } else { "Raster Cascades" },
             shadow_size,
             bloom_mip,
             ram_cache.total_ram_gb,

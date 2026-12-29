@@ -1,9 +1,18 @@
 #import bevy_pbr::{
     pbr_types,
-    pbr_functions::alpha_discard,
+    mesh_view_bindings as view_bindings,
+    lighting,
+    lighting::LAYER_BASE,
+    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    pbr_functions::{
+        alpha_discard,
+        apply_pbr_lighting,
+        calculate_diffuse_color,
+        calculate_F0,
+        main_pass_post_lighting_processing,
+    },
     pbr_fragment::pbr_input_from_standard_material,
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
 #import space_explorer::relativity_ray::{
@@ -42,8 +51,12 @@ struct ShipSkyReflectionUniform {
     // Per-pixel progressive planet/moon shadow terminator across the 168 m hull:
     // xyz = unit world-space vector pointing from shadow into sunlight, w = signed center offset (m)
     eclipse_plane_and_offset: vec4<f32>,
-    // x = penumbra half-width (m), y = hull max solar visibility (0..1), z = active (1/0), w = reserved
+    // x = penumbra half-width (m), y = hull max solar visibility (0..1), z = eclipse active (1/0), w = RT self-shadows active (1/0)
     eclipse_params: vec4<f32>,
+    // Unit inverse ship rotation quaternion (world -> ship-local) for exact BVH self-shadow ray-tracing
+    inv_ship_rot: vec4<f32>,
+    // x = active star angular radius sin(R_star / dist) (0..0.85), y = local occluder count (0..32)
+    star_disk_and_local_occ: vec4<f32>,
 }
 
 struct GpuStarCell {
@@ -58,12 +71,272 @@ struct GpuCatalogStar {
     color_and_temp: vec4<f32>,
 }
 
+struct GpuBvhNode {
+    aabb_min: vec3<f32>,
+    left_first: u32,
+    aabb_max: vec3<f32>,
+    tri_count: u32,
+}
+
+struct GpuShadowTriangle {
+    v0: vec4<f32>,
+    e1: vec4<f32>,
+    e2: vec4<f32>,
+}
+
+struct GpuLocalShadowOccluder {
+    // xyz = world-space center relative to Corvette (m), w = primitive kind (1 = ellipsoid, 2 = Station Alpha core)
+    pos_and_kind: vec4<f32>,
+    // Unit inverse rotation quaternion (world -> primitive local)
+    inv_rot: vec4<f32>,
+    // kind 1: xyz = 1.0 / world_half_axes_m, w = bounding_radius_m
+    // kind 2: x = station_world_scale (e.g. 80.0), w = bounding_radius_m (76 * scale)
+    params: vec4<f32>,
+}
+
 @group(2) @binding(100)
 var<uniform> ship_sky: ShipSkyReflectionUniform;
 @group(2) @binding(101)
 var<storage, read> star_cells: array<GpuStarCell>;
 @group(2) @binding(102)
 var<storage, read> star_entries: array<GpuCatalogStar>;
+@group(2) @binding(103)
+var<storage, read> ship_bvh_nodes: array<GpuBvhNode>;
+@group(2) @binding(104)
+var<storage, read> ship_bvh_tris: array<GpuShadowTriangle>;
+@group(2) @binding(105)
+var<storage, read> local_shadow_occluders: array<GpuLocalShadowOccluder>;
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn intersect_aabb_hit(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, t_min: f32) -> bool {
+    let t0 = (bmin - ro) * inv_rd;
+    let t1 = (bmax - ro) * inv_rd;
+    let tsmaller = min(t0, t1);
+    let tbigger = max(t0, t1);
+    let t_enter = max(max(tsmaller.x, tsmaller.y), max(tsmaller.z, t_min));
+    let t_exit = min(min(tbigger.x, tbigger.y), tbigger.z);
+    return t_exit >= t_enter;
+}
+
+/// Stackless DFS-preorder SAH BVH2 shadow ray traversal in ship-local meters against the Corvette
+/// hull triangles. Uses zero local-memory stack arrays (single scalar cursor register) for high GPU
+/// occupancy while remaining bit-exact at any optical zoom.
+fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32) -> bool {
+    let inv_rd = vec3<f32>(
+        select(sign(rd.x) * 1e8, 1.0 / rd.x, abs(rd.x) > 1e-8),
+        select(sign(rd.y) * 1e8, 1.0 / rd.y, abs(rd.y) > 1e-8),
+        select(sign(rd.z) * 1e8, 1.0 / rd.z, abs(rd.z) > 1e-8),
+    );
+
+    let node_count = arrayLength(&ship_bvh_nodes);
+    var idx: u32 = 0u;
+    while idx < node_count {
+        let node = ship_bvh_nodes[idx];
+        let hit_box = intersect_aabb_hit(ro, inv_rd, node.aabb_min, node.aabb_max, t_min);
+        if node.tri_count == 0u {
+            idx = select(node.left_first, idx + 1u, hit_box);
+        } else {
+            if hit_box {
+                let first = node.left_first;
+                let end = first + node.tri_count;
+                for (var ti: u32 = first; ti < end; ti = ti + 1u) {
+                    let tri = ship_bvh_tris[ti];
+                    let v0 = tri.v0.xyz;
+                    let e1 = tri.e1.xyz;
+                    let e2 = tri.e2.xyz;
+                    let pvec = cross(rd, e2);
+                    let det = dot(e1, pvec);
+                    if abs(det) <= 1e-8 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let tvec = ro - v0;
+                    let u = dot(tvec, pvec) * inv_det;
+                    if u < 0.0 || u > 1.0 {
+                        continue;
+                    }
+                    let qvec = cross(tvec, e1);
+                    let v = dot(rd, qvec) * inv_det;
+                    if v < 0.0 || (u + v) > 1.0 {
+                        continue;
+                    }
+                    let t = dot(e2, qvec) * inv_det;
+                    if t > t_min {
+                        return true;
+                    }
+                }
+            }
+            idx = idx + 1u;
+        }
+    }
+    return false;
+}
+
+/// Evaluates exact per-pixel analytical shadow occlusion from nearby local 3D structures
+/// (Station Alpha's hub cylinder, hollow rotating habitat ring, dual solar wings, and its
+/// 20 tumbling ellipsoidal asteroids). Uses cancellation-free closest-approach geometry so
+/// shadows remain razor-sharp with zero f32 speckle noise even at 10-100 km distance.
+fn trace_local_occluders_any_hit(p_world: vec3<f32>, l_world: vec3<f32>, count: u32) -> bool {
+    let max_count = min(count, arrayLength(&local_shadow_occluders));
+    for (var k: u32 = 0u; k < max_count; k = k + 1u) {
+        let occ = local_shadow_occluders[k];
+        let oc = p_world - occ.pos_and_kind.xyz;
+        let r_bound = occ.params.w;
+        // Cancellation-free bounding-sphere reject along ray p_world + t * l_world (t > 0)
+        let t_c = -dot(oc, l_world);
+        if t_c + r_bound <= 0.0 {
+            continue;
+        }
+        let p_near_b = oc + l_world * max(t_c, 0.0);
+        if dot(p_near_b, p_near_b) > r_bound * r_bound {
+            continue;
+        }
+
+        let kind = occ.pos_and_kind.w;
+        if kind < 1.5 {
+            // Kind 1: Exact rotating ellipsoid (tumbling asteroid), cancellation-free closest-approach test
+            let inv_axes = occ.params.xyz;
+            let ro_e = quat_rotate(occ.inv_rot, oc) * inv_axes;
+            let rd_e = quat_rotate(occ.inv_rot, l_world) * inv_axes;
+            let a_e = dot(rd_e, rd_e);
+            if a_e <= 1e-12 {
+                continue;
+            }
+            let t_mid = -dot(ro_e, rd_e) / a_e;
+            let perp_e = ro_e + rd_e * t_mid;
+            let perp_d2 = dot(perp_e, perp_e);
+            if perp_d2 <= 1.0 {
+                let half_t = sqrt(max(1.0 - perp_d2, 0.0) / a_e);
+                if (t_mid + half_t) > 0.02 {
+                    return true;
+                }
+            }
+        } else {
+            // Kind 2: Station Alpha rotating core (normalized by station world scale, e.g. 80x)
+            let st_scale = max(occ.params.x, 1.0);
+            let ro_s = quat_rotate(occ.inv_rot, oc) / st_scale;
+            let rd_s = quat_rotate(occ.inv_rot, l_world);
+            let inv_rd_s = vec3<f32>(
+                select(sign(rd_s.x) * 1e8, 1.0 / rd_s.x, abs(rd_s.x) > 1e-8),
+                select(sign(rd_s.y) * 1e8, 1.0 / rd_s.y, abs(rd_s.y) > 1e-8),
+                select(sign(rd_s.z) * 1e8, 1.0 / rd_s.z, abs(rd_s.z) > 1e-8),
+            );
+            let t_min_s = 0.02 / st_scale;
+
+            // 2a. Dual Solar Panel Wings (50 x 0.3 x 12 local units at x = +/-45, y = +13)
+            if intersect_aabb_hit(
+                ro_s,
+                inv_rd_s,
+                vec3<f32>(-70.0, 12.85, -6.0),
+                vec3<f32>(-20.0, 13.15, 6.0),
+                t_min_s,
+            ) || intersect_aabb_hit(
+                ro_s,
+                inv_rd_s,
+                vec3<f32>(20.0, 12.85, -6.0),
+                vec3<f32>(70.0, 13.15, 6.0),
+                t_min_s,
+            ) {
+                return true;
+            }
+
+            // 2b. Central Hub Cylinder (r = 12, y in [-17.5, +17.5]) — cancellation-free XZ closest approach
+            let ro_xz = vec2<f32>(ro_s.x, ro_s.z);
+            let rd_xz = vec2<f32>(rd_s.x, rd_s.z);
+            let a_c = dot(rd_xz, rd_xz);
+            if a_c > 1e-10 {
+                let t_mid_c = -dot(ro_xz, rd_xz) / a_c;
+                let perp_xz = ro_xz + rd_xz * t_mid_c;
+                let d2_xz = dot(perp_xz, perp_xz);
+                if d2_xz <= 144.0 {
+                    let half_c = sqrt(max(144.0 - d2_xz, 0.0) / a_c);
+                    let t1 = t_mid_c - half_c;
+                    let t2 = t_mid_c + half_c;
+                    if t1 > t_min_s && abs(ro_s.y + t1 * rd_s.y) <= 17.5 {
+                        return true;
+                    }
+                    if t2 > t_min_s && abs(ro_s.y + t2 * rd_s.y) <= 17.5 {
+                        return true;
+                    }
+                }
+            }
+            if abs(rd_s.y) > 1e-6 {
+                let t_top = (17.5 - ro_s.y) / rd_s.y;
+                if t_top > t_min_s {
+                    let p_cap = ro_s + rd_s * t_top;
+                    if p_cap.x * p_cap.x + p_cap.z * p_cap.z <= 144.0 {
+                        return true;
+                    }
+                }
+                let t_bot = (-17.5 - ro_s.y) / rd_s.y;
+                if t_bot > t_min_s {
+                    let p_cap = ro_s + rd_s * t_bot;
+                    if p_cap.x * p_cap.x + p_cap.z * p_cap.z <= 144.0 {
+                        return true;
+                    }
+                }
+            }
+
+            // 2c. Hollow Rotating Habitat Ring (XZ Torus: major_radius = 40, minor_radius = 2.8)
+            let t0_r = (vec3<f32>(-43.0, -3.0, -43.0) - ro_s) * inv_rd_s;
+            let t1_r = (vec3<f32>(43.0, 3.0, 43.0) - ro_s) * inv_rd_s;
+            let tmin_r = min(t0_r, t1_r);
+            let tmax_r = max(t0_r, t1_r);
+            let t_enter = max(max(tmin_r.x, tmin_r.y), max(tmin_r.z, t_min_s));
+            let t_exit = min(min(tmax_r.x, tmax_r.y), tmax_r.z);
+            if t_exit >= t_enter {
+                var t_m = t_enter;
+                for (var step: u32 = 0u; step < 20u; step = step + 1u) {
+                    let pm = ro_s + rd_s * t_m;
+                    let q_t = vec2<f32>(length(pm.xz) - 40.0, pm.y);
+                    let dist = length(q_t) - 2.8;
+                    if dist < 0.025 {
+                        return true;
+                    }
+                    t_m += dist;
+                    if t_m > t_exit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Evaluates ship-local ray-traced visibility toward light direction `l_local` using 1 exact
+/// BVH ray gated cleanly on the flat triangle geometric normal (zero ghost shadow lines, zero
+/// grazing roll flashes near Sol, zero corner light leaks).
+/// When `giant_star_soft > 0` (hovering right above a giant extended star), softens only the
+/// BVH occlusion contrast while preserving `term_vis` so back-facing bevels never pop lit.
+fn trace_ship_shadow_visibility(
+    p_local: vec3<f32>,
+    geom_n_local: vec3<f32>,
+    l_local: vec3<f32>,
+    giant_star_soft: f32,
+) -> f32 {
+    let geom_ndotl = dot(geom_n_local, l_local);
+    // Strict flat-face grazing rolloff:
+    // - Whenever `geom_ndotl <= 0.0`, the flat hull face turns away from the light, cleanly
+    //   shadowing grazing normal-map bumps without launching a BVH ray.
+    // - Squared smoothstep over 0..5.7 deg suppresses blinding 0-deg grazing flashes when
+    //   rolling in front of close-up Sol while keeping normal sunlit faces at full brightness.
+    let s = smoothstep(0.0, 0.10, geom_ndotl);
+    let term_vis = s * s;
+    if term_vis <= 0.001 {
+        return 0.0;
+    }
+
+    let bias_n = mix(0.008, 0.0025, clamp(geom_ndotl, 0.0, 1.0));
+    let ro = p_local + geom_n_local * bias_n + l_local * 0.002;
+    let bvh_vis = select(1.0, 0.0, trace_ship_shadow_any_hit(ro, l_local, 0.002));
+    let soft_bvh = mix(bvh_vis, 1.0, giant_star_soft);
+    return soft_bvh * term_vis;
+}
 
 /// Tests a rest-frame reflected ray `r_rest` analytically against one nearby celestial occluder.
 /// Returns `rgb = sunlit planetshine reflection`, `w = occlusion mask in [0, 1]`.
@@ -183,28 +456,31 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
     let N = normalize(pbr_input.N);
     let V = normalize(pbr_input.V);
     let ndotv = max(dot(N, V), 0.001);
-    let roughness = clamp(pbr_input.material.perceptual_roughness, 0.06, 1.0);
-    let metallic = clamp(pbr_input.material.metallic, 0.0, 1.0);
-    let base_rgb = pbr_input.material.base_color.rgb;
+    let R_app = reflect(-V, N);
 
-    // Roughness-aware Schlick Fresnel (energy-conserving dielectric + conductor IBL term)
-    let dielectric_f0 = 0.16 * pbr_input.material.reflectance * pbr_input.material.reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), base_rgb, metallic);
-    let one_minus_nv = clamp(1.0 - ndotv, 0.0, 1.0);
-    let om2 = one_minus_nv * one_minus_nv;
-    let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * (om2 * om2 * one_minus_nv);
-
-    // Reflected observed ray -> un-aberrate into celestial rest frame
-    let r_obs = normalize(reflect(-V, N));
-    let aber_rap = ship_sky.aber_rapidity_and_beta.xyz;
-    let has_aber = aber_on && dot(aber_rap, aber_rap) > 2.5e-9;
-    let r_rest = select(r_obs, unaberrate_ray_from_rapidity(r_obs, aber_rap), has_aber);
-
-    let sun_dir = normalize(ship_sky.sun_dir_and_intensity.xyz);
+    let rapidity = ship_sky.aber_rapidity_and_beta.xyz;
+    let beta = ship_sky.aber_rapidity_and_beta.w;
+    let flight_dir = ship_sky.flight_dir_and_gamma.xyz;
+    let gamma = max(ship_sky.flight_dir_and_gamma.w, 1.0);
+    let sun_dir = ship_sky.sun_dir_and_intensity.xyz;
     let sun_scale = ship_sky.sun_dir_and_intensity.w;
-    let edge_soft = max(0.004, roughness * roughness * 0.10);
 
-    // 1. Per-pixel analytical planet / black-hole occlusion & sunlit planetshine reflections
+    // 1. Exact inverse relativistic aberration for the reflected ray direction (R_app -> R_rest)
+    var r_rest = R_app;
+    if aber_on && dot(rapidity, rapidity) > 1e-10 {
+        r_rest = unaberrate_ray_from_rapidity(R_app, rapidity);
+    }
+
+    // Material Fresnel & roughness response (matches Bevy's StandardMaterial F0 formula)
+    let base_rgb = pbr_input.material.base_color.rgb;
+    let metallic = pbr_input.material.metallic;
+    let roughness = clamp(pbr_input.material.perceptual_roughness, 0.08, 1.0);
+    let dielec_f0 = 0.16 * pbr_input.material.reflectance * pbr_input.material.reflectance;
+    let f0 = mix(vec3<f32>(dielec_f0), base_rgb, metallic);
+    let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+
+    // Analytical occlusion & planetshine bounce from the 2 largest nearby celestial bodies
+    let edge_soft = 0.012 + roughness * 0.055;
     let occ0 = eval_occluder_reflection(
         r_rest,
         ship_sky.occ0_dir_and_sin_r,
@@ -221,27 +497,27 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
         sun_scale,
         edge_soft,
     );
-    let sky_vis = (1.0 - occ0.w) * (1.0 - occ1.w);
+    let occ_total = clamp(occ0.w + occ1.w * (1.0 - occ0.w), 0.0, 1.0);
+    let sky_vis = 1.0 - occ_total;
     let planet_spec = occ0.rgb + occ1.rgb * (1.0 - occ0.w);
 
-    // Subtle diffuse hemispherical planetshine when hovering close over a bright daytime world
+    // Soft diffuse planetshine bounce on ship plates facing a sunlit planet/moon
     var planet_diffuse = vec3<f32>(0.0);
-    if ship_sky.occ0_dir_and_sin_r.w > 0.18 && ship_sky.occ0_albedo_and_lit.a > 0.001 && sun_scale > 0.001 {
-        let occ_dir = ship_sky.occ0_dir_and_sin_r.xyz;
-        let facing_planet = max(dot(N, occ_dir), 0.0);
-        let planet_sub_sun = smoothstep(-0.25, 0.35, dot(-occ_dir, sun_dir));
-        let proximity = smoothstep(0.18, 0.90, ship_sky.occ0_dir_and_sin_r.w);
-        planet_diffuse = base_rgb * ship_sky.occ0_albedo_and_lit.rgb
-            * (facing_planet * planet_sub_sun * proximity * sun_scale * (1.0 - metallic) * 0.065);
+    if ship_sky.occ0_dir_and_sin_r.w > 0.01 && ship_sky.occ0_dir_and_sin_r.w <= 1.0 && ship_sky.occ0_albedo_and_lit.a > 0.001 && sun_scale > 0.001 {
+        let to_p = ship_sky.occ0_dir_and_sin_r.xyz;
+        let p_day = smoothstep(-0.20, 0.40, dot(-to_p, sun_dir));
+        let face_p = max(dot(N, to_p), 0.0);
+        let solid_ang_frac = ship_sky.occ0_dir_and_sin_r.w * ship_sky.occ0_dir_and_sin_r.w;
+        planet_diffuse = base_rgb
+            * (1.0 - metallic)
+            * ship_sky.occ0_albedo_and_lit.rgb
+            * (ship_sky.occ0_albedo_and_lit.a * p_day * face_p * solid_ang_frac * sun_scale * 0.24);
     }
 
-    // 2. Unoccluded per-pixel ray-traced sky reflections (individual stars + Milky Way cone + CIB/CMB/synchrotron)
+    // 2. Relativistic sky reflection (only when not occluded by a planet/moon/black hole)
     var sky_refl = vec3<f32>(0.0);
-    if sky_vis > 0.002 && sky_exposure > 0.001 {
-        let beta = ship_sky.aber_rapidity_and_beta.w;
-        let gamma = max(ship_sky.flight_dir_and_gamma.w, 1.0);
-        let flight_dir = ship_sky.flight_dir_and_gamma.xyz;
-        let doppler_active = doppler_on && beta > 1.5e-3;
+    if sky_vis > 0.001 && sky_exposure > 0.001 {
+        let doppler_active = doppler_on && beta > 0.001;
 
         let d_refl = select(
             1.0,
@@ -289,29 +565,152 @@ fn fragment(
 
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+        let rt_active = ship_sky.eclipse_params.w > 0.5;
+        let eclipse_active = ship_sky.eclipse_params.z > 0.5;
+        let star_sin_r = clamp(ship_sky.star_disk_and_local_occ.x, 0.0, 0.85);
+        let local_occ_count = u32(max(ship_sky.star_disk_and_local_occ.y, 0.0) + 0.5);
+        // When hovering right above a giant extended star (angular radius > 3 deg, e.g. Sol
+        // filling 48 deg of the sky), its wide photosphere physically washes out razor-sharp
+        // point-source umbrae over the ship and wraps soft illumination around grazing edges.
+        let giant_star_soft = smoothstep(0.09, 0.38, star_sin_r);
+
+        // When exact software-BVH ray-traced ship shadows are enabled, suppress Bevy's raster
+        // shadow map on the ship and replace directional-light shadows below with exact per-pixel
+        // BVH triangle intersections while keeping all PointLights & AmbientLight bit-exact.
+        if rt_active {
+            pbr_input.flags = pbr_input.flags & (~MESH_FLAGS_SHADOW_RECEIVER_BIT);
+        }
+
         out.color = apply_pbr_lighting(pbr_input);
-        // Progressive per-pixel planet/moon shadow sweep across the 168 m Corvette hull
-        // (e.g. bow sunlit while stern slides smoothly into Phobos's or Terra's shadow):
-        if ship_sky.eclipse_params.z > 0.5 {
-            let n_world = normalize(pbr_input.N);
-            let sun_dir = normalize(ship_sky.sun_dir_and_intensity.xyz);
+
+        if rt_active || eclipse_active || local_occ_count > 0u || giant_star_soft > 0.001 {
+            let N = pbr_input.N;
+            let V = pbr_input.V;
+
+            // Exact flat triangle geometric normal (via screen-space derivatives) oriented toward
+            // the viewer. Prevents smooth-shaded bevel vertex normals from tilting shadow ray origins
+            // back into their own flat triangle planes (eliminating bevel sawtooth and shadow leaks).
+            let dpdx_w = dpdx(in.world_position.xyz);
+            let dpdy_w = dpdy(in.world_position.xyz);
+            let tri_n_w = cross(dpdx_w, dpdy_w);
+            let tri_n_len = length(tri_n_w);
+            var geom_n = select(
+                normalize(pbr_input.world_normal),
+                tri_n_w / tri_n_len,
+                tri_n_len > 1e-10,
+            );
+            if dot(geom_n, V) < 0.0 {
+                geom_n = -geom_n;
+            }
+            let inv_q = ship_sky.inv_ship_rot;
+            let p_local = quat_rotate(inv_q, in.world_position.xyz);
+            let geom_n_local = normalize(quat_rotate(inv_q, geom_n));
+
+            let sun_dir_ref = normalize(ship_sky.sun_dir_and_intensity.xyz);
+            let half_w = max(ship_sky.eclipse_params.x, 1.0);
+            let hull_max = max(ship_sky.eclipse_params.y, 0.001);
             let d_sun = dot(in.world_position.xyz, ship_sky.eclipse_plane_and_offset.xyz)
                 + ship_sky.eclipse_plane_and_offset.w;
-            let half_w = max(ship_sky.eclipse_params.x, 1.0);
-            let pixel_vis = smoothstep(-half_w, half_w, d_sun);
-            let hull_max = max(ship_sky.eclipse_params.y, 0.001);
-            let sun_scale = clamp(pixel_vis / hull_max, 0.0, 1.0);
-            let sun_facing = smoothstep(-0.04, 0.14, dot(n_world, sun_dir));
-            let emissive_mask = step(
-                0.05,
-                max(
-                    pbr_input.material.emissive.r,
-                    max(pbr_input.material.emissive.g, pbr_input.material.emissive.b),
-                ),
-            );
-            let shadow_mask = mix(1.0, sun_scale, sun_facing * (1.0 - emissive_mask));
-            out.color = vec4<f32>(out.color.rgb * shadow_mask, out.color.a);
+            let ecl_scale = clamp(smoothstep(-half_w, half_w, d_sun) / hull_max, 0.0, 1.0);
+
+            // Lazily initialized only for fragments where at least one directional light is occluded
+            var li_ready: bool = false;
+            var lighting_input: lighting::LightingInput;
+
+            let n_dir_lights = view_bindings::lights.n_directional_lights;
+            for (var i: u32 = 0u; i < n_dir_lights; i = i + 1u) {
+                let light = &view_bindings::lights.directional_lights[i];
+                if (*light).skip != 0u {
+                    continue;
+                }
+                // Skip zero-illuminance directional lights (e.g. Cosmic Searchlight at rest) so we
+                // never trace wasted BVH rays against black lights.
+                let lc = (*light).color.rgb;
+                if max(lc.r, max(lc.g, lc.b)) <= 1e-4 {
+                    continue;
+                }
+                let L_world = (*light).direction_to_light.xyz;
+                let is_primary_star = dot(L_world, sun_dir_ref) > 0.85;
+
+                // Soft extended-disk hemisphere wrap when hovering right above a giant star
+                // (e.g. Sol filling 48 deg of the sky): illuminates grazing/parallel hull plates
+                // steadily from the star's wide limb so rolling never snaps light on/off.
+                if is_primary_star && giant_star_soft > 0.001 {
+                    let wrap_ndotl = clamp((dot(N, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
+                    let wrap_geom = clamp((dot(geom_n, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
+                    let wrap_diff = pbr_input.material.base_color.rgb
+                        * (1.0 - pbr_input.material.metallic * 0.65)
+                        * lc
+                        * view_bindings::view.exposure
+                        * (0.14 * giant_star_soft * wrap_ndotl * wrap_geom);
+                    out.color = vec4<f32>(out.color.rgb + wrap_diff, out.color.a);
+                }
+
+                if dot(N, L_world) <= 0.0 {
+                    continue;
+                }
+
+                var rt_vis: f32 = 1.0;
+                if rt_active {
+                    let l_local = normalize(quat_rotate(inv_q, L_world));
+                    let star_soft = select(0.0, giant_star_soft, is_primary_star);
+                    rt_vis = trace_ship_shadow_visibility(p_local, geom_n_local, l_local, star_soft);
+                }
+
+                var ecl_vis: f32 = 1.0;
+                if eclipse_active && is_primary_star {
+                    ecl_vis = ecl_scale;
+                }
+
+                var local_vis: f32 = 1.0;
+                if local_occ_count > 0u && rt_vis > 0.001 && ecl_vis > 0.001 {
+                    if trace_local_occluders_any_hit(in.world_position.xyz, L_world, local_occ_count) {
+                        local_vis = 0.0;
+                    }
+                }
+
+                let total_vis = rt_vis * ecl_vis * local_vis;
+                if total_vis < 0.999 {
+                    if !li_ready {
+                        let NdotV = max(dot(N, V), 0.0001);
+                        let R = reflect(-V, N);
+                        let perceptual_roughness = pbr_input.material.perceptual_roughness;
+                        let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
+                        let diffuse_color = calculate_diffuse_color(
+                            pbr_input.material.base_color.rgb,
+                            pbr_input.material.metallic,
+                            0.0,
+                            0.0,
+                        );
+                        let F0 = calculate_F0(
+                            pbr_input.material.base_color.rgb,
+                            pbr_input.material.metallic,
+                            pbr_input.material.reflectance,
+                        );
+                        let F_ab = lighting::F_AB(perceptual_roughness, NdotV);
+
+                        lighting_input.layers[LAYER_BASE].NdotV = NdotV;
+                        lighting_input.layers[LAYER_BASE].N = N;
+                        lighting_input.layers[LAYER_BASE].R = R;
+                        lighting_input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
+                        lighting_input.layers[LAYER_BASE].roughness = roughness;
+                        lighting_input.P = pbr_input.world_position.xyz;
+                        lighting_input.V = V;
+                        lighting_input.diffuse_color = diffuse_color;
+                        lighting_input.F0_ = F0;
+                        lighting_input.F_ab = F_ab;
+                        li_ready = true;
+                    }
+                    let dl = lighting::directional_light(i, &lighting_input)
+                        * view_bindings::view.exposure;
+                    out.color = vec4<f32>(
+                        max(out.color.rgb - dl * (1.0 - total_vis), vec3<f32>(0.0)),
+                        out.color.a,
+                    );
+                }
+            }
         }
+
         let refl_rgb = eval_ship_relativistic_sky_reflection(pbr_input);
         let raw_lit = out.color.rgb + refl_rgb;
         // Soft-shoulder non-emissive hull specular highlights right below Bevy's Bloom threshold (1.8)

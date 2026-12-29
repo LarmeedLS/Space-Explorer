@@ -350,6 +350,14 @@ pub struct CollisionLegendToggleButton;
 #[derive(Component)]
 pub struct CollisionLegendToggleButtonText;
 
+/// Interactive MFD button toggling between Software-BVH Ray-Traced and Raster Ship Self-Shadows
+#[derive(Component)]
+pub struct ShipShadowModeToggleButton;
+
+/// Label text inside the MFD ship-shadow mode toggle button
+#[derive(Component)]
+pub struct ShipShadowModeToggleButtonText;
+
 /// Separate side panel rendered beside the F9 MFD menu explaining collision wireframe colors
 #[derive(Component)]
 pub struct CollisionLegendPanel;

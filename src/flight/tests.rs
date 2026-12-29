@@ -1100,7 +1100,8 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
         v_b
     );
 
-    // Case C: Within 10 km docking zone of Station Alpha -> holding [X] MUST match Station Alpha.
+    // Case C: Within 130 km local zone of Station Alpha (e.g. 10 km docking and 120 km far slalom)
+    // -> holding [X] MUST match Station Alpha velocity even when unlocked.
     let v_c = run_brake_case(
         DVec3::new(0.0, 0.0, terra_r + 1_210_000.0),
         DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
@@ -1112,6 +1113,18 @@ fn test_manual_brake_at_terra_not_hijacked_by_station_alpha() {
         (v_c - station_vel).length() < 300.0,
         "Holding [X] 10 km from Station Alpha must match Station Alpha velocity (got {:?})",
         v_c
+    );
+    let v_c2 = run_brake_case(
+        DVec3::new(0.0, 0.0, terra_r + 1_320_000.0),
+        DVec3::new(0.0, 0.0, terra_r + 1_200_000.0),
+        DVec3::ZERO,
+        1.0,
+        false,
+    );
+    assert!(
+        (v_c2 - station_vel).length() < 300.0,
+        "Holding [X] 120 km from Station Alpha (inside 130 km sphere) must match Station Alpha velocity (got {:?})",
+        v_c2
     );
 
     // Case D: Stellar-mass compact object (RX J1856.5-3754, R = 11.5 km, 1.40 M_sun) at 1,000 km

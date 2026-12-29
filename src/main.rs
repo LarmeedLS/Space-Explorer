@@ -74,7 +74,8 @@ use world::{
     canopy_visor_glass_system, configure_ship_materials_system, pulse_beacons_system,
     pulse_runway_lights_system, rotate_landmarks_system, ship_flashlight_input_system,
     ship_flashlight_update_system, spawn_world, sun_light_tracking_system,
-    update_ship_shadow_cascades_system, ShipFlashlightState,
+    sync_ship_shadow_mode_system, update_ship_shadow_cascades_system, ShipFlashlightState,
+    ShipShadowSettings,
 };
 
 #[derive(Resource, Default)]
@@ -363,6 +364,8 @@ fn main() {
         .insert_resource(CanopyVisorState::default())
         // Cockpit MFD settings & help overlay modal state
         .insert_resource(SettingsOverlayState::default())
+        // Hardware-adaptive & user-toggleable ship self-shadow quality (Ray-Traced BVH vs Raster)
+        .init_resource::<ShipShadowSettings>()
         // Active HUD display mode (Full / Minimal / Hidden)
         .insert_resource(HudDisplayState::default())
         // Bow floodlights / searchlights state (Off / Flood / HighBeam)
@@ -473,6 +476,7 @@ fn main() {
                 pulse_beacons_system,
                 pulse_runway_lights_system,
                 configure_ship_materials_system,
+                sync_ship_shadow_mode_system.after(configure_ship_materials_system),
                 configure_celestial_model_materials_system,
                 canopy_visor_ui_system,
                 target_rolling_button_system,
