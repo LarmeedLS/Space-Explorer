@@ -624,6 +624,7 @@ mod tests {
         app.init_asset::<Mesh>()
             .init_asset::<Image>()
             .init_asset::<StandardMaterial>()
+            .init_asset::<crate::flight::RcsPlumeMaterial>()
             .init_asset::<UnifiedSkyFlatMaterial>()
             .init_asset::<UnifiedSkyCurvedMaterial>()
             .init_asset::<RelativisticStarMaterial>()

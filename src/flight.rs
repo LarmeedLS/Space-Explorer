@@ -421,6 +421,24 @@ pub const DEFAULT_BOOST_ACCEL_M_S2: f64 = 25_000_000.0; // Default manual boost 
 pub const MIN_BOOST_ACCEL_M_S2: f64 = 2.0e3;            // Minimum tunable boost acceleration (2.0 km/s²)
 pub const MAX_BOOST_ACCEL_M_S2: f64 = 1.0e10;           // Maximum tunable boost acceleration (10 Gm/s²)
 
+// ==============================================================================
+// SHIP ROTATIONAL CONTROL CONFIGURATION (Keyboard Pitch / Yaw / Roll)
+// ==============================================================================
+// Single source of truth shared across SAS ON, SAS OFF, Ctrl+F Force-Focus roll,
+// and RCS thruster throttle normalization:
+pub const SHIP_KEY_PITCH_RATE: f32 = 1.8; // Max SAS ON pitch speed (rad/s, ~103 deg/s)
+pub const SHIP_KEY_YAW_RATE: f32 = 1.8;   // Max SAS ON yaw speed (rad/s, ~103 deg/s)
+pub const SHIP_KEY_ROLL_RATE: f32 = 2.0;  // Max SAS ON roll speed (rad/s, ~115 deg/s)
+
+// Direct rotational acceleration multipliers in SAS OFF (accel = rate * mult rad/s^2):
+pub const SHIP_SAS_OFF_PITCH_ACCEL_MULT: f32 = 2.5;
+pub const SHIP_SAS_OFF_YAW_ACCEL_MULT: f32 = 2.5;
+pub const SHIP_SAS_OFF_ROLL_ACCEL_MULT: f32 = 2.5;
+
+// Rotational SAS spin-up & braking damping rates (1/s):
+pub const SHIP_SAS_SPINUP_RATE: f32 = 6.0;
+pub const SHIP_SAS_BRAKE_RATE: f32 = 8.0;
+
 /// Main player-controlled space shuttle physics & flight-control state.
 #[derive(Component)]
 pub struct Shuttle {
@@ -439,6 +457,10 @@ pub struct Shuttle {
     pub thruster_forward: f32,
     pub thruster_strafe: f32,
     pub thruster_vertical: f32,
+    /// Normalized local rotational RCS torque command in `[-1.0, 1.0]` (`+X` pitch up, `+Y` yaw left, `+Z` roll left)
+    pub rcs_torque: Vec3,
+    /// Normalized local translational RCS thrust command in `[-1.0, 1.0]` (`+X` right, `+Y` up, `+Z` retro/aft)
+    pub rcs_linear: Vec3,
     pub mouse_sensitivity: Vec2,
     /// Cruise control / Autopilot locks:
     /// -1.0 for reverse cruise, +1.0 for forward cruise, 0.0 for none
@@ -560,6 +582,8 @@ impl Default for Shuttle {
             thruster_forward: 0.0,
             thruster_strafe: 0.0,
             thruster_vertical: 0.0,
+            rcs_torque: Vec3::ZERO,
+            rcs_linear: Vec3::ZERO,
             mouse_sensitivity: Vec2::new(0.0003, 0.0003),
             locked_thrust_dir: 0.0,
             locked_boost: false,
@@ -607,6 +631,200 @@ pub const ENGINE_SLAT_LUM_BOOST: f32 = 30.0;   // Hyperdrive / afterburner boost
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EngineBayLight {
     pub base_intensity: f32,
+}
+
+#[allow(dead_code)]
+mod rcs_plume_shader_types {
+    use bevy::prelude::*;
+    use bevy::render::render_resource::ShaderType;
+
+    /// GPU uniform data for the volumetric 3D RCS gas puff particle shader (`assets/shaders/rcs_plume.wgsl`).
+    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    pub struct RcsPlumeUniformData {
+        /// RGB = outer gas color, A = emissive strength
+        pub outer_color_and_strength: Vec4,
+        /// RGB = hot inner core color, A = simulation-scaled animation time
+        pub core_color_and_time: Vec4,
+    }
+}
+pub use rcs_plume_shader_types::RcsPlumeUniformData;
+
+/// Custom Bevy Material rendering turbulent volumetric RCS gas/plasma exhaust (`assets/shaders/rcs_plume.wgsl`).
+#[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
+pub struct RcsPlumeMaterial {
+    #[uniform(0)]
+    pub uniform_data: RcsPlumeUniformData,
+}
+
+impl Material for RcsPlumeMaterial {
+    fn vertex_shader() -> bevy::render::render_resource::ShaderRef {
+        "shaders/rcs_plume.wgsl".into()
+    }
+
+    fn fragment_shader() -> bevy::render::render_resource::ShaderRef {
+        "shaders/rcs_plume.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Add
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialPipeline<Self>,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::render::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = None;
+        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+            if let Some(target) = target {
+                target.blend = Some(bevy::render::render_resource::BlendState {
+                    color: bevy::render::render_resource::BlendComponent {
+                        src_factor: bevy::render::render_resource::BlendFactor::One,
+                        dst_factor: bevy::render::render_resource::BlendFactor::One,
+                        operation: bevy::render::render_resource::BlendOperation::Add,
+                    },
+                    alpha: bevy::render::render_resource::BlendComponent {
+                        src_factor: bevy::render::render_resource::BlendFactor::One,
+                        dst_factor: bevy::render::render_resource::BlendFactor::One,
+                        operation: bevy::render::render_resource::BlendOperation::Add,
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-nozzle hull-mounted PointLight anchored right outside one of the Corvette's 22 RCS ports
+/// (Layer 1 ONLY, shadowless, hidden when idle) so every active thruster smoothly illuminates
+/// its surrounding armor plates and recessed louver bays with zero per-particle flicker.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct RcsHullLight {
+    pub nozzle_index: usize,
+    pub smoothed_intensity: f32,
+}
+
+/// A single free-flying physical 3D gas/plasma puff emitted by an RCS nozzle.
+/// Evolves in the ship-centered inertial frame (world orientation), inheriting nozzle-tip
+/// tangential velocity on emission and experiencing `-a_ship` pseudo-acceleration whenever
+/// the ship accelerates — so puffs stay comoving at any constant speed, curve naturally under
+/// linear/rotational thrust, and keep flying along their inertial trajectory after shutoff.
+#[derive(Debug, Clone, Copy)]
+pub struct RcsGasPuff {
+    /// Position relative to ship center in world-orientation meters (Layer 1 overlay space).
+    pub pos: Vec3,
+    /// Velocity relative to ship center in world-orientation m/s.
+    pub vel: Vec3,
+    /// Elapsed age in flow-time seconds.
+    pub age: f32,
+    /// Total lifetime in flow-time seconds before full vacuum dispersion.
+    pub lifetime: f32,
+    /// Starting cloud radius right at the nozzle aperture (meters).
+    pub start_radius: f32,
+    /// Expanded cloud radius at end of life (meters).
+    pub end_radius: f32,
+    /// Initial firing throttle amplitude `[0.0, 1.0]`.
+    pub intensity: f32,
+    /// Billboard spin angle (radians) and spin rate (rad/s).
+    pub rot: f32,
+    pub rot_speed: f32,
+    /// Unique per-puff noise seed `[0.0, 1.0]`.
+    pub seed: f32,
+}
+
+/// Emitter configuration and fractional spawn state for one of the Corvette's 22 RCS nozzles.
+#[derive(Debug, Clone, Copy)]
+pub struct RcsNozzleEmitter {
+    pub nozzle_pos: Vec3,
+    pub exhaust_dir: Vec3,
+    /// Orthonormal tangent axes spanning the physical nozzle opening (circle plane or slanted louver grille).
+    pub aperture_u: Vec3,
+    pub aperture_v: Vec3,
+    /// Half-extents along `aperture_u` and `aperture_v` where puffs spawn (meters).
+    pub spawn_half_u: f32,
+    pub spawn_half_v: f32,
+    /// Starting puff radius at the nozzle mouth (meters).
+    pub puff_start_radius: f32,
+    /// Per-nozzle exhaust speed & travel distance multiplier.
+    pub length_scale: f32,
+    /// True for rectangular slanted louver grilles (uniform box sampling), false for circular turbine dishes.
+    pub is_rectangular: bool,
+    /// Precomputed unit reaction torque axis (`nozzle_pos x (-exhaust_dir)`).
+    pub torque_axis: Vec3,
+    /// Precomputed unit reaction force direction (`-exhaust_dir`).
+    pub force_dir: Vec3,
+    /// Fractional puff emission accumulator.
+    pub emit_accum: f32,
+    /// Whether this nozzle was firing on the previous frame (instant burst on rising edge).
+    pub was_firing: bool,
+}
+
+/// Single batched 3D volumetric RCS particle cloud rendered in one draw call on Layer 1.
+#[derive(Component, Debug)]
+pub struct RcsParticleCloud {
+    pub emitters: Vec<RcsNozzleEmitter>,
+    pub puffs: Vec<RcsGasPuff>,
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<RcsPlumeMaterial>,
+    pub rng_state: u32,
+    pub prev_proper_time: f64,
+}
+
+impl RcsParticleCloud {
+    #[inline]
+    pub fn next_rand01(&mut self) -> f32 {
+        // Fast deterministic xorshift32 PRNG (zero allocations, reproducible in tests)
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        (x as f32) * (1.0 / (u32::MAX as f32))
+    }
+}
+
+/// Computes the normalized firing throttle `[0.0, 1.0]` for a single RCS thruster nozzle from
+/// its unit reaction torque axis (`nozzle_pos x (-exhaust_dir)`), unit reaction force direction
+/// (`-exhaust_dir`), and the shuttle's current normalized local torque and linear RCS commands.
+pub fn compute_rcs_thruster_throttle(
+    torque_axis: Vec3,
+    force_dir: Vec3,
+    rcs_torque: Vec3,
+    rcs_linear: Vec3,
+) -> f32 {
+    let torque_mag = rcs_torque.length();
+    let rot_throttle = if torque_mag > 1e-4 && torque_axis.length_squared() > 0.5 {
+        let cos_align = torque_axis.dot(rcs_torque / torque_mag);
+        // 0.068 includes the narrow-beam Bow Fwd dorsal/ventral dishes on roll (|tau.z| = 0.073..0.091)
+        // while keeping the diagonal bow louvers (|tau.x| = 0.065, |tau.z| = 0.014) off on pitch/roll.
+        if cos_align > 0.068 {
+            let align_gain = 0.36 + 0.64 * ((cos_align - 0.068) / 0.28).clamp(0.0, 1.0);
+            (align_gain * torque_mag).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let lin_mag = rcs_linear.length();
+    let lin_throttle = if lin_mag > 1e-4 && force_dir.length_squared() > 0.5 {
+        let cos_align = force_dir.dot(rcs_linear / lin_mag);
+        if cos_align > 0.125 {
+            let align_gain = 0.38 + 0.62 * ((cos_align - 0.125) / 0.22).clamp(0.0, 1.0);
+            (align_gain * lin_mag).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    (rot_throttle + lin_throttle).clamp(0.0, 1.0)
 }
 
 /// Optional auxiliary flight resources bundled into a single `SystemParam` to keep
@@ -935,11 +1153,11 @@ pub fn shuttle_input_system(
         }
     }
 
-    // 4. While paused, freeze spacecraft state (no rotation, movement, or physics)
+    // 4. While paused, freeze spacecraft state (no rotation, movement, or physics),
+    //    preserving `smoothed_angular_speed_deg` so frozen telemetry matches linear `SPEED:`.
     if pause.0 {
         for (mut shuttle, _rel_state, _kin_opt, mut upos, mut transform) in query.iter_mut() {
             transform.translation = Vec3::ZERO;
-            shuttle.smoothed_angular_speed_deg = 0.0;
             shuttle.prev_rotation = transform.rotation;
 
             // If resting / landed on a celestial body, solidly maintain surface lock even while paused
@@ -1516,6 +1734,8 @@ pub fn shuttle_input_system(
             rel_state.proper_time = 0.0;
             rel_state.coordinate_time = 0.0;
             shuttle.angular_velocity = Vec3::ZERO;
+            shuttle.rcs_torque = Vec3::ZERO;
+            shuttle.rcs_linear = Vec3::ZERO;
             shuttle.current_grav_accel = 0.0;
             shuttle.boost_active = false;
             shuttle.braking_active = false;
@@ -2691,6 +2911,11 @@ pub fn shuttle_input_system(
             v_in
         };
         shuttle.thruster_vertical = vertical_input;
+        shuttle.rcs_linear = Vec3::new(
+            strafe_input,
+            vertical_input,
+            (-forward_input).max(0.0),
+        );
 
         if !in_autonomous_flight && shuttle.locked_thrust_dir == 0.0 {
             let any_thrust = forward_input != 0.0 || strafe_input != 0.0 || vertical_input != 0.0;
@@ -2747,24 +2972,24 @@ pub fn shuttle_input_system(
         if !in_autonomous_flight && !overlay_open {
             if !is_landed {
                 if keyboard.pressed(KeyCode::ArrowUp) {
-                    key_pitch += 1.8;
+                    key_pitch += SHIP_KEY_PITCH_RATE;
                 }
                 if keyboard.pressed(KeyCode::ArrowDown) {
-                    key_pitch -= 1.8;
+                    key_pitch -= SHIP_KEY_PITCH_RATE;
                 }
             }
             if keyboard.pressed(KeyCode::ArrowLeft) {
-                key_yaw += 1.8;
+                key_yaw += SHIP_KEY_YAW_RATE;
             }
             if keyboard.pressed(KeyCode::ArrowRight) {
-                key_yaw -= 1.8;
+                key_yaw -= SHIP_KEY_YAW_RATE;
             }
             if !is_landed {
                 if keyboard.pressed(KeyCode::KeyQ) { // Physical 'A' on AZERTY
-                    key_roll += 2.8;
+                    key_roll += SHIP_KEY_ROLL_RATE;
                 }
                 if keyboard.pressed(KeyCode::KeyE) { // Physical 'E' on AZERTY
-                    key_roll -= 2.8;
+                    key_roll -= SHIP_KEY_ROLL_RATE;
                 }
             }
         }
@@ -3034,9 +3259,24 @@ pub fn shuttle_input_system(
         if shuttle.braking_active {
             let decay_k = 4.0; // Emergency dampers (identical across physical 'X', PreBraking, and Hyperdrive)
             let brake_factor = (-decay_k * d_tau).exp();
+            let ang_before_brake = shuttle.angular_velocity;
+            if ang_before_brake.length() > 0.03 {
+                let brake_rot_strength = (ang_before_brake.length() / 0.6).clamp(0.25, 1.0);
+                shuttle.rcs_torque = (shuttle.rcs_torque
+                    - ang_before_brake.normalize() * brake_rot_strength)
+                    .clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+            }
             shuttle.angular_velocity *= brake_factor as f32;
 
-            if !gp_handles_brake {
+            if gp_handles_brake {
+                if !shuttle.gp_singularity_warning && shuttle.gp_coord_velocity.length() > 0.5 {
+                    let brake_dir_world = -shuttle.gp_coord_velocity.normalize().as_vec3();
+                    let local_brake = transform.rotation.inverse() * brake_dir_world;
+                    let strength = (shuttle.gp_coord_velocity.length() as f32 / 15.0).clamp(0.25, 1.0);
+                    shuttle.rcs_linear = (shuttle.rcs_linear + local_brake * strength)
+                        .clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+                }
+            } else {
                 let is_close_station_prebrake = shuttle.autopilot_phase == AutopilotPhase::PreBraking
                     && nav.distance_m < 0.25 * config.c
                     && nav.target_entity.map_or(false, |te| {
@@ -3095,6 +3335,14 @@ pub fn shuttle_input_system(
                 };
 
                 let v_rel = rel_state.velocity - ref_vel;
+                let v_rel_mag = v_rel.length();
+                if v_rel_mag > 0.5 {
+                    let brake_dir_world = -(v_rel / v_rel_mag).as_vec3();
+                    let local_brake = transform.rotation.inverse() * brake_dir_world;
+                    let strength = (v_rel_mag as f32 / 15.0).clamp(0.25, 1.0);
+                    shuttle.rcs_linear = (shuttle.rcs_linear + local_brake * strength)
+                        .clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+                }
                 let mut new_v_rel = v_rel * brake_factor;
                 // Add a minimum linear braking floor during PreBraking so strong background gravity
                 // (e.g. near Sagittarius A* at 20-150 m/s^2) cannot pin exponential decay above 5 m/s.
@@ -3265,6 +3513,429 @@ pub fn update_engine_plumes(
         light.color = Color::srgb(r, g, b);
         let factor = if is_boosting { 2.5 } else if is_main_thrust { 1.0 } else { 0.15 };
         light.intensity = light_cfg.base_intensity * factor;
+    }
+}
+
+/// Simulates free-flying 3D volumetric RCS gas puffs in the ship-centered inertial frame
+/// and packs all active clouds into one single dynamic billboard mesh on Layer 1.
+/// - At constant velocity (up to 0.999999c), puffs move comoving with the ship (`a = 0`).
+/// - Under linear or rotational acceleration, already-ejected puffs follow true Newtonian
+///   inertia (`v -= a_ship * dt`) independently of newly emitted puffs (zero snapping or unbending).
+/// - While paused (`[F1]`), physics freezes while camera-facing billboards continue orienting
+///   so you can orbit 360 degrees around frozen 3D gas clouds.
+pub fn update_rcs_plumes_system(
+    time: Res<Time>,
+    pause: Res<SimulationPause>,
+    config: Option<Res<RelativisticConfig>>,
+    step_state: Option<Res<SimulationStepState>>,
+    shuttle_query: Query<
+        (&Shuttle, Option<&Transform>, Option<&RelativisticState>),
+        (Without<RcsParticleCloud>, Without<RcsHullLight>),
+    >,
+    cam_query: Query<
+        &Transform,
+        (
+            With<crate::camera::ShipOverlayCamera>,
+            Without<Shuttle>,
+            Without<RcsParticleCloud>,
+            Without<RcsHullLight>,
+        ),
+    >,
+    mut cloud_query: Query<(&mut RcsParticleCloud, &mut Visibility), Without<RcsHullLight>>,
+    mut hull_light_query: Query<
+        (&mut RcsHullLight, &mut PointLight, &mut Visibility),
+        Without<RcsParticleCloud>,
+    >,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<RcsPlumeMaterial>>,
+    mut sim_anim_time: Local<f32>,
+    mut last_omega_flow: Local<Vec3>,
+    mut last_time_scale: Local<f32>,
+) {
+    const MAX_RCS_PUFFS: usize = 1_600;
+
+    let Ok((shuttle, shuttle_tf_opt, rel_opt)) = shuttle_query.get_single() else {
+        return;
+    };
+    let Ok((mut cloud, mut visibility)) = cloud_query.get_single_mut() else {
+        return;
+    };
+
+    let ship_rot = shuttle_tf_opt.map(|t| t.rotation).unwrap_or(Quat::IDENTITY);
+    let omega_world = ship_rot * shuttle.angular_velocity;
+    let cur_proper_time = rel_opt.map(|r| r.proper_time).unwrap_or(0.0);
+
+    // Clear stale puffs and hull lights cleanly on ship respawn (`[Shift+R]` resets `proper_time` to 0.0)
+    if cur_proper_time + 1e-4 < cloud.prev_proper_time {
+        cloud.puffs.clear();
+        for e in &mut cloud.emitters {
+            e.emit_accum = 0.0;
+            e.was_firing = false;
+        }
+        for (mut hl, mut pl, mut hl_vis) in hull_light_query.iter_mut() {
+            hl.smoothed_intensity = 0.0;
+            pl.intensity = 0.0;
+            *hl_vis = Visibility::Hidden;
+        }
+        *last_omega_flow = Vec3::ZERO;
+    }
+    cloud.prev_proper_time = cur_proper_time;
+
+    if !pause.0 {
+        let dt = time.delta_secs().clamp(1e-4, 0.1);
+        let raw_time_scale = config
+            .as_ref()
+            .map(|c| c.time_scale as f32)
+            .unwrap_or(1.0)
+            .max(0.0);
+
+        // Advance RCS puffs on exact ship proper time `d_tau` (capped only at 0.04 s/frame for
+        // extreme >6x..10,000x fast-forward so bursts remain visible). Keeping `dt_flow == d_tau`
+        // across all slow-motion and moderate fast-forward speeds makes jet velocity, length, and
+        // spin curvature 100% invariant to simulation speed.
+        let d_tau_f32 = step_state
+            .as_ref()
+            .map(|s| s.d_tau as f32)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(dt * raw_time_scale);
+        let dt_flow = d_tau_f32.clamp(1e-7, 0.04);
+        *sim_anim_time = (*sim_anim_time + dt_flow) % 10_000.0;
+
+        // Effective angular velocity in particle flow-time (`omega_flow == omega_world` whenever
+        // `d_tau <= 0.04 s`, and automatically scales during extreme >10x fast-forward).
+        let omega_flow = omega_world * (d_tau_f32 / dt_flow.max(1e-7));
+
+        // When the pilot switches simulation speed (`F6`/`F7`/`F8`) while spinning, re-express living
+        // puffs' tangential spin velocity in the new flow-time frame while preserving their exhaust
+        // velocity, so older puffs do not suddenly fling off at the previous time scale's spin speed.
+        if *last_time_scale > 0.0
+            && (raw_time_scale - *last_time_scale).abs() > 1e-4 * (*last_time_scale).max(1.0)
+        {
+            let delta_omega = omega_flow - *last_omega_flow;
+            if delta_omega.length_squared() > 1e-4 {
+                for p in &mut cloud.puffs {
+                    p.vel += delta_omega.cross(p.pos);
+                }
+            }
+        }
+        *last_omega_flow = omega_flow;
+        *last_time_scale = raw_time_scale;
+
+        // 1. Compute ship's active inertial acceleration in world orientation (zero while coasting)
+        let thrust_local = Vec3::new(
+            shuttle.thruster_strafe,
+            shuttle.thruster_vertical,
+            -shuttle.thruster_forward,
+        );
+        let accel_mag = shuttle.current_proper_accel as f32;
+        let ship_accel_world = if accel_mag > 0.5 && thrust_local.length_squared() > 1e-4 {
+            let accel_dir_world = ship_rot * thrust_local.normalize();
+            // Exact physical acceleration up to 120 m/s^2, smoothly log-saturated above for
+            // extreme relativistic boosts so plasma jets curve visibly without stretching infinitely.
+            let visual_accel = if accel_mag <= 120.0 {
+                accel_mag
+            } else {
+                (120.0 + 75.0 * ((accel_mag - 120.0) / 80.0).ln_1p()).min(480.0)
+            };
+            accel_dir_world * visual_accel
+        } else {
+            Vec3::ZERO
+        };
+
+        // 2. Advance every living plasma puff independently under true Newtonian inertia
+        let mut write_idx = 0usize;
+        for read_idx in 0..cloud.puffs.len() {
+            let mut p = cloud.puffs[read_idx];
+            p.age += dt_flow;
+            if p.age < p.lifetime {
+                p.vel -= ship_accel_world * dt_flow;
+                p.pos += p.vel * dt_flow;
+                p.rot += p.rot_speed * dt_flow;
+                cloud.puffs[write_idx] = p;
+                write_idx += 1;
+            }
+        }
+        cloud.puffs.truncate(write_idx);
+
+        // 3. Emit fresh fiery puffs across each active nozzle and record per-nozzle throttles
+        let omega_mag_sq = omega_flow.length_squared();
+        let boost_mult = if shuttle.boost_active && shuttle.rcs_linear.length_squared() > 0.01 {
+            1.25
+        } else {
+            1.0
+        };
+        let mut nozzle_throttles = [0.0_f32; 32];
+        let emitter_count = cloud.emitters.len();
+
+        for i in 0..emitter_count {
+            let em = cloud.emitters[i];
+            let target_throttle = compute_rcs_thruster_throttle(
+                em.torque_axis,
+                em.force_dir,
+                shuttle.rcs_torque,
+                shuttle.rcs_linear,
+            );
+            let is_firing = target_throttle > 0.02;
+
+            if !is_firing {
+                cloud.emitters[i].was_firing = false;
+                cloud.emitters[i].emit_accum = 0.0;
+                continue;
+            }
+
+            if i < nozzle_throttles.len() {
+                nozzle_throttles[i] = target_throttle;
+            }
+
+            let just_started = !em.was_firing;
+            cloud.emitters[i].was_firing = true;
+
+            // Centripetal shear acceleration (omega_flow^2 * r_perp) during rapid or fast-forward spin:
+            // adaptively increases puff density along the rotational arc and solves the exact
+            // kinematic travel time so rapid spin stays a cohesive curved flame instead of far-flung beads.
+            let nozzle_world_now = ship_rot * em.nozzle_pos;
+            let v_tip_now = omega_flow.cross(nozzle_world_now);
+            let a_centripetal = omega_flow.cross(v_tip_now).length();
+            let spin_density_mult = 1.0 + (a_centripetal / 260.0).min(4.0);
+
+            let emit_rate = (95.0 + 75.0 * target_throttle)
+                * if em.is_rectangular { 1.35 } else { 1.0 }
+                * spin_density_mult;
+            let mut accum = em.emit_accum + emit_rate * dt_flow;
+            // Guarantee an immediate crisp multi-puff burst on frame 1 even in deep slow-motion
+            if just_started && accum < 2.0 {
+                accum = 2.0;
+            }
+            let spawn_count = (accum.floor() as usize).min(12);
+            cloud.emitters[i].emit_accum = accum - (spawn_count as f32);
+
+            if spawn_count == 0 {
+                continue;
+            }
+
+            // Brisk fiery exhaust speed; puff lifetime solves `v*t + 0.5*a_shear*t^2 = target_len`
+            // so `RCS_PLUME_MAX_LENGTH` stays visually accurate at rest, during extreme spin, and in fast-forward.
+            let target_len =
+                (crate::world::RCS_PLUME_MAX_LENGTH * em.length_scale * boost_mult).max(0.5);
+            let base_speed = (28.0 + 10.0 * target_throttle) * boost_mult;
+            let a_shear = 0.55 * a_centripetal;
+            let base_lifetime = if a_shear > 1.0 {
+                ((-base_speed + (base_speed * base_speed + 2.0 * a_shear * target_len).sqrt())
+                    / a_shear)
+                    .clamp(0.008, 0.45)
+            } else {
+                (target_len / base_speed).clamp(0.008, 0.45)
+            };
+
+            for s_idx in 0..spawn_count {
+                let r1 = cloud.next_rand01();
+                let r2 = cloud.next_rand01();
+                let r3 = cloud.next_rand01();
+                let r4 = cloud.next_rand01();
+                let r5 = cloud.next_rand01();
+                let r6 = cloud.next_rand01();
+
+                // Sub-frame interpolation along both time and ship rotation arc prevents clumping
+                // into dotted beads when spinning rapidly without SAS or in fast-forward.
+                let sub_age = if spawn_count > 1 {
+                    (s_idx as f32 / spawn_count as f32) * dt_flow
+                } else {
+                    0.0
+                };
+                let sub_rot = if omega_mag_sq > 1e-6 && sub_age > 0.0 {
+                    Quat::from_scaled_axis(-omega_flow * sub_age) * ship_rot
+                } else {
+                    ship_rot
+                };
+                let exhaust_world = (sub_rot * em.exhaust_dir).normalize_or_zero();
+
+                // Sample point on the real physical nozzle opening (circle vs slanted louver rectangle)
+                let (du, dv) = if em.is_rectangular {
+                    (
+                        (r1 * 2.0 - 1.0) * em.spawn_half_u,
+                        (r2 * 2.0 - 1.0) * em.spawn_half_v,
+                    )
+                } else {
+                    let ang = r1 * std::f32::consts::TAU;
+                    let rad = r2.sqrt();
+                    (
+                        ang.cos() * rad * em.spawn_half_u,
+                        ang.sin() * rad * em.spawn_half_v,
+                    )
+                };
+
+                let local_spawn = em.nozzle_pos + em.aperture_u * du + em.aperture_v * dv;
+                let spawn_pos_world = sub_rot * local_spawn;
+
+                // Inherit exact rotating-ship nozzle tip tangential velocity + exhaust + slight plasma spread
+                let v_tip = omega_flow.cross(spawn_pos_world);
+                let speed_jitter = 0.90 + 0.22 * r3;
+                let spread_u = (r4 * 2.0 - 1.0) * base_speed * 0.08;
+                let spread_v = (r5 * 2.0 - 1.0) * base_speed * 0.08;
+                let spread_world = sub_rot * (em.aperture_u * spread_u + em.aperture_v * spread_v);
+                let vel = v_tip + exhaust_world * (base_speed * speed_jitter) + spread_world;
+
+                let lifetime = base_lifetime * (0.84 + 0.32 * r6);
+                let start_r = em.puff_start_radius * (0.86 + 0.24 * r3);
+                // Taper down to a fiery tip instead of billowing into wide smoke clouds
+                let end_r = start_r * (0.58 + 0.26 * r6);
+
+                let puff = RcsGasPuff {
+                    pos: spawn_pos_world + vel * sub_age,
+                    vel,
+                    age: sub_age,
+                    lifetime,
+                    start_radius: start_r,
+                    end_radius: end_r,
+                    intensity: target_throttle * boost_mult.min(1.2),
+                    rot: r4 * std::f32::consts::TAU,
+                    rot_speed: (r5 * 2.0 - 1.0) * 2.4,
+                    seed: r6,
+                };
+
+                if cloud.puffs.len() >= MAX_RCS_PUFFS {
+                    cloud.puffs.remove(0);
+                }
+                cloud.puffs.push(puff);
+            }
+        }
+
+        // 4. Smoothly update each per-nozzle hull PointLight (hidden when idle -> zero GPU cost at rest)
+        let hull_light_color = crate::world::RCS_PLUME_COLOR;
+        let hull_light_base = crate::world::RCS_HULL_LIGHT_INTENSITY;
+        for (mut hl, mut pl, mut hl_vis) in hull_light_query.iter_mut() {
+            let throttle = nozzle_throttles
+                .get(hl.nozzle_index)
+                .copied()
+                .unwrap_or(0.0);
+            let target_intensity = if throttle > 0.02 && hull_light_base > 0.0 {
+                hull_light_base * throttle * boost_mult
+            } else {
+                0.0
+            };
+
+            let rate = if target_intensity > hl.smoothed_intensity {
+                38.0
+            } else {
+                18.0
+            };
+            // Keep hull light transitions responsive even in deep slow-motion (still frozen on pause)
+            let dt_light = dt_flow.max(dt * 0.25);
+            let alpha = (1.0 - (-rate * dt_light).exp()).clamp(0.0, 1.0);
+            hl.smoothed_intensity += (target_intensity - hl.smoothed_intensity) * alpha;
+            if hl.smoothed_intensity < 25.0 && target_intensity <= 0.0 {
+                hl.smoothed_intensity = 0.0;
+            }
+            pl.intensity = hl.smoothed_intensity;
+            pl.color = hull_light_color;
+            let desired_vis = if hl.smoothed_intensity > 0.0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            if *hl_vis != desired_vis {
+                *hl_vis = desired_vis;
+            }
+        }
+    }
+
+    // 5. Rebuild single batched velocity-aligned 3D billboard mesh (also runs while paused for 360° orbit)
+    if cloud.puffs.is_empty() {
+        if *visibility != Visibility::Hidden {
+            *visibility = Visibility::Hidden;
+        }
+        return;
+    }
+
+    if *visibility != Visibility::Inherited {
+        *visibility = Visibility::Inherited;
+    }
+
+    let (cam_right, cam_up) = cam_query
+        .get_single()
+        .map(|tf| (tf.right().as_vec3(), tf.up().as_vec3()))
+        .unwrap_or((Vec3::X, Vec3::Y));
+
+    let count = cloud.puffs.len();
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(count * 4);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(count * 4);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(count * 4);
+    let mut indices: Vec<u32> = Vec::with_capacity(count * 6);
+
+    for (idx, p) in cloud.puffs.iter().enumerate() {
+        let life_t = (p.age / p.lifetime.max(1e-4)).clamp(0.0, 1.0);
+        // Gentle hot plasma waist near the nozzle tapering smoothly to a pointed fiery tip
+        let waist_swell = 1.0 + 0.24 * (life_t * std::f32::consts::PI).sin();
+        let radius = (p.start_radius + (p.end_radius - p.start_radius) * life_t.powf(0.9)) * waist_swell;
+
+        // Align flame streaks along velocity relative to the rotating ship frame (`v - omega_flow x pos`),
+        // which matches `p.vel` at rest and follows the exact curved plasma arc during rapid or
+        // fast-forward spin so adjacent puffs stitch into a continuous fiery streak instead of beads.
+        let v_rel = p.vel - (*last_omega_flow).cross(p.pos);
+        let vx = v_rel.dot(cam_right);
+        let vy = v_rel.dot(cam_up);
+        let proj_len = (vx * vx + vy * vy).sqrt();
+        let speed = v_rel.length().max(1e-3);
+        let side_factor = (proj_len / speed).clamp(0.0, 1.0);
+
+        let (dir_along, dir_perp) = if proj_len > 0.25 {
+            let nx = vx / proj_len;
+            let ny = vy / proj_len;
+            (cam_right * nx + cam_up * ny, -cam_right * ny + cam_up * nx)
+        } else {
+            let (sin_r, cos_r) = p.rot.sin_cos();
+            (
+                cam_right * cos_r + cam_up * sin_r,
+                -cam_right * sin_r + cam_up * cos_r,
+            )
+        };
+
+        let shear_boost = ((speed - 45.0).max(0.0) / 85.0).min(1.65);
+        let stretch = 1.0 + (0.85 + shear_boost) * side_factor * (0.65 + 0.35 * (1.0 - life_t));
+        let axis_x = dir_along * (radius * stretch);
+        let axis_y = dir_perp * radius;
+
+        let p0 = p.pos - axis_x - axis_y;
+        let p1 = p.pos + axis_x - axis_y;
+        let p2 = p.pos + axis_x + axis_y;
+        let p3 = p.pos - axis_x + axis_y;
+
+        let packed = [life_t, p.intensity, p.seed];
+        positions.extend_from_slice(&[
+            [p0.x, p0.y, p0.z],
+            [p1.x, p1.y, p1.z],
+            [p2.x, p2.y, p2.z],
+            [p3.x, p3.y, p3.z],
+        ]);
+        normals.extend_from_slice(&[packed, packed, packed, packed]);
+        uvs.extend_from_slice(&[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]);
+
+        let base = (idx * 4) as u32;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    if let Some(mesh) = meshes.get_mut(&cloud.mesh) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_indices(bevy::render::mesh::Indices::U32(indices));
+    }
+
+    if let Some(mat) = materials.get_mut(&cloud.material) {
+        let outer_color = crate::world::RCS_PLUME_COLOR.to_linear();
+        let inner_color = crate::world::RCS_PLUME_CORE_COLOR.to_linear();
+        mat.uniform_data.outer_color_and_strength = Vec4::new(
+            outer_color.red,
+            outer_color.green,
+            outer_color.blue,
+            crate::world::RCS_PLUME_EMISSIVE_STRENGTH,
+        );
+        mat.uniform_data.core_color_and_time = Vec4::new(
+            inner_color.red,
+            inner_color.green,
+            inner_color.blue,
+            *sim_anim_time,
+        );
     }
 }
 

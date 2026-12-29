@@ -1630,7 +1630,7 @@ pub fn update_ui_system(
         let ang_deg_s = shuttle.smoothed_angular_speed_deg;
         let ang_rot_s = ang_deg_s / 360.0;
         let ang_str = if pause.0 {
-            "0.0°/s [FROZEN]".to_string()
+            format!("{:>5.1}°/s ({:.2} rot/s) [FROZEN]", ang_deg_s, ang_rot_s)
         } else {
             format!("{:>5.1}°/s ({:.2} rot/s)", ang_deg_s, ang_rot_s)
         };

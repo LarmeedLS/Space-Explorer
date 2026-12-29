@@ -3,7 +3,11 @@ use bevy::prelude::*;
 use crate::coords::UniversalPosition;
 use crate::relativity::RelativisticState;
 
-use super::{AutopilotMode, AutopilotPhase, Shuttle, TargetFlightQuery};
+use super::{
+    AutopilotMode, AutopilotPhase, Shuttle, TargetFlightQuery, SHIP_KEY_PITCH_RATE,
+    SHIP_KEY_ROLL_RATE, SHIP_KEY_YAW_RATE, SHIP_SAS_BRAKE_RATE, SHIP_SAS_OFF_PITCH_ACCEL_MULT,
+    SHIP_SAS_OFF_ROLL_ACCEL_MULT, SHIP_SAS_OFF_YAW_ACCEL_MULT, SHIP_SAS_SPINUP_RATE,
+};
 
 /// Target autopilot alignment rotation speed in degrees per second.
 /// Adjust this value to control how fast the ship pivots to focus on locked targets (default: 30.0 deg/s).
@@ -191,12 +195,15 @@ pub(crate) fn step_angular_dynamics(
     // until `[Shift+R]` respawn (camera free-look / pause orbit still remains usable).
     if shuttle.gp_singularity_warning {
         shuttle.angular_velocity = Vec3::ZERO;
+        shuttle.rcs_torque = Vec3::ZERO;
         shuttle.mouse_accum = Vec2::ZERO;
         shuttle.align_to_target = false;
         shuttle.force_align = false;
         shuttle.align_locked = false;
         return dt_f32 as f64;
     }
+
+    let mut rcs_torque = Vec3::ZERO;
 
     let has_manual_rot = mouse_yaw.abs() > 0.0001
         || mouse_pitch.abs() > 0.0001
@@ -363,6 +370,8 @@ pub(crate) fn step_angular_dynamics(
                         let brake_accel = brake_accel_deg.to_radians();
                         let new_speed = (ang_speed - brake_accel * rot_dt).max(target_ang_speed);
                         let new_vec = axis * new_speed;
+                        let brake_strength = ((ang_speed - target_ang_speed) / 0.35).clamp(0.35, 1.0);
+                        rcs_torque -= axis * brake_strength;
                         if shuttle.force_align {
                             shuttle.angular_velocity.x = new_vec.x;
                             shuttle.angular_velocity.y = new_vec.y;
@@ -402,20 +411,36 @@ pub(crate) fn step_angular_dynamics(
                         };
                     }
                     if shuttle.force_align {
-                        let roll_ctrl_dt = dt_f32.max(1e-5);
+                        let roll_ctrl_dt = dt_f32.max(1e-9);
+                        let prev_roll_z = shuttle.angular_velocity.z;
                         if shuttle.flight_assist {
                             if key_roll.abs() > 1e-4 {
-                                let decay = (-6.0 * roll_ctrl_dt).exp();
+                                let decay = (-SHIP_SAS_SPINUP_RATE * roll_ctrl_dt).exp();
                                 shuttle.angular_velocity.z =
                                     key_roll + (shuttle.angular_velocity.z - key_roll) * decay;
                             } else {
-                                shuttle.angular_velocity.z *= (-8.0 * roll_ctrl_dt).exp();
+                                shuttle.angular_velocity.z *=
+                                    (-SHIP_SAS_BRAKE_RATE * roll_ctrl_dt).exp();
                                 if shuttle.angular_velocity.z.abs() < 0.002 {
                                     shuttle.angular_velocity.z = 0.0;
                                 }
                             }
+                            let alpha_z = (shuttle.angular_velocity.z - prev_roll_z) / roll_ctrl_dt;
+                            let cmd_z = (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0);
+                            rcs_torque.z = if cmd_z.abs() > 0.01 {
+                                let accel_z = (alpha_z / SHIP_SAS_SPINUP_RATE).clamp(-1.0, 1.0);
+                                if accel_z.signum() == cmd_z.signum() {
+                                    cmd_z.signum() * accel_z.abs().max(0.55 * cmd_z.abs())
+                                } else {
+                                    accel_z
+                                }
+                            } else {
+                                (alpha_z / SHIP_SAS_SPINUP_RATE).clamp(-1.0, 1.0)
+                            };
                         } else {
-                            shuttle.angular_velocity.z += key_roll * 3.5 * roll_ctrl_dt;
+                            shuttle.angular_velocity.z +=
+                                key_roll * SHIP_SAS_OFF_ROLL_ACCEL_MULT * roll_ctrl_dt;
+                            rcs_torque.z = (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0);
                         }
                         let roll_rot_dt = if d_tau > 0.0 { d_tau } else { roll_ctrl_dt as f64 };
                         if shuttle.angular_velocity.z.abs() > 1e-6 {
@@ -453,8 +478,11 @@ pub(crate) fn step_angular_dynamics(
                             orbit_normal_hint,
                         );
 
-                        let diff = transform.rotation.inverse() * target_rot;
-                        let angle = 2.0 * diff.xyz().length().atan2(diff.w.abs());
+                        let mut diff = transform.rotation.inverse() * target_rot;
+                        if diff.w < 0.0 {
+                            diff = -diff;
+                        }
+                        let (turn_axis, angle) = diff.to_axis_angle();
                         let angle_deg = angle.to_degrees();
 
                         // If flipping, transition to decelerating once rotation aligns to retrograde within 1.5 degrees
@@ -505,6 +533,21 @@ pub(crate) fn step_angular_dynamics(
                         }
 
                         let max_turn = shuttle.active_track_speed_deg.to_radians() * rot_dt;
+                        if angle_deg > 0.35 && turn_axis.is_finite() && turn_axis.length_squared() > 0.5 {
+                            let axis_norm = turn_axis.normalize();
+                            if !shuttle.align_locked {
+                                if angle_deg < 8.0 {
+                                    // Hermite ease-out deceleration zone: fire counter-thrusters to settle cleanly
+                                    let decel_mag = (angle_deg / 8.0).clamp(0.25, 0.85);
+                                    rcs_torque -= axis_norm * decel_mag;
+                                } else {
+                                    // Active slew / flip burn toward target heading
+                                    let slew_mag = (shuttle.active_track_speed_deg / max_turn_speed.max(1.0))
+                                        .clamp(0.50, 1.0);
+                                    rcs_torque += axis_norm * slew_mag;
+                                }
+                            }
+                        }
                         if angle > max_turn && angle > 1e-5 {
                             let t = (max_turn / angle).min(1.0);
                             transform.rotation = transform.rotation.slerp(target_rot, t).normalize();
@@ -523,20 +566,36 @@ pub(crate) fn step_angular_dynamics(
                         if shuttle.force_align {
                             shuttle.angular_velocity.x = 0.0;
                             shuttle.angular_velocity.y = 0.0;
-                            let roll_ctrl_dt = dt_f32.max(1e-5);
+                            let roll_ctrl_dt = dt_f32.max(1e-9);
+                            let prev_roll_z = shuttle.angular_velocity.z;
                             if shuttle.flight_assist {
                                 if key_roll.abs() > 1e-4 {
-                                    let decay = (-6.0 * roll_ctrl_dt).exp();
+                                    let decay = (-SHIP_SAS_SPINUP_RATE * roll_ctrl_dt).exp();
                                     shuttle.angular_velocity.z =
                                         key_roll + (shuttle.angular_velocity.z - key_roll) * decay;
                                 } else {
-                                    shuttle.angular_velocity.z *= (-8.0 * roll_ctrl_dt).exp();
+                                    shuttle.angular_velocity.z *=
+                                        (-SHIP_SAS_BRAKE_RATE * roll_ctrl_dt).exp();
                                     if shuttle.angular_velocity.z.abs() < 0.002 {
                                         shuttle.angular_velocity.z = 0.0;
                                     }
                                 }
+                                let alpha_z = (shuttle.angular_velocity.z - prev_roll_z) / roll_ctrl_dt;
+                                let cmd_z = (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0);
+                                rcs_torque.z = if cmd_z.abs() > 0.01 {
+                                    let accel_z = (alpha_z / SHIP_SAS_SPINUP_RATE).clamp(-1.0, 1.0);
+                                    if accel_z.signum() == cmd_z.signum() {
+                                        cmd_z.signum() * accel_z.abs().max(0.55 * cmd_z.abs())
+                                    } else {
+                                        accel_z
+                                    }
+                                } else {
+                                    (alpha_z / SHIP_SAS_SPINUP_RATE).clamp(-1.0, 1.0)
+                                };
                             } else {
-                                shuttle.angular_velocity.z += key_roll * 3.5 * roll_ctrl_dt;
+                                shuttle.angular_velocity.z +=
+                                    key_roll * SHIP_SAS_OFF_ROLL_ACCEL_MULT * roll_ctrl_dt;
+                                rcs_torque.z = (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0);
                             }
                             let roll_rot_dt = if d_tau > 0.0 { d_tau } else { roll_ctrl_dt as f64 };
                             if shuttle.angular_velocity.z.abs() > 1e-6 {
@@ -566,20 +625,44 @@ pub(crate) fn step_angular_dynamics(
     } else if shuttle.flight_assist {
         // Rotational SAS:
         // 1. Keyboard angular velocity damping (zero rebound / bounce-back)
+        let omega_before_sas = shuttle.angular_velocity;
         let has_key_rot = key_pitch != 0.0 || key_yaw != 0.0 || key_roll != 0.0;
         if has_key_rot {
-            let damp_rate = 6.0f32;
-            let decay = (-damp_rate * dt_f32).exp();
+            let decay = (-SHIP_SAS_SPINUP_RATE * dt_f32).exp();
 
             shuttle.angular_velocity.x = key_pitch + (shuttle.angular_velocity.x - key_pitch) * decay;
             shuttle.angular_velocity.y = key_yaw + (shuttle.angular_velocity.y - key_yaw) * decay;
             shuttle.angular_velocity.z = key_roll + (shuttle.angular_velocity.z - key_roll) * decay;
         } else {
-            let damp_rate = 8.0f32;
-            let decay = (-damp_rate * dt_f32).exp();
+            let decay = (-SHIP_SAS_BRAKE_RATE * dt_f32).exp();
             shuttle.angular_velocity *= decay;
             if shuttle.angular_velocity.length() < 0.002 {
                 shuttle.angular_velocity = Vec3::ZERO;
+            }
+        }
+
+        // Capture SAS keyboard spin-up, sustained hold, and opposite-side damping counter-bursts
+        if dt_f32 > 1e-9 {
+            let alpha_sas = (shuttle.angular_velocity - omega_before_sas) / dt_f32;
+            let cmd_norm = Vec3::new(
+                (key_pitch / SHIP_KEY_PITCH_RATE).clamp(-1.0, 1.0),
+                (key_yaw / SHIP_KEY_YAW_RATE).clamp(-1.0, 1.0),
+                (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0),
+            );
+            let accel_norm =
+                (alpha_sas / SHIP_SAS_SPINUP_RATE).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+            for axis_i in 0..3 {
+                let c = cmd_norm[axis_i];
+                let a = accel_norm[axis_i];
+                rcs_torque[axis_i] = if c.abs() > 0.01 {
+                    if a.signum() == c.signum() {
+                        c.signum() * a.abs().max(0.55 * c.abs())
+                    } else {
+                        a
+                    }
+                } else {
+                    a
+                };
             }
         }
 
@@ -633,16 +716,34 @@ pub(crate) fn step_angular_dynamics(
             let rot_yaw = Quat::from_rotation_y(step.y);
             let rot_pitch = Quat::from_rotation_x(step.x);
             transform.rotation = (transform.rotation * rot_yaw * rot_pitch).normalize();
+
+            let mouse_rate = Vec3::new(step.x / dt_f32, step.y / dt_f32, 0.0);
+            rcs_torque += (mouse_rate / 1.1).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
         }
     } else {
         // RAW SAS OFF: Newtonian rotational inertia (tumbling) + exact Gravity-Gradient Tidal Torque.
         let mouse_accel_scale = 35.0f32;
-        shuttle.angular_velocity.x += mouse_pitch * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
-        shuttle.angular_velocity.y += mouse_yaw * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
+        let mouse_dv_x = mouse_pitch * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
+        let mouse_dv_y = mouse_yaw * mouse_accel_scale * (dt_f32 * 60.0).min(1.0);
+        shuttle.angular_velocity.x += mouse_dv_x;
+        shuttle.angular_velocity.y += mouse_dv_y;
 
-        shuttle.angular_velocity.x += key_pitch * 2.5 * dt_f32;
-        shuttle.angular_velocity.y += key_yaw * 2.5 * dt_f32;
-        shuttle.angular_velocity.z += key_roll * 3.5 * dt_f32;
+        shuttle.angular_velocity.x += key_pitch * SHIP_SAS_OFF_PITCH_ACCEL_MULT * dt_f32;
+        shuttle.angular_velocity.y += key_yaw * SHIP_SAS_OFF_YAW_ACCEL_MULT * dt_f32;
+        shuttle.angular_velocity.z += key_roll * SHIP_SAS_OFF_ROLL_ACCEL_MULT * dt_f32;
+
+        // In SAS OFF, RCS only fires while the pilot actively commands rotational thrust (zero during free coasting)
+        let key_cmd = Vec3::new(
+            (key_pitch / SHIP_KEY_PITCH_RATE).clamp(-1.0, 1.0),
+            (key_yaw / SHIP_KEY_YAW_RATE).clamp(-1.0, 1.0),
+            (key_roll / SHIP_KEY_ROLL_RATE).clamp(-1.0, 1.0),
+        );
+        let mouse_cmd = if dt_f32 > 1e-9 {
+            Vec3::new(mouse_dv_x / dt_f32, mouse_dv_y / dt_f32, 0.0) / 5.0
+        } else {
+            Vec3::ZERO
+        };
+        rcs_torque = (key_cmd + mouse_cmd).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
 
         // When coasting freely without manual steering input, advance attitude + tidal torque + Schiff
         // precession on one shared proper-time step (`dt_free`) so `ANGULAR:` stays 100% invariant to
@@ -742,6 +843,8 @@ pub(crate) fn step_angular_dynamics(
             }
         }
     }
+
+    shuttle.rcs_torque = rcs_torque.clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
 
     rot_dt_measured
 }

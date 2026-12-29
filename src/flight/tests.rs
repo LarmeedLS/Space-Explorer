@@ -8257,3 +8257,363 @@ fn test_landed_surface_gravity_telemetry_nonzero() {
         s.current_grav_accel
     );
 }
+
+#[test]
+fn test_rcs_thruster_couple_and_translation_coupling() {
+    let throttle_for = |label: &str, rcs_torque: Vec3, rcs_linear: Vec3| -> f32 {
+        let spec = crate::world::RCS_THRUSTER_NOZZLES
+            .iter()
+            .find(|s| s.label == label)
+            .unwrap_or_else(|| panic!("Missing RCS nozzle '{}'", label));
+        let pos = Vec3::from_array(spec.pos);
+        let exhaust = Vec3::from_array(spec.exhaust_dir).normalize();
+        let force_dir = -exhaust;
+        let torque_axis = pos.cross(force_dir).normalize_or_zero();
+        compute_rcs_thruster_throttle(torque_axis, force_dir, rcs_torque, rcs_linear)
+    };
+
+    // Idle: every nozzle must remain completely off
+    for spec in crate::world::RCS_THRUSTER_NOZZLES {
+        let t = throttle_for(spec.label, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(t, 0.0, "Nozzle '{}' should be idle at zero command", spec.label);
+    }
+
+    // Pitch Up (+X): Bow & Belly Fwd Ventral + Wing/Stern Dorsal fire; opposites stay off
+    assert!(throttle_for("Bow Fwd Ventral Port", Vec3::X, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Bow Mid Ventral Starboard", Vec3::X, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Belly Fwd Ventral Port", Vec3::X, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Wing Mid Dorsal Port", Vec3::X, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Stern Dorsal Starboard", Vec3::X, Vec3::ZERO) > 0.9);
+    assert_eq!(throttle_for("Bow Fwd Dorsal Port", Vec3::X, Vec3::ZERO), 0.0);
+    assert_eq!(throttle_for("Stern Wing Ventral Port", Vec3::X, Vec3::ZERO), 0.0);
+
+    // Yaw Left (+Y): Forward-angled Port Bow Louver (differential retro-yaw!) + tilted Starboard Bow & Port Stern (top & bottom) dishes fire
+    assert!(throttle_for("Bow Diagonal Louver Port", Vec3::Y, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Bow Mid Dorsal Starboard", Vec3::Y, Vec3::ZERO) > 0.6);
+    assert!(throttle_for("Wing Mid Dorsal Port", Vec3::Y, Vec3::ZERO) > 0.4);
+    assert!(
+        throttle_for("Stern Wing Ventral Port", Vec3::Y, Vec3::ZERO) > 0.35,
+        "Bottom-rear Stern Wing Ventral Port must also fire symmetrically on Yaw Left"
+    );
+    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::Y, Vec3::ZERO), 0.0);
+
+    // Roll Left (+Z): Port Dorsal & Starboard Ventral wide dishes fire; opposites stay off
+    assert!(throttle_for("Wing Mid Dorsal Port", Vec3::Z, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Wing Mid Ventral Starboard", Vec3::Z, Vec3::ZERO) > 0.9);
+    assert!(throttle_for("Stern Wing Ventral Starboard", Vec3::Z, Vec3::ZERO) > 0.8);
+    assert_eq!(throttle_for("Wing Mid Dorsal Starboard", Vec3::Z, Vec3::ZERO), 0.0);
+    assert_eq!(throttle_for("Wing Mid Ventral Port", Vec3::Z, Vec3::ZERO), 0.0);
+    assert!(throttle_for("Bow Fwd Dorsal Port", Vec3::Z, Vec3::ZERO) > 0.35);
+    assert!(throttle_for("Bow Fwd Ventral Starboard", Vec3::Z, Vec3::ZERO) > 0.35);
+    assert_eq!(throttle_for("Bow Fwd Dorsal Starboard", Vec3::Z, Vec3::ZERO), 0.0);
+    assert_eq!(throttle_for("Bow Fwd Ventral Port", Vec3::Z, Vec3::ZERO), 0.0);
+
+    // Linear Strafe Right (+X): Port Diagonal Louver + Port tilted dishes (including bottom-rear Stern Wing Ventral Port!) fire
+    assert!(throttle_for("Bow Diagonal Louver Port", Vec3::ZERO, Vec3::X) > 0.55);
+    assert!(throttle_for("Bow Mid Dorsal Port", Vec3::ZERO, Vec3::X) > 0.8);
+    assert!(throttle_for("Stern Dorsal Port", Vec3::ZERO, Vec3::X) > 0.45);
+    assert!(
+        throttle_for("Stern Wing Ventral Port", Vec3::ZERO, Vec3::X) > 0.35,
+        "Bottom-rear Stern Wing Ventral Port must also fire symmetrically on Strafe Right [D]"
+    );
+    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::ZERO, Vec3::X), 0.0);
+
+    // Linear Lift Up (+Y): all 12 Ventral circular dishes fire; Dorsal stays off
+    assert!(throttle_for("Bow Fwd Ventral Port", Vec3::ZERO, Vec3::Y) > 0.9);
+    assert!(throttle_for("Belly Aft Ventral Starboard", Vec3::ZERO, Vec3::Y) > 0.9);
+    assert_eq!(throttle_for("Bow Fwd Dorsal Port", Vec3::ZERO, Vec3::Y), 0.0);
+
+    // Linear Reverse / Retro (+Z): BOTH Bow Diagonal Louvers fire forward-outward; circular dishes stay off
+    assert!(throttle_for("Bow Diagonal Louver Port", Vec3::ZERO, Vec3::Z) > 0.9);
+    assert!(throttle_for("Bow Diagonal Louver Starboard", Vec3::ZERO, Vec3::Z) > 0.9);
+    assert_eq!(throttle_for("Bow Fwd Dorsal Port", Vec3::ZERO, Vec3::Z), 0.0);
+
+    // Every single modeled thruster must participate in at least one real maneuver (zero decorative nozzles)
+    let maneuvers = [
+        (Vec3::X, Vec3::ZERO),
+        (Vec3::NEG_X, Vec3::ZERO),
+        (Vec3::Y, Vec3::ZERO),
+        (Vec3::NEG_Y, Vec3::ZERO),
+        (Vec3::Z, Vec3::ZERO),
+        (Vec3::NEG_Z, Vec3::ZERO),
+        (Vec3::ZERO, Vec3::X),
+        (Vec3::ZERO, Vec3::NEG_X),
+        (Vec3::ZERO, Vec3::Y),
+        (Vec3::ZERO, Vec3::NEG_Y),
+        (Vec3::ZERO, Vec3::Z),
+    ];
+    for spec in crate::world::RCS_THRUSTER_NOZZLES {
+        let max_t = maneuvers
+            .iter()
+            .map(|&(rq, rl)| throttle_for(spec.label, rq, rl))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_t > 0.5,
+            "Modeled RCS thruster '{}' never fired strongly across standard maneuvers (max={max_t:.2})",
+            spec.label
+        );
+    }
+}
+
+#[test]
+fn test_rcs_plumes_system_animates_and_hides_when_idle() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(Assets::<Mesh>::default());
+    app.insert_resource(Assets::<RcsPlumeMaterial>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig::default());
+
+    let cloud_mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Mesh::new(
+            bevy::render::mesh::PrimitiveTopology::TriangleList,
+            bevy::render::render_asset::RenderAssetUsages::default(),
+        ));
+    let rcs_mat = app
+        .world_mut()
+        .resource_mut::<Assets<RcsPlumeMaterial>>()
+        .add(RcsPlumeMaterial {
+            uniform_data: RcsPlumeUniformData::default(),
+        });
+
+    let mut shuttle = Shuttle::default();
+    shuttle.rcs_linear = Vec3::Y; // Holding Space (lift up -> fires ventral jets)
+    shuttle.thruster_vertical = 1.0;
+    shuttle.thruster_forward = 1.0; // Also holding Z (standard 500 m/s^2 burn -> sweeps puffs backward +Z)
+    shuttle.current_proper_accel = 500.0;
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((shuttle, Transform::IDENTITY, RelativisticState::default()))
+        .id();
+
+    let cloud_ent = app
+        .world_mut()
+        .spawn((
+            RcsParticleCloud {
+                emitters: crate::world::build_rcs_nozzle_emitters(),
+                puffs: Vec::with_capacity(512),
+                mesh: cloud_mesh.clone(),
+                material: rcs_mat.clone(),
+                rng_state: 0x1234_5678,
+                prev_proper_time: 0.0,
+            },
+            Visibility::Hidden,
+        ))
+        .id();
+
+    let mut hull_lights = Vec::new();
+    for nozzle_index in 0..crate::world::RCS_THRUSTER_NOZZLES.len() {
+        let ent = app
+            .world_mut()
+            .spawn((
+                RcsHullLight {
+                    nozzle_index,
+                    smoothed_intensity: 0.0,
+                },
+                PointLight {
+                    intensity: 0.0,
+                    ..default()
+                },
+                Visibility::Hidden,
+            ))
+            .id();
+        hull_lights.push(ent);
+    }
+
+    app.add_systems(Update, update_rcs_plumes_system);
+
+    // 1. Hold Z + Space: puffs emit and curve backward (+Z) under forward acceleration
+    for _ in 0..3 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+    }
+    assert_eq!(
+        *app.world().get::<Visibility>(cloud_ent).unwrap(),
+        Visibility::Inherited
+    );
+    let old_puff_count = app.world().get::<RcsParticleCloud>(cloud_ent).unwrap().puffs.len();
+    assert!(old_puff_count >= 24, "Expected active ventral puffs, got {old_puff_count}");
+    let oldest_belly_puff = app
+        .world()
+        .get::<RcsParticleCloud>(cloud_ent)
+        .unwrap()
+        .puffs
+        .iter()
+        .find(|p| p.pos.z > 24.0 && p.pos.z < 36.0 && p.age > 0.020 && (p.lifetime - p.age) > 0.020)
+        .copied()
+        .expect("Expected an older Belly Aft Ventral puff");
+    let oldest_vel_z_before = oldest_belly_puff.vel.z;
+    assert!(
+        oldest_vel_z_before > 3.0,
+        "Forward thrust must sweep older vertical belly puffs backward (+Z), got vel.z={oldest_vel_z_before}"
+    );
+    // Ventral hull lights (nozzle 8..20) illuminate while dorsal lights (nozzle 0..8) remain hidden
+    assert!(
+        app.world().get::<PointLight>(hull_lights[8]).unwrap().intensity > 20_000.0,
+        "Ventral bow nozzle hull light must illuminate when firing Space"
+    );
+    assert_eq!(
+        *app.world().get::<Visibility>(hull_lights[8]).unwrap(),
+        Visibility::Inherited
+    );
+    assert_eq!(
+        app.world().get::<PointLight>(hull_lights[0]).unwrap().intensity,
+        0.0,
+        "Dorsal bow nozzle hull light must remain off when only ventral jets fire"
+    );
+    assert_eq!(
+        *app.world().get::<Visibility>(hull_lights[0]).unwrap(),
+        Visibility::Hidden
+    );
+
+    // 2. Release Z while STILL holding Space:
+    //    That exact OLD puff must KEEP its backward velocity (+Z), while NEW puffs exit straight down
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 0.0;
+        s.current_proper_accel = 100.0; // Pure +Y Space acceleration only
+    }
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(16));
+    app.update();
+    let cloud = app.world().get::<RcsParticleCloud>(cloud_ent).unwrap();
+    let oldest_vel_z_after = cloud
+        .puffs
+        .iter()
+        .find(|p| (p.seed - oldest_belly_puff.seed).abs() < 1e-6 && p.pos.z > 24.0 && p.pos.z < 36.0)
+        .expect("Expected tracked Belly Aft Ventral puff to still be alive")
+        .vel
+        .z;
+    let newest_belly_vel_z = cloud
+        .puffs
+        .iter()
+        .rev()
+        .find(|p| p.pos.z > 24.0 && p.pos.z < 36.0)
+        .expect("Expected a fresh Belly Aft Ventral puff")
+        .vel
+        .z;
+    assert!(
+        (oldest_vel_z_after - oldest_vel_z_before).abs() < 1e-4 && oldest_vel_z_after > 3.0,
+        "Releasing Z while holding Space must NOT unbend older puffs (before={oldest_vel_z_before}, after={oldest_vel_z_after})"
+    );
+    assert!(
+        newest_belly_vel_z.abs() < 4.5,
+        "Newly emitted puffs after releasing Z must shoot straight down (not backward), got vel.z={newest_belly_vel_z}"
+    );
+
+    // 3. Pressing ONLY Space must NEVER bend tilted ventral jets inward toward centerline (x = 0)
+    //    (Bow Fwd Ventral Port is at x < 0 with exhaust.x < 0 -> puffs must keep vel.x < 0!)
+    let port_bow_puff = cloud
+        .puffs
+        .iter()
+        .rev()
+        .find(|p| p.pos.z < -65.0 && p.pos.x < -5.0)
+        .expect("Expected a fresh Bow Fwd Ventral Port puff");
+    assert!(
+        port_bow_puff.vel.x < -3.0,
+        "Pure Space lift must NOT bend outward-tilted port ventral jets inward, got vel={:?}",
+        port_bow_puff.vel
+    );
+
+    // 4. Cut all thrust -> all puffs finish drifting and cloud hides cleanly
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.rcs_linear = Vec3::ZERO;
+        s.thruster_vertical = 0.0;
+        s.current_proper_accel = 0.0;
+    }
+    for _ in 0..35 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+    }
+    assert_eq!(
+        *app.world().get::<Visibility>(cloud_ent).unwrap(),
+        Visibility::Hidden
+    );
+    assert!(app.world().get::<RcsParticleCloud>(cloud_ent).unwrap().puffs.is_empty());
+    assert!(
+        app.world().get::<PointLight>(hull_lights[8]).unwrap().intensity < 100.0,
+        "Ventral nozzle hull light must smoothly fade out after cutting thrust"
+    );
+
+    // 5. Slow-motion (0.001x) still emits an immediate burst on frame 1 and advances slowly
+    app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 0.001;
+    app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap().rcs_torque = Vec3::X;
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(16));
+    app.update();
+    assert_eq!(
+        *app.world().get::<Visibility>(cloud_ent).unwrap(),
+        Visibility::Inherited
+    );
+    let slow_count = app.world().get::<RcsParticleCloud>(cloud_ent).unwrap().puffs.len();
+    assert!(slow_count >= 10, "Slow-motion frame 1 must immediately emit puffs, got {slow_count}");
+
+    // 6. Fast-forward (5.0x) rapid spin (300 deg/s): omega_flow matches the ship's real per-frame
+    //    rotation so puff lifetimes tighten cleanly and trails never fling far across space
+    app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 5.0;
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.angular_velocity = Vec3::new(0.0, 5.24, 0.0); // 300 deg/s yaw spin
+        s.rcs_torque = Vec3::Y;
+    }
+    for _ in 0..8 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(6));
+        app.update();
+    }
+    let ff_cloud = app.world().get::<RcsParticleCloud>(cloud_ent).unwrap();
+    assert!(!ff_cloud.puffs.is_empty(), "Expected active puffs during 5x fast-forward spin");
+    let max_ff_lifetime = ff_cloud
+        .puffs
+        .iter()
+        .map(|p| p.lifetime)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_ff_lifetime < 0.17,
+        "Rapid spin must tighten puff lifetime via centripetal shear (invariant across time scales), got max_lifetime={max_ff_lifetime}"
+    );
+
+    // 7. Bow Fwd Dorsal & Ventral nozzles must engage on roll while diagonal bow louvers stay off on pitch/roll
+    let emitters = crate::world::build_rcs_nozzle_emitters();
+    let bow_fwd_dorsal_port = emitters[0];
+    let bow_fwd_ventral_stbd = emitters[9];
+    let bow_louver_port = emitters[20];
+    assert!(
+        compute_rcs_thruster_throttle(
+            bow_fwd_dorsal_port.torque_axis,
+            bow_fwd_dorsal_port.force_dir,
+            Vec3::Z,
+            Vec3::ZERO,
+        ) > 0.3,
+        "Bow Fwd Dorsal Port must fire during +Z roll"
+    );
+    assert!(
+        compute_rcs_thruster_throttle(
+            bow_fwd_ventral_stbd.torque_axis,
+            bow_fwd_ventral_stbd.force_dir,
+            Vec3::Z,
+            Vec3::ZERO,
+        ) > 0.3,
+        "Bow Fwd Ventral Starboard must fire during +Z roll"
+    );
+    assert_eq!(
+        compute_rcs_thruster_throttle(
+            bow_louver_port.torque_axis,
+            bow_louver_port.force_dir,
+            Vec3::X,
+            Vec3::ZERO,
+        ),
+        0.0,
+        "Bow Diagonal Louver must stay off during pure pitch"
+    );
+}

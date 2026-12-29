@@ -1,9 +1,14 @@
 use bevy::math::DVec3;
 use bevy::pbr::{CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::prelude::*;
-use bevy::render::view::RenderLayers;
+use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::render_asset::RenderAssetUsages;
+use bevy::render::view::{NoFrustumCulling, RenderLayers};
 use crate::coords::UniversalPosition;
-use crate::flight::{EngineBayLight, EngineSlat, Shuttle, SimulationPause};
+use crate::flight::{
+    EngineBayLight, EngineSlat, RcsHullLight, RcsNozzleEmitter, RcsParticleCloud, RcsPlumeMaterial,
+    RcsPlumeUniformData, Shuttle, SimulationPause,
+};
 use crate::relativity::RelativisticState;
 
 #[derive(Component)]
@@ -408,7 +413,10 @@ pub fn ship_flashlight_update_system(
 pub fn spawn_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut materials, mut rcs_materials): (
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<RcsPlumeMaterial>>,
+    ),
     mut unified_flat_materials: ResMut<Assets<crate::stars::UnifiedSkyFlatMaterial>>,
     mut unified_curved_materials: ResMut<Assets<crate::stars::UnifiedSkyCurvedMaterial>>,
     mut star_materials: ResMut<Assets<crate::stars::RelativisticStarMaterial>>,
@@ -484,6 +492,7 @@ pub fn spawn_world(
         &mut commands,
         &mut meshes,
         &mut materials,
+        &mut rcs_materials,
         &asset_server,
         loading_tracker.as_deref_mut(),
         j2000_days,
@@ -575,10 +584,169 @@ pub const FLOODLIGHT_HULL_GLOW_FLOOD_INTENSITY: f32 = 28_000.0;
 pub const FLOODLIGHT_HULL_GLOW_HIGH_BEAM_INTENSITY: f32 = 120_000.0;
 pub const FLOODLIGHT_HULL_GLOW_RANGE: f32 = 40.0;
 
+// ==============================================================================
+// SHIP RCS ATTITUDE-CONTROL THRUSTER CONFIGURATION (Federal Corvette - 22 Nozzles)
+// ==============================================================================
+// 1. Global RCS plume dimensions & independent shape radius scales:
+//    - RCS_CIRCULAR_RADIUS_SCALE: Multiplier on the 20 circular fan dishes' plume width
+//    - RCS_LOUVER_RADIUS_SCALE:   Multiplier on the 2 diagonal bow side louvers' plume width
+//    - RCS_PLUME_MAX_LENGTH:      Base maximum exhaust jet length in meters (decrease for shorter plumes)
+pub const RCS_CIRCULAR_RADIUS_SCALE: f32 = 0.9;
+pub const RCS_LOUVER_RADIUS_SCALE: f32 = 1.0;
+pub const RCS_PLUME_MAX_LENGTH: f32 = 8.0;
+
+// 2. Global RCS plasma/fire plume colors (standard sRGB 0.0..1.0), HDR bloom strength, & hull glow:
+//    Standard sRGB converts nonlinearly into rich linear HDR so ACES tonemapping and Bloom
+//    preserve vibrant colored halos instead of washing out to white.
+pub const RCS_PLUME_COLOR: Color = Color::srgb(0.7, 0.8, 1.0);
+pub const RCS_PLUME_CORE_COLOR: Color = Color::srgb(0.58, 0.69, 1.0);
+pub const RCS_PLUME_EMISSIVE_STRENGTH: f32 = 10.0;
+pub const RCS_HULL_LIGHT_INTENSITY: f32 = 220_000.0;
+
+/// Physical aperture shape matching the Federal Corvette 3D hull geometry (`assets/models/ship.glb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RcsNozzleShape {
+    /// Recessed circular dorsal/ventral turbine dish (`~1.76 m` inner white fan blade diameter).
+    CircularDish,
+    /// Slanted rectangular louver bay on the port bow flank (sheared flush to the hull bevel).
+    RectangularLouverPort,
+    /// Slanted rectangular louver bay on the starboard bow flank (mirrored shear flush to the hull bevel).
+    RectangularLouverStarboard,
+}
+
+/// Configuration for a single RCS attitude-control thruster nozzle extracted from `models/ship.glb`.
+/// - `pos`:           Local hull blade/louver plane `[X, Y, Z]` in meters (`-Z` bow, `+Z` stern, `+Y` top, `-Y` belly, `-X` port, `+X` starboard)
+/// - `exhaust_dir`:   Unit vector `[X, Y, Z]` pointing OUT of the nozzle (reaction force is `-exhaust_dir`)
+/// - `aperture_half`: Half-size `[half_width_x, half_height_z]` of the active thruster mouth in meters
+/// - `length_scale`:  Per-nozzle multiplier on `RCS_PLUME_MAX_LENGTH`
+/// - `shape`:         Circular dish vs rounded-rectangular louver plume geometry
+#[derive(Debug, Clone, Copy)]
+pub struct RcsNozzleSpec {
+    #[allow(dead_code)]
+    pub label: &'static str,
+    pub pos: [f32; 3],
+    pub exhaust_dir: [f32; 3],
+    pub aperture_half: [f32; 2],
+    pub length_scale: f32,
+    pub shape: RcsNozzleShape,
+}
+
+// 3. All 22 real modeled RCS nozzles (8 dorsal circular + 12 ventral circular + 2 diagonal bow louvers):
+//    Circular dishes are anchored directly inside the recessed white turbine fan plane (recessed
+//    slightly inward along `-exhaust_dir`) with uniform inner-fan aperture radius so gas exits strictly
+//    from the white fan blades without spilling onto the outer black bezel ring.
+pub const RCS_THRUSTER_NOZZLES: &[RcsNozzleSpec] = &[
+    // --- 8 DORSAL CIRCULAR DISHES (Top view) ---
+    RcsNozzleSpec { label: "Bow Fwd Dorsal Port",       pos: [ -7.86,   2.26, -72.64], exhaust_dir: [-0.348,  0.930, -0.119], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Fwd Dorsal Starboard",  pos: [  7.86,   2.26, -72.64], exhaust_dir: [ 0.348,  0.930, -0.119], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Mid Dorsal Port",       pos: [-13.77,   3.27, -39.43], exhaust_dir: [-0.378,  0.923, -0.070], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Mid Dorsal Starboard",  pos: [ 13.77,   3.27, -39.43], exhaust_dir: [ 0.378,  0.923, -0.070], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Wing Mid Dorsal Port",      pos: [-24.43,   5.91,  21.92], exhaust_dir: [-0.283,  0.958, -0.045], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Wing Mid Dorsal Starboard", pos: [ 24.43,   5.91,  21.92], exhaust_dir: [ 0.283,  0.958, -0.045], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Stern Dorsal Port",         pos: [-23.65,   5.96,  72.76], exhaust_dir: [-0.192,  0.981,  0.002], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Stern Dorsal Starboard",    pos: [ 23.65,   5.96,  72.76], exhaust_dir: [ 0.192,  0.981,  0.002], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    // --- 12 VENTRAL CIRCULAR DISHES (Bottom view) ---
+    RcsNozzleSpec { label: "Bow Fwd Ventral Port",      pos: [ -7.86,  -6.04, -72.64], exhaust_dir: [-0.348, -0.930, -0.119], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Fwd Ventral Starboard", pos: [  7.86,  -6.04, -72.64], exhaust_dir: [ 0.348, -0.930, -0.119], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Mid Ventral Port",      pos: [-13.77,  -7.05, -39.43], exhaust_dir: [-0.378, -0.923, -0.070], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Bow Mid Ventral Starboard", pos: [ 13.77,  -7.05, -39.43], exhaust_dir: [ 0.378, -0.923, -0.070], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Belly Fwd Ventral Port",    pos: [ -5.84, -11.43, -12.48], exhaust_dir: [-0.041, -0.998, -0.057], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Belly Fwd Ventral Starboard",pos:[  5.84, -11.43, -12.48], exhaust_dir: [ 0.041, -0.998, -0.057], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Wing Mid Ventral Port",     pos: [-23.16,  -8.47,  21.47], exhaust_dir: [-0.214, -0.975, -0.055], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Wing Mid Ventral Starboard",pos: [ 23.16,  -8.47,  21.47], exhaust_dir: [ 0.214, -0.975, -0.055], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Belly Aft Ventral Port",    pos: [ -4.18, -13.03,  28.01], exhaust_dir: [ 0.000, -1.000,  0.000], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Belly Aft Ventral Starboard",pos:[  4.18, -13.03,  28.01], exhaust_dir: [ 0.000, -1.000,  0.000], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Stern Wing Ventral Port",   pos: [-26.95,  -8.98,  60.15], exhaust_dir: [-0.140, -0.990,  0.028], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    RcsNozzleSpec { label: "Stern Wing Ventral Starboard",pos:[ 26.95, -8.98,  60.15], exhaust_dir: [ 0.140, -0.990,  0.028], aperture_half: [0.88, 0.88], length_scale: 0.5, shape: RcsNozzleShape::CircularDish },
+    // --- 2 BOW DIAGONAL RETRO / YAW / STRAFE LOUVERS (Side view) ---
+    // Puffs spawn across the full slanted metallic louver grille (`pos = [±16.12, -1.65, -43.00]`)
+    // and shoot sharply forward-diagonal (~12 deg outward from -Z: `[±sin(12°), 0, -cos(12°)]`).
+    // To adjust their outward angle, change `exhaust_dir` (`X` = sideways spread, `-Z` = forward aim).
+    RcsNozzleSpec { label: "Bow Diagonal Louver Port",     pos: [-16.12, -1.65, -43.00], exhaust_dir: [-0.210,  0.000, -0.978], aperture_half: [1.05, 0.92], length_scale: 1.35, shape: RcsNozzleShape::RectangularLouverPort },
+    RcsNozzleSpec { label: "Bow Diagonal Louver Starboard",pos: [ 16.12, -1.65, -43.00], exhaust_dir: [ 0.210,  0.000, -0.978], aperture_half: [1.05, 0.92], length_scale: 1.35, shape: RcsNozzleShape::RectangularLouverStarboard },
+];
+
+/// Builds all 22 physical `RcsNozzleEmitter` entries from `RCS_THRUSTER_NOZZLES`, computing
+/// each nozzle's exact local aperture tangent plane (circular blade disk or slanted bow louver
+/// grille), reaction force direction (`-exhaust_dir`), and reaction torque axis (`pos x force`).
+pub fn build_rcs_nozzle_emitters() -> Vec<RcsNozzleEmitter> {
+    RCS_THRUSTER_NOZZLES
+        .iter()
+        .map(|spec| {
+            let nozzle_pos = Vec3::from_array(spec.pos);
+            let exhaust_dir = Vec3::from_array(spec.exhaust_dir).normalize_or_zero();
+            let force_dir = -exhaust_dir;
+            let torque_axis = nozzle_pos.cross(force_dir).normalize_or_zero();
+
+            let (aperture_u, aperture_v, spawn_half_u, spawn_half_v, puff_start_radius, is_rectangular) =
+                match spec.shape {
+                    RcsNozzleShape::CircularDish => {
+                        let ref_axis = if exhaust_dir.z.abs() < 0.9 {
+                            Vec3::Z
+                        } else {
+                            Vec3::X
+                        };
+                        let u = ref_axis.cross(exhaust_dir).normalize_or_zero();
+                        let v = exhaust_dir.cross(u).normalize_or_zero();
+                        let r = spec.aperture_half[0] * RCS_CIRCULAR_RADIUS_SCALE;
+                        (u, v, r * 0.36, r * 0.36, r * 0.68, false)
+                    }
+                    RcsNozzleShape::RectangularLouverPort => {
+                        // Slanted port hull louver face runs along (-0.33, 0, +0.944) horizontally and +Y vertically
+                        let u = Vec3::new(-0.33, 0.0, 0.944).normalize();
+                        let v = Vec3::Y;
+                        let su = spec.aperture_half[0] * RCS_LOUVER_RADIUS_SCALE;
+                        let sv = spec.aperture_half[1] * RCS_LOUVER_RADIUS_SCALE;
+                        (u, v, su * 0.72, sv * 0.72, 0.68 * RCS_LOUVER_RADIUS_SCALE, true)
+                    }
+                    RcsNozzleShape::RectangularLouverStarboard => {
+                        // Mirrored slanted starboard hull louver face
+                        let u = Vec3::new(0.33, 0.0, 0.944).normalize();
+                        let v = Vec3::Y;
+                        let su = spec.aperture_half[0] * RCS_LOUVER_RADIUS_SCALE;
+                        let sv = spec.aperture_half[1] * RCS_LOUVER_RADIUS_SCALE;
+                        (u, v, su * 0.72, sv * 0.72, 0.68 * RCS_LOUVER_RADIUS_SCALE, true)
+                    }
+                };
+
+            RcsNozzleEmitter {
+                nozzle_pos,
+                exhaust_dir,
+                aperture_u,
+                aperture_v,
+                spawn_half_u,
+                spawn_half_v,
+                puff_start_radius,
+                length_scale: spec.length_scale,
+                is_rectangular,
+                torque_axis,
+                force_dir,
+                emit_accum: 0.0,
+                was_firing: false,
+            }
+        })
+        .collect()
+}
+
+/// Creates an initial empty triangle-list mesh used by `RcsParticleCloud` for single-draw-call
+/// batched 3D volumetric gas puff billboards.
+fn build_empty_rcs_cloud_mesh() -> Mesh {
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new());
+    mesh.insert_indices(Indices::U32(Vec::new()));
+    mesh
+}
+
 fn spawn_shuttle(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    rcs_materials: &mut ResMut<Assets<RcsPlumeMaterial>>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
@@ -783,7 +951,77 @@ fn spawn_shuttle(
             Transform::from_xyz(0.0, -9.0, 0.0)
                 .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
         ));
+        // 6. PER-NOZZLE RCS HULL ILLUMINATION POINT LIGHTS (Layer 1 ONLY: ship hull, zero shadows):
+        // Anchored directly outside each of the 22 Corvette RCS ports so active jets cast bright,
+        // localized glow onto surrounding armor bevels and recessed bow louver channels without
+        // clipping inside the hull or flickering; hidden when idle so idle ports cost zero GPU time.
+        for (nozzle_index, spec) in RCS_THRUSTER_NOZZLES.iter().enumerate() {
+            let pos = Vec3::from_array(spec.pos);
+            let dir = Vec3::from_array(spec.exhaust_dir).normalize_or_zero();
+            let offset = match spec.shape {
+                RcsNozzleShape::CircularDish => 2.4,
+                RcsNozzleShape::RectangularLouverPort | RcsNozzleShape::RectangularLouverStarboard => 2.8,
+            };
+            parent.spawn((
+                RcsHullLight {
+                    nozzle_index,
+                    smoothed_intensity: 0.0,
+                },
+                RenderLayers::layer(1),
+                PointLight {
+                    color: RCS_PLUME_COLOR,
+                    intensity: 0.0,
+                    range: 20.0,
+                    shadows_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(pos + dir * offset),
+                Visibility::Hidden,
+            ));
+        }
     });
+
+    // 7. PHYSICAL 3D VOLUMETRIC RCS PLASMA/FIRE PARTICLE CLOUD (Layer 1: ship overlay camera):
+    // Spawned at world-orientation origin `Transform::IDENTITY` (NOT a child of the rotating Shuttle)
+    // so already-ejected puffs stay fixed in inertial space when the ship rotates or accelerates,
+    // batched into ONE dynamic mesh draw call across all 22 Corvette nozzles.
+    let rcs_cloud_mesh = meshes.add(build_empty_rcs_cloud_mesh());
+    let outer_lin = RCS_PLUME_COLOR.to_linear();
+    let core_lin = RCS_PLUME_CORE_COLOR.to_linear();
+    let rcs_cloud_mat = rcs_materials.add(RcsPlumeMaterial {
+        uniform_data: RcsPlumeUniformData {
+            outer_color_and_strength: Vec4::new(
+                outer_lin.red,
+                outer_lin.green,
+                outer_lin.blue,
+                RCS_PLUME_EMISSIVE_STRENGTH,
+            ),
+            core_color_and_time: Vec4::new(
+                core_lin.red,
+                core_lin.green,
+                core_lin.blue,
+                0.0,
+            ),
+        },
+    });
+    commands.spawn((
+        Name::new("Corvette RCS Gas Cloud"),
+        RcsParticleCloud {
+            emitters: build_rcs_nozzle_emitters(),
+            puffs: Vec::with_capacity(1_200),
+            mesh: rcs_cloud_mesh.clone(),
+            material: rcs_cloud_mat.clone(),
+            rng_state: 0x5EED_CAFE,
+            prev_proper_time: 0.0,
+        },
+        NotShadowCaster,
+        NoFrustumCulling,
+        RenderLayers::layer(1),
+        Mesh3d(rcs_cloud_mesh),
+        MeshMaterial3d(rcs_cloud_mat),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+    ));
 }
 
 /// Spawns **Station Alpha** and the entire Legacy Demo Sector neighborhood (15 neon rainbow slalom gates
@@ -2622,5 +2860,35 @@ mod tests {
             (actual_tip_int - expected_landed_int).abs() / expected_landed_int < 0.01,
             "Floodlight landed on Haumea's +X tip must use 0 m (d_eff=30 m) power, got {actual_tip_int:.2e} vs {expected_landed_int:.2e}"
         );
+    }
+
+    #[test]
+    fn test_rcs_nozzle_configuration_and_mesh_geometry() {
+        assert_eq!(RCS_THRUSTER_NOZZLES.len(), 22);
+        let emitters = build_rcs_nozzle_emitters();
+        assert_eq!(emitters.len(), 22);
+        for (spec, em) in RCS_THRUSTER_NOZZLES.iter().zip(emitters.iter()) {
+            let dir = Vec3::from_array(spec.exhaust_dir);
+            assert!(
+                (dir.length() - 1.0).abs() < 2e-3,
+                "RCS nozzle '{}' exhaust_dir must be unit length, got {}",
+                spec.label,
+                dir.length()
+            );
+            assert!(
+                spec.aperture_half[0] > 0.5
+                    && spec.aperture_half[1] > 0.5
+                    && spec.length_scale > 0.0
+            );
+            assert!((em.aperture_u.length() - 1.0).abs() < 1e-4);
+            assert!((em.aperture_v.length() - 1.0).abs() < 1e-4);
+            assert!(em.aperture_u.dot(em.aperture_v).abs() < 1e-4);
+            assert!(em.puff_start_radius > 0.2);
+        }
+
+        let empty_mesh = build_empty_rcs_cloud_mesh();
+        assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
+        assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some());
+        assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
     }
 }

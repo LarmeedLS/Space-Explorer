@@ -49,7 +49,8 @@ use celestial::{
 use coords::floating_origin_system;
 use flight::{
     fps_tracking_system, pause_toggle_system, shuttle_input_system, shuttle_time_system,
-    update_engine_plumes, vsync_toggle_system, FpsTracker, SimulationPause, SimulationStepState,
+    update_engine_plumes, update_rcs_plumes_system, vsync_toggle_system, FpsTracker,
+    SimulationPause, SimulationStepState,
 };
 use navigation::{
     navigation_targeting_system, setup_navigation_ui, update_navigation_reticle_system,
@@ -320,6 +321,12 @@ fn main() {
             shadows_enabled: true,
             ..default()
         })
+        // Volumetric turbulent gas/plasma RCS attitude-control thruster plumes
+        .add_plugins(MaterialPlugin::<crate::flight::RcsPlumeMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
         // General Relativity gravitational time dilation, tidal gradient, and wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()
@@ -548,6 +555,7 @@ fn main() {
                 unified_sky_update_system,
                 celestial_optics_system,
                 earth_optics_system,
+                update_rcs_plumes_system,
                 update_target_screen_position_system,
             )
                 .in_set(PostSimSet::Optics),
