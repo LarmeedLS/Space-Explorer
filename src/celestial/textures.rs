@@ -739,6 +739,24 @@ pub fn choose_bloom_max_mip_dimension(is_discrete: bool, vram_gb: Option<f32>) -
     }
 }
 
+/// Selects an optimal `DirectionalLightShadowMap::size` for the detected GPU hardware:
+/// - High-VRAM Discrete GPUs (`>= 6 GiB` VRAM and `>= 4096px` texture limit): `4096` (crisp
+///   millimeter-scale self-shadows across the 168 m Federal Corvette even under optical zoom).
+/// - Standard Discrete GPUs (`< 6 GiB`), Integrated GPUs, or software adapters: `2048` (4x lower
+///   shadow-map VRAM & fillrate cost for smooth playability on low-VRAM systems).
+#[inline]
+pub fn choose_directional_shadow_map_size(
+    is_discrete: bool,
+    vram_gb: Option<f32>,
+    hw_max_dim: u32,
+) -> usize {
+    if is_discrete && hw_max_dim >= 4096 && vram_gb.is_some_and(|v| v >= 6.0) {
+        4096
+    } else {
+        2048
+    }
+}
+
 /// Queries the rendering backend for the primary GPU adapter, hardware `max_texture_dimension_2d`,
 /// and dedicated VRAM BEFORE planet textures are uploaded to the GPU:
 /// - High-VRAM Discrete GPUs (>=8GB VRAM, >=16384px limit): unlocks 16K Extreme (`16384px`).
@@ -753,6 +771,7 @@ pub fn gpu_texture_quality_init_system(
     mut images: ResMut<Assets<Image>>,
     asset_server: Res<AssetServer>,
     mut bloom_query: Query<&mut bevy::core_pipeline::bloom::Bloom>,
+    mut shadow_map: Option<ResMut<bevy::pbr::DirectionalLightShadowMap>>,
 ) {
     if config.detected {
         return;
@@ -790,19 +809,27 @@ pub fn gpu_texture_quality_init_system(
             }
         }
 
+        let shadow_size = choose_directional_shadow_map_size(is_discrete, vram_gb, hw_max_dim);
+        if let Some(ref mut sm) = shadow_map {
+            if sm.size != shadow_size {
+                sm.size = shadow_size;
+            }
+        }
+
         let vram_desc = match vram_gb {
             Some(v) => format!("{:.1} GiB", v),
             None => "Unknown (using safe heuristic)".to_string(),
         };
 
         info!(
-            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | Bloom Mip: {}px | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
+            "[TextureQuality] Adapter: '{}' ({}) | HW Max Tex: {}px | VRAM: {} -> Texture Cap: {}px ({}) | Shadow Map: {}px | Bloom Mip: {}px | System RAM: {:.1} GiB -> In-Memory CPU Cache: {}",
             config.gpu_name,
             device_type_str,
             config.hardware_max_texture_dimension,
             vram_desc,
             config.max_texture_dimension,
             config.quality_label,
+            shadow_size,
             bloom_mip,
             ram_cache.total_ram_gb,
             if ram_cache.enabled {

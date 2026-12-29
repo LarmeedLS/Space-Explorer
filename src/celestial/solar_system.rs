@@ -93,10 +93,21 @@ pub fn configure_celestial_model_materials_system(
                                     "[BVH] Built flat SAH BVH2 for irregular celestial mesh: {} tris, {} nodes, depth {}, r_bound={:.1} m",
                                     tri_count, node_count, max_d, bound_r
                                 );
-                                let nodes_handle =
-                                    bufs.add(bevy::render::storage::ShaderStorageBuffer::from(bvh.nodes));
-                                let tris_handle =
-                                    bufs.add(bevy::render::storage::ShaderStorageBuffer::from(bvh.tris));
+                                let nodes_handle = bufs.add(
+                                    bevy::render::storage::ShaderStorageBuffer::from(
+                                        bvh.nodes.clone(),
+                                    ),
+                                );
+                                let tris_handle = bufs.add(
+                                    bevy::render::storage::ShaderStorageBuffer::from(
+                                        bvh.tris.clone(),
+                                    ),
+                                );
+                                // Retain the CPU BVH on `EllipsoidRadii` (~3.7 MB RAM per moon) so solar
+                                // eclipse occlusion matches the rendered 3D craters to sub-meter precision.
+                                if let Ok(mut ellipsoid) = ellipsoids.get_mut(parent_ent) {
+                                    ellipsoid.mesh_bvh = Some(std::sync::Arc::new(bvh));
+                                }
                                 let has_texture = extracted_tex.is_some();
                                 let albedo_texture = extracted_tex.unwrap_or_default();
                                 let bvh_mat = bvh_mats.add(crate::bvh::BvhMeshRaytraceMaterial {

@@ -595,6 +595,101 @@ impl MeshBvh {
             tri_index: best_tri,
         })
     }
+
+    /// Fast early-out shadow/occlusion ray query against the exact 32k-triangle BVH2
+    /// (`true` as soon as ANY triangle is hit within `(1e-4, max_t)`).
+    pub fn trace_any_hit(&self, ro: Vec3, rd: Vec3, max_t: f32) -> bool {
+        if self.nodes.is_empty() || max_t <= 1e-4 {
+            return false;
+        }
+        let inv_rd = Vec3::new(
+            if rd.x.abs() > 1e-8 { 1.0 / rd.x } else { 1e8_f32.copysign(rd.x) },
+            if rd.y.abs() > 1e-8 { 1.0 / rd.y } else { 1e8_f32.copysign(rd.y) },
+            if rd.z.abs() > 1e-8 { 1.0 / rd.z } else { 1e8_f32.copysign(rd.z) },
+        );
+
+        if Self::intersect_aabb(ro, inv_rd, self.nodes[0].aabb_min, self.nodes[0].aabb_max, max_t)
+            == f32::INFINITY
+        {
+            return false;
+        }
+
+        let mut stack = [0u32; 32];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if node.tri_count > 0 {
+                let first = node.left_first as usize;
+                let end = first + node.tri_count as usize;
+                for ti in first..end {
+                    let tri = self.tris[ti];
+                    let v0 = tri.v0_u0.truncate();
+                    let e1 = tri.e1_v0.truncate();
+                    let e2 = tri.e2_u1.truncate();
+                    let pvec = rd.cross(e2);
+                    let det = e1.dot(pvec);
+                    if det.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let tvec = ro - v0;
+                    let u = tvec.dot(pvec) * inv_det;
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let qvec = tvec.cross(e1);
+                    let v = rd.dot(qvec) * inv_det;
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let t = e2.dot(qvec) * inv_det;
+                    if t > 1e-4 && t < max_t {
+                        return true;
+                    }
+                }
+            } else {
+                let left = node.left_first as usize;
+                let right = left + 1;
+                let d_l = Self::intersect_aabb(
+                    ro,
+                    inv_rd,
+                    self.nodes[left].aabb_min,
+                    self.nodes[left].aabb_max,
+                    max_t,
+                );
+                let d_r = Self::intersect_aabb(
+                    ro,
+                    inv_rd,
+                    self.nodes[right].aabb_min,
+                    self.nodes[right].aabb_max,
+                    max_t,
+                );
+                if d_l < d_r {
+                    if d_r < max_t && sp < 32 {
+                        stack[sp] = right as u32;
+                        sp += 1;
+                    }
+                    if d_l < max_t && sp < 32 {
+                        stack[sp] = left as u32;
+                        sp += 1;
+                    }
+                } else {
+                    if d_l < max_t && sp < 32 {
+                        stack[sp] = left as u32;
+                        sp += 1;
+                    }
+                    if d_r < max_t && sp < 32 {
+                        stack[sp] = right as u32;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Custom Bevy Material for per-pixel software-BVH relativistic ray-tracing of irregular 3D meshes

@@ -39,6 +39,11 @@ struct ShipSkyReflectionUniform {
     occ1_albedo_and_lit: vec4<f32>,
     // xyz = ship 3D offset in light-years relative to active star-catalog bucket origin (live per-frame parallax)
     ship_offset_ly: vec4<f32>,
+    // Per-pixel progressive planet/moon shadow terminator across the 168 m hull:
+    // xyz = unit world-space vector pointing from shadow into sunlight, w = signed center offset (m)
+    eclipse_plane_and_offset: vec4<f32>,
+    // x = penumbra half-width (m), y = hull max solar visibility (0..1), z = active (1/0), w = reserved
+    eclipse_params: vec4<f32>,
 }
 
 struct GpuStarCell {
@@ -285,6 +290,28 @@ fn fragment(
     var out: FragmentOutput;
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
+        // Progressive per-pixel planet/moon shadow sweep across the 168 m Corvette hull
+        // (e.g. bow sunlit while stern slides smoothly into Phobos's or Terra's shadow):
+        if ship_sky.eclipse_params.z > 0.5 {
+            let n_world = normalize(pbr_input.N);
+            let sun_dir = normalize(ship_sky.sun_dir_and_intensity.xyz);
+            let d_sun = dot(in.world_position.xyz, ship_sky.eclipse_plane_and_offset.xyz)
+                + ship_sky.eclipse_plane_and_offset.w;
+            let half_w = max(ship_sky.eclipse_params.x, 1.0);
+            let pixel_vis = smoothstep(-half_w, half_w, d_sun);
+            let hull_max = max(ship_sky.eclipse_params.y, 0.001);
+            let sun_scale = clamp(pixel_vis / hull_max, 0.0, 1.0);
+            let sun_facing = smoothstep(-0.04, 0.14, dot(n_world, sun_dir));
+            let emissive_mask = step(
+                0.05,
+                max(
+                    pbr_input.material.emissive.r,
+                    max(pbr_input.material.emissive.g, pbr_input.material.emissive.b),
+                ),
+            );
+            let shadow_mask = mix(1.0, sun_scale, sun_facing * (1.0 - emissive_mask));
+            out.color = vec4<f32>(out.color.rgb * shadow_mask, out.color.a);
+        }
         let refl_rgb = eval_ship_relativistic_sky_reflection(pbr_input);
         let raw_lit = out.color.rgb + refl_rgb;
         // Soft-shoulder non-emissive hull specular highlights right below Bevy's Bloom threshold (1.8)

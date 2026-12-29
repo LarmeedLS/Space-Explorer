@@ -647,6 +647,7 @@ pub fn celestial_optics_system(
                 radius_m: body.physical_radius,
                 atmosphere: atmo,
                 ring: None,
+                ellipsoid: None,
             }
         })
         .collect();
@@ -2235,6 +2236,7 @@ pub fn earth_optics_system(
             radius_m: body.physical_radius,
             atmosphere: None,
             ring: None,
+            ellipsoid: None,
         })
         .collect();
     let earth_eclipse_occs = crate::lighting::find_body_eclipse_occluders(

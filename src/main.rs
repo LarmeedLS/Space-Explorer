@@ -73,7 +73,8 @@ use ui::{
 use world::{
     canopy_visor_glass_system, configure_ship_materials_system, pulse_beacons_system,
     pulse_runway_lights_system, rotate_landmarks_system, ship_flashlight_input_system,
-    ship_flashlight_update_system, spawn_world, sun_light_tracking_system, ShipFlashlightState,
+    ship_flashlight_update_system, spawn_world, sun_light_tracking_system,
+    update_ship_shadow_cascades_system, ShipFlashlightState,
 };
 
 #[derive(Resource, Default)]
@@ -556,6 +557,7 @@ fn main() {
                 celestial_optics_system,
                 earth_optics_system,
                 update_rcs_plumes_system,
+                update_ship_shadow_cascades_system,
                 update_target_screen_position_system,
             )
                 .in_set(PostSimSet::Optics),

@@ -31,6 +31,10 @@ pub struct SolarOccluderBody<'a> {
     pub atmosphere: Option<&'a BakedAtmosphereLuts>,
     /// Optional equatorial ring plane `(r_inner_m, r_outer_m, strength, world_to_local_quat)`
     pub ring: Option<(f64, f64, f32, DQuat)>,
+    /// Optional exact triaxial ellipsoid / irregular 3D cratered surface heightmap (`Phobos`,
+    /// `Deimos`, `Haumea`, `Methone`) paired with its inverse world rotation (`world -> local`),
+    /// so non-spherical bodies cast exact silhouette solar shadows matching their 3D surface.
+    pub ellipsoid: Option<(&'a crate::celestial::EllipsoidRadii, DQuat)>,
 }
 
 /// Result of tracing a physical solar ray from a point `P` toward Sol.
@@ -238,6 +242,114 @@ pub fn eval_solar_ray_at_point(
         let cam_rel_planet = origin - occ.position;
         let to_body = -cam_rel_planet;
         let dist_body = to_body.length();
+
+        // Exact irregular / triaxial ellipsoid solar silhouette occlusion (Phobos, Deimos, Haumea, Methone):
+        // - When an exact 3D `MeshBvh` is present (Phobos & Deimos 32k-triangle NASA models), traces a
+        //   19-ray concentric solar-disk bundle directly against the exact rendered 3D triangles so the
+        //   progressive penumbra matches crater rims and silhouettes to sub-meter precision.
+        // - Otherwise (Haumea, Methone) marches along the bounding chord against `EllipsoidRadii`.
+        if let Some((ell, inv_rot)) = occ.ellipsoid {
+            if let Some(ref bvh) = ell.mesh_bvh {
+                let bound_r = (bvh.bounding_radius_m as f64).max(occ.radius_m) * 1.05;
+                let b = cam_rel_planet.dot(sun_dir);
+                let proj = -b;
+                let max_span = bound_r + proj.max(0.0) * r_sun_ang * 1.15;
+                let perp_sq = (dist_body * dist_body - proj * proj).max(0.0);
+                if (proj > -bound_r && proj < dist_to_sol) && (dist_body <= max_span || perp_sq <= max_span * max_span) {
+                    let ro_local = (inv_rot * cam_rel_planet).as_vec3();
+                    let rd_local = (inv_rot * sun_dir).normalize().as_vec3();
+                    let ref_axis = if rd_local.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    let t1 = ref_axis.cross(rd_local).normalize();
+                    let t2 = rd_local.cross(t1).normalize();
+                    let max_t = (dist_to_sol.min(dist_body + bound_r * 2.0)) as f32;
+                    let r_ang = r_sun_ang as f32;
+
+                    // 19-ray equal-area concentric solar disk (1 center + 6 inner + 12 outer)
+                    let mut unblocked = 0u32;
+                    if !bvh.trace_any_hit(ro_local, rd_local, max_t) {
+                        unblocked += 1;
+                    }
+                    let r_inner = r_ang * 0.50;
+                    for k in 0..6 {
+                        let a = (k as f32) * (std::f32::consts::TAU / 6.0);
+                        let dir = (rd_local + (t1 * a.cos() + t2 * a.sin()) * r_inner).normalize();
+                        if !bvh.trace_any_hit(ro_local, dir, max_t) {
+                            unblocked += 1;
+                        }
+                    }
+                    let r_outer = r_ang * 0.86;
+                    for k in 0..12 {
+                        let a = ((k as f32) + 0.5) * (std::f32::consts::TAU / 12.0);
+                        let dir = (rd_local + (t1 * a.cos() + t2 * a.sin()) * r_outer).normalize();
+                        if !bvh.trace_any_hit(ro_local, dir, max_t) {
+                            unblocked += 1;
+                        }
+                    }
+                    let disk_vis = (unblocked as f64) / 19.0;
+                    rgb_total *= disk_vis;
+                    geom_vis_total = geom_vis_total.min(disk_vis);
+                }
+                continue;
+            }
+
+            let bound_r = ell.radii.max_element().max(occ.radius_m) * 1.18;
+            let b = cam_rel_planet.dot(sun_dir); // = -proj
+            let c = dist_body * dist_body - bound_r * bound_r;
+            let disc = b * b - c;
+            if disc > 0.0 {
+                let sqrt_disc = disc.sqrt();
+                let t_exit = (-b + sqrt_disc).min(dist_to_sol);
+                if t_exit > 1.0 {
+                    let t_enter = (-b - sqrt_disc).max(1.0);
+                    let alpha_center = if dist_body > 1e-3 {
+                        ((to_body / dist_body).dot(sun_dir)).clamp(-1.0, 1.0).acos()
+                    } else {
+                        0.0
+                    };
+                    let mut min_clear_rad = f64::INFINITY;
+                    let mut eval_sample = |t_i: f64| {
+                        let p_i = cam_rel_planet + sun_dir * t_i;
+                        let d_i = p_i.length();
+                        let u_i = if d_i > 1e-3 { p_i / d_i } else { DVec3::Y };
+                        let r_surf = ell.surface_radius_in_local_dir(inv_rot * u_i);
+                        let signed_clear = if d_i >= r_surf {
+                            (d_i - r_surf).atan2(t_i)
+                        } else {
+                            let r_ang = (r_surf / dist_body.max(r_surf)).clamp(0.0, 1.0).asin();
+                            let depth_ang = (r_surf - d_i).atan2(t_i);
+                            -depth_ang.max((r_ang - alpha_center).max(0.0))
+                        };
+                        min_clear_rad = min_clear_rad.min(signed_clear);
+                    };
+
+                    const SAMPLES: usize = 16;
+                    let span = (t_exit - t_enter).max(0.0);
+                    for s in 0..=SAMPLES {
+                        let frac = (s as f64) / (SAMPLES as f64);
+                        eval_sample(t_enter + span * frac);
+                    }
+                    // Also evaluate exact closest approach to body center along the chord
+                    let t_closest = (-b).clamp(t_enter, t_exit);
+                    eval_sample(t_closest);
+
+                    // Exact fraction of circular solar disk above a horizon ridge at `min_clear_rad`
+                    let disk_vis = if min_clear_rad >= r_sun_ang {
+                        1.0
+                    } else if min_clear_rad <= -r_sun_ang {
+                        0.0
+                    } else {
+                        let u = (min_clear_rad / r_sun_ang).clamp(-1.0, 1.0);
+                        (0.5 + (u * (1.0 - u * u).max(0.0).sqrt() + u.asin())
+                            / std::f64::consts::PI)
+                            .clamp(0.0, 1.0)
+                    };
+                    rgb_total *= disk_vis;
+                    geom_vis_total = geom_vis_total.min(disk_vis);
+                }
+            }
+            continue;
+        }
+
         let atmo_h = occ.atmosphere.map_or(0.0, |a| a.profile.atmosphere_height_m);
         let r_outer = occ.radius_m + atmo_h;
 
@@ -356,6 +468,144 @@ pub fn eval_solar_ray_at_point(
     SolarRayEvaluation {
         rgb_transmittance: rgb_total.clamp(DVec3::ZERO, DVec3::ONE).as_vec3(),
         geometric_visibility: geom_vis_total.clamp(0.0, 1.0) as f32,
+    }
+}
+
+/// Per-pixel progressive shadow terminator across the 168 m Corvette hull whenever the ship
+/// physically straddles a celestial body's shadow edge (e.g. bow sunlit while stern is in Phobos's shadow).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShipEclipseTerminator {
+    /// Unit world-space vector perpendicular to `sun_dir` pointing from shadow into sunlight
+    pub plane_dir: Vec3,
+    /// Signed distance (meters) from ship center to the 50% shadow edge (`> 0` sunlit, `< 0` shadowed)
+    pub center_offset_m: f32,
+    /// Half-width (meters) of the smooth finite-solar-disk penumbra band across the hull
+    pub penumbra_half_m: f32,
+    /// True only when the 168 m Corvette spans a noticeable illumination gradient (`hull_max - hull_min > 0.02`)
+    pub active: bool,
+    /// Maximum solar RGB transmittance across the 168 m hull (drives `SunDirectionalLight` while straddling)
+    pub hull_max_rgb: Vec3,
+}
+
+/// Evaluates whether the 168 m Corvette is currently straddling ANY celestial body's solar shadow edge
+/// (Phobos, Deimos, Terra, Luna, Haumea, Saturn rings, etc.) and extracts the local per-pixel shadow
+/// terminator plane for `assets/shaders/ship_sky_ibl.wgsl`. Zero extra cost in open space.
+pub fn eval_ship_eclipse_terminator(
+    ship_pos: DVec3,
+    sol_pos: DVec3,
+    occluders: &[SolarOccluderBody<'_>],
+    center_eval: SolarRayEvaluation,
+) -> ShipEclipseTerminator {
+    let to_sol = sol_pos - ship_pos;
+    let dist_to_sol = to_sol.length();
+    if dist_to_sol <= 1.0 {
+        return ShipEclipseTerminator {
+            hull_max_rgb: center_eval.rgb_transmittance,
+            ..default()
+        };
+    }
+    let sun_dir = to_sol / dist_to_sol;
+    let r_sun_ang = (SOLAR_RADIUS_M / dist_to_sol).clamp(1e-7, 0.999).asin();
+
+    // Quick proximity filter: only sample the 4 hull-envelope probes when within +/-200 m of an
+    // occluder's shadow penumbra or ring shadow corridor.
+    let mut near_shadow_edge = false;
+    for occ in occluders {
+        if occ.ring.is_some() {
+            let d = (ship_pos - occ.position).length();
+            if d < occ.radius_m * 6.0 {
+                near_shadow_edge = true;
+                break;
+            }
+        }
+        let to_body = occ.position - ship_pos;
+        let dist_body = to_body.length();
+        let proj = to_body.dot(sun_dir);
+        let max_r = occ
+            .ellipsoid
+            .map(|(e, _)| e.radii.max_element().max(occ.radius_m) * 1.18)
+            .unwrap_or(occ.radius_m)
+            + occ.atmosphere.map_or(0.0, |a| a.profile.atmosphere_height_m);
+        if proj > -max_r && proj < dist_to_sol {
+            let perp = (dist_body * dist_body - proj * proj).max(0.0).sqrt();
+            let pen_reach = proj.max(0.0) * r_sun_ang + 200.0;
+            let min_r = occ
+                .ellipsoid
+                .map(|(e, _)| e.radii.min_element().min(occ.radius_m) * 0.85)
+                .unwrap_or(occ.radius_m);
+            if perp >= (min_r - pen_reach).max(0.0) && perp <= max_r + pen_reach {
+                near_shadow_edge = true;
+                break;
+            }
+        }
+    }
+
+    if !near_shadow_edge {
+        return ShipEclipseTerminator {
+            hull_max_rgb: center_eval.rgb_transmittance,
+            ..default()
+        };
+    }
+
+    let ref_axis = if sun_dir.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+    let t1 = ref_axis.cross(sun_dir).normalize();
+    let t2 = sun_dir.cross(t1).normalize();
+    const PROBE_M: f64 = 90.0;
+
+    let e_p1 = eval_solar_ray_at_point(ship_pos + t1 * PROBE_M, sol_pos, occluders);
+    let e_m1 = eval_solar_ray_at_point(ship_pos - t1 * PROBE_M, sol_pos, occluders);
+    let e_p2 = eval_solar_ray_at_point(ship_pos + t2 * PROBE_M, sol_pos, occluders);
+    let e_m2 = eval_solar_ray_at_point(ship_pos - t2 * PROBE_M, sol_pos, occluders);
+
+    let v0 = center_eval.rgb_transmittance.max_element();
+    let vp1 = e_p1.rgb_transmittance.max_element();
+    let vm1 = e_m1.rgb_transmittance.max_element();
+    let vp2 = e_p2.rgb_transmittance.max_element();
+    let vm2 = e_m2.rgb_transmittance.max_element();
+
+    let hull_max_v = v0.max(vp1).max(vm1).max(vp2).max(vm2);
+    let hull_min_v = v0.min(vp1).min(vm1).min(vp2).min(vm2);
+
+    if hull_max_v - hull_min_v <= 0.025 || hull_max_v <= 0.005 {
+        return ShipEclipseTerminator {
+            hull_max_rgb: center_eval.rgb_transmittance,
+            ..default()
+        };
+    }
+
+    let g1 = ((vp1 - vm1) as f64) / (2.0 * PROBE_M);
+    let g2 = ((vp2 - vm2) as f64) / (2.0 * PROBE_M);
+    let grad_world = t1 * g1 + t2 * g2;
+    let slope = grad_world.length();
+    if slope < 1e-6 {
+        return ShipEclipseTerminator {
+            hull_max_rgb: center_eval.rgb_transmittance,
+            ..default()
+        };
+    }
+
+    // Pick the brightest probe's RGB tint (preserves crimson/amber atmospheric sunset color if present)
+    let hull_max_rgb = [
+        center_eval.rgb_transmittance,
+        e_p1.rgb_transmittance,
+        e_m1.rgb_transmittance,
+        e_p2.rgb_transmittance,
+        e_m2.rgb_transmittance,
+    ]
+    .into_iter()
+    .max_by(|a, b| a.max_element().total_cmp(&b.max_element()))
+    .unwrap_or(center_eval.rgb_transmittance);
+
+    let plane_dir = (grad_world / slope).as_vec3();
+    let penumbra_half_m = (0.5 / slope).clamp(8.0, 400.0) as f32;
+    let center_offset_m = (((v0 as f64) - 0.5) / slope).clamp(-500.0, 500.0) as f32;
+
+    ShipEclipseTerminator {
+        plane_dir,
+        center_offset_m,
+        penumbra_half_m,
+        active: true,
+        hull_max_rgb,
     }
 }
 
@@ -847,6 +1097,11 @@ mod ship_sky_material {
         pub occ1_albedo_and_lit: Vec4,
         /// XYZ = ship 3D offset in light-years relative to active star-catalog bucket origin (live per-frame parallax).
         pub ship_offset_ly: Vec4,
+        /// Per-pixel progressive planet/moon shadow terminator across the 168 m Corvette hull:
+        /// xyz = unit world-space normal pointing from shadow into sunlight, w = signed center offset (m).
+        pub eclipse_plane_and_offset: Vec4,
+        /// x = penumbra half-width (m), y = hull max solar visibility (0..1), z = active flag (1/0), w = unused.
+        pub eclipse_params: Vec4,
     }
 
     /// `MaterialExtension` adding real per-pixel ray-traced relativistic sky, star catalog, CMB, and
@@ -1085,6 +1340,7 @@ mod tests {
                 radius_m: 6_371_000.0,
                 atmosphere: Some(&bank.terra),
                 ring: None,
+                ellipsoid: None,
             },
             SolarOccluderBody {
                 entity: luna_ent,
@@ -1092,6 +1348,7 @@ mod tests {
                 radius_m: 1_737_400.0,
                 atmosphere: None,
                 ring: None,
+                ellipsoid: None,
             },
         ];
 
@@ -1145,6 +1402,7 @@ mod tests {
             radius_m: terra_r,
             atmosphere: Some(&bank.terra),
             ring: None,
+            ellipsoid: None,
         }];
         let blocked = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1178,6 +1436,7 @@ mod tests {
             radius_m: terra_r,
             atmosphere: None,
             ring: None,
+            ellipsoid: None,
         }];
         let horizon = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1210,6 +1469,7 @@ mod tests {
             radius_m: terra_r,
             atmosphere: Some(&bank.terra),
             ring: None,
+            ellipsoid: None,
         }];
         let horizon_atmo = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1250,6 +1510,52 @@ mod tests {
             "At gamma=300, igniting 1,635 K CMB must warm the ship light to crimson/orange (col={:?}, lux={})",
             cmb_lit.color,
             cmb_lit.illuminance_lux
+        );
+    }
+
+    #[test]
+    fn test_phobos_triaxial_ellipsoid_casts_exact_shadow_outside_mean_sphere() {
+        // Phobos real axes: X=12,186 m, Y=10,260 m, Z=13,519 m vs mean physical_radius=11,267 m.
+        // Hovering behind the elongated +Z lobe (at perp = 12,800 m > mean 11,267 m)
+        // MUST put the ship in full eclipse shadow instead of leaking sunlight through the lobe.
+        let phobos_ell = crate::celestial::EllipsoidRadii::new(12_186.0, 10_260.0, 13_519.0);
+        let sol_pos = DVec3::ZERO;
+        let phobos_pos = DVec3::new(2.45e11, 0.0, 0.0); // ~1.64 AU
+
+        let occs = vec![SolarOccluderBody {
+            entity: Entity::from_raw(42),
+            position: phobos_pos,
+            radius_m: 11_267.0,
+            atmosphere: None,
+            ring: None,
+            ellipsoid: Some((&phobos_ell, DQuat::IDENTITY)),
+        }];
+
+        let behind_lobe = phobos_pos + DVec3::new(1_500.0, 0.0, 12_800.0);
+        let eval_shadow = eval_solar_ray_at_point(behind_lobe, sol_pos, &occs);
+        assert!(
+            eval_shadow.geometric_visibility < 0.01 && eval_shadow.rgb_transmittance.max_element() < 0.01,
+            "Ship directly behind Phobos's 13.5 km Z-lobe must be in total shadow, got {:?}",
+            eval_shadow
+        );
+
+        let above_pole = phobos_pos + DVec3::new(1_500.0, 11_500.0, 0.0);
+        let eval_sunlit = eval_solar_ray_at_point(above_pole, sol_pos, &occs);
+        assert!(
+            eval_sunlit.geometric_visibility > 0.99,
+            "Ship clearing Phobos's shorter 10.26 km Y-pole must stay fully sunlit, got {:?}",
+            eval_sunlit
+        );
+
+        // Straddling Phobos's +Z shadow edge (~13.52 km) must activate the per-pixel sweeping
+        // terminator across the 168 m Corvette (bow sunlit, stern shadowed)
+        let straddling = phobos_pos + DVec3::new(15_000.0, 0.0, 13_519.0);
+        let c_eval = eval_solar_ray_at_point(straddling, sol_pos, &occs);
+        let term = eval_ship_eclipse_terminator(straddling, sol_pos, &occs, c_eval);
+        assert!(
+            term.active && term.plane_dir.z > 0.9 && term.hull_max_rgb.max_element() > 0.85,
+            "Straddling Phobos's shadow edge must activate progressive per-pixel hull terminator: {:?}",
+            term
         );
     }
 

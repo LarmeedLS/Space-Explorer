@@ -1,5 +1,5 @@
 use bevy::math::DVec3;
-use bevy::pbr::{CascadeShadowConfigBuilder, NotShadowCaster};
+use bevy::pbr::{CascadeShadowConfig, NotShadowCaster};
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 use bevy::render::render_asset::RenderAssetUsages;
@@ -439,9 +439,10 @@ pub fn spawn_world(
         j2000_days
     );
     // 1a. Unified Physical Solar Ray Light (Layers 0 & 1: Corvette hull + Station Alpha):
-    // Driven by `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
-    // atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity & aberration),
-    // with a tight single 260 m shadow cascade for crisp real ship/station self-shadows on any GPU.
+    // Driven by `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses including
+    // irregular 3D moons, Bruneton/Hillaire atmospheric RGB transmittance, ring shadows, and
+    // aberration/Doppler). Uses 4 dynamically camera-fitted shadow cascades (`update_ship_shadow_cascades_system`)
+    // so the entire 168 m Corvette retains crisp, acne-free self-shadows at every chase distance & zoom.
     commands.spawn((
         SunDirectionalLight,
         RenderLayers::from_layers(&[0, 1]),
@@ -449,18 +450,11 @@ pub fn spawn_world(
             illuminance: 4_500.0,
             color: Color::srgb(1.0, 1.0, 1.0),
             shadows_enabled: true,
-            shadow_depth_bias: 0.05,
-            shadow_normal_bias: 2.2,
+            shadow_depth_bias: 0.015,
+            shadow_normal_bias: 0.95,
             ..default()
         },
-        CascadeShadowConfigBuilder {
-            num_cascades: 2,
-            minimum_distance: 0.1,
-            first_cascade_far_bound: 45.0,
-            maximum_distance: 260.0,
-            ..default()
-        }
-        .build(),
+        compute_ship_shadow_cascades(35.0),
         Transform::from_xyz(0.0, 50.0, 200.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -472,18 +466,11 @@ pub fn spawn_world(
             illuminance: 0.0,
             color: Color::srgb(0.35, 0.65, 1.0),
             shadows_enabled: false,
-            shadow_depth_bias: 0.16,
-            shadow_normal_bias: 3.2,
+            shadow_depth_bias: 0.015,
+            shadow_normal_bias: 0.95,
             ..default()
         },
-        CascadeShadowConfigBuilder {
-            num_cascades: 2,
-            minimum_distance: 0.1,
-            first_cascade_far_bound: 45.0,
-            maximum_distance: 260.0,
-            ..default()
-        }
-        .build(),
+        compute_ship_shadow_cascades(35.0),
         Transform::from_xyz(0.0, 0.0, -150.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -1421,6 +1408,73 @@ pub fn solar_proximity_illuminance_factor(dist_au: f64) -> f32 {
     (base * interstellar_atten) as f32
 }
 
+/// Builds a tight 4-cascade `CascadeShadowConfig` fitted to the 168 m Federal Corvette's exact
+/// depth span from the active camera (`cam_dist` = distance from `ShipOverlayCamera` to ship center):
+/// - Close / Cockpit view (`<= 105 m`): places Cascades 0–2 tightly over `[0.1, 115 m]` (sub-cm
+///   to 2.5 cm texels across the full bow) plus Cascade 3 out to `240 m` for nearby landmarks.
+/// - Orbit / Chase view (`> 105 m`, up to `358 m` max): shifts `minimum_distance` right in front of
+///   the Corvette's near bounding sphere (`cam_dist - 100 m`) and wraps all 4 cascades tightly across
+///   the entire 168 m hull (`cam_dist + 150 m`, up to ~510 m), eliminating half-shadowed cutoffs and
+///   wasted empty-vacuum cascades at far orbit distances.
+pub fn compute_ship_shadow_cascades(cam_dist: f32) -> CascadeShadowConfig {
+    let overlap_proportion = 0.25;
+    if cam_dist <= 105.0 {
+        // Places Cascade 1 out to 72 m so the mid-bow recessed vents (~65-68 m from cockpit)
+        // receive high-resolution shadow texels even at 1x FOV without popping on zoom.
+        CascadeShadowConfig {
+            bounds: vec![30.0, 72.0, 125.0, 240.0],
+            overlap_proportion,
+            minimum_distance: 0.1,
+        }
+    } else {
+        let near_ship = (cam_dist - 100.0).max(0.1);
+        let far_ship = (cam_dist + 150.0).max(260.0);
+        let span = (far_ship - near_ship).max(160.0);
+        CascadeShadowConfig {
+            bounds: vec![
+                near_ship + span * 0.22,
+                near_ship + span * 0.48,
+                near_ship + span * 0.75,
+                far_ship,
+            ],
+            overlap_proportion,
+            minimum_distance: near_ship,
+        }
+    }
+}
+
+/// Keeps BOTH `SunDirectionalLight` (Sol, Star S2/S4714, Neutron Star, Sgr A* disk) AND
+/// `CosmicSearchlightDirectionalLight` (aberrated background stars & blueshifted CMB) tightly
+/// wrapped around the 168 m Corvette across Cockpit view and every Chase orbit distance (`60..358 m`)
+/// with 8 m hysteresis to avoid shimmer.
+pub fn update_ship_shadow_cascades_system(
+    cam_query: Query<&Transform, With<crate::camera::ShipOverlayCamera>>,
+    mut light_query: Query<
+        &mut CascadeShadowConfig,
+        Or<(With<SunDirectionalLight>, With<CosmicSearchlightDirectionalLight>)>,
+    >,
+    mut last_fitted_dist: Local<Option<f32>>,
+) {
+    let Ok(cam_tf) = cam_query.get_single() else {
+        return;
+    };
+    let cam_dist = cam_tf.translation.length();
+    let should_update = match *last_fitted_dist {
+        None => true,
+        Some(prev) => {
+            let mode_flipped = (prev <= 105.0) != (cam_dist <= 105.0);
+            mode_flipped || (cam_dist - prev).abs() >= 8.0
+        }
+    };
+    if should_update {
+        let new_cfg = compute_ship_shadow_cascades(cam_dist);
+        for mut cascade_cfg in light_query.iter_mut() {
+            *cascade_cfg = new_cfg.clone();
+        }
+        *last_fitted_dist = Some(cam_dist);
+    }
+}
+
 /// Dynamically aligns the single unified physical `SunDirectionalLight` using
 /// `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
 /// atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity,
@@ -1453,6 +1507,7 @@ pub fn sun_light_tracking_system(
             Option<&crate::celestial::EarthSurfaceBody>,
             Option<&Transform>,
             Option<&crate::celestial::RelativisticOpticsBody>,
+            Option<&crate::celestial::EllipsoidRadii>,
         ),
         (
             With<crate::celestial::KeplerOrbit>,
@@ -1550,10 +1605,10 @@ pub fn sun_light_tracking_system(
         let mut orbiting_stars: Vec<(DVec3, f64, f32)> = Vec::new(); // (rel_vec_to_star, radius_m, rest_temp_k)
         let occluders: Vec<crate::lighting::SolarOccluderBody<'_>> = occluders_query
             .iter()
-            .filter_map(|(body_ent, body_upos, body_res_opt, body, nav_opt, earth_opt, tf_opt, optics_opt)| {
+            .filter_map(|(body_ent, body_upos, body_res_opt, body, nav_opt, earth_opt, tf_opt, optics_opt, ellipsoid_opt)| {
+                let body_res = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
                 if let Some(opt_body) = optics_opt {
                     if opt_body.is_emissive_star {
-                        let body_res = body_res_opt.map(|r| r.0).unwrap_or(DVec3::ZERO);
                         let to_star = crate::coords::relative_pos_compensated(
                             body_upos.0,
                             shuttle_upos.0,
@@ -1567,14 +1622,15 @@ pub fn sun_light_tracking_system(
                         return None;
                     }
                 }
+                let body_pos = body_upos.0 + body_res;
                 let body_name = if earth_opt.is_some() {
-                    terra_pos_opt = Some(body_upos.0);
+                    terra_pos_opt = Some(body_pos);
                     Some("Terra")
                 } else {
                     nav_opt.map(|n| n.name)
                 };
                 refl_candidates.push((
-                    body_upos.0,
+                    body_pos,
                     body.physical_radius,
                     crate::lighting::planetshine_bounce_for_body(body_name, false),
                 ));
@@ -1585,13 +1641,13 @@ pub fn sun_light_tracking_system(
                         crate::lighting::lookup_body_atmosphere(atmo_luts.as_deref(), &n.name)
                     })
                 };
+                let inv_rot = tf_opt
+                    .map(|tf| tf.rotation.inverse().as_dquat())
+                    .unwrap_or(bevy::math::DQuat::IDENTITY);
                 let ring = rings_query
                     .iter()
                     .find(|(p, _)| p.get() == body_ent)
                     .map(|(_, r)| {
-                        let inv_rot = tf_opt
-                            .map(|tf| tf.rotation.inverse().as_dquat())
-                            .unwrap_or(bevy::math::DQuat::IDENTITY);
                         (
                             (r.inner_mult as f64) * body.physical_radius,
                             (r.outer_mult as f64) * body.physical_radius,
@@ -1601,17 +1657,30 @@ pub fn sun_light_tracking_system(
                     });
                 Some(crate::lighting::SolarOccluderBody {
                     entity: body_ent,
-                    position: body_upos.0,
+                    position: body_pos,
                     radius_m: body.physical_radius,
                     atmosphere: atmo,
                     ring,
+                    ellipsoid: ellipsoid_opt.map(|e| (e, inv_rot)),
                 })
             })
             .collect();
 
+        let ship_world_pos = shuttle_upos.0 + shuttle_residual;
         let ray_eval =
-            crate::lighting::eval_solar_ray_at_point(shuttle_upos.0, sol_upos.0, &occluders);
-        let peak_t = ray_eval.rgb_transmittance.max_element();
+            crate::lighting::eval_solar_ray_at_point(ship_world_pos, sol_upos.0, &occluders);
+        let ship_eclipse_term = crate::lighting::eval_ship_eclipse_terminator(
+            ship_world_pos,
+            sol_upos.0,
+            &occluders,
+            ray_eval,
+        );
+        let effective_rgb_t = if ship_eclipse_term.active {
+            ship_eclipse_term.hull_max_rgb
+        } else {
+            ray_eval.rgb_transmittance
+        };
+        let peak_t = effective_rgb_t.max_element();
         let base_sol_lux = 4_500.0 * visor_dim * proximity_factor;
         let sol_lux = base_sol_lux * beaming * peak_t;
 
@@ -1809,7 +1878,7 @@ pub fn sun_light_tracking_system(
                 light.color = Color::LinearRgba(light_col);
                 light.illuminance = 0.0;
             } else {
-                let tint = ray_eval.rgb_transmittance / peak_t;
+                let tint = effective_rgb_t / peak_t;
                 light.color = Color::LinearRgba(LinearRgba::new(
                     light_col.red * tint.x,
                     light_col.green * tint.y,
@@ -1860,6 +1929,7 @@ pub fn sun_light_tracking_system(
                     radius_m: shadow_r,
                     atmosphere: None,
                     ring: None,
+                    ellipsoid: None,
                 });
             }
         }
@@ -1961,6 +2031,23 @@ pub fn sun_light_tracking_system(
                 occ1_dir_and_sin_r: occ1_dir_sin,
                 occ1_albedo_and_lit: occ1_alb,
                 ship_offset_ly: ship_off_ly.extend(0.0),
+                eclipse_plane_and_offset: if best_alt_star.is_none() && ship_eclipse_term.active {
+                    ship_eclipse_term
+                        .plane_dir
+                        .extend(ship_eclipse_term.center_offset_m)
+                } else {
+                    Vec4::ZERO
+                },
+                eclipse_params: if best_alt_star.is_none() && ship_eclipse_term.active {
+                    Vec4::new(
+                        ship_eclipse_term.penumbra_half_m,
+                        ship_eclipse_term.hull_max_rgb.max_element(),
+                        1.0,
+                        0.0,
+                    )
+                } else {
+                    Vec4::ZERO
+                },
             };
             let any_changed = sky_mats
                 .iter()
@@ -2890,5 +2977,71 @@ mod tests {
         assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
         assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some());
         assert!(empty_mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
+    }
+
+    #[test]
+    fn test_ship_shadow_cascades_cover_entire_corvette_at_all_distances_and_gpu_tiers() {
+        // 1. Cockpit / close view (<= 105 m): tight 4 cascades starting at 0.1 m covering the full bow
+        let cockpit = compute_ship_shadow_cascades(31.0);
+        assert_eq!(cockpit.bounds.len(), 4);
+        assert!((cockpit.minimum_distance - 0.1).abs() < 1e-4);
+        assert!(cockpit.bounds[0] <= 32.0 && cockpit.bounds[1] >= 70.0 && cockpit.bounds[2] >= 120.0 && cockpit.bounds[3] >= 240.0);
+
+        // 2. Chase orbit at 278 m and max 358 m: entire 168 m Corvette ([cam_dist - 92, cam_dist + 92])
+        //    must lie strictly inside [minimum_distance, bounds[3]] with zero half-shadow cutoff
+        for &cam_dist in &[145.0_f32, 222.0, 278.0, 358.0] {
+            let cfg = compute_ship_shadow_cascades(cam_dist);
+            assert_eq!(cfg.bounds.len(), 4);
+            assert!(
+                cfg.minimum_distance <= cam_dist - 92.0,
+                "Near edge of Corvette must be inside cascade range at {cam_dist} m"
+            );
+            assert!(
+                *cfg.bounds.last().unwrap() >= cam_dist + 92.0,
+                "Far edge of Corvette must be inside cascade range at {cam_dist} m"
+            );
+        }
+
+        // 3. Hardware shadow-map scaling: 4096px on >= 6 GiB discrete GPU, 2048px on iGPU / low VRAM
+        assert_eq!(
+            crate::celestial::choose_directional_shadow_map_size(true, Some(8.0), 32768),
+            4096
+        );
+        assert_eq!(
+            crate::celestial::choose_directional_shadow_map_size(true, Some(4.0), 16384),
+            2048
+        );
+        assert_eq!(
+            crate::celestial::choose_directional_shadow_map_size(false, Some(8.0), 16384),
+            2048
+        );
+
+        // 4. ECS system dynamically updates `CascadeShadowConfig` when Chase camera moves out to 350 m
+        let mut app = App::new();
+        let cam_ent = app
+            .world_mut()
+            .spawn((
+                crate::camera::ShipOverlayCamera,
+                Transform::from_xyz(0.0, 0.0, 350.0),
+            ))
+            .id();
+        let sun_ent = app
+            .world_mut()
+            .spawn((SunDirectionalLight, compute_ship_shadow_cascades(35.0)))
+            .id();
+        app.add_systems(Update, update_ship_shadow_cascades_system);
+        app.update();
+
+        let far_cfg = app.world().get::<CascadeShadowConfig>(sun_ent).unwrap();
+        assert!(far_cfg.minimum_distance >= 245.0 && *far_cfg.bounds.last().unwrap() >= 490.0);
+
+        // Moving back to Cockpit (31 m) snaps cascades back to close range
+        app.world_mut()
+            .get_mut::<Transform>(cam_ent)
+            .unwrap()
+            .translation = Vec3::new(0.0, 10.7, 29.0);
+        app.update();
+        let near_cfg = app.world().get::<CascadeShadowConfig>(sun_ent).unwrap();
+        assert!((near_cfg.minimum_distance - 0.1).abs() < 1e-4);
     }
 }

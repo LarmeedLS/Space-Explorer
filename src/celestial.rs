@@ -343,11 +343,13 @@ impl IrregularSurfaceGrid {
 /// Non-spherical shape descriptor for triaxial ellipsoids and irregular 3D moons
 /// (e.g. Methone, Haumea, Phobos, Deimos).
 /// Stores semi-axes (a, b, c) in meters along the body's local (X, Y, Z) coordinate frame, plus an
-/// optional exact `IrregularSurfaceGrid` sampled from a loaded 3D glTF mesh for flush crater/ridge landings.
+/// optional exact `IrregularSurfaceGrid` and CPU `MeshBvh` from a loaded 3D glTF mesh for flush
+/// crater/ridge landings and sub-meter exact solar eclipse shadows.
 #[derive(Component, Clone, Debug)]
 pub struct EllipsoidRadii {
     pub radii: DVec3,
     pub surface_grid: Option<std::sync::Arc<IrregularSurfaceGrid>>,
+    pub mesh_bvh: Option<std::sync::Arc<crate::bvh::MeshBvh>>,
 }
 
 impl EllipsoidRadii {
@@ -355,6 +357,7 @@ impl EllipsoidRadii {
         Self {
             radii: DVec3::new(a, b, c),
             surface_grid: None,
+            mesh_bvh: None,
         }
     }
 
