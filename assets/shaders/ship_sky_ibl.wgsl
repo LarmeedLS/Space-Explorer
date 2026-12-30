@@ -57,6 +57,10 @@ struct ShipSkyReflectionUniform {
     inv_ship_rot: vec4<f32>,
     // x = active star angular radius sin(R_star / dist) (0..0.85), y = local occluder count (0..32)
     star_disk_and_local_occ: vec4<f32>,
+    // Symmetric main-engine firelight in ship-local meters: xyz = (+18.45, -3.125, active_z_m), w = hull range (m)
+    engine_light_pos_and_range: vec4<f32>,
+    // Main-engine firelight color & power: rgb = linear hue, w = per-engine candela (lumens / 4pi)
+    engine_light_col_and_candela: vec4<f32>,
 }
 
 struct GpuStarCell {
@@ -122,10 +126,27 @@ fn intersect_aabb_hit(ro: vec3<f32>, inv_rd: vec3<f32>, bmin: vec3<f32>, bmax: v
     return t_exit >= t_enter;
 }
 
+fn intersect_aabb_hit_bounded(
+    ro: vec3<f32>,
+    inv_rd: vec3<f32>,
+    bmin: vec3<f32>,
+    bmax: vec3<f32>,
+    t_min: f32,
+    t_max: f32,
+) -> bool {
+    let t0 = (bmin - ro) * inv_rd;
+    let t1 = (bmax - ro) * inv_rd;
+    let tsmaller = min(t0, t1);
+    let tbigger = max(t0, t1);
+    let t_enter = max(max(tsmaller.x, tsmaller.y), max(tsmaller.z, t_min));
+    let t_exit = min(min(tbigger.x, tbigger.y), min(tbigger.z, t_max));
+    return t_exit >= t_enter;
+}
+
 /// Stackless DFS-preorder SAH BVH2 shadow ray traversal in ship-local meters against the Corvette
 /// hull triangles. Uses zero local-memory stack arrays (single scalar cursor register) for high GPU
 /// occupancy while remaining bit-exact at any optical zoom.
-fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32) -> bool {
+fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> bool {
     let inv_rd = vec3<f32>(
         select(sign(rd.x) * 1e8, 1.0 / rd.x, abs(rd.x) > 1e-8),
         select(sign(rd.y) * 1e8, 1.0 / rd.y, abs(rd.y) > 1e-8),
@@ -136,7 +157,7 @@ fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32) -> bool {
     var idx: u32 = 0u;
     while idx < node_count {
         let node = ship_bvh_nodes[idx];
-        let hit_box = intersect_aabb_hit(ro, inv_rd, node.aabb_min, node.aabb_max, t_min);
+        let hit_box = intersect_aabb_hit_bounded(ro, inv_rd, node.aabb_min, node.aabb_max, t_min, t_max);
         if node.tri_count == 0u {
             idx = select(node.left_first, idx + 1u, hit_box);
         } else {
@@ -165,7 +186,7 @@ fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32) -> bool {
                         continue;
                     }
                     let t = dot(e2, qvec) * inv_det;
-                    if t > t_min {
+                    if t > t_min && t < t_max {
                         return true;
                     }
                 }
@@ -333,9 +354,98 @@ fn trace_ship_shadow_visibility(
 
     let bias_n = mix(0.008, 0.0025, clamp(geom_ndotl, 0.0, 1.0));
     let ro = p_local + geom_n_local * bias_n + l_local * 0.002;
-    let bvh_vis = select(1.0, 0.0, trace_ship_shadow_any_hit(ro, l_local, 0.002));
+    let bvh_vis = select(1.0, 0.0, trace_ship_shadow_any_hit(ro, l_local, 0.002, 1e6));
     let soft_bvh = mix(bvh_vis, 1.0, giant_star_soft);
     return soft_bvh * term_vis;
+}
+
+/// Evaluates physically BVH-shadowed PBR illumination from the Left & Right main engine flames
+/// onto the Corvette hull. Because each engine point light traces an exact bounded segment ray
+/// against the Corvette hull BVH2, surfaces without true line-of-sight to the flames (such as the
+/// bridge, forward upper deck, or top of wings when the flames sit behind the hull) receive zero
+/// phantom light, while exposed aft shrouds, stern plates, and wing undersides reflect vivid firelight.
+fn eval_ship_engine_hull_lighting(
+    p_local: vec3<f32>,
+    geom_n_local: vec3<f32>,
+    n_local: vec3<f32>,
+    v_local: vec3<f32>,
+    base_color: vec3<f32>,
+    metallic: f32,
+    perceptual_roughness: f32,
+    reflectance: f32,
+) -> vec3<f32> {
+    let candela = ship_sky.engine_light_col_and_candela.w;
+    let range = ship_sky.engine_light_pos_and_range.w;
+    if candela <= 1e-3 || range <= 1.0 {
+        return vec3<f32>(0.0);
+    }
+
+    let eng_col = ship_sky.engine_light_col_and_candela.rgb;
+    let eng_xyz = ship_sky.engine_light_pos_and_range.xyz;
+    let inv_range_sq = 1.0 / (range * range);
+    let has_bvh = arrayLength(&ship_bvh_nodes) > 1u;
+
+    let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
+    let a = max(roughness, 0.02);
+    let a2 = a * a;
+    let diffuse_color = calculate_diffuse_color(base_color, metallic, 0.0, 0.0);
+    let F0 = calculate_F0(base_color, metallic, reflectance);
+    let ndotv = max(dot(n_local, v_local), 0.001);
+    let k_g = (perceptual_roughness + 1.0) * (perceptual_roughness + 1.0) * 0.125;
+    let g_v = ndotv / (ndotv * (1.0 - k_g) + k_g);
+
+    var total = vec3<f32>(0.0);
+    for (var side: i32 = -1; side <= 1; side = side + 2) {
+        let light_pos = vec3<f32>(f32(side) * eng_xyz.x, eng_xyz.y, eng_xyz.z);
+        let to_l = light_pos - p_local;
+        let dist2 = dot(to_l, to_l);
+        let factor = dist2 * inv_range_sq;
+        if factor >= 1.0 || dist2 < 1e-4 {
+            continue;
+        }
+        let inv_dist = inverseSqrt(dist2);
+        let dist = dist2 * inv_dist;
+        let l_local = to_l * inv_dist;
+
+        let ndotl = dot(n_local, l_local);
+        let geom_ndotl = dot(geom_n_local, l_local);
+        if ndotl <= 0.0 || geom_ndotl <= 0.0 {
+            continue;
+        }
+
+        let s = smoothstep(0.0, 0.08, geom_ndotl);
+        let term_vis = s * s;
+        if term_vis <= 0.001 {
+            continue;
+        }
+
+        if has_bvh {
+            let bias_n = mix(0.015, 0.005, clamp(geom_ndotl, 0.0, 1.0));
+            let ro = p_local + geom_n_local * bias_n + l_local * 0.004;
+            let t_max = max(dist - 0.5, 0.02);
+            if trace_ship_shadow_any_hit(ro, l_local, 0.004, t_max) {
+                continue;
+            }
+        }
+
+        let smooth_win = clamp(1.0 - factor * factor, 0.0, 1.0);
+        let atten = (smooth_win * smooth_win) / max(dist2, 6.0);
+        let radiance = eng_col * (candela * atten * ndotl * term_vis);
+
+        let diff = diffuse_color * 0.318309886;
+        let h_local = normalize(l_local + v_local);
+        let ndoth = max(dot(n_local, h_local), 0.0);
+        let vdoth = max(dot(v_local, h_local), 0.0);
+        let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+        let D = a2 / (3.14159265 * denom * denom + 1e-6);
+        let g_l = ndotl / (ndotl * (1.0 - k_g) + k_g);
+        let G = g_v * g_l;
+        let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - vdoth, 5.0);
+        let spec = (D * G * F) / max(4.0 * ndotv * ndotl, 0.001);
+
+        total += (diff + spec) * radiance;
+    }
+    return total * view_bindings::view.exposure;
 }
 
 /// Tests a rest-frame reflected ray `r_rest` analytically against one nearby celestial occluder.
@@ -583,7 +693,10 @@ fn fragment(
 
         out.color = apply_pbr_lighting(pbr_input);
 
-        if rt_active || eclipse_active || local_occ_count > 0u || giant_star_soft > 0.001 {
+        let has_engine_hull_light = ship_sky.engine_light_col_and_candela.w > 1e-3
+            && ship_sky.engine_light_pos_and_range.w > 1.0;
+
+        if rt_active || eclipse_active || local_occ_count > 0u || giant_star_soft > 0.001 || has_engine_hull_light {
             let N = pbr_input.N;
             let V = pbr_input.V;
 
@@ -606,108 +719,126 @@ fn fragment(
             let p_local = quat_rotate(inv_q, in.world_position.xyz);
             let geom_n_local = normalize(quat_rotate(inv_q, geom_n));
 
-            let sun_dir_ref = normalize(ship_sky.sun_dir_and_intensity.xyz);
-            let half_w = max(ship_sky.eclipse_params.x, 1.0);
-            let hull_max = max(ship_sky.eclipse_params.y, 0.001);
-            let d_sun = dot(in.world_position.xyz, ship_sky.eclipse_plane_and_offset.xyz)
-                + ship_sky.eclipse_plane_and_offset.w;
-            let ecl_scale = clamp(smoothstep(-half_w, half_w, d_sun) / hull_max, 0.0, 1.0);
+            if rt_active || eclipse_active || local_occ_count > 0u || giant_star_soft > 0.001 {
+                let sun_dir_ref = normalize(ship_sky.sun_dir_and_intensity.xyz);
+                let half_w = max(ship_sky.eclipse_params.x, 1.0);
+                let hull_max = max(ship_sky.eclipse_params.y, 0.001);
+                let d_sun = dot(in.world_position.xyz, ship_sky.eclipse_plane_and_offset.xyz)
+                    + ship_sky.eclipse_plane_and_offset.w;
+                let ecl_scale = clamp(smoothstep(-half_w, half_w, d_sun) / hull_max, 0.0, 1.0);
 
-            // Lazily initialized only for fragments where at least one directional light is occluded
-            var li_ready: bool = false;
-            var lighting_input: lighting::LightingInput;
+                // Lazily initialized only for fragments where at least one directional light is occluded
+                var li_ready: bool = false;
+                var lighting_input: lighting::LightingInput;
 
-            let n_dir_lights = view_bindings::lights.n_directional_lights;
-            for (var i: u32 = 0u; i < n_dir_lights; i = i + 1u) {
-                let light = &view_bindings::lights.directional_lights[i];
-                if (*light).skip != 0u {
-                    continue;
-                }
-                // Skip zero-illuminance directional lights (e.g. Cosmic Searchlight at rest) so we
-                // never trace wasted BVH rays against black lights.
-                let lc = (*light).color.rgb;
-                if max(lc.r, max(lc.g, lc.b)) <= 1e-4 {
-                    continue;
-                }
-                let L_world = (*light).direction_to_light.xyz;
-                let is_primary_star = dot(L_world, sun_dir_ref) > 0.85;
+                let n_dir_lights = view_bindings::lights.n_directional_lights;
+                for (var i: u32 = 0u; i < n_dir_lights; i = i + 1u) {
+                    let light = &view_bindings::lights.directional_lights[i];
+                    if (*light).skip != 0u {
+                        continue;
+                    }
+                    // Skip zero-illuminance directional lights (e.g. Cosmic Searchlight at rest) so we
+                    // never trace wasted BVH rays against black lights.
+                    let lc = (*light).color.rgb;
+                    if max(lc.r, max(lc.g, lc.b)) <= 1e-4 {
+                        continue;
+                    }
+                    let L_world = (*light).direction_to_light.xyz;
+                    let is_primary_star = dot(L_world, sun_dir_ref) > 0.85;
 
-                // Soft extended-disk hemisphere wrap when hovering right above a giant star
-                // (e.g. Sol filling 48 deg of the sky): illuminates grazing/parallel hull plates
-                // steadily from the star's wide limb so rolling never snaps light on/off.
-                if is_primary_star && giant_star_soft > 0.001 {
-                    let wrap_ndotl = clamp((dot(N, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
-                    let wrap_geom = clamp((dot(geom_n, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
-                    let wrap_diff = pbr_input.material.base_color.rgb
-                        * (1.0 - pbr_input.material.metallic * 0.65)
-                        * lc
-                        * view_bindings::view.exposure
-                        * (0.14 * giant_star_soft * wrap_ndotl * wrap_geom);
-                    out.color = vec4<f32>(out.color.rgb + wrap_diff, out.color.a);
-                }
+                    // Soft extended-disk hemisphere wrap when hovering right above a giant star
+                    // (e.g. Sol filling 48 deg of the sky): illuminates grazing/parallel hull plates
+                    // steadily from the star's wide limb so rolling never snaps light on/off.
+                    if is_primary_star && giant_star_soft > 0.001 {
+                        let wrap_ndotl = clamp((dot(N, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
+                        let wrap_geom = clamp((dot(geom_n, L_world) + star_sin_r) / (1.0 + star_sin_r), 0.0, 1.0);
+                        let wrap_diff = pbr_input.material.base_color.rgb
+                            * (1.0 - pbr_input.material.metallic * 0.65)
+                            * lc
+                            * view_bindings::view.exposure
+                            * (0.14 * giant_star_soft * wrap_ndotl * wrap_geom);
+                        out.color = vec4<f32>(out.color.rgb + wrap_diff, out.color.a);
+                    }
 
-                if dot(N, L_world) <= 0.0 {
-                    continue;
-                }
+                    if dot(N, L_world) <= 0.0 {
+                        continue;
+                    }
 
-                var rt_vis: f32 = 1.0;
-                if rt_active {
-                    let l_local = normalize(quat_rotate(inv_q, L_world));
-                    let star_soft = select(0.0, giant_star_soft, is_primary_star);
-                    rt_vis = trace_ship_shadow_visibility(p_local, geom_n_local, l_local, star_soft);
-                }
+                    var rt_vis: f32 = 1.0;
+                    if rt_active {
+                        let l_local = normalize(quat_rotate(inv_q, L_world));
+                        let star_soft = select(0.0, giant_star_soft, is_primary_star);
+                        rt_vis = trace_ship_shadow_visibility(p_local, geom_n_local, l_local, star_soft);
+                    }
 
-                var ecl_vis: f32 = 1.0;
-                if eclipse_active && is_primary_star {
-                    ecl_vis = ecl_scale;
-                }
+                    var ecl_vis: f32 = 1.0;
+                    if eclipse_active && is_primary_star {
+                        ecl_vis = ecl_scale;
+                    }
 
-                var local_vis: f32 = 1.0;
-                if local_occ_count > 0u && rt_vis > 0.001 && ecl_vis > 0.001 {
-                    if trace_local_occluders_any_hit(in.world_position.xyz, L_world, local_occ_count) {
-                        local_vis = 0.0;
+                    var local_vis: f32 = 1.0;
+                    if local_occ_count > 0u && rt_vis > 0.001 && ecl_vis > 0.001 {
+                        if trace_local_occluders_any_hit(in.world_position.xyz, L_world, local_occ_count) {
+                            local_vis = 0.0;
+                        }
+                    }
+
+                    let total_vis = rt_vis * ecl_vis * local_vis;
+                    if total_vis < 0.999 {
+                        if !li_ready {
+                            let NdotV = max(dot(N, V), 0.0001);
+                            let R = reflect(-V, N);
+                            let perceptual_roughness = pbr_input.material.perceptual_roughness;
+                            let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
+                            let diffuse_color = calculate_diffuse_color(
+                                pbr_input.material.base_color.rgb,
+                                pbr_input.material.metallic,
+                                0.0,
+                                0.0,
+                            );
+                            let F0 = calculate_F0(
+                                pbr_input.material.base_color.rgb,
+                                pbr_input.material.metallic,
+                                pbr_input.material.reflectance,
+                            );
+                            let F_ab = lighting::F_AB(perceptual_roughness, NdotV);
+
+                            lighting_input.layers[LAYER_BASE].NdotV = NdotV;
+                            lighting_input.layers[LAYER_BASE].N = N;
+                            lighting_input.layers[LAYER_BASE].R = R;
+                            lighting_input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
+                            lighting_input.layers[LAYER_BASE].roughness = roughness;
+                            lighting_input.P = pbr_input.world_position.xyz;
+                            lighting_input.V = V;
+                            lighting_input.diffuse_color = diffuse_color;
+                            lighting_input.F0_ = F0;
+                            lighting_input.F_ab = F_ab;
+                            li_ready = true;
+                        }
+                        let dl = lighting::directional_light(i, &lighting_input)
+                            * view_bindings::view.exposure;
+                        out.color = vec4<f32>(
+                            max(out.color.rgb - dl * (1.0 - total_vis), vec3<f32>(0.0)),
+                            out.color.a,
+                        );
                     }
                 }
+            }
 
-                let total_vis = rt_vis * ecl_vis * local_vis;
-                if total_vis < 0.999 {
-                    if !li_ready {
-                        let NdotV = max(dot(N, V), 0.0001);
-                        let R = reflect(-V, N);
-                        let perceptual_roughness = pbr_input.material.perceptual_roughness;
-                        let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
-                        let diffuse_color = calculate_diffuse_color(
-                            pbr_input.material.base_color.rgb,
-                            pbr_input.material.metallic,
-                            0.0,
-                            0.0,
-                        );
-                        let F0 = calculate_F0(
-                            pbr_input.material.base_color.rgb,
-                            pbr_input.material.metallic,
-                            pbr_input.material.reflectance,
-                        );
-                        let F_ab = lighting::F_AB(perceptual_roughness, NdotV);
-
-                        lighting_input.layers[LAYER_BASE].NdotV = NdotV;
-                        lighting_input.layers[LAYER_BASE].N = N;
-                        lighting_input.layers[LAYER_BASE].R = R;
-                        lighting_input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
-                        lighting_input.layers[LAYER_BASE].roughness = roughness;
-                        lighting_input.P = pbr_input.world_position.xyz;
-                        lighting_input.V = V;
-                        lighting_input.diffuse_color = diffuse_color;
-                        lighting_input.F0_ = F0;
-                        lighting_input.F_ab = F_ab;
-                        li_ready = true;
-                    }
-                    let dl = lighting::directional_light(i, &lighting_input)
-                        * view_bindings::view.exposure;
-                    out.color = vec4<f32>(
-                        max(out.color.rgb - dl * (1.0 - total_vis), vec3<f32>(0.0)),
-                        out.color.a,
-                    );
-                }
+            if has_engine_hull_light {
+                let n_local = normalize(quat_rotate(inv_q, N));
+                let v_local = normalize(quat_rotate(inv_q, V));
+                let eng_rgb = eval_ship_engine_hull_lighting(
+                    p_local,
+                    geom_n_local,
+                    n_local,
+                    v_local,
+                    pbr_input.material.base_color.rgb,
+                    pbr_input.material.metallic,
+                    pbr_input.material.perceptual_roughness,
+                    pbr_input.material.reflectance,
+                );
+                out.color = vec4<f32>(out.color.rgb + eng_rgb, out.color.a);
             }
         }
 

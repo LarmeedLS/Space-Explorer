@@ -1143,6 +1143,10 @@ mod ship_sky_material {
         pub inv_ship_rot: Vec4,
         /// x = active star angular radius `sin(R_star / dist)` (0..0.85), y = local occluder count (0..32)
         pub star_disk_and_local_occ: Vec4,
+        /// Symmetric main-engine firelight in ship-local meters: xyz = (+18.45, -3.125, active_z_m), w = hull range (m)
+        pub engine_light_pos_and_range: Vec4,
+        /// Main-engine firelight color & power: rgb = linear hue, w = per-engine candela (lumens / 4pi)
+        pub engine_light_col_and_candela: Vec4,
     }
 
     /// Compact 48-byte analytical local shadow occluder in Corvette world space (meters):

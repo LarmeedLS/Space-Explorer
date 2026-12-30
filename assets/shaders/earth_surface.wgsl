@@ -9,6 +9,8 @@
     sphere_uv_and_grads,
     apply_retarded_spin_twist,
     eval_ship_spotlight_geom,
+    eval_single_engine_tube_light,
+    EngineTubeSample,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
     apply_wigner_quat,
@@ -70,6 +72,11 @@ struct EarthSurfaceUniformData {
     body_beta_and_gamma: vec4<f32>,
     // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
     center_delta_and_pole: vec4<f32>,
+    // Ship main-engine twin line-segment firelights
+    engine_light_pos_inv_range_sq: vec4<f32>,
+    engine_light_axis_and_len: vec4<f32>,
+    engine_light_right_and_sep: vec4<f32>,
+    engine_light_power_and_pad: vec4<f32>,
 }
 
 struct EarthFragOut {
@@ -118,6 +125,21 @@ fn finish_spotlight_lit(
         spec = pow(max(dot(N, H), 0.0), 40.0) * ocean_mask * 0.35;
     }
     return irradiance * (albedo * ndotl + vec3<f32>(spec) * ndotl);
+}
+
+fn finish_engine_earth_lit(
+    albedo: vec3<f32>,
+    ocean_mask: f32,
+    eng: EngineTubeSample,
+) -> vec3<f32> {
+    // Balanced firelight across matte terrain and night oceans: gentle lower-troposphere scatter
+    // lifts dark forests & water evenly, with a whisper-subtle per-tap water shimmer along the
+    // flame line (zero protruding single-point specular bump following the camera).
+    let atmo_floor = vec3<f32>(0.032, 0.034, 0.038);
+    let ocean_spray = vec3<f32>(0.022, 0.028, 0.036) * ocean_mask;
+    let surf_resp = albedo + atmo_floor + ocean_spray;
+    let ocean_glint = eng.spec_irr * (0.005 * ocean_mask);
+    return eng.geom.rgb * surf_resp + ocean_glint;
 }
 
 fn perturb_normal(N: vec3<f32>, north_axis_raw: vec3<f32>, map_xy: vec2<f32>) -> vec3<f32> {
@@ -234,8 +256,15 @@ fn fragment(
     // Evaluate cheap spotlight cone/range geometry BEFORE cloud shadow & expensive D^2 spectral math
     let has_bow = dot(earth.bow_spot_power_cos_inner.rgb, earth.bow_spot_power_cos_inner.rgb) > 1e-8;
     let has_belly = dot(earth.belly_spot_power_cos_inner.rgb, earth.belly_spot_power_cos_inner.rgb) > 1e-8;
+    let has_engine = dot(earth.engine_light_power_and_pad.rgb, earth.engine_light_power_and_pad.rgb) > 1e-8;
     var bow_geom = vec4<f32>(0.0);
     var belly_geom = vec4<f32>(0.0);
+    var eng_l: EngineTubeSample;
+    eng_l.geom = vec4<f32>(0.0);
+    eng_l.spec_irr = vec3<f32>(0.0);
+    var eng_r: EngineTubeSample;
+    eng_r.geom = vec4<f32>(0.0);
+    eng_r.spec_irr = vec3<f32>(0.0);
     if has_bow {
         bow_geom = eval_ship_spotlight_geom(
             P, N_surf,
@@ -254,8 +283,21 @@ fn fragment(
             2800.0,
         );
     }
+    if has_engine {
+        let eng_mid = earth.engine_light_pos_inv_range_sq.xyz;
+        let eng_inv_r2 = earth.engine_light_pos_inv_range_sq.w;
+        let eng_dir = earth.engine_light_axis_and_len.xyz;
+        let eng_len = earth.engine_light_axis_and_len.w;
+        let eng_off = earth.engine_light_right_and_sep.xyz * earth.engine_light_right_and_sep.w;
+        let eng_pow = earth.engine_light_power_and_pad.rgb;
+        eng_l = eval_single_engine_tube_light(P, N_surf, V, eng_mid - eng_off, eng_dir, eng_len, eng_inv_r2, eng_pow, 2800.0, 160.0);
+        eng_r = eval_single_engine_tube_light(P, N_surf, V, eng_mid + eng_off, eng_dir, eng_len, eng_inv_r2, eng_pow, 2800.0, 160.0);
+    }
     let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
     let belly_active = belly_geom.w > 0.0 && max(belly_geom.r, max(belly_geom.g, belly_geom.b)) > 1e-6;
+    let eng_l_active = eng_l.geom.w > 0.0 && max(eng_l.geom.r, max(eng_l.geom.g, eng_l.geom.b)) > 1e-6;
+    let eng_r_active = eng_r.geom.w > 0.0 && max(eng_r.geom.r, max(eng_r.geom.g, eng_r.geom.b)) > 1e-6;
+    let engine_active = eng_l_active || eng_r_active;
 
     // Spectral Doppler on reflected planetary surface albedo & (when needed) white sunlight
     let day_albedo_shifted = spectral_reflected_sunlight_rgb(day_albedo, d_pixel);
@@ -356,10 +398,11 @@ fn fragment(
             * white_doppler;
     }
 
-    // 8. Ship Bow & Belly Floodlights with exact round-trip double-Doppler (D^2) — spectral math ONLY inside cone.
+    // 8. Ship Bow, Belly & Main-Engine Lights with exact round-trip double-Doppler (D^2)
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
-    if bow_active || belly_active {
+    var engine_lit = vec3<f32>(0.0);
+    if bow_active || belly_active || engine_active {
         let d_spot = d_pixel * d_pixel;
         let spot_albedo = spectral_reflected_sunlight_rgb(day_albedo, d_spot);
         if bow_active {
@@ -383,9 +426,15 @@ fn fragment(
                 belly_geom,
             );
         }
+        if eng_l_active {
+            engine_lit += finish_engine_earth_lit(spot_albedo, ocean_mask, eng_l);
+        }
+        if eng_r_active {
+            engine_lit += finish_engine_earth_lit(spot_albedo, ocean_mask, eng_r);
+        }
     }
 
-    let final_rgb = day_contrib + city_contrib + bow_lit + belly_lit + thermal_pixel;
+    let final_rgb = day_contrib + city_contrib + bow_lit + belly_lit + engine_lit + thermal_pixel;
 
     // 9. Write exact Reversed-Z depth along the observed camera ray so Luna, Station Alpha,
     // clouds, and atmosphere occlude pixel-accurately against Terra at every speed & altitude

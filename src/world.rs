@@ -6,8 +6,10 @@ use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::view::{NoFrustumCulling, RenderLayers};
 use crate::coords::UniversalPosition;
 use crate::flight::{
-    EngineBayLight, EngineSlat, RcsHullLight, RcsNozzleEmitter, RcsParticleCloud, RcsPlumeMaterial,
-    RcsPlumeUniformData, Shuttle, SimulationPause,
+    EngineBayLight, EnginePlume, EngineSlat, GpuDetachedPlume, MainEnginePlumeMaterial,
+    MainEnginePlumeUniformData,
+    RcsHullLight, RcsNozzleEmitter, RcsParticleCloud, RcsPlumeMaterial, RcsPlumeUniformData,
+    Shuttle, SimulationPause,
 };
 use crate::relativity::RelativisticState;
 
@@ -460,9 +462,10 @@ pub fn ship_flashlight_update_system(
 pub fn spawn_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    (mut materials, mut rcs_materials): (
+    (mut materials, mut rcs_materials, mut main_plume_materials): (
         ResMut<Assets<StandardMaterial>>,
         ResMut<Assets<RcsPlumeMaterial>>,
+        ResMut<Assets<MainEnginePlumeMaterial>>,
     ),
     mut unified_flat_materials: ResMut<Assets<crate::stars::UnifiedSkyFlatMaterial>>,
     mut unified_curved_materials: ResMut<Assets<crate::stars::UnifiedSkyCurvedMaterial>>,
@@ -521,12 +524,37 @@ pub fn spawn_world(
         Transform::from_xyz(0.0, 0.0, -150.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
+    // 1b. Initialize placeholder GPU storage buffers for the Corvette's software-BVH shadow &
+    //     plume-occlusion pass. Populated in-place once the background BVH builder finishes.
+    let ship_bvh_nodes = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![crate::bvh::GpuBvhNode {
+            aabb_min: Vec3::ZERO,
+            left_first: 1,
+            aabb_max: Vec3::ZERO,
+            tri_count: 0,
+        }]),
+    );
+    let ship_bvh_tris = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuShadowTriangle::default(),
+        ]),
+    );
+    let local_occluders_handle = storage_buffers.add(
+        bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::lighting::GpuLocalShadowOccluder::default(),
+        ]),
+    );
+
     // 2. Spawn the Player's Space Shuttle with Universal Coordinates
     spawn_shuttle(
         &mut commands,
         &mut meshes,
         &mut materials,
         &mut rcs_materials,
+        &mut main_plume_materials,
+        &mut storage_buffers,
+        ship_bvh_nodes.clone(),
+        ship_bvh_tris.clone(),
         &asset_server,
         loading_tracker.as_deref_mut(),
         j2000_days,
@@ -546,26 +574,6 @@ pub fn spawn_world(
         &planck_lut,
     );
 
-    // 3b. Initialize placeholder GPU storage buffers for the Corvette's software-BVH shadow pass.
-    //     Populated in-place once the background BVH builder finishes (~0.4 s during startup load).
-    let ship_bvh_nodes = storage_buffers.add(
-        bevy::render::storage::ShaderStorageBuffer::from(vec![crate::bvh::GpuBvhNode {
-            aabb_min: Vec3::ZERO,
-            left_first: 1,
-            aabb_max: Vec3::ZERO,
-            tri_count: 0,
-        }]),
-    );
-    let ship_bvh_tris = storage_buffers.add(
-        bevy::render::storage::ShaderStorageBuffer::from(vec![
-            crate::bvh::GpuShadowTriangle::default(),
-        ]),
-    );
-    let local_occluders_handle = storage_buffers.add(
-        bevy::render::storage::ShaderStorageBuffer::from(vec![
-            crate::lighting::GpuLocalShadowOccluder::default(),
-        ]),
-    );
     commands.insert_resource(ShipShadowBvhGpu {
         nodes_handle: ship_bvh_nodes,
         tris_handle: ship_bvh_tris,
@@ -811,6 +819,10 @@ fn spawn_shuttle(
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
     rcs_materials: &mut ResMut<Assets<RcsPlumeMaterial>>,
+    main_plume_materials: &mut ResMut<Assets<MainEnginePlumeMaterial>>,
+    storage_buffers: &mut ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>,
+    ship_bvh_nodes: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    ship_bvh_tris: Handle<bevy::render::storage::ShaderStorageBuffer>,
     asset_server: &Res<AssetServer>,
     mut loading_tracker: Option<&mut crate::ui::StartupLoadingTracker>,
     j2000_days: f64,
@@ -879,7 +891,45 @@ fn spawn_shuttle(
             ENGINE_SLAT_SIZE.z,
         ));
 
-        // 2. LEFT ENGINE (4 Glowing Rectangular Slats)
+        // Shared unit-cube volume mesh and per-engine ray-marched volumetric fire materials
+        // (separate handles allow exact per-engine ground-plane heights when banked near a surface)
+        let main_plume_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let shared_ghosts_buf = storage_buffers.add(
+            bevy::render::storage::ShaderStorageBuffer::from(vec![GpuDetachedPlume::default()]),
+        );
+        let initial_plume_mat = MainEnginePlumeMaterial {
+            uniform_data: MainEnginePlumeUniformData {
+                color_and_strength: Vec4::new(
+                    1.0,
+                    0.48,
+                    0.10,
+                    crate::flight::MAIN_PLUME_STRENGTH_IDLE,
+                ),
+                core_and_time: Vec4::new(1.0, 0.82, 0.68, 0.0),
+                throttle_and_dims: Vec4::new(
+                    0.0,
+                    crate::flight::MAIN_PLUME_BOX_WIDTH,
+                    crate::flight::MAIN_PLUME_BOX_HEIGHT,
+                    crate::flight::MAIN_PLUME_LEN_IDLE,
+                ),
+                bend_and_visor: Vec4::new(0.0, 0.0, 1.0, 0.0),
+                ground_plane: Vec4::new(0.0, 0.0, 0.0, 1.0e6),
+                active_and_meta: Vec4::new(
+                    crate::flight::MAIN_PLUME_LEN_IDLE,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                engine_origin_and_wash: Vec4::new(-18.45, -3.125, 80.08, 0.0),
+            },
+            ghosts: shared_ghosts_buf,
+            ship_bvh_nodes,
+            ship_bvh_tris,
+        };
+        let main_plume_mat_l = main_plume_materials.add(initial_plume_mat.clone());
+        let main_plume_mat_r = main_plume_materials.add(initial_plume_mat);
+
+        // 2. LEFT ENGINE (4 Glowing Rectangular Slats + Volumetric 3D Fire Plume + Hot Stern Lights)
         for &[x, y, z] in &LEFT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
@@ -890,22 +940,42 @@ fn spawn_shuttle(
                 Transform::from_xyz(x, y, z),
             ));
         }
-
-        // Left Engine Bay Lighting (Ambient plasma illumination on hull & nearby landing surface)
         parent.spawn((
-            EngineBayLight { base_intensity: 28_000.0 },
-            RenderLayers::from_layers(&[0, 1]),
+            EnginePlume {
+                center_x: -18.45,
+                center_y: -3.125,
+                nozzle_z: 80.08,
+            },
+            NotShadowCaster,
+            NoFrustumCulling,
+            RenderLayers::layer(1),
+            Mesh3d(main_plume_mesh.clone()),
+            MeshMaterial3d(main_plume_mat_l),
+            Transform::from_xyz(-18.45, -3.125, 80.08 + crate::flight::MAIN_PLUME_LEN_IDLE * 0.5)
+                .with_scale(Vec3::new(
+                    crate::flight::MAIN_PLUME_BOX_WIDTH,
+                    crate::flight::MAIN_PLUME_BOX_HEIGHT,
+                    crate::flight::MAIN_PLUME_LEN_IDLE,
+                )),
+        ));
+
+        // Left Engine Aft Plume Light (Layer 0 only: illuminates nearby Station Alpha & asteroids;
+        // ship hull reflections are evaluated with exact Corvette BVH shadowing in ship_sky_ibl.wgsl
+        // and planetary surfaces receive MainEngineLightState in their ray-traced shaders)
+        parent.spawn((
+            EngineBayLight { base_intensity: 24_000_000.0 },
+            RenderLayers::layer(0),
             PointLight {
-                color: Color::srgb(1.0, 0.55, 0.15),
-                intensity: 4_200.0,
-                range: 40.0,
+                color: Color::srgb(1.0, 0.52, 0.12),
+                intensity: 1_920_000.0,
+                range: 180.0,
                 shadows_enabled: false,
                 ..default()
             },
-            Transform::from_xyz(-18.45, -3.1, 79.2),
+            Transform::from_xyz(-18.45, -3.125, 82.5),
         ));
 
-        // 3. RIGHT ENGINE (4 Glowing Rectangular Slats)
+        // 3. RIGHT ENGINE (4 Glowing Rectangular Slats + Volumetric 3D Fire Plume + Hot Stern Lights)
         for &[x, y, z] in &RIGHT_ENGINE_SLAT_POSITIONS {
             parent.spawn((
                 EngineSlat,
@@ -916,19 +986,37 @@ fn spawn_shuttle(
                 Transform::from_xyz(x, y, z),
             ));
         }
-
-        // Right Engine Bay Lighting (Ambient plasma illumination on hull & nearby landing surface)
         parent.spawn((
-            EngineBayLight { base_intensity: 28_000.0 },
-            RenderLayers::from_layers(&[0, 1]),
+            EnginePlume {
+                center_x: 18.45,
+                center_y: -3.125,
+                nozzle_z: 80.08,
+            },
+            NotShadowCaster,
+            NoFrustumCulling,
+            RenderLayers::layer(1),
+            Mesh3d(main_plume_mesh),
+            MeshMaterial3d(main_plume_mat_r),
+            Transform::from_xyz(18.45, -3.125, 80.08 + crate::flight::MAIN_PLUME_LEN_IDLE * 0.5)
+                .with_scale(Vec3::new(
+                    crate::flight::MAIN_PLUME_BOX_WIDTH,
+                    crate::flight::MAIN_PLUME_BOX_HEIGHT,
+                    crate::flight::MAIN_PLUME_LEN_IDLE,
+                )),
+        ));
+
+        // Right Engine Aft Plume Light (Layer 0 only: illuminates nearby Station Alpha & asteroids)
+        parent.spawn((
+            EngineBayLight { base_intensity: 24_000_000.0 },
+            RenderLayers::layer(0),
             PointLight {
-                color: Color::srgb(1.0, 0.55, 0.15),
-                intensity: 4_200.0,
-                range: 40.0,
+                color: Color::srgb(1.0, 0.52, 0.12),
+                intensity: 1_920_000.0,
+                range: 180.0,
                 shadows_enabled: false,
                 ..default()
             },
-            Transform::from_xyz(18.45, -3.1, 79.2),
+            Transform::from_xyz(18.45, -3.125, 82.5),
         ));
 
         // 4. BOW FLOODLIGHTS / SEARCHLIGHTS + VISIBLE LED LAMPS (Toggled via [B])
@@ -1559,6 +1647,7 @@ pub struct SunLightAuxRes<'w, 's> {
     pub lensing_state: Option<Res<'w, crate::stars::StarCatalogLensingState>>,
     pub shadow_settings: Option<Res<'w, ShipShadowSettings>>,
     pub ship_bvh_gpu: Option<Res<'w, ShipShadowBvhGpu>>,
+    pub engine_light: Option<Res<'w, crate::flight::MainEngineLightState>>,
     pub storage_buffers: Option<ResMut<'w, Assets<bevy::render::storage::ShaderStorageBuffer>>>,
     pub station_anchor: Query<
         'w,
@@ -2321,6 +2410,23 @@ pub fn sun_light_tracking_system(
                     0.0,
                     0.0,
                 ),
+                engine_light_pos_and_range: aux
+                    .engine_light
+                    .as_deref()
+                    .map(|e| Vec4::new(18.45, -3.125, e.active_z_m, 120.0))
+                    .unwrap_or(Vec4::ZERO),
+                engine_light_col_and_candela: aux
+                    .engine_light
+                    .as_deref()
+                    .map(|e| {
+                        Vec4::new(
+                            e.linear_color.x,
+                            e.linear_color.y,
+                            e.linear_color.z,
+                            e.per_engine_lumens / (4.0 * std::f32::consts::PI),
+                        )
+                    })
+                    .unwrap_or(Vec4::ZERO),
             };
             let any_changed = sky_mats
                 .iter()

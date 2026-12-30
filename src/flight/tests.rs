@@ -8630,3 +8630,350 @@ fn test_rcs_plumes_system_animates_and_hides_when_idle() {
         "Bow Diagonal Louver must stay off during pure pitch"
     );
 }
+
+#[test]
+fn test_main_engine_spectral_color_continuous_and_plumes_scale_with_throttle() {
+    // 1. Verify smooth C0 continuity across 1,000 samples of beta in [0, 0.9999] (zero sudden snap
+    //    between magenta and the hottest blackbody radiation color).
+    let mut prev = main_engine_spectral_color(0.0);
+    for i in 1..=1000 {
+        let beta = (i as f64) * 0.0009999;
+        let cur = main_engine_spectral_color(beta);
+        let jump = (cur - prev).length();
+        assert!(
+            jump < 0.03,
+            "Main engine spectral color must transition smoothly without snapping at beta={beta:.4} (jump={jump:.4})"
+        );
+        prev = cur;
+    }
+
+    // Endpoint at ultra-relativistic beta must match hottest blackbody radiation (T = 200,000 K)
+    let bb_hot = crate::relativity::blackbody_temperature_to_linear_rgb(200_000.0);
+    let end_col = main_engine_spectral_color(0.999);
+    assert!(
+        (end_col - Vec3::new(bb_hot.red, bb_hot.green, bb_hot.blue)).length() < 1e-3,
+        "Final relativistic engine color must match hottest blackbody radiation ({bb_hot:?}), got {end_col:?}"
+    );
+
+    // 2. Verify update_engine_plumes scales volumetric plume length, HDR strength, and stern lights
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig::default());
+    app.insert_resource(Assets::<StandardMaterial>::default());
+    app.insert_resource(Assets::<MainEnginePlumeMaterial>::default());
+    app.insert_resource(Assets::<bevy::render::storage::ShaderStorageBuffer>::default());
+    app.insert_resource(MainEngineLightState::default());
+
+    let slat_mat = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let ghosts_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            GpuDetachedPlume::default(),
+        ]));
+    let bvh_nodes_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuBvhNode {
+                aabb_min: Vec3::ZERO,
+                left_first: 1,
+                aabb_max: Vec3::ZERO,
+                tri_count: 0,
+            },
+        ]));
+    let bvh_tris_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuShadowTriangle::default(),
+        ]));
+    let plume_mat = app
+        .world_mut()
+        .resource_mut::<Assets<MainEnginePlumeMaterial>>()
+        .add(MainEnginePlumeMaterial {
+            uniform_data: MainEnginePlumeUniformData::default(),
+            ghosts: ghosts_buf,
+            ship_bvh_nodes: bvh_nodes_buf,
+            ship_bvh_tris: bvh_tris_buf,
+        });
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((Shuttle::default(), RelativisticState::default()))
+        .id();
+    let plume_ent = app
+        .world_mut()
+        .spawn((
+            EnginePlume {
+                center_x: -18.45,
+                center_y: -3.125,
+                nozzle_z: 80.08,
+            },
+            MeshMaterial3d(plume_mat.clone()),
+            Transform::IDENTITY,
+        ))
+        .id();
+    app.world_mut().spawn((EngineSlat, MeshMaterial3d(slat_mat)));
+    let light_ent = app
+        .world_mut()
+        .spawn((EngineBayLight { base_intensity: 24_000_000.0 }, PointLight::default()))
+        .id();
+
+    app.add_systems(Update, update_engine_plumes);
+
+    // Idle
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(50));
+    app.update();
+    let idle_len = app.world().get::<Transform>(plume_ent).unwrap().scale.z;
+    let idle_light = app.world().get::<PointLight>(light_ent).unwrap().intensity;
+    let idle_state = *app.world().resource::<MainEngineLightState>();
+
+    // Standard thrust
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 1.0;
+        s.boost_active = false;
+    }
+    for _ in 0..20 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+    let thrust_len = app.world().get::<Transform>(plume_ent).unwrap().scale.z;
+    let thrust_light = app.world().get::<PointLight>(light_ent).unwrap().intensity;
+    let thrust_state = *app.world().resource::<MainEngineLightState>();
+    assert!(thrust_len > idle_len * 3.0, "Thrust plume must grow substantially longer than idle");
+    assert!(thrust_light > idle_light * 8.0, "Thrust engine light must brighten strongly over idle");
+    assert!(thrust_state.active_z_m > idle_state.active_z_m + 5.0, "Thrust flame light center must shift aft");
+    assert!(thrust_state.world_range_m > idle_state.world_range_m * 1.8, "Thrust world reach must expand");
+
+    // Full afterburner boost
+    app.world_mut()
+        .get_mut::<Shuttle>(shuttle_ent)
+        .unwrap()
+        .boost_active = true;
+    for _ in 0..20 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+    let boost_len = app.world().get::<Transform>(plume_ent).unwrap().scale.z;
+    let boost_light = app.world().get::<PointLight>(light_ent).unwrap().intensity;
+    let boost_state = *app.world().resource::<MainEngineLightState>();
+    assert!(boost_len > thrust_len * 1.6, "Boost plume must roar much longer than standard thrust");
+    assert!(boost_light > thrust_light * 1.8, "Boost engine light must intensify strongly");
+    assert!(boost_state.world_range_m > thrust_state.world_range_m * 1.4, "Boost planetary light reach must expand");
+    assert!(boost_state.per_engine_lumens > thrust_state.per_engine_lumens * 1.8, "Boost lumens must climb");
+}
+
+#[test]
+fn test_main_engine_burnout_spam_independent_and_slowmo_flow_continuous() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig {
+        time_scale: 0.1,
+        ..Default::default()
+    });
+    app.insert_resource(Assets::<StandardMaterial>::default());
+    app.insert_resource(Assets::<MainEnginePlumeMaterial>::default());
+    app.insert_resource(Assets::<bevy::render::storage::ShaderStorageBuffer>::default());
+    app.insert_resource(MainEngineLightState::default());
+
+    let ghosts_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            GpuDetachedPlume::default(),
+        ]));
+    let bvh_nodes_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuBvhNode {
+                aabb_min: Vec3::ZERO,
+                left_first: 1,
+                aabb_max: Vec3::ZERO,
+                tri_count: 0,
+            },
+        ]));
+    let bvh_tris_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuShadowTriangle::default(),
+        ]));
+    let plume_mat = app
+        .world_mut()
+        .resource_mut::<Assets<MainEnginePlumeMaterial>>()
+        .add(MainEnginePlumeMaterial {
+            uniform_data: MainEnginePlumeUniformData::default(),
+            ghosts: ghosts_buf,
+            ship_bvh_nodes: bvh_nodes_buf,
+            ship_bvh_tris: bvh_tris_buf,
+        });
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState {
+                proper_time: 10.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.world_mut().spawn((
+        EnginePlume {
+            center_x: -18.45,
+            center_y: -3.125,
+            nozzle_z: 80.08,
+        },
+        MeshMaterial3d(plume_mat.clone()),
+        Transform::IDENTITY,
+    ));
+    app.add_systems(Update, update_engine_plumes);
+
+    let step = |app: &mut App| {
+        app.world_mut()
+            .get_mut::<RelativisticState>(shuttle_ent)
+            .unwrap()
+            .proper_time += 0.005;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+        app.world()
+            .resource::<Assets<MainEnginePlumeMaterial>>()
+            .get(&plume_mat)
+            .unwrap()
+            .uniform_data
+    };
+
+    // 1. Burn in 0.1x slow-mo: flow phase must advance slowly and monotonically (never spiking)
+    app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap().thruster_forward = 1.0;
+    let mut prev_phase = step(&mut app).core_and_time.w;
+    for _ in 0..40 {
+        let u = step(&mut app);
+        let d_phase = u.core_and_time.w - prev_phase;
+        assert!(
+            d_phase > 0.0 && d_phase < 0.20,
+            "Slow-mo flow phase step must stay proportional to 0.1x time_scale, got d_phase={d_phase}"
+        );
+        prev_phase = u.core_and_time.w;
+    }
+
+    // 2. Release thrust: blowdown plume stays attached (`back_m == 0`) while cooling rapidly (~0.15 s)
+    app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap().thruster_forward = 0.0;
+    let u_rel0 = step(&mut app);
+    assert!(u_rel0.active_and_meta.z >= 1.0, "Release must spawn cooling blowdown plume");
+    assert!(
+        (u_rel0.active_and_meta.x - MAIN_PLUME_LEN_IDLE).abs() < 0.01,
+        "Attached nozzle flame must immediately sit at exact 6.5 m idle length"
+    );
+    let u_rel1 = step(&mut app);
+    let d_phase_release = u_rel1.core_and_time.w - u_rel0.core_and_time.w;
+    assert!(
+        d_phase_release > 0.0 && d_phase_release < 0.20,
+        "Flow speed must stay continuous across thrust cutoff in slow-mo, got {d_phase_release}"
+    );
+    // Coasting for 0.35 s simulation time (70 ticks at 0.005 s sim dt) must cool blowdown completely out
+    for _ in 0..70 {
+        step(&mut app);
+    }
+    let u_cooled = app
+        .world()
+        .resource::<Assets<MainEnginePlumeMaterial>>()
+        .get(&plume_mat)
+        .unwrap()
+        .uniform_data;
+    assert_eq!(
+        u_cooled.active_and_meta.z, 0.0,
+        "Coasting blowdown plume must cool and disappear completely within ~0.35 s"
+    );
+
+    // 3. Rapid boost taps within the ~0.15 s cooldown window accumulate cleanly (> 4 live puffs)
+    for tap in 0..6 {
+        {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.thruster_forward = 1.0;
+            s.boost_active = true;
+        }
+        for _ in 0..3 {
+            step(&mut app);
+        }
+        if tap < 5 {
+            let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+            s.thruster_forward = 0.0;
+            s.boost_active = false;
+            step(&mut app);
+        }
+    }
+    let u_multi = app
+        .world()
+        .resource::<Assets<MainEnginePlumeMaterial>>()
+        .get(&plume_mat)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_multi.active_and_meta.z >= 4.0,
+        "Rapid boost taps within cooldown must accumulate independent cooling puffs, got {}",
+        u_multi.active_and_meta.z
+    );
+
+    // 4. Respawn (`proper_time` resets to 0.0): must clear ALL detached clouds AND reset active flame
+    app.world_mut()
+        .get_mut::<RelativisticState>(shuttle_ent)
+        .unwrap()
+        .proper_time = 0.0;
+    app.world_mut()
+        .resource_mut::<Time>()
+        .advance_by(std::time::Duration::from_millis(50));
+    app.update();
+    let u_respawn = app
+        .world()
+        .resource::<Assets<MainEnginePlumeMaterial>>()
+        .get(&plume_mat)
+        .unwrap()
+        .uniform_data;
+    assert_eq!(
+        u_respawn.active_and_meta.z, 0.0,
+        "Respawn must immediately clear all detached clouds"
+    );
+    assert!(
+        u_respawn.active_and_meta.x < 12.0,
+        "Respawn must reset active thrust spool cleanly even if Z is still held, got {}",
+        u_respawn.active_and_meta.x
+    );
+
+    // 5. Braking backward motion (`braking_active = true`, `rcs_linear.z = -1.0`) must ignite main engines
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 0.0;
+        s.boost_active = false;
+        s.braking_active = true;
+        s.rcs_linear = Vec3::new(0.0, 0.0, -1.0);
+    }
+    for _ in 0..30 {
+        step(&mut app);
+    }
+    let u_brake = app
+        .world()
+        .resource::<Assets<MainEnginePlumeMaterial>>()
+        .get(&plume_mat)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_brake.active_and_meta.x > MAIN_PLUME_LEN_IDLE * 3.0,
+        "Braking backward velocity must ignite main engine plumes, got active_len={}",
+        u_brake.active_and_meta.x
+    );
+}

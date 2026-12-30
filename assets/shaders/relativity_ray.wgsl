@@ -507,6 +507,125 @@ fn eval_ship_spotlight_geom(
     return vec4<f32>(irradiance, ndotl);
 }
 
+struct EngineTubeSample {
+    // rgb: per-tap diffuse irradiance * ndotl, a: weighted average ndotl (> 0 when active)
+    geom: vec4<f32>,
+    // rgb: per-tap Blinn-Phong specular irradiance * ndotl integrated along all 8 flame emitters
+    spec_irr: vec3<f32>,
+};
+
+// Smooth 8-point analytical line-segment light integral for one main engine flame (Left or Right).
+// Evaluates both diffuse and tight Blinn-Phong specular per tap across [nozzle .. nozzle + dir * s_max]
+// so illumination is C-infinity smooth everywhere with zero single-point camera-following bumps,
+// zero clamp-endpoint Mach bands, and zero separated blobs even during a 120 m burn near the ground.
+fn eval_single_engine_tube_light(
+    P: vec3<f32>,
+    N: vec3<f32>,
+    V: vec3<f32>,
+    nozzle: vec3<f32>,
+    exhaust_dir: vec3<f32>,
+    flame_len: f32,
+    inv_range_sq: f32,
+    power_rgb: vec3<f32>,
+    cal_div: f32,
+    spec_pow: f32,
+) -> EngineTubeSample {
+    var out: EngineTubeSample;
+    out.geom = vec4<f32>(0.0);
+    out.spec_irr = vec3<f32>(0.0);
+
+    // Smooth angle ramp so level landing/hover over curved terrain or crater slopes never hits a
+    // hard step discontinuity, while pitched/vertical takeoffs smoothly clamp at the stagnation dome.
+    let h_nozzle = dot(nozzle - P, N);
+    let dir_n = dot(exhaust_dir, N);
+    let imp_angle = smoothstep(-0.08, -0.38, dir_n);
+    var s_max = flame_len;
+    var impact_frac = 0.0;
+    if imp_angle > 0.0 && h_nozzle > 0.0 {
+        let dome_lift = mix(4.5, 11.5, clamp((flame_len - 5.0) / 55.0, 0.0, 1.0));
+        let s_ground = max((h_nozzle - dome_lift) / max(-dir_n, 0.08), 0.0);
+        s_max = mix(flame_len, min(flame_len, s_ground), imp_angle);
+        if s_ground < flame_len {
+            impact_frac = imp_angle * clamp(1.0 - s_ground / max(flame_len, 1.0), 0.0, 1.0);
+        }
+    }
+
+    let impact_boost = 1.0 + 1.15 * impact_frac;
+    let seg_len_boost = 1.0 + 0.55 * clamp(s_max / 50.0, 0.0, 1.6);
+
+    var acc_diff_w = 0.0;
+    var acc_spec_w = 0.0;
+    var acc_w = 0.0;
+
+    // 8 evenly spaced emitters along the glowing plasma column, normalized by weight sum
+    const N_TAPS: i32 = 8;
+    var weight_sum = 0.0;
+    for (var k: i32 = 0; k < N_TAPS; k = k + 1) {
+        let u = (f32(k) + 0.5) / f32(N_TAPS);
+        // Free-flight: smooth exponential brightness taper from blazing throat to fiery tail.
+        // Ground-impinging: emphasize the stagnation dome near u -> 1.0.
+        let free_w = exp(-u * 1.55);
+        let imp_w = 0.45 + 1.35 * u * u;
+        weight_sum += mix(free_w, imp_w, impact_frac);
+    }
+    let inv_weight_sum = 1.0 / max(weight_sum, 1e-4);
+
+    for (var k: i32 = 0; k < N_TAPS; k = k + 1) {
+        let u = (f32(k) + 0.5) / f32(N_TAPS);
+        let free_w = exp(-u * 1.55);
+        let imp_w = 0.45 + 1.35 * u * u;
+        let w_k = mix(free_w, imp_w, impact_frac) * inv_weight_sum;
+
+        let q = nozzle + exhaust_dir * (s_max * u);
+        let to_l = q - P;
+        let dist_sq = dot(to_l, to_l);
+        if dist_sq < 1e-4 {
+            continue;
+        }
+        let factor = dist_sq * inv_range_sq;
+        if factor >= 1.0 {
+            continue;
+        }
+        let L = to_l * inverseSqrt(dist_sq);
+        let ndotl = max(dot(N, L), 0.0);
+        if ndotl <= 0.0 {
+            continue;
+        }
+        let smooth_f = clamp(1.0 - factor * factor, 0.0, 1.0);
+        let atten = (smooth_f * smooth_f) / max(dist_sq, 24.0);
+        let contrib = w_k * atten * impact_boost * seg_len_boost;
+        let diff_k = contrib * ndotl;
+        acc_diff_w += diff_k;
+        acc_w += contrib;
+        if spec_pow > 0.0 {
+            let H = normalize(L + V);
+            let ndoth = max(dot(N, H), 0.0);
+            acc_spec_w += diff_k * pow(ndoth, spec_pow);
+        }
+    }
+
+    if acc_w > 1e-12 {
+        let avg_ndotl = acc_diff_w / acc_w;
+        out.geom = vec4<f32>((power_rgb * acc_diff_w) / cal_div, avg_ndotl);
+        out.spec_irr = (power_rgb * acc_spec_w) / cal_div;
+    }
+    return out;
+}
+
+// Per-tap regolith/icy planetary shading for an 8-sample main engine flame integral.
+fn finish_engine_regolith_lit(
+    albedo: vec3<f32>,
+    roughness: f32,
+    eng: EngineTubeSample,
+) -> vec3<f32> {
+    let reg_lift = min(
+        mix(1.0, pow(max(eng.geom.w, 0.04), -0.28), clamp((roughness - 0.50) * 1.5, 0.0, 0.65)),
+        2.2,
+    );
+    let spec_strength = mix(0.06, 0.01, roughness);
+    return eng.geom.rgb * (albedo * reg_lift) + eng.spec_irr * spec_strength;
+}
+
 // Ship spotlight test for volumetric atmospheric scattering (no surface normal `N`).
 // Returns linear display-calibrated irradiance RGB, or `vec3(0.0)` outside range/cone.
 fn eval_ship_spotlight_volume(

@@ -600,18 +600,23 @@ impl Default for Shuttle {
     }
 }
 
-/// Component for visual engine thruster plumes with customizable nozzle position and flame length
+/// Component for volumetric 3D main engine fire/plasma plume bounding volumes
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EnginePlume {
+    /// Center X of this engine housing in ship-local meters (`-18.45` Left, `+18.45` Right)
+    pub center_x: f32,
+    /// Center Y of the 4 horizontal emitter slats in ship-local meters (`-3.125`)
+    pub center_y: f32,
+    /// Aft Z exit plane flush with the metal engine shroud lip in ship-local meters (`80.08`)
     pub nozzle_z: f32,
-    pub flame_length: f32,
 }
 
 impl Default for EnginePlume {
     fn default() -> Self {
         Self {
-            nozzle_z: 79.8,
-            flame_length: 35.0,
+            center_x: 0.0,
+            center_y: -3.125,
+            nozzle_z: 80.08,
         }
     }
 }
@@ -621,16 +626,190 @@ impl Default for EnginePlume {
 pub struct EngineSlat;
 
 // ==============================================================================
-// ENGINE SLATS LUMINOSITY CONFIGURATION (Emissive Intensity of the 8 Rectangles)
+// MAIN ENGINE VISUALS & LIGHTING CONFIGURATION (Federal Corvette - Dual Thrusters)
 // ==============================================================================
 pub const ENGINE_SLAT_LUM_IDLE: f32 = 4.0;     // Cruising / resting glow (no forward thrust)
-pub const ENGINE_SLAT_LUM_THRUST: f32 = 15.0;  // Standard forward burn (holding 'Z' key)
-pub const ENGINE_SLAT_LUM_BOOST: f32 = 30.0;   // Hyperdrive / afterburner boost (holding 'Shift' key)
+pub const ENGINE_SLAT_LUM_THRUST: f32 = 16.0;  // Standard forward burn (holding 'Z' key)
+pub const ENGINE_SLAT_LUM_BOOST: f32 = 32.0;   // Hyperdrive / afterburner boost (holding 'Shift' key)
 
-/// Marker component for the engine bay lighting
+pub const MAIN_PLUME_BOX_WIDTH: f32 = 18.5;    // Bounding volume width per engine (m)
+pub const MAIN_PLUME_BOX_HEIGHT: f32 = 10.2;   // Bounding volume height per engine (stays below rear tail wings)
+pub const MAIN_PLUME_LEN_IDLE: f32 = 6.5;      // Compact pilot fire licking behind nozzles at rest (m)
+pub const MAIN_PLUME_LEN_THRUST: f32 = 66.0;   // Long fiery burn plume (m)
+pub const MAIN_PLUME_LEN_BOOST: f32 = 120.0;   // Massive blazing afterburner plasma lance (m)
+
+pub const MAIN_PLUME_STRENGTH_IDLE: f32 = 0.42;
+pub const MAIN_PLUME_STRENGTH_THRUST: f32 = 4.4;
+pub const MAIN_PLUME_STRENGTH_BOOST: f32 = 8.2;
+
+#[allow(dead_code)]
+mod main_engine_plume_shader_types {
+    use bevy::prelude::*;
+    use bevy::render::render_resource::ShaderType;
+
+    /// Per-cloud GPU record for cooling engine blowdown plumes (staying attached on coasting
+    /// cutoff and briefly trailing aft if the ship accelerates again during the ~0.15 s cooldown).
+    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    pub struct GpuDetachedPlume {
+        /// x: trailing edge back_m (m, 0 while attached on coasting blowdown), y: tip front_m (m),
+        /// z: peak throttle at cutoff [0..1.8], w: HDR emissive strength with rapid exponential cooling
+        pub geom_and_power: Vec4,
+        /// x: smooth detachment pinch progress [0..1] (0 while attached -> 1 if left behind by boost),
+        /// y: thermal cooling color shift [0..1] (0 white-hot -> 1 deep cooling ember),
+        /// z: vacuum lateral expansion scale [1.0..1.8] as density drops, w: unused
+        pub style: Vec4,
+    }
+
+    /// GPU uniform data for the volumetric 3D main-engine fire/plasma raymarch shader
+    /// (`assets/shaders/main_engine_plume.wgsl`).
+    #[derive(ShaderType, Debug, Clone, Copy, Default)]
+    pub struct MainEnginePlumeUniformData {
+        /// rgb: linear relativistic flame color, a: active flame HDR emissive strength
+        pub color_and_strength: Vec4,
+        /// rgb: incandescent inner core tint, a: monotonically integrated 3D fire advection phase
+        pub core_and_time: Vec4,
+        /// x: active throttle [0..1.8], y: box width (m), z: box height (m), w: total box length (m)
+        pub throttle_and_dims: Vec4,
+        /// xy: inertial plume bend (m), z: canopy visor transmittance, w: ground-wash splash radius (m)
+        pub bend_and_visor: Vec4,
+        /// Nearest solid surface plane in plume-local meters: xyz = outward normal in ship-local space
+        /// (0,0,0 when far from any surface), w = height of nozzle exit above visual ground surface (m)
+        pub ground_plane: Vec4,
+        /// x: active attached flame length (m), y: monotonically integrated Mach shock phase (rad),
+        /// z: live detached cloud count in storage buffer, w: per-engine ground-wash HDR strength
+        pub active_and_meta: Vec4,
+        /// xyz: engine nozzle exit center in ship-local meters (for exact Corvette BVH2 hull occlusion),
+        /// w: ground-wash height scale [0..1]
+        pub engine_origin_and_wash: Vec4,
+    }
+}
+pub use main_engine_plume_shader_types::{GpuDetachedPlume, MainEnginePlumeUniformData};
+
+/// Custom Bevy Material rendering volumetric 3D ray-marched main-engine fire & plasma plumes
+/// (`assets/shaders/main_engine_plume.wgsl`).
+#[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
+pub struct MainEnginePlumeMaterial {
+    #[uniform(0)]
+    pub uniform_data: MainEnginePlumeUniformData,
+    #[storage(1, read_only)]
+    pub ghosts: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    #[storage(2, read_only)]
+    pub ship_bvh_nodes: Handle<bevy::render::storage::ShaderStorageBuffer>,
+    #[storage(3, read_only)]
+    pub ship_bvh_tris: Handle<bevy::render::storage::ShaderStorageBuffer>,
+}
+
+impl Material for MainEnginePlumeMaterial {
+    fn vertex_shader() -> bevy::render::render_resource::ShaderRef {
+        "shaders/main_engine_plume.wgsl".into()
+    }
+
+    fn fragment_shader() -> bevy::render::render_resource::ShaderRef {
+        "shaders/main_engine_plume.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Add
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialPipeline<Self>,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::render::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        // Disable face culling so the fragment shader selects front faces when the camera is
+        // outside the volume (preventing far faces behind planetary terrain from failing the
+        // hardware depth test and clipping above-ground jets) and back faces when inside.
+        descriptor.primitive.cull_mode = None;
+        // Premultiplied-alpha blending (Src=One, Dst=OneMinusSrcAlpha): outer diffuse flames emit
+        // with alpha=0 (pure additive over stars), while the dense incandescent core rises toward
+        // alpha=0.92 so blazing fire naturally hides the dark thruster bars behind it.
+        if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()) {
+            if let Some(target) = target {
+                target.blend = Some(bevy::render::render_resource::BlendState {
+                    color: bevy::render::render_resource::BlendComponent {
+                        src_factor: bevy::render::render_resource::BlendFactor::One,
+                        dst_factor: bevy::render::render_resource::BlendFactor::OneMinusSrcAlpha,
+                        operation: bevy::render::render_resource::BlendOperation::Add,
+                    },
+                    alpha: bevy::render::render_resource::BlendComponent {
+                        src_factor: bevy::render::render_resource::BlendFactor::One,
+                        dst_factor: bevy::render::render_resource::BlendFactor::OneMinusSrcAlpha,
+                        operation: bevy::render::render_resource::BlendOperation::Add,
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes the continuous, C1-smooth relativistic spectral RGB color for the main engines
+/// as ship velocity ratio `beta = v/c` climbs from `0` to `1`:
+/// - `0.00..0.20`: Warm amber/orange combustion flame
+/// - `0.20..0.58`: High-energy plasma cyan/azure
+/// - `0.58..0.84`: Relativistic antimatter violet/magenta
+/// - `0.84..0.99`: Smooth continuous blend into the exact hottest blackbody radiation color
+///   (`T -> 200,000 K` Rayleigh-Jeans electric blue-white, zero sudden snap)
+pub fn main_engine_spectral_color(beta: f64) -> Vec3 {
+    let smooth = |x: f32| {
+        let c = x.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let amber = Vec3::new(1.0, 0.48, 0.10);
+    let cyan = Vec3::new(0.08, 0.84, 1.0);
+    let magenta = Vec3::new(0.88, 0.18, 1.0);
+    let bb_hot = crate::relativity::blackbody_temperature_to_linear_rgb(200_000.0);
+    let hottest_bb = Vec3::new(bb_hot.red, bb_hot.green, bb_hot.blue);
+
+    let b = beta.clamp(0.0, 1.0) as f32;
+    if b < 0.20 {
+        amber
+    } else if b < 0.58 {
+        amber.lerp(cyan, smooth((b - 0.20) / 0.38))
+    } else if b < 0.84 {
+        cyan.lerp(magenta, smooth((b - 0.58) / 0.26))
+    } else {
+        magenta.lerp(hottest_bb, smooth((b - 0.84) / 0.15))
+    }
+}
+
+/// Marker component for the Layer-0 engine bay lights (illuminating nearby stations & asteroids)
 #[derive(Component, Debug, Clone, Copy)]
 pub struct EngineBayLight {
     pub base_intensity: f32,
+}
+
+/// Shared per-frame main engine firelight telemetry published by `update_engine_plumes` and
+/// consumed by:
+/// - `ship_sky_ibl.wgsl` (BVH-shadowed ship-hull illumination with zero hull light leaks)
+/// - `earth_surface.wgsl`, `planet_raytrace.wgsl`, and `bvh_mesh_raytrace.wgsl` (planet/moon
+///   terrain and ocean illumination when skimming or taking off near surfaces)
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct MainEngineLightState {
+    /// Active flame illumination center along +Z in ship-local meters (shifts aft as plume grows)
+    pub active_z_m: f32,
+    /// Current physical volumetric plume length in meters (6.5 idle .. 66 thrust .. 120 boost)
+    pub plume_len_m: f32,
+    /// Effective illumination reach in meters for planetary & orbital surfaces
+    pub world_range_m: f32,
+    /// Linear RGB firelight hue (follows continuous relativistic spectral progression)
+    pub linear_color: Vec3,
+    /// Per-engine luminous flux in lumens (already modulated by throttle, visor, and flicker)
+    pub per_engine_lumens: f32,
+}
+
+impl Default for MainEngineLightState {
+    fn default() -> Self {
+        Self {
+            active_z_m: 82.5,
+            plume_len_m: MAIN_PLUME_LEN_IDLE,
+            world_range_m: 180.0,
+            linear_color: Vec3::new(1.0, 0.52, 0.14),
+            per_engine_lumens: 0.0,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -3425,94 +3604,576 @@ pub fn shuttle_input_system(
     }
 }
 
+const LOW_TIER_MAX_DETACHED_CLOUDS: usize = 12;
+const MAX_DETACHED_CLOUD_DIST_M: f32 = 620.0;
+
+#[derive(Clone, Copy, Default)]
+struct DetachedPlumeCloud {
+    back_m: f32,
+    front_m: f32,
+    peak_thr: f32,
+    peak_str: f32,
+    fade: f32,
+    vel_z: f32,
+    age: f32,
+    cool_rate: f32,
+}
+
+#[derive(Default)]
+pub struct EnginePlumeAnimState {
+    active_throttle: f32,
+    was_thrusting: bool,
+    slat_heat: f32,
+    detached: Vec<DetachedPlumeCloud>,
+    smoothed_bend: Vec2,
+    anim_time: f32,
+    flow_phase: f32,
+    shock_phase: f32,
+    prev_proper_time: f64,
+    prev_velocity: bevy::math::DVec3,
+    has_prev_velocity: bool,
+    had_ghosts_last_frame: bool,
+}
+
 pub fn update_engine_plumes(
-    shuttle_query: Query<(&Shuttle, &RelativisticState)>,
+    time: Res<Time>,
+    shuttle_query: Query<(
+        &Shuttle,
+        &RelativisticState,
+        Option<&UniversalPosition>,
+        Option<&Transform>,
+    )>,
+    bodies_query: Query<
+        (
+            Entity,
+            &UniversalPosition,
+            &crate::celestial::CelestialBody,
+            Option<&crate::celestial::EllipsoidRadii>,
+            Option<&Transform>,
+        ),
+        (
+            Without<Shuttle>,
+            Without<EnginePlume>,
+            Without<EngineBayLight>,
+            Without<crate::celestial::PrimaryStar>,
+            Without<crate::raytrace::GravitatingCompactObject>,
+        ),
+    >,
     pause: Res<SimulationPause>,
-    mut plume_query: Query<(&EnginePlume, &mut Transform, &MeshMaterial3d<StandardMaterial>)>,
+    config: Option<Res<RelativisticConfig>>,
+    visor: Option<Res<crate::celestial::CanopyVisorState>>,
+    tex_quality: Option<Res<crate::celestial::TextureQualityConfig>>,
+    mut plume_query: Query<
+        (&EnginePlume, &mut Transform, &MeshMaterial3d<MainEnginePlumeMaterial>),
+        Without<Shuttle>,
+    >,
     slat_query: Query<&MeshMaterial3d<StandardMaterial>, With<EngineSlat>>,
-    mut light_query: Query<(&EngineBayLight, &mut PointLight)>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut light_query: Query<
+        (&EngineBayLight, &mut PointLight, Option<&mut Transform>),
+        (Without<EnginePlume>, Without<Shuttle>),
+    >,
+    mut std_materials: ResMut<Assets<StandardMaterial>>,
+    mut plume_materials: ResMut<Assets<MainEnginePlumeMaterial>>,
+    mut storage_buffers: Option<ResMut<Assets<bevy::render::storage::ShaderStorageBuffer>>>,
+    mut engine_light_state: Option<ResMut<MainEngineLightState>>,
+    mut anim: Local<EnginePlumeAnimState>,
 ) {
-    if pause.0 {
+    let Ok((shuttle, rel_state, shuttle_upos_opt, shuttle_tf_opt)) = shuttle_query.get_single() else {
         return;
+    };
+
+    // Cleanly reset active & detached plumes on ship respawn (`[Shift+R]` resets `proper_time` to 0)
+    if rel_state.proper_time + 1e-4 < anim.prev_proper_time {
+        anim.detached.clear();
+        anim.active_throttle = 0.0;
+        anim.was_thrusting = false;
+        anim.slat_heat = 0.0;
+        anim.smoothed_bend = Vec2::ZERO;
+        anim.has_prev_velocity = false;
+    }
+    anim.prev_proper_time = rel_state.proper_time;
+
+    let is_low_tier_gpu = tex_quality
+        .as_deref()
+        .map(|tq| {
+            !tq.is_discrete_gpu
+                || tq.detected_vram_gb.map(|v| v < 4.0).unwrap_or(false)
+                || tq.max_texture_dimension <= 2048
+        })
+        .unwrap_or(false);
+
+    let visor_dim = visor
+        .as_deref()
+        .map(|v| v.mode.transmittance().clamp(0.15, 1.0))
+        .unwrap_or(1.0);
+
+    // Fire the main engines not only on manual/autopilot forward thrust, but also whenever [X]
+    // retro-brake (or autopilot braking) is cancelling backward velocity (`rcs_linear.z < 0`).
+    let brake_fwd_thr = if shuttle.braking_active && shuttle.rcs_linear.z < -0.05 {
+        (-shuttle.rcs_linear.z).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let is_boosting = (shuttle.thruster_forward > 0.0 && shuttle.boost_active)
+        || (brake_fwd_thr > 0.65 && shuttle.current_proper_accel > 250.0);
+    let target_throttle = if is_boosting {
+        1.8
+    } else if shuttle.thruster_forward > 0.0 {
+        shuttle.thruster_forward.clamp(0.1, 1.0)
+    } else if brake_fwd_thr > 0.0 {
+        brake_fwd_thr.clamp(0.15, 1.0)
+    } else {
+        0.0
+    };
+
+    // Smoothly interpolate plume length, volumetric brightness, slat emissive, and light reach
+    let eval_thr_curve = |v: f32| -> (f32, f32, f32, f32, f32, f32) {
+        if v <= 1.0 {
+            let u = v.clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            (
+                MAIN_PLUME_LEN_IDLE + (MAIN_PLUME_LEN_THRUST - MAIN_PLUME_LEN_IDLE) * s,
+                MAIN_PLUME_STRENGTH_IDLE + (MAIN_PLUME_STRENGTH_THRUST - MAIN_PLUME_STRENGTH_IDLE) * s,
+                ENGINE_SLAT_LUM_IDLE + (ENGINE_SLAT_LUM_THRUST - ENGINE_SLAT_LUM_IDLE) * s,
+                0.08 + 0.92 * s,
+                82.2 + (89.5 - 82.2) * s,
+                220.0 + (650.0 - 220.0) * s,
+            )
+        } else {
+            let u = ((v - 1.0) / 0.8).clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            (
+                MAIN_PLUME_LEN_THRUST + (MAIN_PLUME_LEN_BOOST - MAIN_PLUME_LEN_THRUST) * s,
+                MAIN_PLUME_STRENGTH_THRUST + (MAIN_PLUME_STRENGTH_BOOST - MAIN_PLUME_STRENGTH_THRUST) * s,
+                ENGINE_SLAT_LUM_THRUST + (ENGINE_SLAT_LUM_BOOST - ENGINE_SLAT_LUM_THRUST) * s,
+                1.0 + 1.50 * s,
+                89.5 + (97.5 - 89.5) * s,
+                650.0 + (1_100.0 - 650.0) * s,
+            )
+        }
+    };
+
+    // Detect nearest solid planetary/lunar surface within 450 m BEFORE advancing cooling clouds
+    // so ground-impact transit delay ("raindrops still falling to the ground after cutoff") can
+    // keep the splash alive until the final exhaust finishes traveling to the surface.
+    let mut nearest_ground: Option<(Vec3, f32)> = None; // (n_local, visual_alt_m)
+    if let (Some(shuttle_upos), Some(shuttle_tf)) = (shuttle_upos_opt, shuttle_tf_opt) {
+        let inv_ship_rot = shuttle_tf.rotation.inverse();
+        let mut best_alt = 450.0_f64;
+        for (body_ent, body_upos, body, ellipsoid_opt, body_tf_opt) in bodies_query.iter() {
+            if body.physical_radius < 500.0 {
+                continue;
+            }
+            let rel = shuttle_upos.0 - body_upos.0;
+            let dist = rel.length();
+            if dist < 1.0 {
+                continue;
+            }
+            let to_shuttle = rel / dist;
+            let (eff_r, world_n) = if let (Some(ell), Some(btf)) = (ellipsoid_opt, body_tf_opt) {
+                let b_drot = btf.rotation.as_dquat();
+                let local_dir = b_drot.inverse() * to_shuttle;
+                let r_dir = ell.surface_radius_in_local_dir(local_dir);
+                let n_dir = (b_drot * ell.surface_normal_in_local_dir(local_dir)).normalize();
+                (r_dir, n_dir)
+            } else {
+                (body.physical_radius, to_shuttle)
+            };
+            let is_landed_here = shuttle.landed_body == Some(body_ent);
+            let alt = if is_landed_here {
+                0.0
+            } else {
+                (dist - eff_r).max(0.0)
+            };
+            if alt < best_alt {
+                best_alt = alt;
+                let t = (1.0 - alt / 50_000.0).clamp(0.0, 1.0);
+                let smooth_blend = t * t * (3.0 - 2.0 * t);
+                let visual_alt = (alt + SHUTTLE_BELLY_CLEARANCE * smooth_blend) as f32;
+                let n_local = (inv_ship_rot * world_n.as_vec3()).normalize_or_zero();
+                if n_local.length_squared() > 0.5 {
+                    nearest_ground = Some((n_local, visual_alt));
+                }
+            }
+        }
+    }
+    let max_ground_transit_delay = if let Some((n_local, visual_alt)) = nearest_ground {
+        if n_local.z < -0.05 {
+            let approx_h = (Vec3::new(0.0, -3.125, 80.08).dot(n_local) + visual_alt).max(0.0);
+            let approx_zhit = approx_h / (-n_local.z).max(0.05);
+            if approx_zhit < MAIN_PLUME_LEN_BOOST + 15.0 {
+                (approx_zhit / 420.0).clamp(0.0, 0.24)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    if !pause.0 {
+        let dt_wall = time.delta_secs().min(0.05);
+        let time_scale = config.as_deref().map(|c| c.time_scale as f32).unwrap_or(1.0);
+        // Simulation-time aware spool, detachment, and fluid-advection clock: slows faithfully in
+        // slow-motion down to 0.0000001x and caps gently at fast-forward.
+        let dt_sim_ramp = dt_wall * time_scale.clamp(0.0, 4.0);
+        let anim_scale = if time_scale < 1.0 {
+            time_scale.max(0.0)
+        } else {
+            1.0 + (time_scale - 1.0).ln_1p() * 0.45
+        };
+        anim.anim_time = (anim.anim_time + dt_wall * anim_scale) % 10_000.0;
+
+        // Measure the ship's REAL forward coordinate acceleration along its nose (-Z).
+        // When holding [X] retro-brake, grounded, or hovering stationary against gravity,
+        // `real_fwd_accel` is 0 so cooling blowdown plumes NEVER falsely detach.
+        let dt_sim_real = (dt_wall as f64) * (time_scale.max(0.0) as f64);
+        let real_fwd_accel = if anim.has_prev_velocity
+            && dt_sim_real > 1e-9
+            && shuttle.landed_body.is_none()
+        {
+            let ship_fwd_world = shuttle_tf_opt
+                .map(|tf| (tf.rotation * Vec3::NEG_Z).as_dvec3())
+                .unwrap_or(bevy::math::DVec3::NEG_Z);
+            let dv_fwd = (rel_state.velocity - anim.prev_velocity).dot(ship_fwd_world);
+            (dv_fwd / dt_sim_real).max(0.0) as f32
+        } else {
+            0.0
+        };
+        anim.prev_velocity = rel_state.velocity;
+        anim.has_prev_velocity = true;
+
+        // Exact 1:1 physical acceleration up to 120 m/s^2, smoothly log-compressed for relativistic
+        // boosts (25 Mm/s^2 -> ~5,500 m/s^2 visual inertial drift).
+        let ship_aft_accel = if real_fwd_accel <= 120.0 {
+            real_fwd_accel
+        } else {
+            (120.0 + 440.0 * ((real_fwd_accel - 120.0) / 120.0).ln_1p()).min(5_500.0)
+        };
+        anim.detached.retain_mut(|cloud| {
+            cloud.vel_z = (cloud.vel_z + ship_aft_accel * dt_sim_ramp).min(4_500.0);
+            let dz = cloud.vel_z * dt_sim_ramp;
+            cloud.back_m += dz;
+            // Gentle passive vacuum dispersion forward (+18 m/s) plus any real inertial boost drift
+            cloud.front_m =
+                (cloud.front_m + (dz + 18.0 * dt_sim_ramp) * 1.04).min(MAX_DETACHED_CLOUD_DIST_M);
+            cloud.age += dt_sim_ramp;
+            let dist_u = ((cloud.back_m - (MAX_DETACHED_CLOUD_DIST_M - 160.0)) / 160.0)
+                .clamp(0.0, 1.0);
+            let dist_fade = 1.0 - dist_u * dist_u * (3.0 - 2.0 * dist_u);
+            cloud.fade = (-cloud.age * cloud.cool_rate).exp() * dist_fade;
+            let delayed_ground_fade =
+                (-(cloud.age - max_ground_transit_delay).max(0.0) * cloud.cool_rate).exp();
+            let alive_fade = cloud.fade.max(if max_ground_transit_delay > 0.001 {
+                delayed_ground_fade
+            } else {
+                0.0
+            });
+            alive_fade > 0.006
+                && cloud.back_m < cloud.front_m - 1.5
+                && cloud.back_m < MAX_DETACHED_CLOUD_DIST_M - 6.0
+        });
+
+        if target_throttle > 0.001 {
+            // Active ignition/thrust: always spool up cleanly outward from the nozzle lip
+            let ramp_rate = if target_throttle > anim.active_throttle { 8.5 } else { 6.5 };
+            let alpha = 1.0 - (-ramp_rate * dt_sim_ramp).exp();
+            anim.active_throttle += (target_throttle - anim.active_throttle) * alpha;
+            anim.was_thrusting = true;
+        } else {
+            // Fresh engine cutoff: hand off the active flame into a rapid (~0.15 s) cooling &
+            // vacuum-expanding blowdown state starting attached (`back_m = 0`, `vel_z = 0`).
+            if anim.was_thrusting && anim.active_throttle > 0.025 {
+                let (cur_len, cur_str, _, _, _, _) = eval_thr_curve(anim.active_throttle);
+                let thr_frac = (anim.active_throttle / 1.8).clamp(0.0, 1.0);
+                let new_cloud = DetachedPlumeCloud {
+                    back_m: 0.0,
+                    front_m: cur_len,
+                    peak_thr: anim.active_throttle,
+                    peak_str: cur_str,
+                    fade: 1.0,
+                    vel_z: 0.0,
+                    age: 0.0,
+                    cool_rate: 17.5 - 2.5 * thr_frac,
+                };
+                if is_low_tier_gpu && anim.detached.len() >= LOW_TIER_MAX_DETACHED_CLOUDS {
+                    if let Some((idx, _)) = anim
+                        .detached
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.fade.total_cmp(&b.1.fade))
+                    {
+                        anim.detached[idx] = new_cloud;
+                    }
+                } else {
+                    anim.detached.push(new_cloud);
+                }
+            }
+            anim.active_throttle = 0.0;
+            anim.was_thrusting = false;
+        }
+
+        // Smooth thermal glow decay on the recessed nozzle slats
+        let heat_rate = if anim.active_throttle > anim.slat_heat { 12.0 } else { 6.0 };
+        let heat_alpha = 1.0 - (-heat_rate * dt_sim_ramp).exp();
+        anim.slat_heat += (anim.active_throttle - anim.slat_heat) * heat_alpha;
+
+        // Monotonically integrate 3D fluid advection and Mach shock phases using current flow speed
+        // (never `anim_time * flow_speed(thr)` which would create a huge `anim_time * d(flow)/dt`
+        // hyperspeed blur during slow-motion spool-up and a sudden slowdown on release).
+        let mut eff_flow_thr = anim.active_throttle;
+        for c in &anim.detached {
+            eff_flow_thr = eff_flow_thr.max(c.peak_thr * c.fade);
+        }
+        let flow_speed = 8.0 + (30.0 - 8.0) * (eff_flow_thr / 1.8).clamp(0.0, 1.0);
+        anim.flow_phase = (anim.flow_phase + dt_wall * anim_scale * flow_speed) % 10_000.0;
+        anim.shock_phase = (anim.shock_phase + dt_wall * anim_scale * 11.0) % std::f32::consts::TAU;
+
+        // Subtle inertial tail bend from pitch/yaw rotation and lateral/vertical thrust
+        let omega = shuttle.angular_velocity;
+        let target_bend = Vec2::new(
+            (omega.y * 8.5 - shuttle.rcs_linear.x * 2.5).clamp(-6.0, 6.0),
+            (-omega.x * 8.5 - shuttle.rcs_linear.y * 2.5).clamp(-4.5, 4.5),
+        );
+        let bend_alpha = 1.0 - (-7.5 * dt_sim_ramp).exp();
+        anim.smoothed_bend = anim.smoothed_bend.lerp(target_bend, bend_alpha);
     }
 
-    let Ok((shuttle, rel_state)) = shuttle_query.get_single() else {
-        return;
-    };
-
-    let is_main_thrust = shuttle.thruster_forward > 0.0;
-    let is_boosting = is_main_thrust && shuttle.boost_active;
-
-    let burn_factor = if is_boosting {
-        1.8 // Blinding afterburning torch flame on boost
-    } else if is_main_thrust {
-        1.0 // Standard burn
-    } else {
-        0.05 // Idle pilot glow at nozzle rim
-    };
-
-    // Relativistic spectral progression (Thermal combustion -> Plasma fusion -> Relativistic antimatter -> Gamma white):
-    let beta = rel_state.beta;
-    let (r, g, b) = if beta < 0.20 {
-        // Warm golden amber / orange combustion flame
-        (1.0, 0.50, 0.12)
-    } else if beta < 0.60 {
-        // High-energy plasma cyan / azure
-        let t = ((beta - 0.20) / 0.40) as f32;
-        (1.0 - t * 0.9, 0.50 + t * 0.35, 0.12 + t * 0.88)
-    } else if beta < 0.92 {
-        // Relativistic antimatter violet / magenta
-        let t = ((beta - 0.60) / 0.32) as f32;
-        (0.10 + t * 0.80, 0.85 - t * 0.65, 1.0)
-    } else {
-        // Blinding ultraviolet gamma-white
-        (1.0, 1.0, 1.0)
-    };
-
-    let plume_intensity = if is_boosting { 8.0 } else if is_main_thrust { 3.5 } else { 0.4 };
-    let slat_intensity = if is_boosting {
-        ENGINE_SLAT_LUM_BOOST
-    } else if is_main_thrust {
-        ENGINE_SLAT_LUM_THRUST
-    } else {
-        ENGINE_SLAT_LUM_IDLE
-    };
-
-    // Update rectangular plumes
-    for (plume, mut transform, material_handle) in plume_query.iter_mut() {
-        let length = plume.flame_length * burn_factor;
-        transform.scale.z = length;
-        transform.translation.z = plume.nozzle_z + length / 2.0;
-
-        if let Some(mat) = materials.get_mut(material_handle) {
-            mat.base_color = Color::srgba(r, g, b, if is_main_thrust { 0.45 } else { 0.10 });
-            mat.emissive = LinearRgba::rgb(r * plume_intensity, g * plume_intensity, b * plume_intensity);
+    let active_thr = anim.active_throttle;
+    let mut eff_light_thr = active_thr;
+    let (active_len, active_strength, _, _, _, _) = eval_thr_curve(active_thr);
+    let mut light_flame_len = active_len;
+    for c in &anim.detached {
+        // Detached fireballs within 260 m continue illuminating nearby terrain & ground impact pools
+        let prox = (1.0 - (c.back_m.max(0.0) / 260.0)).clamp(0.0, 1.0);
+        let delayed_ground_fade = if max_ground_transit_delay > 0.001 {
+            (-(c.age - max_ground_transit_delay).max(0.0) * c.cool_rate).exp()
+        } else {
+            0.0
+        };
+        let eff_fade = c.fade.max(delayed_ground_fade);
+        let contrib_thr = c.peak_thr * eff_fade * prox;
+        eff_light_thr = eff_light_thr.max(contrib_thr);
+        if prox > 0.05 && eff_fade > 0.02 {
+            light_flame_len = light_flame_len.max(c.front_m.min(260.0));
         }
     }
 
-    // Update 4 glowing slats per engine
+    // Continuous C1-smooth relativistic spectral progression ending at exact hottest blackbody color
+    let base_col = main_engine_spectral_color(rel_state.beta);
+    let r = base_col.x;
+    let g = base_col.y;
+    let b = base_col.z;
+    // White-hot incandescent core shifts gently toward pure hot plasma with throttle
+    let core_col = base_col.lerp(Vec3::ONE, (0.62 + 0.18 * (eff_light_thr / 1.8)).clamp(0.0, 0.85));
+
+    let (_, _, slat_intensity, _, _, _) = eval_thr_curve(anim.slat_heat);
+    let (_, _, _, light_mult, flame_z_m, world_range_m) = eval_thr_curve(eff_light_thr);
+
+    let t_flicker = anim.anim_time;
+    let smoothed_bend = anim.smoothed_bend;
+    let flicker = 1.0 + (0.045 * (t_flicker * 31.0).sin() * (t_flicker * 19.3).cos()) * (0.3 + 0.7 * (eff_light_thr / 1.8));
+
+    // Build GPU storage records for every live cooling blowdown plume
+    let mut gpu_ghosts: Vec<GpuDetachedPlume> = Vec::with_capacity(anim.detached.len().max(1));
+    let mut box_len = active_len;
+    let mut max_expand_scale = 1.0_f32;
+    for c in &anim.detached {
+        if c.fade > 0.006 {
+            // Ramp detachment transition smoothly over the first 10 m once real acceleration pulls
+            // the ship ahead of the cooling cloud.
+            let du_raw = (c.back_m / 10.0).clamp(0.0, 1.0);
+            let detach_u = du_raw * du_raw * (3.0 - 2.0 * du_raw);
+            let cool_shift = (1.0 - (-c.age * 13.0).exp()).clamp(0.0, 1.0);
+            let expand_scale = 1.0 + 0.72 * (1.0 - (-c.age * 11.0).exp());
+            max_expand_scale = max_expand_scale.max(expand_scale);
+            gpu_ghosts.push(GpuDetachedPlume {
+                geom_and_power: Vec4::new(
+                    c.back_m,
+                    c.front_m,
+                    c.peak_thr,
+                    c.peak_str * c.fade * flicker,
+                ),
+                style: Vec4::new(detach_u, cool_shift, expand_scale, 0.0),
+            });
+            box_len = box_len.max(c.front_m);
+        } else if max_ground_transit_delay > 0.001 {
+            // Keep box reaching the ground while the delayed raindrop splash finishes fading out
+            box_len = box_len.max(c.front_m.min(MAIN_PLUME_LEN_BOOST));
+        }
+    }
+    let ghost_count = gpu_ghosts.len();
+    let plume_len = box_len;
+
+    // Upload detached clouds once to the shared GPU storage buffer (only when live or clearing to 0)
+    let need_buf_upload = ghost_count > 0 || anim.had_ghosts_last_frame;
+    anim.had_ghosts_last_frame = ghost_count > 0;
+    if need_buf_upload {
+        if let Some(ref mut buffers) = storage_buffers {
+            if let Some((_, _, first_handle)) = plume_query.iter().next() {
+                if let Some(mat) = plume_materials.get(first_handle) {
+                    if let Some(buf) = buffers.get_mut(&mat.ghosts) {
+                        if gpu_ghosts.is_empty() {
+                            *buf = bevy::render::storage::ShaderStorageBuffer::from(vec![
+                                GpuDetachedPlume::default(),
+                            ]);
+                        } else {
+                            *buf = bevy::render::storage::ShaderStorageBuffer::from(gpu_ghosts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Update both volumetric 3D main engine plume boxes & per-engine shader uniforms
+    for (plume, mut transform, material_handle) in plume_query.iter_mut() {
+        // Widen the volume while a cooling blowdown plume or detached rear face expands into vacuum
+        let mut box_w = MAIN_PLUME_BOX_WIDTH * (1.0 + 0.65 * (max_expand_scale - 1.0));
+        let mut box_h = MAIN_PLUME_BOX_HEIGHT * (1.0 + 0.75 * (max_expand_scale - 1.0));
+        let mut ground_plane = Vec4::new(0.0, 0.0, 0.0, 1.0e6);
+        let mut wash_radius_m = 0.0_f32;
+        let mut wash_eff_str = 0.0_f32;
+        let mut wash_h_scale = 0.0_f32;
+
+        if let Some((n_local, visual_alt)) = nearest_ground {
+            let engine_origin = Vec3::new(plume.center_x, plume.center_y, plume.nozzle_z);
+            let h_nozzle = engine_origin.dot(n_local) + visual_alt;
+            ground_plane = Vec4::new(n_local.x, n_local.y, n_local.z, h_nozzle);
+
+            // Compute physical radial wall-jet splash radius & brightness per engine with exact
+            // exhaust transit delay (`t_transit = z_hit / 420 m/s`): after cutoff, the splash keeps
+            // its size and brightness until the final plasma finishes traveling down to the ground,
+            // then shrinks and cools smoothly to zero.
+            if n_local.z < -0.05 && h_nozzle > -2.0 {
+                let z_hit = h_nozzle.max(0.0) / (-n_local.z).max(0.05);
+                if z_hit < active_len {
+                    let impact_frac = (1.0 - z_hit / active_len.max(1.0)).clamp(0.0, 1.0);
+                    let imp_soft = (impact_frac / 0.28).clamp(0.0, 1.0);
+                    let imp_smooth = imp_soft * imp_soft * (3.0 - 2.0 * imp_soft);
+                    let imp_b = ((impact_frac - 0.04) / (0.58 - 0.04)).clamp(0.0, 1.0);
+                    let imp_u = imp_b * imp_b * (3.0 - 2.0 * imp_b);
+                    let thr_factor = (active_thr / 1.0).clamp(0.0, 1.45);
+                    if thr_factor > 0.02 && impact_frac > 0.005 {
+                        wash_radius_m =
+                            ((8.0 + 20.0 * impact_frac * thr_factor) * imp_smooth).min(30.0);
+                        wash_eff_str += (active_strength * flicker) * (imp_u * imp_u);
+                        wash_h_scale = wash_h_scale.max(imp_u);
+                    } else if h_nozzle < 6.5 && impact_frac > 0.02 {
+                        wash_radius_m = 5.5 * impact_frac * imp_smooth;
+                        wash_eff_str += (active_strength * flicker) * (imp_u * imp_u);
+                        wash_h_scale = wash_h_scale.max(imp_u);
+                    }
+                }
+                let t_transit = (z_hit / 420.0).clamp(0.0, 0.24);
+                for c in &anim.detached {
+                    if c.back_m < z_hit + 4.0 && c.front_m > z_hit {
+                        let ground_age = (c.age - t_transit).max(0.0);
+                        let ground_fade = (-ground_age * c.cool_rate).exp();
+                        if ground_fade > 0.006 {
+                            let c_imp_frac = (1.0 - z_hit / c.front_m.max(1.0)).clamp(0.0, 1.0);
+                            let c_soft = (c_imp_frac / 0.28).clamp(0.0, 1.0);
+                            let c_smooth = c_soft * c_soft * (3.0 - 2.0 * c_soft);
+                            let c_b = ((c_imp_frac - 0.04) / (0.58 - 0.04)).clamp(0.0, 1.0);
+                            let c_u = c_b * c_b * (3.0 - 2.0 * c_b);
+                            let exit_u = ((z_hit - c.back_m + 4.0) / 20.0).clamp(0.0, 1.0);
+                            let s_ex = exit_u * exit_u * (3.0 - 2.0 * exit_u);
+                            let c_thr = (c.peak_thr / 1.0).clamp(0.0, 1.45);
+                            let cloud_r = ((8.0 + 20.0 * c_imp_frac * c_thr)
+                                * c_smooth
+                                * (s_ex * ground_fade).sqrt())
+                            .min(30.0);
+                            wash_radius_m = wash_radius_m.max(cloud_r);
+                            wash_eff_str += (c.peak_str * ground_fade * flicker) * (c_u * c_u * s_ex);
+                            wash_h_scale = wash_h_scale.max(c_u * ground_fade.sqrt());
+                        }
+                    }
+                }
+                if wash_radius_m > 0.2 {
+                    let req_span = wash_radius_m * 2.8 + 10.0;
+                    box_w = box_w.max(req_span);
+                    box_h = box_h.max(req_span);
+                }
+            }
+        }
+
+        transform.scale = Vec3::new(box_w, box_h, plume_len);
+        transform.translation = Vec3::new(
+            plume.center_x,
+            plume.center_y,
+            plume.nozzle_z + plume_len * 0.5,
+        );
+
+        let active_and_meta = Vec4::new(
+            active_len,
+            anim.shock_phase,
+            ghost_count as f32,
+            wash_eff_str,
+        );
+        let engine_origin_and_wash = Vec4::new(
+            plume.center_x,
+            plume.center_y,
+            plume.nozzle_z,
+            wash_h_scale,
+        );
+
+        if let Some(mat) = plume_materials.get_mut(material_handle) {
+            mat.uniform_data = MainEnginePlumeUniformData {
+                color_and_strength: Vec4::new(r, g, b, active_strength * flicker),
+                core_and_time: Vec4::new(core_col.x, core_col.y, core_col.z, anim.flow_phase),
+                throttle_and_dims: Vec4::new(active_thr, box_w, box_h, plume_len),
+                bend_and_visor: Vec4::new(smoothed_bend.x, smoothed_bend.y, visor_dim, wash_radius_m),
+                ground_plane,
+                active_and_meta,
+                engine_origin_and_wash,
+            };
+        }
+    }
+
+    // Update 4 glowing rectangular emitter slats per engine
+    let slat_hdr = slat_intensity * visor_dim * flicker;
     for material_handle in slat_query.iter() {
-        if let Some(mat) = materials.get_mut(material_handle) {
+        if let Some(mat) = std_materials.get_mut(material_handle) {
             mat.base_color = Color::LinearRgba(LinearRgba::new(
-                r * slat_intensity,
-                g * slat_intensity,
-                b * slat_intensity,
+                r * slat_hdr,
+                g * slat_hdr,
+                b * slat_hdr,
                 1.0,
             ));
-            mat.emissive = LinearRgba::rgb(
-                r * slat_intensity,
-                g * slat_intensity,
-                b * slat_intensity,
-            );
+            mat.emissive = LinearRgba::rgb(r * slat_hdr, g * slat_hdr, b * slat_hdr);
         }
     }
 
-    // Update engine bay lights
-    for (light_cfg, mut light) in light_query.iter_mut() {
-        light.color = Color::srgb(r, g, b);
-        let factor = if is_boosting { 2.5 } else if is_main_thrust { 1.0 } else { 0.15 };
-        light.intensity = light_cfg.base_intensity * factor;
+    // Update Layer-0 engine lights (stations/asteroids) & shared firelight state (BVH-shadowed hull + planets)
+    let light_rgb = Vec3::new(
+        (r * 0.86 + core_col.x * 0.14).clamp(0.0, 1.0),
+        (g * 0.86 + core_col.y * 0.14).clamp(0.0, 1.0),
+        (b * 0.86 + core_col.z * 0.14).clamp(0.0, 1.0),
+    );
+    let light_col = Color::LinearRgba(LinearRgba::new(
+        light_rgb.x,
+        light_rgb.y,
+        light_rgb.z,
+        1.0,
+    ));
+    let mut ref_base_lumens = 24_000_000.0_f32;
+    for (light_cfg, mut light, tf_opt) in light_query.iter_mut() {
+        ref_base_lumens = light_cfg.base_intensity;
+        light.color = light_col;
+        light.intensity = light_cfg.base_intensity * light_mult * visor_dim * flicker;
+        light.range = world_range_m;
+        if let Some(mut tf) = tf_opt {
+            tf.translation.z = flame_z_m;
+        }
+    }
+    if let Some(ref mut state) = engine_light_state {
+        state.active_z_m = flame_z_m;
+        state.plume_len_m = light_flame_len;
+        state.world_range_m = world_range_m;
+        state.linear_color = light_rgb;
+        state.per_engine_lumens = ref_base_lumens * light_mult * visor_dim * flicker;
     }
 }
 

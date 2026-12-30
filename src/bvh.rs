@@ -115,6 +115,14 @@ mod gpu_bvh_types {
         /// Per-object General Relativistic frequency shift & flags:
         /// X = `g_emit * g_obs` (`<= 0.0` defaults to `1.0`), Y/Z/W = reserved
         pub rel_gr_params: Vec4,
+        /// Ship main-engine firelight: XYZ = midpoint of Left & Right nozzles in world space (m), W = 1 / range^2
+        pub engine_light_pos_inv_range_sq: Vec4,
+        /// Ship main-engine firelight: XYZ = unit exhaust direction (+Z_ship) in world space, W = glowing flame length (m)
+        pub engine_light_axis_and_len: Vec4,
+        /// Ship main-engine firelight: XYZ = unit ship-right (+X_ship) in world space, W = half-separation between nozzles (18.45 m)
+        pub engine_light_right_and_sep: Vec4,
+        /// Ship main-engine firelight: RGB = per-engine candela * linear hue, W = pad
+        pub engine_light_power_and_pad: Vec4,
     }
 }
 

@@ -13,7 +13,7 @@ use super::{
     compute_star_apparent_hdr, sol_corona_visor_base_hdr, surface_thermal_profile_for_body,
 };
 
-/// Frame-exact aggregated ship bow & ventral belly spotlight uniforms for ray-traced planetary shaders
+/// Frame-exact aggregated ship bow, ventral belly, and main-engine light uniforms for ray-traced planetary shaders
 #[derive(Clone, Copy, Debug)]
 struct ShipSpotlightsUniforms {
     bow_pos_inv_range_sq: Vec4,
@@ -22,8 +22,13 @@ struct ShipSpotlightsUniforms {
     belly_pos_inv_range_sq: Vec4,
     belly_dir_cos_outer: Vec4,
     belly_power_cos_inner: Vec4,
-    /// Maximum active spotlight range (m) across bow & belly lamps (0.0 when all lamps are Off)
+    engine_pos_inv_range_sq: Vec4,
+    engine_axis_and_len: Vec4,
+    engine_right_and_sep: Vec4,
+    engine_power_and_pad: Vec4,
+    /// Maximum active spotlight or engine light range (m) (0.0 when all lamps & engines are Off)
     max_range_m: f32,
+    engine_range_m: f32,
 }
 
 impl ShipSpotlightsUniforms {
@@ -34,7 +39,12 @@ impl ShipSpotlightsUniforms {
         belly_pos_inv_range_sq: Vec4::ZERO,
         belly_dir_cos_outer: Vec4::new(0.0, -1.0, 0.0, 0.3),
         belly_power_cos_inner: Vec4::new(0.0, 0.0, 0.0, 0.7),
+        engine_pos_inv_range_sq: Vec4::ZERO,
+        engine_axis_and_len: Vec4::new(0.0, 0.0, 1.0, 0.0),
+        engine_right_and_sep: Vec4::new(1.0, 0.0, 0.0, 18.45),
+        engine_power_and_pad: Vec4::ZERO,
         max_range_m: 0.0,
+        engine_range_m: 0.0,
     };
 }
 
@@ -51,12 +61,13 @@ pub struct OptionalCelestialMaterials<'w> {
     pub bvh: Option<ResMut<'w, Assets<crate::bvh::BvhMeshRaytraceMaterial>>>,
 }
 
-/// Bundled ship bow & belly spotlight queries shared by `celestial_optics_system` and `earth_optics_system`.
+/// Bundled ship bow, belly, and main-engine light queries shared by `celestial_optics_system` and `earth_optics_system`.
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct ShipSpotlightsParam<'w, 's> {
     pub bow: Query<'w, 's, (&'static Transform, &'static SpotLight), With<crate::world::ShipFloodlight>>,
     pub belly:
         Query<'w, 's, (&'static Transform, &'static SpotLight), With<crate::world::ShipBellyFloodlight>>,
+    pub engine: Option<Res<'w, crate::flight::MainEngineLightState>>,
 }
 
 impl ShipSpotlightsParam<'_, '_> {
@@ -107,6 +118,41 @@ impl ShipSpotlightsParam<'_, '_> {
             }
         }
 
+        // Twin main-engine line-segment firelights positioned at the exact Left (-18.45) and
+        // Right (+18.45) nozzles and stretching along the live volumetric plume length (+Z_ship)
+        let mut engine_pos_inv_range_sq = Vec4::ZERO;
+        let mut engine_axis_and_len = Vec4::new(0.0, 0.0, 1.0, 0.0);
+        let mut engine_right_and_sep = Vec4::new(1.0, 0.0, 0.0, 18.45);
+        let mut engine_power_and_pad = Vec4::ZERO;
+        let mut engine_range_m = 0.0_f32;
+        if let Some(eng) = self.engine.as_deref() {
+            if eng.per_engine_lumens > 0.0 && eng.world_range_m > 0.0 {
+                let nozzle_mid = shuttle_rot * Vec3::new(0.0, -3.125, 80.5);
+                let exhaust_dir = (shuttle_rot * Vec3::Z).normalize_or_zero();
+                let ship_right = (shuttle_rot * Vec3::X).normalize_or_zero();
+                // Calibrate planetary surface firelight so dark regolith & night-side oceans visibly
+                // illuminate across the surrounding launch area during takeoff and low flybys.
+                let per_engine_candela = (eng.per_engine_lumens * 3.5) / (4.0 * std::f32::consts::PI);
+                let eng_power = eng.linear_color * per_engine_candela;
+                engine_pos_inv_range_sq = Vec4::new(
+                    nozzle_mid.x,
+                    nozzle_mid.y,
+                    nozzle_mid.z,
+                    1.0 / (eng.world_range_m * eng.world_range_m),
+                );
+                engine_axis_and_len = Vec4::new(
+                    exhaust_dir.x,
+                    exhaust_dir.y,
+                    exhaust_dir.z,
+                    (eng.plume_len_m * 0.85).max(3.0),
+                );
+                engine_right_and_sep = Vec4::new(ship_right.x, ship_right.y, ship_right.z, 18.45);
+                engine_power_and_pad = Vec4::new(eng_power.x, eng_power.y, eng_power.z, 0.0);
+                engine_range_m = eng.world_range_m;
+                max_range_m = max_range_m.max(eng.world_range_m);
+            }
+        }
+
         ShipSpotlightsUniforms {
             bow_pos_inv_range_sq: Vec4::new(bow_pos.x, bow_pos.y, bow_pos.z, bow_inv_range_sq),
             bow_dir_cos_outer: Vec4::new(bow_dir.x, bow_dir.y, bow_dir.z, bow_cos_outer),
@@ -124,7 +170,12 @@ impl ShipSpotlightsParam<'_, '_> {
                 belly_power.z,
                 belly_cos_inner,
             ),
+            engine_pos_inv_range_sq,
+            engine_axis_and_len,
+            engine_right_and_sep,
+            engine_power_and_pad,
             max_range_m,
+            engine_range_m,
         }
     }
 }
@@ -1276,6 +1327,16 @@ pub fn celestial_optics_system(
                 ),
                 rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
                 center_delta_and_pole: planet_pole_delta,
+                engine_light_pos_inv_range_sq: spots.engine_pos_inv_range_sq,
+                engine_light_axis_and_len: spots.engine_axis_and_len,
+                engine_light_right_and_sep: spots.engine_right_and_sep,
+                engine_light_power_and_pad: if spots.engine_range_m > 0.0
+                    && true_spot_alt_f64 < (spots.engine_range_m as f64) * 1.15
+                {
+                    spots.engine_power_and_pad
+                } else {
+                    Vec4::ZERO
+                },
             };
             crate::raytrace::update_material_uniform_if_changed(
                 planet_mats,
@@ -1476,6 +1537,16 @@ pub fn celestial_optics_system(
                     eff_body_gamma as f32,
                 ),
                 rel_gr_params: Vec4::new(grav_freq_ratio, 0.0, 0.0, 0.0),
+                engine_light_pos_inv_range_sq: spots.engine_pos_inv_range_sq,
+                engine_light_axis_and_len: spots.engine_axis_and_len,
+                engine_light_right_and_sep: spots.engine_right_and_sep,
+                engine_light_power_and_pad: if spots.engine_range_m > 0.0
+                    && h_approx < (spots.engine_range_m as f64) * 1.15
+                {
+                    spots.engine_power_and_pad
+                } else {
+                    Vec4::ZERO
+                },
             };
             crate::raytrace::update_material_uniform_if_changed(
                 bvh_mats,
@@ -1988,8 +2059,7 @@ pub fn earth_optics_system(
         (Entity, &UniversalPosition, &CelestialBody),
         (Without<PrimaryStar>, Without<EarthSurfaceBody>),
     >,
-    bow_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipFloodlight>>,
-    belly_spot_query: Query<(&Transform, &SpotLight), With<crate::world::ShipBellyFloodlight>>,
+    ship_spots_param: ShipSpotlightsParam,
     mut surface_mats: Option<ResMut<Assets<EarthSurfaceMaterial>>>,
     mut cloud_mats: Option<ResMut<Assets<EarthCloudsMaterial>>>,
 ) {
@@ -2161,55 +2231,31 @@ pub fn earth_optics_system(
     // Gentle longitudinal cloud drift (~1 full revolution every ~7 Earth days, pauses cleanly with simulation)
     let cloud_offset = ((rel_state.coordinate_time * 1.65e-6).rem_euclid(1.0)) as f32;
 
-    // Combine the shuttle's 2 bow spotlights into one frame-exact uniform (Shuttle sits at floating origin 0,0,0)
-    let mut bow_pos = Vec3::ZERO;
-    let mut bow_dir = Vec3::NEG_Z;
-    let mut bow_power = Vec3::ZERO;
-    let mut bow_inv_range_sq = 0.0_f32;
-    let mut bow_cos_outer = 0.8_f32;
-    let mut bow_cos_inner = 0.9_f32;
-    let mut bow_count = 0.0_f32;
-    let mut bow_max_range = 0.0_f32;
-    for (local_tf, spot) in bow_spot_query.iter() {
-        if spot.intensity > 0.0 && spot.range > 0.0 {
-            bow_pos += shuttle_tf.rotation * local_tf.translation;
-            bow_dir = (shuttle_tf.rotation * local_tf.rotation * Vec3::NEG_Z).normalize();
-            let col = spot.color.to_linear();
-            let candela = spot.intensity / (4.0 * std::f32::consts::PI);
-            bow_power += Vec3::new(col.red, col.green, col.blue) * candela;
-            bow_inv_range_sq = 1.0 / (spot.range * spot.range);
-            bow_cos_outer = spot.outer_angle.cos();
-            bow_cos_inner = spot.inner_angle.cos();
-            bow_count += 1.0;
-            bow_max_range = bow_max_range.max(spot.range);
-        }
-    }
-    if bow_count > 0.0 {
-        bow_pos /= bow_count;
-    }
-    // Gate on altitude above Earth's cloud deck (`h_clouds_f64`) so beams never pop on during approach
-    if bow_max_range <= 0.0 || h_clouds_f64 > (bow_max_range as f64) * 1.15 {
-        bow_power = Vec3::ZERO;
-    }
-
-    let mut belly_pos = Vec3::ZERO;
-    let mut belly_dir = Vec3::NEG_Y;
-    let mut belly_power = Vec3::ZERO;
-    let mut belly_inv_range_sq = 0.0_f32;
-    let mut belly_cos_outer = 0.3_f32;
-    let mut belly_cos_inner = 0.7_f32;
-    for (local_tf, spot) in belly_spot_query.iter() {
-        if spot.intensity > 0.0 && spot.range > 0.0 {
-            belly_pos = shuttle_tf.rotation * local_tf.translation;
-            belly_dir = (shuttle_tf.rotation * local_tf.rotation * Vec3::NEG_Z).normalize();
-            let col = spot.color.to_linear();
-            let candela = spot.intensity / (4.0 * std::f32::consts::PI);
-            belly_power = Vec3::new(col.red, col.green, col.blue) * candela;
-            belly_inv_range_sq = 1.0 / (spot.range * spot.range);
-            belly_cos_outer = spot.outer_angle.cos();
-            belly_cos_inner = spot.inner_angle.cos();
-        }
-    }
+    // Combine the shuttle's bow spotlights, ventral belly floodlight, and main-engine firelight
+    let collected_spots = ship_spots_param.collect(shuttle_tf.rotation);
+    let bow_pos_inv = collected_spots.bow_pos_inv_range_sq;
+    let bow_dir_outer = collected_spots.bow_dir_cos_outer;
+    // Gate bow spotlight on altitude above Earth's cloud deck (`h_clouds_f64`) so beams never pop on during approach
+    let bow_power_inner = if collected_spots.max_range_m > 0.0
+        && h_clouds_f64 <= (collected_spots.max_range_m as f64) * 1.15
+    {
+        collected_spots.bow_power_cos_inner
+    } else {
+        Vec4::new(0.0, 0.0, 0.0, collected_spots.bow_power_cos_inner.w)
+    };
+    let belly_pos_inv = collected_spots.belly_pos_inv_range_sq;
+    let belly_dir_outer = collected_spots.belly_dir_cos_outer;
+    let belly_power_inner = collected_spots.belly_power_cos_inner;
+    let eng_pos_inv = collected_spots.engine_pos_inv_range_sq;
+    let eng_axis_len = collected_spots.engine_axis_and_len;
+    let eng_right_sep = collected_spots.engine_right_and_sep;
+    let eng_power_pad = if collected_spots.engine_range_m > 0.0
+        && h_cam_f64 <= (collected_spots.engine_range_m as f64) * 1.25
+    {
+        collected_spots.engine_power_and_pad
+    } else {
+        Vec4::ZERO
+    };
 
     let earth_true_center_f32 = true_earth_rel_shuttle_f64.as_vec3();
     let r_earth_f32 = r_earth_f64 as f32;
@@ -2271,27 +2317,12 @@ pub fn earth_optics_system(
                     thermal_rgb.z,
                     visor_tint,
                 ),
-                bow_spot_pos_inv_range_sq: Vec4::new(bow_pos.x, bow_pos.y, bow_pos.z, bow_inv_range_sq),
-                bow_spot_dir_cos_outer: Vec4::new(bow_dir.x, bow_dir.y, bow_dir.z, bow_cos_outer),
-                bow_spot_power_cos_inner: Vec4::new(bow_power.x, bow_power.y, bow_power.z, bow_cos_inner),
-                belly_spot_pos_inv_range_sq: Vec4::new(
-                    belly_pos.x,
-                    belly_pos.y,
-                    belly_pos.z,
-                    belly_inv_range_sq,
-                ),
-                belly_spot_dir_cos_outer: Vec4::new(
-                    belly_dir.x,
-                    belly_dir.y,
-                    belly_dir.z,
-                    belly_cos_outer,
-                ),
-                belly_spot_power_cos_inner: Vec4::new(
-                    belly_power.x,
-                    belly_power.y,
-                    belly_power.z,
-                    belly_cos_inner,
-                ),
+                bow_spot_pos_inv_range_sq: bow_pos_inv,
+                bow_spot_dir_cos_outer: bow_dir_outer,
+                bow_spot_power_cos_inner: bow_power_inner,
+                belly_spot_pos_inv_range_sq: belly_pos_inv,
+                belly_spot_dir_cos_outer: belly_dir_outer,
+                belly_spot_power_cos_inner: belly_power_inner,
                 planet_center_and_radius: Vec4::new(
                     earth_true_center_f32.x,
                     earth_true_center_f32.y,
@@ -2354,6 +2385,10 @@ pub fn earth_optics_system(
                     earth_eff_gamma as f32,
                 ),
                 center_delta_and_pole: earth_pole_delta,
+                engine_light_pos_inv_range_sq: eng_pos_inv,
+                engine_light_axis_and_len: eng_axis_len,
+                engine_light_right_and_sep: eng_right_sep,
+                engine_light_power_and_pad: eng_power_pad,
             };
             crate::raytrace::update_material_uniform_if_changed(
                 mats,
@@ -2409,24 +2444,9 @@ pub fn earth_optics_system(
                         flight_dir.z,
                         doppler_gamma,
                     ),
-                    bow_spot_pos_inv_range_sq: Vec4::new(
-                        bow_pos.x,
-                        bow_pos.y,
-                        bow_pos.z,
-                        bow_inv_range_sq,
-                    ),
-                    bow_spot_dir_cos_outer: Vec4::new(
-                        bow_dir.x,
-                        bow_dir.y,
-                        bow_dir.z,
-                        bow_cos_outer,
-                    ),
-                    bow_spot_power_cos_inner: Vec4::new(
-                        bow_power.x,
-                        bow_power.y,
-                        bow_power.z,
-                        bow_cos_inner,
-                    ),
+                    bow_spot_pos_inv_range_sq: bow_pos_inv,
+                    bow_spot_dir_cos_outer: bow_dir_outer,
+                    bow_spot_power_cos_inner: bow_power_inner,
                     eclipse_occ0_rel_and_r: earth_eclipse_occs[0].rel_and_radius,
                     eclipse_occ0_params: earth_eclipse_occs[0].params,
                     eclipse_occ1_rel_and_r: earth_eclipse_occs[1].rel_and_radius,

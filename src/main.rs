@@ -329,6 +329,13 @@ fn main() {
             shadows_enabled: false,
             ..default()
         })
+        // Volumetric 3D ray-marched main-engine fire & plasma plumes
+        .add_plugins(MaterialPlugin::<crate::flight::MainEnginePlumeMaterial> {
+            prepass_enabled: false,
+            shadows_enabled: false,
+            ..default()
+        })
+        .init_resource::<crate::flight::MainEngineLightState>()
         // General Relativity gravitational time dilation, tidal gradient, and wormhole portal state
         .init_resource::<crate::gr::GravitationalFieldState>()
         .init_resource::<crate::gr::WormholeTraversalCooldown>()

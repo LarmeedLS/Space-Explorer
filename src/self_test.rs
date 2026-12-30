@@ -687,6 +687,8 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<StandardMaterial>()
             .init_asset::<crate::flight::RcsPlumeMaterial>()
+            .init_asset::<crate::flight::MainEnginePlumeMaterial>()
+            .init_resource::<crate::flight::MainEngineLightState>()
             .init_asset::<UnifiedSkyFlatMaterial>()
             .init_asset::<UnifiedSkyCurvedMaterial>()
             .init_asset::<RelativisticStarMaterial>()

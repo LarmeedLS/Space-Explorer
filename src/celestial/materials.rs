@@ -516,6 +516,14 @@ mod solar_materials {
         pub rel_gr_params: Vec4,
         /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
         pub center_delta_and_pole: Vec4,
+        /// Ship main-engine firelight: XYZ = midpoint of Left & Right nozzles in world space (m), W = 1 / range^2
+        pub engine_light_pos_inv_range_sq: Vec4,
+        /// Ship main-engine firelight: XYZ = unit exhaust direction (+Z_ship) in world space, W = glowing flame length (m)
+        pub engine_light_axis_and_len: Vec4,
+        /// Ship main-engine firelight: XYZ = unit ship-right (+X_ship) in world space, W = half-separation between nozzles (18.45 m)
+        pub engine_light_right_and_sep: Vec4,
+        /// Ship main-engine firelight: RGB = per-engine candela * linear hue, W = pad
+        pub engine_light_power_and_pad: Vec4,
     }
 
     /// Shared Custom Bevy Material for all per-pixel relativistic ray-traced planets, moons, and ellipsoids
@@ -647,6 +655,14 @@ mod solar_materials {
         pub body_beta_and_gamma: Vec4,
         /// Cancellation-free high-gamma center offset from nearest boost pole: XYZ = `c_pre - pole`, W = `±1` (0 = off)
         pub center_delta_and_pole: Vec4,
+        /// Ship main-engine firelight: XYZ = midpoint of Left & Right nozzles in world space (m), W = 1 / range^2
+        pub engine_light_pos_inv_range_sq: Vec4,
+        /// Ship main-engine firelight: XYZ = unit exhaust direction (+Z_ship) in world space, W = glowing flame length (m)
+        pub engine_light_axis_and_len: Vec4,
+        /// Ship main-engine firelight: XYZ = unit ship-right (+X_ship) in world space, W = half-separation between nozzles (18.45 m)
+        pub engine_light_right_and_sep: Vec4,
+        /// Ship main-engine firelight: RGB = per-engine candela * linear hue, W = pad
+        pub engine_light_power_and_pad: Vec4,
     }
 
     /// Custom Bevy Material for Earth's multi-map day/night/ocean/topography surface shader

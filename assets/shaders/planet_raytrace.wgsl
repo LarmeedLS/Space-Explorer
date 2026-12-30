@@ -8,7 +8,10 @@
     sphere_uv_and_grads,
     apply_retarded_spin_twist,
     eval_ship_spotlight_geom,
+    eval_single_engine_tube_light,
+    EngineTubeSample,
     finish_regolith_spotlight_lit,
+    finish_engine_regolith_lit,
     eval_celestial_eclipse_rgb,
     project_obs_depth,
     apply_wigner_quat,
@@ -68,6 +71,11 @@ struct PlanetRaytraceUniformData {
     rel_gr_params: vec4<f32>,
     // Cancellation-free high-gamma center offset from nearest boost pole: xyz = c_pre - pole, w = +-1 (0 = off)
     center_delta_and_pole: vec4<f32>,
+    // Ship main-engine twin line-segment firelights
+    engine_light_pos_inv_range_sq: vec4<f32>,
+    engine_light_axis_and_len: vec4<f32>,
+    engine_light_right_and_sep: vec4<f32>,
+    engine_light_power_and_pad: vec4<f32>,
 }
 
 struct PlanetFragOut {
@@ -253,15 +261,22 @@ fn fragment(
     let ambient = albedo_shifted * vec3<f32>(ambient_floor * 0.85, ambient_floor * 0.95, ambient_floor * 1.25) * visor_tint;
     let day_contrib = albedo_shifted * eclipse_rgb * (diffuse_lit * 1.12 * sun_scale * visor_tint) + spec_lit + ambient;
 
-    // 5. Ship bow & ventral belly spotlights with exact Special Relativity round-trip double-Doppler (D^2):
-    //    Check range/cone geometry FIRST so spectral_reflected_sunlight_rgb only runs inside the beam.
+    // 5. Ship bow, ventral belly, and main-engine lights with exact round-trip double-Doppler (D^2)
     var bow_lit = vec3<f32>(0.0);
     var belly_lit = vec3<f32>(0.0);
+    var engine_lit = vec3<f32>(0.0);
     let has_bow = dot(planet.bow_spot_power_cos_inner.rgb, planet.bow_spot_power_cos_inner.rgb) > 1e-8;
     let has_belly = dot(planet.belly_spot_power_cos_inner.rgb, planet.belly_spot_power_cos_inner.rgb) > 1e-8;
-    if has_bow || has_belly {
+    let has_engine = dot(planet.engine_light_power_and_pad.rgb, planet.engine_light_power_and_pad.rgb) > 1e-8;
+    if has_bow || has_belly || has_engine {
         var bow_geom = vec4<f32>(0.0);
         var belly_geom = vec4<f32>(0.0);
+        var eng_l: EngineTubeSample;
+        eng_l.geom = vec4<f32>(0.0);
+        eng_l.spec_irr = vec3<f32>(0.0);
+        var eng_r: EngineTubeSample;
+        eng_r.geom = vec4<f32>(0.0);
+        eng_r.spec_irr = vec3<f32>(0.0);
         if has_bow {
             bow_geom = eval_ship_spotlight_geom(
                 P, N_world,
@@ -280,9 +295,22 @@ fn fragment(
                 2400.0,
             );
         }
+        if has_engine {
+            let eng_mid = planet.engine_light_pos_inv_range_sq.xyz;
+            let eng_inv_r2 = planet.engine_light_pos_inv_range_sq.w;
+            let eng_dir = planet.engine_light_axis_and_len.xyz;
+            let eng_len = planet.engine_light_axis_and_len.w;
+            let eng_off = planet.engine_light_right_and_sep.xyz * planet.engine_light_right_and_sep.w;
+            let eng_pow = planet.engine_light_power_and_pad.rgb;
+            let eng_spec_pow = mix(96.0, 16.0, roughness);
+            eng_l = eval_single_engine_tube_light(P, N_world, V, eng_mid - eng_off, eng_dir, eng_len, eng_inv_r2, eng_pow, 2400.0, eng_spec_pow);
+            eng_r = eval_single_engine_tube_light(P, N_world, V, eng_mid + eng_off, eng_dir, eng_len, eng_inv_r2, eng_pow, 2400.0, eng_spec_pow);
+        }
         let bow_active = bow_geom.w > 0.0 && max(bow_geom.r, max(bow_geom.g, bow_geom.b)) > 1e-6;
         let belly_active = belly_geom.w > 0.0 && max(belly_geom.r, max(belly_geom.g, belly_geom.b)) > 1e-6;
-        if bow_active || belly_active {
+        let eng_l_active = eng_l.geom.w > 0.0 && max(eng_l.geom.r, max(eng_l.geom.g, eng_l.geom.b)) > 1e-6;
+        let eng_r_active = eng_r.geom.w > 0.0 && max(eng_r.geom.r, max(eng_r.geom.g, eng_r.geom.b)) > 1e-6;
+        if bow_active || belly_active || eng_l_active || eng_r_active {
             let d_spot = d_pixel * d_pixel;
             let spot_albedo = spectral_reflected_sunlight_rgb(albedo, d_spot);
             if bow_active {
@@ -299,10 +327,16 @@ fn fragment(
                     belly_geom,
                 );
             }
+            if eng_l_active {
+                engine_lit += finish_engine_regolith_lit(spot_albedo, roughness, eng_l);
+            }
+            if eng_r_active {
+                engine_lit += finish_engine_regolith_lit(spot_albedo, roughness, eng_r);
+            }
         }
     }
 
-    let final_rgb = day_contrib + bow_lit + belly_lit + thermal_pixel;
+    let final_rgb = day_contrib + bow_lit + belly_lit + engine_lit + thermal_pixel;
 
     // 6. Write exact Reversed-Z depth along the observed camera ray (retarded universal light-travel depth)
     let t_depth_univ = body_rest_t_to_univ_depth(t_hit, body_world_dir, planet.body_beta_and_gamma);

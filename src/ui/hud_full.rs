@@ -1675,7 +1675,15 @@ pub fn update_ui_system(
         };
 
         let accel_str = if pause.0 {
-            format!("0.00 m/s² (0.00 g) [FROZEN • BOOST {}]", boost_tag)
+            if shuttle.current_proper_accel > 0.0 {
+                format!(
+                    "{} [FROZEN • BOOST {}]",
+                    format_accel_with_g(shuttle.current_proper_accel),
+                    boost_tag
+                )
+            } else {
+                format!("0.00 m/s² (0.00 g) [FROZEN • BOOST {}]", boost_tag)
+            }
         } else if shuttle.current_proper_accel <= 0.0 {
             format!("0.00 m/s² (0.00 g) [INERTIAL • BOOST {}]", boost_tag)
         } else {
