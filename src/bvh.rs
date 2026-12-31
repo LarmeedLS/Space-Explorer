@@ -1131,5 +1131,22 @@ mod tests {
         assert!(!bvh.trace_any_hit(Vec3::ZERO, Vec3::NEG_Y));
         // Ray past the side misses
         assert!(!bvh.trace_any_hit(Vec3::new(3.0, 0.0, 0.0), Vec3::Y));
+
+        // Guard WGSL BVH/AABB shaders against `sign(rd.x) * 1e8` (where WGSL `sign(0.0) == 0.0`
+        // zeroes `inv_rd` and drops 100% of self-shadows whenever a light aligns with a ship axis)
+        for shader_src in [
+            include_str!("../assets/shaders/ship_sky_ibl.wgsl"),
+            include_str!("../assets/shaders/main_engine_plume.wgsl"),
+            include_str!("../assets/shaders/bvh_mesh_raytrace.wgsl"),
+        ] {
+            assert!(
+                !shader_src.contains("sign(rd") && !shader_src.contains("sign(rd_s"),
+                "BVH/AABB shader must use `safe_inv_dir` (never `sign(rd) * 1e8`, which breaks on 0.0)"
+            );
+            assert!(
+                shader_src.contains("fn safe_inv_dir("),
+                "BVH/AABB shader must define `safe_inv_dir`"
+            );
+        }
     }
 }

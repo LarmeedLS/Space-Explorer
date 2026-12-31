@@ -117,16 +117,20 @@ fn intersect_aabb_hit_bounded(
 // Stackless DFS-preorder SAH BVH2 closest-hit ray traversal in ship-local meters against the
 // Corvette hull triangles. Clips plume raymarch `t_exit` pixel-accurately behind metal tail wings,
 // shrouds, and stern panels even when ground-wash expands the bounding box to 90 m.
+fn safe_inv_dir(rd: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        select(select(-1e8, 1e8, rd.x >= 0.0), 1.0 / rd.x, abs(rd.x) > 1e-8),
+        select(select(-1e8, 1e8, rd.y >= 0.0), 1.0 / rd.y, abs(rd.y) > 1e-8),
+        select(select(-1e8, 1e8, rd.z >= 0.0), 1.0 / rd.z, abs(rd.z) > 1e-8),
+    );
+}
+
 fn trace_ship_hull_closest_hit(ro: vec3<f32>, rd: vec3<f32>, t_max_in: f32) -> f32 {
     let node_count = arrayLength(&ship_bvh_nodes);
     if node_count <= 1u {
         return t_max_in;
     }
-    let inv_rd = vec3<f32>(
-        select(sign(rd.x) * 1e8, 1.0 / rd.x, abs(rd.x) > 1e-8),
-        select(sign(rd.y) * 1e8, 1.0 / rd.y, abs(rd.y) > 1e-8),
-        select(sign(rd.z) * 1e8, 1.0 / rd.z, abs(rd.z) > 1e-8),
-    );
+    let inv_rd = safe_inv_dir(rd);
     var best_t = t_max_in;
     var idx: u32 = 0u;
     while idx < node_count {
@@ -600,11 +604,7 @@ fn fragment(
     let rd = to_face / face_dist;
 
     // Ray-AABB entry/exit against unit box [-0.5, +0.5]^3 (identical for front and back faces)
-    let inv_rd = vec3<f32>(
-        select(sign(rd.x) * 1e8, 1.0 / rd.x, abs(rd.x) > 1e-8),
-        select(sign(rd.y) * 1e8, 1.0 / rd.y, abs(rd.y) > 1e-8),
-        select(sign(rd.z) * 1e8, 1.0 / rd.z, abs(rd.z) > 1e-8),
-    );
+    let inv_rd = safe_inv_dir(rd);
     let t0 = (vec3<f32>(-0.5) - ro) * inv_rd;
     let t1 = (vec3<f32>( 0.5) - ro) * inv_rd;
     let tmin = min(t0, t1);

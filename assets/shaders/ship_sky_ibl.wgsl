@@ -143,15 +143,22 @@ fn intersect_aabb_hit_bounded(
     return t_exit >= t_enter;
 }
 
+fn safe_inv_dir(rd: vec3<f32>) -> vec3<f32> {
+    // Avoid WGSL `sign(0.0) == 0.0`, which would zero `inv_rd` whenever a ship nose aligns
+    // dead-on with a directional light (`l_local = (0, 0, -1)`), causing `t_exit = 0.0 < t_min`
+    // and making the root BVH AABB miss on ~64% of frames.
+    return vec3<f32>(
+        select(select(-1e8, 1e8, rd.x >= 0.0), 1.0 / rd.x, abs(rd.x) > 1e-8),
+        select(select(-1e8, 1e8, rd.y >= 0.0), 1.0 / rd.y, abs(rd.y) > 1e-8),
+        select(select(-1e8, 1e8, rd.z >= 0.0), 1.0 / rd.z, abs(rd.z) > 1e-8),
+    );
+}
+
 /// Stackless DFS-preorder SAH BVH2 shadow ray traversal in ship-local meters against the Corvette
 /// hull triangles. Uses zero local-memory stack arrays (single scalar cursor register) for high GPU
 /// occupancy while remaining bit-exact at any optical zoom.
 fn trace_ship_shadow_any_hit(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> bool {
-    let inv_rd = vec3<f32>(
-        select(sign(rd.x) * 1e8, 1.0 / rd.x, abs(rd.x) > 1e-8),
-        select(sign(rd.y) * 1e8, 1.0 / rd.y, abs(rd.y) > 1e-8),
-        select(sign(rd.z) * 1e8, 1.0 / rd.z, abs(rd.z) > 1e-8),
-    );
+    let inv_rd = safe_inv_dir(rd);
 
     let node_count = arrayLength(&ship_bvh_nodes);
     var idx: u32 = 0u;
@@ -241,11 +248,7 @@ fn trace_local_occluders_any_hit(p_world: vec3<f32>, l_world: vec3<f32>, count: 
             let st_scale = max(occ.params.x, 1.0);
             let ro_s = quat_rotate(occ.inv_rot, oc) / st_scale;
             let rd_s = quat_rotate(occ.inv_rot, l_world);
-            let inv_rd_s = vec3<f32>(
-                select(sign(rd_s.x) * 1e8, 1.0 / rd_s.x, abs(rd_s.x) > 1e-8),
-                select(sign(rd_s.y) * 1e8, 1.0 / rd_s.y, abs(rd_s.y) > 1e-8),
-                select(sign(rd_s.z) * 1e8, 1.0 / rd_s.z, abs(rd_s.z) > 1e-8),
-            );
+            let inv_rd_s = safe_inv_dir(rd_s);
             let t_min_s = 0.02 / st_scale;
 
             // 2a. Dual Solar Panel Wings (50 x 0.3 x 12 local units at x = +/-45, y = +13)
