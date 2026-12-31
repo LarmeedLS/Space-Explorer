@@ -358,16 +358,16 @@ fn test_texture_quality_config_defaults_and_cycling() {
 
 #[test]
 fn test_bloom_max_mip_dimension_scales_for_igpu_and_low_vram() {
-    // Discrete GPUs >= 4 GiB VRAM keep full 512px HDR bloom mip pyramid
-    assert_eq!(choose_bloom_max_mip_dimension(true, Some(8.0)), 512);
-    assert_eq!(choose_bloom_max_mip_dimension(true, Some(4.0)), 512);
-    assert_eq!(choose_bloom_max_mip_dimension(true, None), 512);
+    // Discrete GPUs >= 4 GiB VRAM use 1024px half-res bloom mip 0 for smooth circular star halos
+    assert_eq!(choose_bloom_max_mip_dimension(true, Some(8.0)), 1024);
+    assert_eq!(choose_bloom_max_mip_dimension(true, Some(4.0)), 1024);
+    assert_eq!(choose_bloom_max_mip_dimension(true, None), 1024);
 
-    // Integrated GPUs and low-VRAM (< 4 GiB) cards cap to 256px to cut HDR bandwidth
-    assert_eq!(choose_bloom_max_mip_dimension(false, None), 256);
-    assert_eq!(choose_bloom_max_mip_dimension(false, Some(8.0)), 256);
-    assert_eq!(choose_bloom_max_mip_dimension(true, Some(2.0)), 256);
-    assert_eq!(choose_bloom_max_mip_dimension(true, Some(3.5)), 256);
+    // Integrated GPUs and low-VRAM (< 4 GiB) cards cap to 512px to cut HDR bandwidth (~1.5 MB)
+    assert_eq!(choose_bloom_max_mip_dimension(false, None), 512);
+    assert_eq!(choose_bloom_max_mip_dimension(false, Some(8.0)), 512);
+    assert_eq!(choose_bloom_max_mip_dimension(true, Some(2.0)), 512);
+    assert_eq!(choose_bloom_max_mip_dimension(true, Some(3.5)), 512);
 }
 
 #[test]

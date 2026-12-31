@@ -727,15 +727,17 @@ pub fn generate_planet_mipmaps_and_sampler(image: &mut Image, is_ring: bool) -> 
 }
 
 /// Selects an optimal `Bloom::max_mip_dimension` for the detected GPU hardware:
-/// - Discrete GPUs with >= 4 GiB VRAM (or unknown discrete VRAM): `512` (full Bevy default HDR bloom quality).
-/// - Integrated GPUs, software adapters, or low-VRAM (< 4 GiB) cards: `256` (~4x lower HDR bloom
-///   memory bandwidth with smooth, virtually indistinguishable glow halos).
+/// - Discrete GPUs with >= 4 GiB VRAM (or unknown discrete VRAM): `1024` (~half-res mip 0 on
+///   1080p/1200p/1440p displays so bright aberrated pinpoint stars produce smooth circular halos
+///   instead of coarse square tent-filter blocks).
+/// - Integrated GPUs, software adapters, or low-VRAM (< 4 GiB) cards: `512` (~1.5 MB VRAM, 4x
+///   lower HDR bloom bandwidth while avoiding 24px blocky star squares).
 #[inline]
 pub fn choose_bloom_max_mip_dimension(is_discrete: bool, vram_gb: Option<f32>) -> u32 {
     if !is_discrete || vram_gb.is_some_and(|v| v < 4.0) {
-        256
-    } else {
         512
+    } else {
+        1024
     }
 }
 

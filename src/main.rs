@@ -839,6 +839,10 @@ fn setup_camera(
         Tonemapping::AcesFitted,
         Bloom {
             intensity: 0.22,
+            low_frequency_boost: 0.72,
+            low_frequency_boost_curvature: 0.95,
+            high_pass_frequency: 0.45,
+            max_mip_dimension: 1024,
             composite_mode: BloomCompositeMode::Additive,
             prefilter: BloomPrefilter {
                 threshold: 1.8,

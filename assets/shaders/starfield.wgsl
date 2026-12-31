@@ -139,20 +139,6 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
     let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
     let aa_flux = pow(aa_ratio, 1.55);
 
-    // Quad vertex offset: in.position.xy = corner signs [-1, 1] scaled by effective world half-size
-    let star_center = obs_dir * uniforms.sphere_radius;
-    let world_half_size = (clamped_px / px_per_rad) * uniforms.sphere_radius;
-    let local_pos = star_center
-        + right_vec * (in.position.x * world_half_size)
-        + up_vec * (in.position.y * world_half_size);
-
-    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
-    let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local_pos, 1.0));
-    out.clip_position = position_world_to_clip(world_pos.xyz);
-    // Pin starfield depth to the absolute infinite far plane (Z = 0.0 in Reversed-Z depth buffer)
-    // so all physical 1:1 celestial bodies (even at 100 AU) strictly occlude background stars.
-    out.clip_position.z = 0.0;
-
     // True 16-band CIE 1931 wavelength-based relativistic Doppler shift & optical beaming
     var shifted_col = in.color.rgb;
     var beaming = 1.0;
@@ -222,8 +208,31 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
         out.color = vec4<f32>(0.0);
         return out;
     }
-    let rgb = min(shifted_col * (beaming * brightness * aa_flux * visor_tint * star_exposure), vec3<f32>(120.0));
-    out.color = vec4<f32>(rgb, 1.0);
+
+    // Smooth asymptotic HDR peak shoulder (24.0 ceiling vs hard 120.0 Dirac spike) + purely
+    // circular optical Airy micro-halo for bright/beamed stars so Bevy's Bloom mip pyramid
+    // never aliases single pinpoint stars into square halos while normal stars stay razor-sharp.
+    let raw_rgb = shifted_col * (beaming * brightness * aa_flux * visor_tint * star_exposure);
+    let peak_c = max(max(raw_rgb.r, raw_rgb.g), raw_rgb.b);
+    let rgb = select(raw_rgb, raw_rgb * (24.0 / (24.0 + peak_c)), peak_c > 1e-5);
+    let halo_u = smoothstep(1.6, 12.0, peak_c);
+    let halo_mult = 1.0 + 1.5 * halo_u;
+
+    // Quad vertex offset: in.position.xy = corner signs [-1, 1] scaled by effective world half-size
+    let star_center = obs_dir * uniforms.sphere_radius;
+    let world_half_size = ((clamped_px * halo_mult) / px_per_rad) * uniforms.sphere_radius;
+    let local_pos = star_center
+        + right_vec * (in.position.x * world_half_size)
+        + up_vec * (in.position.y * world_half_size);
+
+    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
+    let world_pos = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local_pos, 1.0));
+    out.clip_position = position_world_to_clip(world_pos.xyz);
+    // Pin starfield depth to the absolute infinite far plane (Z = 0.0 in Reversed-Z depth buffer)
+    // so all physical 1:1 celestial bodies (even at 100 AU) strictly occlude background stars.
+    out.clip_position.z = 0.0;
+    out.uv = in.uv * halo_mult;
+    out.color = vec4<f32>(rgb, halo_u);
 
     return out;
 }
@@ -231,10 +240,19 @@ fn vertex(in: StarVertexInput) -> StarVertexOutput {
 @fragment
 fn fragment(in: StarVertexOutput) -> @location(0) vec4<f32> {
     // Nyquist-smooth circular optical Airy/Gaussian point-spread function (zero sub-pixel flicker)
+    // with a smooth circular micro-halo for beamed/bright stars (`halo_u > 0`).
+    let halo_u = in.color.a;
+    let max_r = 1.0 + 1.5 * halo_u;
+    let max_dist_sq = max_r * max_r;
     let dist_sq = dot(in.uv, in.uv);
-    if (dist_sq > 1.0) {
+    if (dist_sq > max_dist_sq) {
         discard;
     }
-    let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
-    return vec4<f32>(in.color.rgb * falloff, 1.0);
+    let core = select(
+        0.0,
+        exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq),
+        dist_sq < 1.0,
+    );
+    let halo = halo_u * 0.18 * exp(-0.82 * dist_sq) * smoothstep(max_dist_sq, 0.35, dist_sq);
+    return vec4<f32>(in.color.rgb * (core + halo), 1.0);
 }

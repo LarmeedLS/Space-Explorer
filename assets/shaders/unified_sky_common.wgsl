@@ -368,13 +368,16 @@ fn sample_unified_sky(
         // Exact conservative angular rejection bound before per-star transcendentals & 2x2 Woodbury math:
         // Maximum possible natural star disk radius from `apparent_mag_to_brightness_and_ang_rad` is
         // `0.00228 < 0.0024 rad`, and `lambda_max(s2 * I + p2 * J J^T) <= s2 + 1.96 * (g_xx + g_yy)`.
+        // Bright/beamed stars (`peak_c > 1.6`) smoothly expand a circular Airy micro-halo up to 2.5x
+        // core radius (`dist_sq < 6.25`), so we keep a tight core bound and exact 6.25x halo bound.
         let max_nat_px = (0.0024 * size_comp / optical_zoom) * px_per_rad;
         let max_diff_n_sq = max_nat_px * max_nat_px + 2.0 * (g_xx + g_yy);
-        let max_reject_sq = select(
+        let core_reject_sq = select(
             0.016 * 0.016,
             max_diff_n_sq / max(px_scale * px_scale, 1e-8),
             use_aniso_aa,
         );
+        let halo_reject_sq = core_reject_sq * 6.25;
         for (var k = 0u; k < cell.count; k = k + 1u) {
             let pos_mag = star_entries[cell.start + k].pos_rel_and_mag;
             // Live per-frame 3D parallax direction with fast pre-transcendental angular cull
@@ -383,7 +386,8 @@ fn sample_unified_sky(
             let inv_dist_ly = inverseSqrt(dist_sq_ly);
             let n0 = delta_ly * inv_dist_ly;
             let diff = d - n0;
-            if dot(diff, diff) > max_reject_sq {
+            let diff_sq = dot(diff, diff);
+            if diff_sq > halo_reject_sq {
                 continue;
             }
             // Exact 1/d^2 Pogson apparent magnitude only for stars within pixel influence radius
@@ -394,11 +398,14 @@ fn sample_unified_sky(
             if raw_brightness < 0.002 {
                 continue;
             }
+            if diff_sq > core_reject_sq && !has_shift && raw_brightness < 1.6 {
+                continue;
+            }
             let brightness = raw_brightness * smoothstep(0.002, 0.015, raw_brightness);
             // Unresolved distant stars keep a constant screen-space diffraction PSF across 1x..500x zoom
             let natural_rad = (mag_props.y * size_comp) / optical_zoom;
             let natural_px = natural_rad * px_per_rad;
-            var dist_sq = 2.0;
+            var dist_sq = 10.0;
             var inv_det_a = 1.0;
             var s2 = 1.0;
             var clamped_px = 1.45;
@@ -425,9 +432,12 @@ fn sample_unified_sky(
             } else {
                 clamped_px = max(natural_px, 1.45);
                 let ang_rad_eff = clamp((clamped_px / px_per_rad) * d_aber, 1e-8, 0.015);
-                dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
+                dist_sq = diff_sq / (ang_rad_eff * ang_rad_eff);
             }
-            if dist_sq < 1.0 {
+            if dist_sq < 6.25 {
+                if dist_sq >= 1.0 && !has_shift && brightness < 1.6 {
+                    continue;
+                }
                 let aa_flux = select(
                     pow(clamp(natural_px / clamped_px, 0.05, 1.0), 1.55),
                     pow(clamp(s2 * sqrt(inv_det_a), 0.0025, 1.0), 0.775) * demag_atten * rim_fade,
@@ -444,12 +454,26 @@ fn sample_unified_sky(
                     star_beam = spec.a;
                 }
                 if star_beam > 1e-5 {
-                    let falloff = exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq);
-                    let star_hdr = min(
-                        col * (star_gain * star_beam * brightness * aa_flux),
-                        vec3<f32>(120.0),
-                    );
-                    acc += star_hdr * falloff;
+                    let raw_star_hdr = col * (star_gain * star_beam * brightness * aa_flux);
+                    let peak_c = max(max(raw_star_hdr.r, raw_star_hdr.g), raw_star_hdr.b);
+                    let halo_u = smoothstep(1.6, 12.0, peak_c);
+                    let max_r = 1.0 + 1.5 * halo_u;
+                    let max_dist_sq = max_r * max_r;
+                    if dist_sq < max_dist_sq {
+                        let star_hdr = select(
+                            raw_star_hdr,
+                            raw_star_hdr * (24.0 / (24.0 + peak_c)),
+                            peak_c > 1e-5,
+                        );
+                        let core = select(
+                            0.0,
+                            exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq),
+                            dist_sq < 1.0,
+                        );
+                        let halo = halo_u * 0.18 * exp(-0.82 * dist_sq)
+                            * smoothstep(max_dist_sq, 0.35, dist_sq);
+                        acc += star_hdr * (core + halo);
+                    }
                 }
             }
         }
