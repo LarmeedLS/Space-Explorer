@@ -8,8 +8,8 @@ use crate::relativity::{RelativisticConfig, RelativisticState, REAL_C};
 
 use super::formatting::{
     exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg, format_accel_with_g,
-    format_beta_tape_readout, format_delta_to_c, format_number_with_commas_2, format_speed_near_c,
-    format_time_scale, format_timestamp_aligned,
+    format_beta_tape_readout, format_delta_to_c, format_number_with_commas_2, format_rs_ratio,
+    format_speed_near_c, format_time_scale, format_timestamp_aligned,
 };
 use super::{
     clear_text_if_nonempty, set_node_width_if_changed, set_text_color_if_changed,
@@ -1703,15 +1703,16 @@ pub fn update_ui_system(
             "0.00 m/s² [FREE-FALL]".to_string()
         };
         if let Some(ref gf) = gr_ctx.grav_field {
+            let rs_str = format_rs_ratio(gf.nearest_r_over_rs);
             if shuttle.gp_singularity_warning {
                 grav_str.push_str(&format!(
-                    "\nGR FIELD:  r={:.2} r_s • SINGULARITY TIDAL LIMIT [Shift+R Reset]",
-                    gf.nearest_r_over_rs
+                    "\nGR FIELD:  r={} r_s • SINGULARITY TIDAL LIMIT [Shift+R Reset]",
+                    rs_str
                 ));
             } else if gf.inside_event_horizon {
                 grav_str.push_str(&format!(
-                    "\nGR FIELD:  r={:.2} r_s • EVENT HORIZON CROSSED (v_river={:.0}%c) [Shift+R]",
-                    gf.nearest_r_over_rs,
+                    "\nGR FIELD:  r={} r_s • EVENT HORIZON CROSSED (v_river={:.0}%c) [Shift+R]",
+                    rs_str,
                     gf.escape_vel_beta * 100.0
                 ));
             } else if gf.nearest_r_over_rs < 250.0 {
@@ -1731,8 +1732,8 @@ pub fn update_ui_system(
                 };
                 if gf.tidal_accel_m_s2 >= 0.05 {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}{} • TIDAL: {}",
-                        gf.nearest_r_over_rs,
+                        "\nGR FIELD:  r={} r_s • v_esc={:.1}%c{}{} • TIDAL: {}",
+                        rs_str,
                         v_esc_pct,
                         lt_tag,
                         gyro_tag,
@@ -1740,8 +1741,8 @@ pub fn update_ui_system(
                     ));
                 } else {
                     grav_str.push_str(&format!(
-                        "\nGR FIELD:  r={:.1} r_s • v_esc={:.1}%c{}{}",
-                        gf.nearest_r_over_rs, v_esc_pct, lt_tag, gyro_tag
+                        "\nGR FIELD:  r={} r_s • v_esc={:.1}%c{}{}",
+                        rs_str, v_esc_pct, lt_tag, gyro_tag
                     ));
                 }
             }

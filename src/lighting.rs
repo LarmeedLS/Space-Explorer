@@ -288,57 +288,61 @@ pub fn eval_solar_ray_at_point(
 
             let bound_r = ell.radii.max_element().max(occ.radius_m) * 1.18;
             let b = cam_rel_planet.dot(sun_dir); // = -proj
-            let c = dist_body * dist_body - bound_r * bound_r;
-            let disc = b * b - c;
-            if disc > 0.0 {
-                let sqrt_disc = disc.sqrt();
-                let t_exit = (-b + sqrt_disc).min(dist_to_sol);
-                if t_exit > 1.0 {
-                    let t_enter = (-b - sqrt_disc).max(1.0);
-                    let alpha_center = if dist_body > 1e-3 {
-                        ((to_body / dist_body).dot(sun_dir)).clamp(-1.0, 1.0).acos()
-                    } else {
-                        0.0
-                    };
-                    let mut min_clear_rad = f64::INFINITY;
-                    let mut eval_sample = |t_i: f64| {
-                        let p_i = cam_rel_planet + sun_dir * t_i;
-                        let d_i = p_i.length();
-                        let u_i = if d_i > 1e-3 { p_i / d_i } else { DVec3::Y };
-                        let r_surf = ell.surface_radius_in_local_dir(inv_rot * u_i);
-                        let signed_clear = if d_i >= r_surf {
-                            (d_i - r_surf).atan2(t_i)
+            let proj = -b;
+            if proj > -bound_r && proj < dist_to_sol {
+                // Cancellation-free perpendicular distance to the solar ray (safe out to 26.7+ kly)
+                let perp_vec = cam_rel_planet + sun_dir * proj;
+                let disc = bound_r * bound_r - perp_vec.length_squared();
+                if disc > 0.0 {
+                    let sqrt_disc = disc.sqrt();
+                    let t_enter = (proj - sqrt_disc).max(1.0);
+                    let t_exit = (proj + sqrt_disc).min(dist_to_sol);
+                    if t_exit > t_enter {
+                        let alpha_center = if dist_body > 1e-3 {
+                            ((to_body / dist_body).dot(sun_dir)).clamp(-1.0, 1.0).acos()
                         } else {
-                            let r_ang = (r_surf / dist_body.max(r_surf)).clamp(0.0, 1.0).asin();
-                            let depth_ang = (r_surf - d_i).atan2(t_i);
-                            -depth_ang.max((r_ang - alpha_center).max(0.0))
+                            0.0
                         };
-                        min_clear_rad = min_clear_rad.min(signed_clear);
-                    };
+                        let mut min_clear_rad = f64::INFINITY;
+                        let mut eval_sample = |t_i: f64| {
+                            let p_i = cam_rel_planet + sun_dir * t_i;
+                            let d_i = p_i.length();
+                            let u_i = if d_i > 1e-3 { p_i / d_i } else { DVec3::Y };
+                            let r_surf = ell.surface_radius_in_local_dir(inv_rot * u_i);
+                            let signed_clear = if d_i >= r_surf {
+                                (d_i - r_surf).atan2(t_i)
+                            } else {
+                                let r_ang = (r_surf / dist_body.max(r_surf)).clamp(0.0, 1.0).asin();
+                                let depth_ang = (r_surf - d_i).atan2(t_i);
+                                -depth_ang.max((r_ang - alpha_center).max(0.0))
+                            };
+                            min_clear_rad = min_clear_rad.min(signed_clear);
+                        };
 
-                    const SAMPLES: usize = 16;
-                    let span = (t_exit - t_enter).max(0.0);
-                    for s in 0..=SAMPLES {
-                        let frac = (s as f64) / (SAMPLES as f64);
-                        eval_sample(t_enter + span * frac);
+                        const SAMPLES: usize = 16;
+                        let span = (t_exit - t_enter).max(0.0);
+                        for s in 0..=SAMPLES {
+                            let frac = (s as f64) / (SAMPLES as f64);
+                            eval_sample(t_enter + span * frac);
+                        }
+                        // Also evaluate exact closest approach to body center along the chord
+                        let t_closest = proj.clamp(t_enter, t_exit);
+                        eval_sample(t_closest);
+
+                        // Exact fraction of circular solar disk above a horizon ridge at `min_clear_rad`
+                        let disk_vis = if min_clear_rad >= r_sun_ang {
+                            1.0
+                        } else if min_clear_rad <= -r_sun_ang {
+                            0.0
+                        } else {
+                            let u = (min_clear_rad / r_sun_ang).clamp(-1.0, 1.0);
+                            (0.5 + (u * (1.0 - u * u).max(0.0).sqrt() + u.asin())
+                                / std::f64::consts::PI)
+                                .clamp(0.0, 1.0)
+                        };
+                        rgb_total *= disk_vis;
+                        geom_vis_total = geom_vis_total.min(disk_vis);
                     }
-                    // Also evaluate exact closest approach to body center along the chord
-                    let t_closest = (-b).clamp(t_enter, t_exit);
-                    eval_sample(t_closest);
-
-                    // Exact fraction of circular solar disk above a horizon ridge at `min_clear_rad`
-                    let disk_vis = if min_clear_rad >= r_sun_ang {
-                        1.0
-                    } else if min_clear_rad <= -r_sun_ang {
-                        0.0
-                    } else {
-                        let u = (min_clear_rad / r_sun_ang).clamp(-1.0, 1.0);
-                        (0.5 + (u * (1.0 - u * u).max(0.0).sqrt() + u.asin())
-                            / std::f64::consts::PI)
-                            .clamp(0.0, 1.0)
-                    };
-                    rgb_total *= disk_vis;
-                    geom_vis_total = geom_vis_total.min(disk_vis);
                 }
             }
             continue;
@@ -1700,5 +1704,30 @@ mod tests {
         assert!(wgsl.contains("eval_ship_relativistic_sky_reflection"));
         assert!(wgsl.contains("sample_reflected_catalog_stars"));
         assert!(wgsl.contains("eval_cosmic_continuum"));
+    }
+
+    #[test]
+    fn test_interstellar_ellipsoid_behind_sol_never_panics_on_clamp() {
+        // Reproduces Lorentz transit toward Star S4714 at 3.21e19 m (~3,393 ly) from Sol when
+        // Haumea lies directly behind Sol along the solar ray (`t_enter > dist_to_sol == t_exit`).
+        let sol_pos = DVec3::ZERO;
+        let ship_pos = DVec3::new(0.0, 0.0, 3.2101793680070857e19);
+        let haumea_pos = DVec3::new(0.0, 0.0, -7.909e11); // 5.29 AU behind Sol
+        let haumea = crate::celestial::EllipsoidRadii::new(1_161_000.0, 513_000.0, 852_000.0);
+        let occluders = [SolarOccluderBody {
+            entity: Entity::PLACEHOLDER,
+            position: haumea_pos,
+            radius_m: 816_000.0,
+            atmosphere: None,
+            ring: None,
+            ellipsoid: Some((&haumea, DQuat::IDENTITY)),
+        }];
+        let res = eval_solar_ray_at_point(ship_pos, sol_pos, &occluders);
+        assert!(
+            res.geometric_visibility > 0.99 && res.rgb_transmittance.x > 0.99,
+            "Occluder behind Sol must never panic or eclipse Sol (got vis={}, rgb={:?})",
+            res.geometric_visibility,
+            res.rgb_transmittance
+        );
     }
 }

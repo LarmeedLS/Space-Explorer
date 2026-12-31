@@ -47,6 +47,86 @@ pub struct HardwareResourceSnapshot {
     pub total_vram_cap_mib: Option<f64>,
 }
 
+/// Classifies the primary frame-time bottleneck from 1 Hz hardware telemetry counters.
+pub fn classify_bottleneck(
+    gpu_util_pct: Option<f64>,
+    cpu_core_pct: Option<f64>,
+    cpu_total_pct: Option<f64>,
+) -> &'static str {
+    let gpu_high = gpu_util_pct.map_or(false, |g| g >= 90.0);
+    let cpu_high =
+        cpu_core_pct.map_or(false, |c| c >= 90.0) || cpu_total_pct.map_or(false, |c| c >= 80.0);
+    match (gpu_high, cpu_high) {
+        (true, true) => "GPU+CPU-bound",
+        (true, false) => "GPU-bound",
+        (false, true) => "CPU-bound",
+        (false, false) => {
+            if gpu_util_pct.is_some() || cpu_core_pct.is_some() || cpu_total_pct.is_some() {
+                "Stall/Sync"
+            } else {
+                "Unknown"
+            }
+        }
+    }
+}
+
+/// Live rendering and simulation snapshot populated each frame by core systems with zero per-frame
+/// allocations, consumed by `[PerfAlert]` hitch alerts and 5-second `[PERF]` summaries so any frame
+/// drop immediately identifies the active pass, shadow mode, star-bucket density, plumes, and cause.
+#[derive(Resource, Debug, Clone)]
+pub struct RenderPerfDiagnostics {
+    pub sky_curved: bool,
+    pub curved_body_name: String,
+    pub curved_dist_rs: f32,
+    pub curved_fg_stars: u8,
+    pub star_entries: usize,
+    pub star_max_cell: u32,
+    pub star_sgra_cluster: bool,
+    pub shadows_rt: bool,
+    pub active_dir_lights: u8,
+    pub local_shadow_occluders: u8,
+    pub recent_star_rebucket: Option<(String, Instant)>,
+    pub last_hitch_log: Option<Instant>,
+    pub suppressed_hitches: u32,
+    pub worst_suppressed_ms: f64,
+}
+
+impl Default for RenderPerfDiagnostics {
+    fn default() -> Self {
+        Self {
+            sky_curved: false,
+            curved_body_name: String::new(),
+            curved_dist_rs: 0.0,
+            curved_fg_stars: 0,
+            star_entries: 0,
+            star_max_cell: 0,
+            star_sgra_cluster: false,
+            shadows_rt: false,
+            active_dir_lights: 0,
+            local_shadow_occluders: 0,
+            recent_star_rebucket: None,
+            last_hitch_log: None,
+            suppressed_hitches: 0,
+            worst_suppressed_ms: 0.0,
+        }
+    }
+}
+
+impl RenderPerfDiagnostics {
+    /// Updates `curved_body_name` without reallocating when unchanged.
+    pub fn set_curved_body_name(&mut self, name: &str) {
+        if self.curved_body_name != name {
+            self.curved_body_name.clear();
+            self.curved_body_name.push_str(name);
+        }
+    }
+
+    /// Records a completed star-catalog re-bucket for `[PerfAlert]` correlation.
+    pub fn record_star_rebucket(&mut self, description: String) {
+        self.recent_star_rebucket = Some((description, Instant::now()));
+    }
+}
+
 /// Frame-rate and frame-time statistics tracker + 1 Hz file reporter resource.
 /// Enabled automatically when `SPACE_PERF=1` (set by `./run.sh`) or `--perf` CLI flag is passed;
 /// completely inactive (zero file writes, zero background threads) in public release binaries.
@@ -214,6 +294,7 @@ fn resolve_perf_output_path() -> PathBuf {
 }
 
 /// Bevy system collecting per-frame FPS metrics and flushing `/tmp/space-perf.txt` at 1 Hz.
+#[allow(clippy::too_many_arguments)]
 pub fn perf_telemetry_system(
     time: Res<Time>,
     mut perf: ResMut<PerfTelemetryState>,
@@ -224,6 +305,7 @@ pub fn perf_telemetry_system(
     nav: Option<Res<NavigationComputer>>,
     hud: Option<Res<HudDisplayState>>,
     tex_quality: Option<Res<TextureQualityConfig>>,
+    diag: Option<Res<RenderPerfDiagnostics>>,
 ) {
     if !perf.enabled {
         return;
@@ -373,8 +455,22 @@ pub fn perf_telemetry_system(
     // Log compact summary to main Bevy log (`/tmp/test-space.txt`) every 5 seconds
     if perf.log_accum_s >= 5.0 {
         perf.log_accum_s = 0.0;
+        let sky_tag = diag
+            .as_deref()
+            .map(|d| {
+                if d.sky_curved {
+                    format!("Curved(max_cell={})", d.star_max_cell)
+                } else {
+                    format!("Flat(max_cell={})", d.star_max_cell)
+                }
+            })
+            .unwrap_or_else(|| "Unknown".to_string());
+        let shd_tag = diag
+            .as_deref()
+            .map(|d| if d.shadows_rt { "RT" } else { "Raster" })
+            .unwrap_or("Unknown");
         info!(
-            "[PERF] FPS: cur={:.1} avg={:.1} min={:.1} max={:.1} 1%low={:.1} ({:.2} ms) | CPU={} | RAM={} (peak {}) | GPU={} | VRAM={} | VSync={} | {}",
+            "[PERF] FPS: cur={:.1} avg={:.1} min={:.1} max={:.1} 1%low={:.1} ({:.2} ms) | CPU={} | RAM={} (peak {}) | GPU={} | VRAM={} | VSync={} | Sky={} | Shd={} | γ={:.2} | {}",
             cur_fps,
             avg_fps,
             min_fps,
@@ -387,6 +483,9 @@ pub fn perf_telemetry_system(
             gpu_str,
             vram_str,
             if vsync_on { "ON" } else { "OFF" },
+            sky_tag,
+            shd_tag,
+            gamma,
             scene_str,
         );
     }
@@ -699,5 +798,14 @@ mod tests {
         perf.reset_fps_stats();
         assert_eq!(perf.total_frames, 0);
         assert_eq!(perf.compute_tail_metrics(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn test_classify_bottleneck_categories() {
+        assert_eq!(classify_bottleneck(Some(100.0), Some(32.0), Some(2.0)), "GPU-bound");
+        assert_eq!(classify_bottleneck(Some(45.0), Some(98.0), Some(6.2)), "CPU-bound");
+        assert_eq!(classify_bottleneck(Some(95.0), Some(96.0), Some(50.0)), "GPU+CPU-bound");
+        assert_eq!(classify_bottleneck(Some(40.0), Some(25.0), Some(1.5)), "Stall/Sync");
+        assert_eq!(classify_bottleneck(None, None, None), "Unknown");
     }
 }

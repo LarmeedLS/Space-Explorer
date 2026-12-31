@@ -37,6 +37,25 @@ pub fn format_autopilot_accel(accel_m_s2: f64) -> String {
     }
 }
 
+/// Formats Schwarzschild radius ratio `r / r_s` with adaptive precision so pilots skimming close
+/// to an Event Horizon (`1.00 .. 1.10 r_s`) can read fine altitude changes directly in `r_s` units.
+pub fn format_rs_ratio(r_over_rs: f64) -> String {
+    if !r_over_rs.is_finite() {
+        return "∞".to_string();
+    }
+    if r_over_rs >= 10.0 {
+        format!("{:.1}", r_over_rs)
+    } else if r_over_rs >= 1.1 {
+        format!("{:.2}", r_over_rs)
+    } else if r_over_rs >= 1.01 {
+        format!("{:.3}", r_over_rs)
+    } else if r_over_rs >= 0.99 {
+        format!("{:.4}", r_over_rs)
+    } else {
+        format!("{:.3}", r_over_rs)
+    }
+}
+
 /// Consistent SI-prefixed acceleration + g-force formatter (`[Number] [Prefix][unit]`)
 /// used across Full HUD `ACCEL`, `GRAVITY`, `TIDAL`, and F9 MFD telemetry.
 pub fn format_accel_with_g(a: f64) -> String {

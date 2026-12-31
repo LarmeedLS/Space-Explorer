@@ -616,6 +616,33 @@ pub const SHUTTLE_BELLY_CLEARANCE: f64 = 13.95;
 /// - Outside strong-field zones (Solar System, planets, moons, interstellar space): Paczyński–Wiita
 ///   pseudo-Newtonian gravity with adaptive 2nd-order symplectic Drift-Kick-Drift Leapfrog substepping.
 /// - Also handles `OrbitInsert` radial station-keeping and landed surface lock.
+/// Drives proportional hover / retro-brake thruster visuals (`rcs_linear`, which also engages the
+/// twin main engines when tail-down) and updates `current_proper_accel` whenever `[X]` dampers
+/// actively hold position against gravity or arrest velocity.
+fn apply_hover_and_brake_thruster_visuals(
+    shuttle: &mut Shuttle,
+    transform: &Transform,
+    anti_grav_accel_world: DVec3,
+    brake_vel_accel_world: DVec3,
+    user_active_thrust: bool,
+) {
+    let total_thrust_world = anti_grav_accel_world + brake_vel_accel_world;
+    let a_mag = total_thrust_world.length();
+    if a_mag <= 0.25 {
+        return;
+    }
+    if !user_active_thrust {
+        shuttle.current_proper_accel = shuttle.current_proper_accel.max(a_mag);
+    }
+    let thrust_dir_world = (total_thrust_world / a_mag).as_vec3();
+    let local_dir = transform.rotation.inverse() * thrust_dir_world;
+    // Scale thruster plume intensity with proper acceleration: gentle puffs over Terra (~9.8 m/s² -> 0.31),
+    // medium jets over Jupiter (~25 m/s² -> 0.49), full blast over Sol / Neutron Stars / Black Holes.
+    let strength = (((a_mag as f32) / 5.0).sqrt() * 0.22).clamp(0.18, 1.0);
+    shuttle.rcs_linear = (shuttle.rcs_linear + local_dir * strength)
+        .clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_gravity_and_position_integration(
     shuttle: &mut Shuttle,
@@ -771,17 +798,31 @@ pub(crate) fn step_gravity_and_position_integration(
             let mut hovered_by_dampers = false;
 
             // Physical river-aware Emergency Retro-Brake `[X]`:
-            // - Outside the horizon (`r > 1.005 r_s` and `|v_river| < 0.999 c`), dampers can fight
-            //   the river to hover (`v_coord -> 0`, i.e., `v_loc -> -v_river`).
-            // - Inside the Event Horizon (`r <= 1.005 r_s` or `|v_river| >= 0.999 c`), hovering is
+            // - Outside the horizon (`r > 1.005 r_s` and radial river `v_rad < 0.999 c`), dampers
+            //   fight the radial spacetime river to stop infall (`v_coord · r̂ -> 0`).
+            //   - Outside the Kerr ergosphere (`|v_river| <= 0.975 c`): full static hover (`v_coord -> 0`).
+            //   - Entering/inside the Kerr ergosphere (`|v_river| > 0.975 c` due to azimuthal Lense–Thirring
+            //     frame-dragging `v_lt`): smoothly blends into the exact minimum-thrust Kerr **ZAMO**
+            //     (Zero Angular Momentum Observer, `v_coord -> v_lt`), holding constant radius with
+            //     `v_loc = -v_rad`, `γ_loc == γ_GR`, and `ACCEL == GRAVITY` (no artificial `γ = 31x` spike).
+            // - Inside the Event Horizon (`r <= 1.005 r_s` or `v_rad >= 0.999 c`), hovering is
             //   physically impossible — dampers can only zero excess local motion while the superluminal
             //   spacetime river continues sweeping the ship inexorably inward.
             if shuttle.braking_active {
                 let brake_factor = (-4.0 * d_tau).exp();
-                let can_hover = r_start > r_s * 1.005 && v_river_start.length() < 0.999 * config.c;
+                let r_hat_start = rel_start / rel_start.length().max(1.0);
+                let v_rad_comp = v_river_start.dot(r_hat_start) * r_hat_start;
+                let v_rad_mag = v_rad_comp.length();
+                let v_lt_comp = v_river_start - v_rad_comp;
+                let can_hover = r_start > r_s * 1.005 && v_rad_mag < 0.999 * config.c;
                 if can_hover && !shuttle.brake_to_universal {
+                    let v_river_beta = v_river_start.length() / config.c.max(1.0);
+                    let zamo_u = ((v_river_beta - 0.985) / (0.998 - 0.985)).clamp(0.0, 1.0);
+                    let zamo_t = zamo_u * zamo_u * (3.0 - 2.0 * zamo_u);
+                    let v_coord_target = v_lt_comp * zamo_t;
                     let v_coord_now = v_loc + v_river_start;
-                    let v_coord_new = v_coord_now * brake_factor;
+                    let v_excess = v_coord_now - v_coord_target;
+                    let v_coord_new = v_coord_target + v_excess * brake_factor;
                     let mut v_loc_new = v_coord_new - v_river_start;
                     if v_loc_new.length() >= 0.999_999 * config.c {
                         v_loc_new = v_loc_new.normalize() * (0.999_999 * config.c);
@@ -791,6 +832,20 @@ pub(crate) fn step_gravity_and_position_integration(
                     u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
                     v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
                     hovered_by_dampers = true;
+
+                    // Drive realistic outward hover thrusters & proper acceleration readout (`γ_loc * GM/r²`)
+                    let gamma_loc_hover = shuttle.gp_local_rapidity.length().cosh().max(1.0);
+                    let g_newton_start =
+                        (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (r_start * r_start);
+                    let anti_grav_world = r_hat_start * (g_newton_start * gamma_loc_hover);
+                    let brake_vel_world = -v_excess * (4.0 * gamma_loc_hover);
+                    apply_hover_and_brake_thruster_visuals(
+                        shuttle,
+                        transform,
+                        anti_grav_world,
+                        brake_vel_world,
+                        user_active_thrust,
+                    );
                 } else {
                     shuttle.gp_local_rapidity *= brake_factor;
                     u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
@@ -800,10 +855,47 @@ pub(crate) fn step_gravity_and_position_integration(
 
             let (new_rel_hi, new_rel_lo, new_u_loc, hit_core) = if hovered_by_dampers {
                 let v_coord_hover = v_loc + v_river_start;
-                let mut r_hi = rel_hi_start;
-                let mut r_lo = rel_lo_start;
-                crate::coords::add_compensated_dvec3(&mut r_hi, &mut r_lo, v_coord_hover * dt_coordinate);
-                (r_hi, r_lo, u_loc, false)
+                let r_hat_s = rel_start / rel_start.length().max(1.0);
+                let v_rad_c = v_coord_hover.dot(r_hat_s);
+                let v_tan_c = v_coord_hover - r_hat_s * v_rad_c;
+                let omega_arc = rel_start.cross(v_tan_c) / (r_start * r_start).max(1.0);
+                let arc_angle = omega_arc.length() * dt_coordinate;
+                if arc_angle > 1e-12 {
+                    // Exact circular-arc co-rotation in Kerr ergosphere: holds constant radius with
+                    // zero straight-line centrifugal drift and co-rotates `v_loc` into the new `r̂`.
+                    let arc_q = DQuat::from_axis_angle(omega_arc.normalize(), arc_angle);
+                    let mut r_hi = arc_q * rel_hi_start;
+                    let mut r_lo = arc_q * rel_lo_start;
+                    let r_hat_rot = arc_q * r_hat_s;
+                    crate::coords::add_compensated_dvec3(
+                        &mut r_hi,
+                        &mut r_lo,
+                        r_hat_rot * (v_rad_c * dt_coordinate),
+                    );
+                    let rel_end = r_hi + r_lo;
+                    let v_river_end = crate::relativity::gp_river_velocity(
+                        rel_end, r_s, kerr_spin, spin_axis, config.c,
+                    );
+                    let v_coord_rot = arc_q * v_coord_hover;
+                    let mut v_loc_end = v_coord_rot - v_river_end;
+                    if v_loc_end.length() >= 0.999_999 * config.c {
+                        v_loc_end = v_loc_end.normalize() * (0.999_999 * config.c);
+                    }
+                    let u_loc_end = crate::relativity::rapidity_to_u_loc(
+                        crate::relativity::rapidity_from_velocity(v_loc_end, config.c),
+                        config.c,
+                    );
+                    (r_hi, r_lo, u_loc_end, false)
+                } else {
+                    let mut r_hi = rel_hi_start;
+                    let mut r_lo = rel_lo_start;
+                    crate::coords::add_compensated_dvec3(
+                        &mut r_hi,
+                        &mut r_lo,
+                        v_coord_hover * dt_coordinate,
+                    );
+                    (r_hi, r_lo, u_loc, false)
+                }
             } else {
                 // Weak-field tidal perturbation from any secondary bodies (e.g., Star S2 near Sgr A*)
                 let mut ext_accel = DVec3::ZERO;
@@ -887,23 +979,59 @@ pub(crate) fn step_gravity_and_position_integration(
             let v_coord_rel_new = v_loc_new + v_river_new;
             shuttle.gp_coord_velocity = v_coord_rel_new;
             shuttle.gp_singularity_warning = hit_core || (eff_is_bh && new_r <= r_s * 0.05);
-            shuttle.current_grav_accel =
+            let g_newton_new =
                 (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (new_r * new_r);
+            let grav_gamma_hover = if eff_is_bh && new_r <= r_s {
+                1_000.0
+            } else {
+                crate::gr::gravitational_time_dilation(new_r, r_s)
+            };
+            shuttle.current_grav_accel = g_newton_new * grav_gamma_hover;
 
-            // Synchronize `rel_state` using exact 3D Lorentz composition (`ζ_loc ⊕ v_river_eff ⊕ v_body`):
-            // - Strictly subluminal (`β < 1`) everywhere — NEVER spikes to fake `γ = 200+` when Galilean
-            //   `v_loc + v_river` crosses `c` at `r = 22 r_s`, and NEVER snaps abruptly back to `ζ_loc`.
-            // - Cancels identically to `0` when hovering statically outside the horizon (`v_loc = -v_river`).
-            // - At the singularity core floor (`hit_core == true`), locks cleanly to `0` (stationary at core).
+            // Synchronize `rel_state` continuously across BOTH coasting and `[X]` braking (zero snap):
+            // - At the singularity core floor (`hit_core == true`), locks cleanly to `0`.
+            // - Outside the Kerr ergosphere (`|v_river| <= 0.92 c`), uses exact 3D Lorentz composition
+            //   (`ζ_loc ⊕ v_river_eff ⊕ v_body`) so entry/exit at `100 r_s` and high-γ passes are seamless.
+            // - Near/inside the ergosphere (`|v_river| > 0.92 c`) whenever `v_coord` is subluminal
+            //   (`< 0.96 c`), smoothly blends into exact `v_coord_rel_new ⊕ body_vel` for BOTH free-fall
+            //   coasting and `[X]` hovering so pressing/releasing `[X]` never causes a velocity jump and
+            //   HUD `SPEED` / `RADIAL` always matches the true motion (`d(ALT)/dt`).
             if hit_core {
                 rel_state.rapidity = DVec3::ZERO;
             } else {
-                rel_state.rapidity = crate::relativity::gp_compose_observed_rapidity(
+                let rap_lorentz = crate::relativity::gp_compose_observed_rapidity(
                     shuttle.gp_local_rapidity,
                     v_river_new,
                     body_vel,
                     config.c,
                 );
+                let v_river_beta_new = v_river_new.length() / config.c.max(1.0);
+                let v_coord_beta_new = v_coord_rel_new.length() / config.c.max(1.0);
+                let ergo_u = ((v_river_beta_new - 0.92) / (0.99 - 0.92)).clamp(0.0, 1.0);
+                let ergo_w = ergo_u * ergo_u * (3.0 - 2.0 * ergo_u);
+                let sub_u = ((0.96 - v_coord_beta_new) / (0.96 - 0.85)).clamp(0.0, 1.0);
+                let sub_w = sub_u * sub_u * (3.0 - 2.0 * sub_u);
+                let blend_w = ergo_w * sub_w;
+                if blend_w > 1e-6 && v_coord_beta_new < 0.999 {
+                    let coord_rel_rap =
+                        crate::relativity::rapidity_from_velocity(v_coord_rel_new, config.c);
+                    let rap_coord = if body_vel.length_squared() > 1e-12 {
+                        let neg_body_rap = -crate::relativity::rapidity_from_velocity(
+                            crate::relativity::subluminal_body_velocity(body_vel, config.c),
+                            config.c,
+                        );
+                        crate::relativity::compose_relative_lorentz_frame(
+                            coord_rel_rap,
+                            neg_body_rap,
+                        )
+                        .rel_rapidity_obs
+                    } else {
+                        coord_rel_rap
+                    };
+                    rel_state.rapidity = rap_lorentz.lerp(rap_coord, blend_w);
+                } else {
+                    rel_state.rapidity = rap_lorentz;
+                }
             }
             rel_state.update_from_rapidity(config.c);
             return;
@@ -1024,6 +1152,18 @@ pub(crate) fn step_gravity_and_position_integration(
     }
     let start_grav_mag = start_grav_accel.length();
     shuttle.current_grav_accel = start_grav_mag.max(total_grav_accel.length());
+
+    // When hovering in weak/moderate gravity with `[X]` (not landed on a surface), fire proportional
+    // anti-gravity thrusters and report the real hover acceleration instead of floating silently.
+    if shuttle.braking_active && shuttle.landed_body.is_none() && start_grav_mag > 0.25 {
+        apply_hover_and_brake_thruster_visuals(
+            shuttle,
+            transform,
+            -start_grav_accel,
+            DVec3::ZERO,
+            user_active_thrust,
+        );
+    }
 
     // Adaptive symplectic Leapfrog substepping for tight compact-object, oblate-planet, and spinning-triaxial orbits:
     // keeps Δθ <= 0.04 rad/substep (~2.3°) even at 1000x fast-forward around Haumea, Saturn, or Neutron Stars.

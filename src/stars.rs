@@ -549,6 +549,15 @@ pub fn load_real_star_catalog() -> Vec<RealStarRecord> {
 /// Cube-map spatial bucket grid resolution per face (`6 * 32 * 32 = 6,144` cells)
 pub const STAR_GRID_RES: usize = 32;
 
+/// Maximum resolved individual star entries stored per cube-map spatial cell.
+/// When viewing the Sol neighborhood (~9,133 Hipparcos/HYG stars) from 26,670 ly away at
+/// Sagittarius A*, all Sol-local stars collapse into 1–4 cells along `-GALACTIC_CENTER_DIR`.
+/// Without a per-cell cap, relativistic aberration at `γ ~ 100..2000` maps that single mega-cell
+/// across the entire viewport and stalls curved-sky shading. Capping each cell to the brightest
+/// `MAX_STARS_PER_CELL` stars (while accumulating 100% of star flux into `star_mip_texels`) keeps
+/// curved-sky frame times flat at all Lorentz factors with zero visible star loss.
+pub const MAX_STARS_PER_CELL: usize = 256;
+
 /// Distance from Sol to the Milky Way Galactic Center (Sagittarius A*) in light-years (`~8.178 kpc`).
 pub const GALACTIC_CENTER_DIST_LY: f32 = 26_670.0;
 
@@ -622,6 +631,7 @@ pub struct AsyncRebucketOutput {
     pub cells: Vec<GpuStarCell>,
     pub entries: Vec<GpuCatalogStar>,
     pub mip_texels: Vec<GpuStarMipTexel>,
+    pub include_sgra_cluster: bool,
 }
 
 /// Total stars in Sagittarius A*'s local Bahcall-Wolf Nuclear Star Cluster.
@@ -642,6 +652,12 @@ pub struct StarCatalogLensingState {
     pub pending_task: Option<Task<AsyncRebucketOutput>>,
     /// When true, forces a one-shot re-bucket on the next frame.
     pub force_rebucket: bool,
+    /// Active uploaded entry count for performance diagnostics.
+    pub last_entry_count: usize,
+    /// Maximum stars in any single cube-map cell for the active upload.
+    pub last_max_cell_count: u32,
+    /// Whether the active upload includes the Sgr A* local Nuclear Star Cluster.
+    pub last_include_sgra_cluster: bool,
 }
 
 /// Maps any unit sky direction to its exact `(face, ix, iy)` cube-map spatial cell (`6 x 32 x 32`).
@@ -1068,7 +1084,7 @@ pub fn pack_star_catalog_buckets_for_origin(
     local_cluster_observer_ly: Vec3,
 ) -> (Vec<GpuStarCell>, Vec<GpuCatalogStar>, Vec<GpuStarMipTexel>) {
     let total_cells = 6 * STAR_GRID_RES * STAR_GRID_RES;
-    let mut buckets: Vec<Vec<GpuCatalogStar>> = vec![Vec::new(); total_cells];
+    let mut buckets: Vec<Vec<(f32, GpuCatalogStar)>> = vec![Vec::new(); total_cells];
     // Level-0 mip accumulators: (sum_flux_rgb, sum_luma * temp_k, sum_luma)
     let mut mip0_flux = vec![Vec3::ZERO; total_cells];
     let mut mip0_t_num = vec![0.0_f32; total_cells];
@@ -1077,7 +1093,7 @@ pub fn pack_star_catalog_buckets_for_origin(
     let mut push_star = |star: &CatalogStar, obs_ly: Vec3| {
         let delta = star.pos_ly - obs_ly;
         let dist_ly = delta.length().max(1e-4);
-        let (dir, _v_mag, raw_brightness, ang_rad) =
+        let (dir, v_mag, raw_brightness, ang_rad) =
             evaluate_3d_star_apparent(star.pos_ly, star.abs_mag, obs_ly);
         if raw_brightness < 0.002 {
             return;
@@ -1149,7 +1165,7 @@ pub fn pack_star_catalog_buckets_for_origin(
             }
         }
         for &cell_idx in &touched[..touched_len] {
-            buckets[cell_idx].push(gpu_entry);
+            buckets[cell_idx].push((v_mag, gpu_entry));
         }
     };
 
@@ -1162,11 +1178,20 @@ pub fn pack_star_catalog_buckets_for_origin(
 
     let mut cells = Vec::with_capacity(total_cells);
     let mut entries = Vec::with_capacity(stars.len() + local_cluster_stars.len() + stars.len() / 2);
-    for bucket in buckets {
+    for mut bucket in buckets {
+        // Keep brightest stars first (helps both curved-sky cap and 32-star hull IBL reflections)
+        // and cap extreme perspective-collapsed cells (e.g. Sol cluster viewed from 26,670 ly away).
+        if bucket.len() > MAX_STARS_PER_CELL {
+            bucket.select_nth_unstable_by(MAX_STARS_PER_CELL, |a, b| a.0.total_cmp(&b.0));
+            bucket.truncate(MAX_STARS_PER_CELL);
+            bucket.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        } else if bucket.len() > 32 {
+            bucket.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
         let start = entries.len() as u32;
         let count = bucket.len() as u32;
         cells.push(GpuStarCell { start, count });
-        entries.extend(bucket);
+        entries.extend(bucket.into_iter().map(|(_, entry)| entry));
     }
 
     // Build 6-level solid-angle-weighted cube-map mip pyramid (`32 -> 16 -> 8 -> 4 -> 2 -> 1`, 8,190 texels)
@@ -1243,16 +1268,30 @@ pub fn build_star_catalog_gpu_buffers(
     stars: &[CatalogStar],
     storage_buffers: &mut Assets<ShaderStorageBuffer>,
 ) -> StarCatalogGpuBuffers {
+    let (buffers, _, _) = build_star_catalog_gpu_buffers_with_stats(stars, storage_buffers);
+    buffers
+}
+
+fn build_star_catalog_gpu_buffers_with_stats(
+    stars: &[CatalogStar],
+    storage_buffers: &mut Assets<ShaderStorageBuffer>,
+) -> (StarCatalogGpuBuffers, usize, u32) {
     let (cells, entries, mip_texels) =
         pack_star_catalog_buckets_for_origin(stars, &[], Vec3::ZERO, Vec3::ZERO);
+    let entry_count = entries.len();
+    let max_cell_count = cells.iter().map(|c| c.count).max().unwrap_or(0);
     let star_cells = storage_buffers.add(ShaderStorageBuffer::from(cells));
     let star_entries = storage_buffers.add(ShaderStorageBuffer::from(entries));
     let star_mip_texels = storage_buffers.add(ShaderStorageBuffer::from(mip_texels));
-    StarCatalogGpuBuffers {
-        star_cells,
-        star_entries,
-        star_mip_texels,
-    }
+    (
+        StarCatalogGpuBuffers {
+            star_cells,
+            star_entries,
+            star_mip_texels,
+        },
+        entry_count,
+        max_cell_count,
+    )
 }
 
 /// Decides whether `StarCatalogGpuBuffers` should re-bucket for the ship's current 3D galactic position.
@@ -1327,6 +1366,7 @@ pub fn star_catalog_lensing_rebucket_system(
     mut flat_mats: Option<ResMut<Assets<UnifiedSkyFlatMaterial>>>,
     mut curved_mats: Option<ResMut<Assets<UnifiedSkyCurvedMaterial>>>,
     mut ship_sky_mats: Option<ResMut<Assets<crate::lighting::ShipRelativisticSkyMaterial>>>,
+    mut perf_diag: Option<ResMut<crate::perf::RenderPerfDiagnostics>>,
 ) {
     let (Some(mut state), Some(gpu_bufs), Some(mut storage_bufs)) =
         (lensing_state, gpu_buffers, storage_buffers)
@@ -1366,6 +1406,7 @@ pub fn star_catalog_lensing_rebucket_system(
                 bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(task))
             {
                 let entry_count = done.entries.len();
+                let max_cell_count = done.cells.iter().map(|c| c.count).max().unwrap_or(0);
                 if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
                     *cells_buf = ShaderStorageBuffer::from(done.cells);
                 }
@@ -1385,11 +1426,23 @@ pub fn star_catalog_lensing_rebucket_system(
                     for (_, _) in mats.iter_mut() {}
                 }
                 state.last_bucket_origin_ly = done.origin_ly;
+                state.last_entry_count = entry_count;
+                state.last_max_cell_count = max_cell_count;
+                state.last_include_sgra_cluster = done.include_sgra_cluster;
                 state.pending_task = None;
                 state.force_rebucket = false;
+                if let Some(ref mut diag) = perf_diag {
+                    diag.star_entries = entry_count;
+                    diag.star_max_cell = max_cell_count;
+                    diag.star_sgra_cluster = done.include_sgra_cluster;
+                    diag.record_star_rebucket(format!(
+                        "async ({} entries, max_cell={})",
+                        entry_count, max_cell_count
+                    ));
+                }
                 debug!(
-                    "[Starfield] Swapped async unified sky buckets for ({:.1}, {:.1}, {:.1}) ly ({} entries)",
-                    done.origin_ly.x, done.origin_ly.y, done.origin_ly.z, entry_count
+                    "[Starfield] Swapped async unified sky buckets for ({:.1}, {:.1}, {:.1}) ly ({} entries, max_cell={})",
+                    done.origin_ly.x, done.origin_ly.y, done.origin_ly.z, entry_count, max_cell_count
                 );
             } else {
                 // Still computing on worker core — keep rendering smoothly with live 3D `ship_offset_ly`.
@@ -1431,6 +1484,7 @@ pub fn star_catalog_lensing_rebucket_system(
             local_sgra_obs_ly.as_vec3(),
         );
         let entry_count = entries.len();
+        let max_cell_count = cells.iter().map(|c| c.count).max().unwrap_or(0);
         if let Some(cells_buf) = storage_bufs.get_mut(&gpu_bufs.star_cells) {
             *cells_buf = ShaderStorageBuffer::from(cells);
         }
@@ -1450,10 +1504,27 @@ pub fn star_catalog_lensing_rebucket_system(
             for (_, _) in mats.iter_mut() {}
         }
         state.last_bucket_origin_ly = new_origin_ly;
+        state.last_entry_count = entry_count;
+        state.last_max_cell_count = max_cell_count;
+        state.last_include_sgra_cluster = include_sgra_cluster;
         state.force_rebucket = false;
+        if let Some(ref mut diag) = perf_diag {
+            diag.star_entries = entry_count;
+            diag.star_max_cell = max_cell_count;
+            diag.star_sgra_cluster = include_sgra_cluster;
+            diag.record_star_rebucket(format!(
+                "arrival ({} entries, max_cell={}, sgra_cluster={})",
+                entry_count, max_cell_count, include_sgra_cluster
+            ));
+        }
         info!(
-            "[Starfield] Instant arrival re-bucket for ({:.1}, {:.1}, {:.1}) ly ({} entries, sgra_cluster={})",
-            new_origin_ly.x, new_origin_ly.y, new_origin_ly.z, entry_count, include_sgra_cluster
+            "[Starfield] Instant arrival re-bucket for ({:.1}, {:.1}, {:.1}) ly ({} entries, max_cell={}, sgra_cluster={})",
+            new_origin_ly.x,
+            new_origin_ly.y,
+            new_origin_ly.z,
+            entry_count,
+            max_cell_count,
+            include_sgra_cluster
         );
         return;
     }
@@ -1481,6 +1552,7 @@ pub fn star_catalog_lensing_rebucket_system(
             cells,
             entries,
             mip_texels,
+            include_sgra_cluster,
         }
     });
     state.pending_task = Some(task);
@@ -1505,7 +1577,8 @@ pub fn spawn_unified_sky(
         "[Starfield] Built {}-star Unified 3D Milky Way catalog (real Hipparcos/HYG/Gliese + 3D spiral arms & Sagittarius bulge)",
         catalog.len()
     );
-    let gpu_buffers = build_star_catalog_gpu_buffers(&catalog, storage_buffers);
+    let (gpu_buffers, initial_entry_count, initial_max_cell) =
+        build_star_catalog_gpu_buffers_with_stats(&catalog, storage_buffers);
     commands.insert_resource(gpu_buffers.clone());
 
     let sky_mesh = generate_unified_sky_dome_mesh(meshes);
@@ -1653,6 +1726,9 @@ pub fn spawn_unified_sky(
         last_bucket_origin_ly: bevy::math::DVec3::ZERO,
         pending_task: None,
         force_rebucket: false,
+        last_entry_count: initial_entry_count,
+        last_max_cell_count: initial_max_cell,
+        last_include_sgra_cluster: false,
     });
 
     gpu_buffers
@@ -1956,6 +2032,7 @@ pub struct UnifiedSkyMaterialAssets<'w> {
     pub flat_mats: Option<ResMut<'w, Assets<UnifiedSkyFlatMaterial>>>,
     pub curved_mats: Option<ResMut<'w, Assets<UnifiedSkyCurvedMaterial>>>,
     pub star_mats: Option<ResMut<'w, Assets<RelativisticStarMaterial>>>,
+    pub perf_diag: Option<ResMut<'w, crate::perf::RenderPerfDiagnostics>>,
 }
 
 /// Bundled read-only resources for `unified_sky_update_system` (keeps parameter count <= 16).
@@ -1995,6 +2072,7 @@ pub fn unified_sky_update_system(
     body_pos_query: Query<&crate::coords::UniversalPosition, With<crate::celestial::CelestialBody>>,
     compact_query: Query<(
         Entity,
+        Option<&Name>,
         &crate::coords::UniversalPosition,
         &Transform,
         &crate::celestial::CelestialBody,
@@ -2146,8 +2224,9 @@ pub fn unified_sky_update_system(
     };
 
     // 4. Select dominant active compact object (if within visible/lensing range)
-    struct ActiveCompact {
+    struct ActiveCompact<'a> {
         entity: Entity,
+        name: &'a str,
         body_vel: DVec3,
         ro_f64: DVec3,
         cam_dist_f64: f64,
@@ -2173,8 +2252,8 @@ pub fn unified_sky_update_system(
         _ => 0.0_f32,
     };
 
-    let mut best_compact: Option<ActiveCompact> = None;
-    for (compact_ent, upos, tf, body, compact, vel_opt, axial_opt, wormhole_opt) in
+    let mut best_compact: Option<ActiveCompact<'_>> = None;
+    for (compact_ent, name_opt, upos, tf, body, compact, vel_opt, axial_opt, wormhole_opt) in
         compact_query.iter()
     {
         let raw_rel = crate::coords::relative_pos_compensated(
@@ -2224,6 +2303,7 @@ pub fn unified_sky_update_system(
 
         best_compact = Some(ActiveCompact {
             entity: compact_ent,
+            name: name_opt.map(|n| n.as_str()).unwrap_or("Compact"),
             body_vel: vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO),
             ro_f64,
             cam_dist_f64,
@@ -2375,6 +2455,7 @@ pub fn unified_sky_update_system(
     // active compact object's curved lensing zone so `unified_sky_curved.wgsl` traces them directly along
     // the exact Kerr/Schwarzschild geodesics (producing sapphire Einstein arcs, double images & exact horizon eclipse).
     let mut fg_slots = [(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO); 2];
+    let mut fg_active_count = 0u8;
     if let Some(ref ac) = best_compact {
         let cam_to_bh = -ac.ro_f64;
         let inv_rot_d = ac.inv_rot_q.as_dquat().normalize();
@@ -2480,6 +2561,7 @@ pub fn unified_sky_update_system(
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (slot_idx, (_, pos_r, col_t, prm)) in candidates.into_iter().take(2).enumerate() {
             fg_slots[slot_idx] = (pos_r, col_t, prm);
+            fg_active_count += 1;
         }
     }
 
@@ -2527,6 +2609,23 @@ pub fn unified_sky_update_system(
     };
 
     let use_curved = best_compact.is_some();
+    if let Some(ref mut diag) = mat_assets.perf_diag {
+        diag.sky_curved = use_curved;
+        if let Some(ref ac) = best_compact {
+            diag.set_curved_body_name(ac.name);
+            diag.curved_dist_rs = (ac.cam_dist_f64 / ac.metric_r.max(1.0)) as f32;
+            diag.curved_fg_stars = fg_active_count;
+        } else {
+            diag.set_curved_body_name("");
+            diag.curved_dist_rs = 0.0;
+            diag.curved_fg_stars = 0;
+        }
+        if let Some(ref ls) = params.lensing_state {
+            diag.star_entries = ls.last_entry_count;
+            diag.star_max_cell = ls.last_max_cell_count;
+            diag.star_sgra_cluster = ls.last_include_sgra_cluster;
+        }
+    }
     // While the 100% opaque startup loading screen is displayed (`!is_loaded`), keep `UnifiedSkyCurvedDome`
     // visible alongside the flat domes (with `center_unit_and_active.w == 0.0`, zero RK4 cost) so Bevy's
     // `PipelineCache` compiles `unified_sky_curved.wgsl` in the background during loading — guaranteeing
@@ -3375,5 +3474,48 @@ mod tests {
         let sun_night = Vec3::new(-0.95, -0.31, 0.0).normalize();
         assert_eq!(eval_directional_atmo_star_visibility(dir_sunset_glow, up, sun_night, 1.0, 1.0), 1.0);
         assert_eq!(eval_directional_atmo_star_visibility(dir_sunset_glow, up, sun_noon, 0.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn test_star_bucket_cell_cap_prevents_galactic_center_perspective_stall() {
+        let catalog = build_3d_galaxy_star_catalog();
+        let cluster = build_sgra_nuclear_star_cluster();
+        let sgra_pos_ly = (sgra_universal_position_m() / crate::gr::LIGHT_YEAR_METERS).as_vec3();
+
+        let (cells, entries, mip) =
+            pack_star_catalog_buckets_for_origin(&catalog, &cluster, sgra_pos_ly, Vec3::ZERO);
+        let max_cell = cells.iter().map(|c| c.count).max().unwrap_or(0) as usize;
+        assert!(
+            max_cell <= MAX_STARS_PER_CELL,
+            "Every cube-map cell must be capped to <= {} entries even when viewing the Sol neighborhood from Sgr A*, got {}",
+            MAX_STARS_PER_CELL,
+            max_cell
+        );
+        // The cell pointing back toward Sol (`-GALACTIC_CENTER_DIR`) should saturate the cap with the brightest stars first
+        let sol_cell_idx = star_dir_to_cube_cell_idx(-GALACTIC_CENTER_DIR);
+        let sol_cell = cells[sol_cell_idx];
+        assert!(
+            sol_cell.count > 32 && (sol_cell.count as usize) <= MAX_STARS_PER_CELL,
+            "Sol-direction cell from Sgr A* must stay populated and capped, got {}",
+            sol_cell.count
+        );
+        let first_e = entries[sol_cell.start as usize];
+        let last_e = entries[(sol_cell.start + sol_cell.count - 1) as usize];
+        let first_d = first_e.pos_rel_and_mag.xyz().length().max(1e-4);
+        let last_d = last_e.pos_rel_and_mag.xyz().length().max(1e-4);
+        let first_v = first_e.pos_rel_and_mag.w + 5.0 * first_d.log10() - 7.567_102;
+        let last_v = last_e.pos_rel_and_mag.w + 5.0 * last_d.log10() - 7.567_102;
+        assert!(
+            first_v <= last_v + 1e-3,
+            "Capped cell must keep brightest stars sorted first (first V={:.2}, last V={:.2})",
+            first_v,
+            last_v
+        );
+        // Mip pyramid must still accumulate full flux in the Sol-direction cell
+        let sol_mip = mip[sol_cell_idx].flux_and_temp;
+        assert!(
+            sol_mip.x + sol_mip.y + sol_mip.z > 0.0,
+            "Mip level-0 must retain total flux even when individual entries are capped"
+        );
     }
 }

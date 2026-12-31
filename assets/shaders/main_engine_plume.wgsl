@@ -10,7 +10,8 @@ struct GpuDetachedPlume {
     geom_and_power: vec4<f32>,
     // x: smooth detachment pinch/expansion progress [0..1],
     // y: thermal cooling color shift [0..1] (0 white-hot -> 1 deep cooling ember),
-    // z: vacuum lateral expansion scale [1.0..1.8] as density drops, w: unused
+    // z: vacuum lateral expansion scale [1.0..1.8] as density drops,
+    // w: original active flame length at cutoff (m) so rotational bend never snaps straight
     style: vec4<f32>,
 };
 
@@ -364,7 +365,7 @@ fn eval_ground_wash(
     wash_eff_str: f32,
     wash_height_scale: f32,
 ) -> vec3<f32> {
-    if wash_radius <= 0.1 || g_n.z >= -0.05 || wash_eff_str <= 0.0005 {
+    if wash_radius <= 0.1 || g_n.z >= -0.05 || wash_eff_str <= 0.00005 {
         return vec3<f32>(0.0);
     }
 
@@ -506,12 +507,18 @@ fn sample_plume_volume(
             let g_detach_u = rec.style.x;
             let g_cool = rec.style.y;
             let g_expand = max(rec.style.z, 1.0);
+            let g_orig_len = max(rec.style.w, 1.0);
 
-            if g_str > 0.001 && p_m.z > g_back - 10.0 && p_m.z < g_front {
+            if g_str > 0.00005 && p_m.z > g_back - 10.0 && p_m.z < g_front {
+                // Evaluate rotational bend against this cloud's own cutoff length `g_orig_len`
+                // (not `box_len`, which earlier detached clouds can stretch to 300+ m when spamming
+                // thrust), preserving exact bend continuity on release with zero snap-straight jump.
+                let g_bend_t = clamp(p_m.z / g_orig_len, 0.0, 1.25);
+                let xy_g = p_m.xy - bend * (g_bend_t * g_bend_t);
                 // Non-flat curved + turbulent detachment surface (parabolic core velocity profile
                 // plus 3D eddies) so even 1 m behind the nozzles the detached face is a billowing
                 // expanding flame front rather than a flat vertical cut.
-                let r_norm_sq = (xy_box.x * xy_box.x) / 25.0 + (xy_box.y * xy_box.y) / 6.25;
+                let r_norm_sq = (xy_g.x * xy_g.x) / 25.0 + (xy_g.y * xy_g.y) / 6.25;
                 let curved_back = g_back
                     + (0.50 * min(r_norm_sq, 1.8) - 0.35) * 6.5 * g_detach_u
                     + (fire_turb - 0.5) * 11.5 * g_detach_u;
@@ -525,7 +532,7 @@ fn sample_plume_volume(
                         g_detach_u,
                     );
                     let g_res = eval_jet_profile(
-                        xy_box,
+                        xy_g,
                         p_m.z,
                         g_zt,
                         g_thr,
@@ -548,7 +555,7 @@ fn sample_plume_volume(
         // 3. Supersonic ground-impingement wall-jet spread (precomputed per-engine with transit delay)
         let wash_radius = mat.bend_and_visor.w;
         let wash_eff_str = mat.active_and_meta.w;
-        if has_ground && wash_radius > 0.1 && wash_eff_str > 0.0005 && g_n.z < -0.05 {
+        if has_ground && wash_radius > 0.1 && wash_eff_str > 0.00005 && g_n.z < -0.05 {
             let z_hit = mat.ground_plane.w / max(-g_n.z, 0.05);
             let wash_h_scale = mat.engine_origin_and_wash.w;
             total_rgb += eval_ground_wash(
@@ -734,7 +741,7 @@ fn fragment(
     // Premultiplied alpha: 0.0 on outer diffuse flames (pure additive over stars), rising smoothly
     // toward 0.92 strictly inside the blinding incandescent throat so dark metal bars vanish in fire.
     let alpha = clamp(1.0 - exp(-acc_occ * 1.45), 0.0, 0.92);
-    if max(max(hdr.r, hdr.g), max(hdr.b, alpha)) < 0.0004 {
+    if max(max(hdr.r, hdr.g), max(hdr.b, alpha)) < 0.00005 {
         discard;
     }
     return vec4<f32>(hdr, alpha);

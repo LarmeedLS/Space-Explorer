@@ -545,7 +545,9 @@ pub fn draw_collision_debug_wireframes_system(
 
             // Fine local tangent wireframe patch right beneath the ship during landing / low flight
             if alt < (effective_r * 0.15).max(2_500.0) {
-                let patch_span_m = (alt * 2.2).clamp(350.0, effective_r * 0.18);
+                let max_patch_span = (effective_r * 0.18).max(10.0);
+                let min_patch_span = 350.0_f64.min(max_patch_span);
+                let patch_span_m = (alt * 2.2).clamp(min_patch_span, max_patch_span);
                 let half_span_rad = (patch_span_m / effective_r.max(1.0)).clamp(1e-5, 0.35);
                 let patch_col = Color::srgba(0.30, 1.0, 0.85, 0.55);
                 if let Some(ellipsoid) = ellipsoid_opt {
@@ -639,5 +641,19 @@ mod tests {
         assert!((haumea.surface_radius_in_local_dir(DVec3::X) - 1_161_000.0).abs() < 1.0);
         assert!((haumea.surface_radius_in_local_dir(DVec3::Y) - 513_000.0).abs() < 1.0);
         assert!((haumea.surface_radius_in_local_dir(DVec3::Z) - 852_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_collision_debug_small_station_patch_span_no_clamp_panic() {
+        // Station Alpha (`r = 80 m`) has `effective_r * 0.18 = 14.4 m < 350 m`:
+        // patch span calculation must never panic with `min > max` at any close approach altitude.
+        for effective_r in [10.0_f64, 80.0, 1_450.0, 6_371_000.0] {
+            for alt in [0.0_f64, 5.0, 500.0, 2_400.0] {
+                let max_patch_span = (effective_r * 0.18).max(10.0);
+                let min_patch_span = 350.0_f64.min(max_patch_span);
+                let patch_span_m = (alt * 2.2).clamp(min_patch_span, max_patch_span);
+                assert!(patch_span_m.is_finite() && patch_span_m >= min_patch_span && patch_span_m <= max_patch_span);
+            }
+        }
     }
 }

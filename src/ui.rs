@@ -8,8 +8,8 @@ mod update_prompt;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use formatting::{
     exact_aberration_cone_deg, exact_delta_to_c, format_aberration_cone_deg, format_accel_with_g,
-    format_beta_tape_readout, format_delta_to_c, format_minimal_beta_pct, format_speed_near_c,
-    format_time_scale,
+    format_beta_tape_readout, format_delta_to_c, format_minimal_beta_pct, format_rs_ratio,
+    format_speed_near_c, format_time_scale,
 };
 pub use hud_full::{
     canopy_visor_ui_system, crosshair_hover_system, setup_ui, ship_flashlight_ui_system,

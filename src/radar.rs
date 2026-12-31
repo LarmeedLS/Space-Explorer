@@ -211,7 +211,7 @@ pub fn setup_radar_ui(
     .with_children(|panel| {
         // Header
         panel.spawn((
-            Text::new("SOLAR SYSTEM ORBITAL RADAR"),
+            Text::new("UNIVERSAL ORBITAL RADAR"),
             TextFont {
                 font: font_sans.clone(),
                 font_size: 11.5,

@@ -927,11 +927,11 @@ pub fn gp_smooth_subluminal_river_vel(v_river: DVec3, c: f64) -> DVec3 {
         return DVec3::ZERO;
     }
     let raw_beta = speed / c;
-    let knee = 0.95;
+    let knee = 0.99;
     if raw_beta <= knee {
         return v_river;
     }
-    let ceiling = 0.995;
+    let ceiling = 0.9995;
     let span = ceiling - knee;
     let eff_beta = knee + span * ((raw_beta - knee) / span).tanh();
     v_river * ((eff_beta * c) / speed)

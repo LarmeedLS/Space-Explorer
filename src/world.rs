@@ -747,8 +747,17 @@ pub fn build_rcs_nozzle_emitters() -> Vec<RcsNozzleEmitter> {
         .map(|spec| {
             let nozzle_pos = Vec3::from_array(spec.pos);
             let exhaust_dir = Vec3::from_array(spec.exhaust_dir).normalize_or_zero();
-            let force_dir = -exhaust_dir;
-            let torque_axis = nozzle_pos.cross(force_dir).normalize_or_zero();
+            let (force_dir, torque_axis) = match spec.shape {
+                RcsNozzleShape::CircularDish => {
+                    let f = -exhaust_dir;
+                    (f, nozzle_pos.cross(f).normalize_or_zero())
+                }
+                RcsNozzleShape::RectangularLouverPort | RcsNozzleShape::RectangularLouverStarboard => {
+                    // Dedicated forward-facing retro louvers: fire strictly for reverse thrust [S]
+                    // and forward retro-braking [X] (off during pitch, yaw, roll, and Q/D strafe).
+                    (Vec3::Z, Vec3::ZERO)
+                }
+            };
 
             let (aperture_u, aperture_v, spawn_half_u, spawn_half_v, puff_start_radius, is_rectangular) =
                 match spec.shape {
@@ -1648,6 +1657,7 @@ pub struct SunLightAuxRes<'w, 's> {
     pub shadow_settings: Option<Res<'w, ShipShadowSettings>>,
     pub ship_bvh_gpu: Option<Res<'w, ShipShadowBvhGpu>>,
     pub engine_light: Option<Res<'w, crate::flight::MainEngineLightState>>,
+    pub perf_diag: Option<ResMut<'w, crate::perf::RenderPerfDiagnostics>>,
     pub storage_buffers: Option<ResMut<'w, Assets<bevy::render::storage::ShaderStorageBuffer>>>,
     pub station_anchor: Query<
         'w,
@@ -2258,11 +2268,15 @@ pub fn sun_light_tracking_system(
             &sky_occluders,
         );
 
+        let mut active_dir_lights = if light.illuminance > 0.01 { 1u8 } else { 0u8 };
         if let Ok((mut s_tf, mut s_light)) = searchlight_query.get_single_mut() {
             s_light.illuminance = sky_lit.illuminance_lux;
             s_light.color = Color::LinearRgba(sky_lit.color);
             // Dynamically enable local ship self-shadows ONLY while the sky beam is active (0 ms cost at rest)
             s_light.shadows_enabled = sky_lit.illuminance_lux > 5.0;
+            if sky_lit.illuminance_lux > 0.01 {
+                active_dir_lights += 1;
+            }
             if sky_lit.illuminance_lux > 0.0 {
                 s_tf.translation = -sky_lit.light_ray_dir * 150.0;
                 *s_tf = s_tf.looking_to(sky_lit.light_ray_dir, Vec3::Y);
@@ -2436,6 +2450,15 @@ pub fn sun_light_tracking_system(
                     m.extension.uniform_data = new_u;
                 }
             }
+            if let Some(ref mut diag) = aux.perf_diag {
+                diag.shadows_rt = rt_shadows_active;
+                diag.active_dir_lights = active_dir_lights;
+                diag.local_shadow_occluders = local_occ_count.min(u8::MAX as u32) as u8;
+            }
+        } else if let Some(ref mut diag) = aux.perf_diag {
+            diag.shadows_rt = false;
+            diag.active_dir_lights = active_dir_lights;
+            diag.local_shadow_occluders = 0;
         }
     }
 }

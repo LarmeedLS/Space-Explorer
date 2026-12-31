@@ -683,3 +683,13 @@ fn test_format_time_scale_extreme_slow_mo_and_fast_forward() {
         );
     }
 }
+
+#[test]
+fn test_format_rs_ratio_adaptive_horizon_precision() {
+    assert_eq!(format_rs_ratio(25.43), "25.4");
+    assert_eq!(format_rs_ratio(1.246), "1.25");
+    assert_eq!(format_rs_ratio(1.0742), "1.074");
+    assert_eq!(format_rs_ratio(1.00164), "1.0016");
+    assert_eq!(format_rs_ratio(0.99852), "0.9985");
+    assert_eq!(format_rs_ratio(0.02), "0.020");
+}

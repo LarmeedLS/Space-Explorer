@@ -365,13 +365,30 @@ fn sample_unified_sky(
     let cell = star_cells[cell_idx];
     let ship_off = sky.ship_offset_and_exposure.xyz;
     if cell.count > 0u && rim_fade > 1e-4 {
+        // Exact conservative angular rejection bound before per-star transcendentals & 2x2 Woodbury math:
+        // Maximum possible natural star disk radius from `apparent_mag_to_brightness_and_ang_rad` is
+        // `0.00228 < 0.0024 rad`, and `lambda_max(s2 * I + p2 * J J^T) <= s2 + 1.96 * (g_xx + g_yy)`.
+        let max_nat_px = (0.0024 * size_comp / optical_zoom) * px_per_rad;
+        let max_diff_n_sq = max_nat_px * max_nat_px + 2.0 * (g_xx + g_yy);
+        let max_reject_sq = select(
+            0.016 * 0.016,
+            max_diff_n_sq / max(px_scale * px_scale, 1e-8),
+            use_aniso_aa,
+        );
         for (var k = 0u; k < cell.count; k = k + 1u) {
-            let s = star_entries[cell.start + k];
-            // Live per-frame 3D parallax and exact 1/d^2 Pogson flux relative to active bucket origin.
-            let delta_ly = s.pos_rel_and_mag.xyz - ship_off;
-            let dist_ly = max(length(delta_ly), 1e-4);
-            let n0 = delta_ly / dist_ly;
-            let v_mag = s.pos_rel_and_mag.w + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;
+            let pos_mag = star_entries[cell.start + k].pos_rel_and_mag;
+            // Live per-frame 3D parallax direction with fast pre-transcendental angular cull
+            let delta_ly = pos_mag.xyz - ship_off;
+            let dist_sq_ly = max(dot(delta_ly, delta_ly), 1e-8);
+            let inv_dist_ly = inverseSqrt(dist_sq_ly);
+            let n0 = delta_ly * inv_dist_ly;
+            let diff = d - n0;
+            if dot(diff, diff) > max_reject_sq {
+                continue;
+            }
+            // Exact 1/d^2 Pogson apparent magnitude only for stars within pixel influence radius
+            let dist_ly = max(dist_sq_ly * inv_dist_ly, 1e-4);
+            let v_mag = pos_mag.w + 1.50514998 * log2(max(dist_ly, 0.0005)) - 7.5671019;
             let mag_props = apparent_mag_to_brightness_and_ang_rad(v_mag);
             let raw_brightness = mag_props.x;
             if raw_brightness < 0.002 {
@@ -381,10 +398,10 @@ fn sample_unified_sky(
             // Unresolved distant stars keep a constant screen-space diffraction PSF across 1x..500x zoom
             let natural_rad = (mag_props.y * size_comp) / optical_zoom;
             let natural_px = natural_rad * px_per_rad;
-            let clamped_px = max(natural_px, 1.45);
-            let diff = d - n0;
             var dist_sq = 2.0;
-            var aa_flux = 1.0;
+            var inv_det_a = 1.0;
+            var s2 = 1.0;
+            var clamped_px = 1.45;
             if use_aniso_aa {
                 if dot(d, n0) > 0.9 {
                     // Exact roll-invariant 2x2 Woodbury Gaussian convolution of the source star disk
@@ -395,31 +412,34 @@ fn sample_unified_sky(
                     let diff_n = diff * px_scale;
                     let r_x = dot(diff_n, jx_n);
                     let r_y = dot(diff_n, jy_n);
-                    let s2 = max(natural_px * natural_px, 1e-6);
+                    s2 = max(natural_px * natural_px, 1e-6);
                     let p2 = 1.40 * 1.40;
                     let a_xx = s2 + p2 * g_xx;
                     let a_xy = p2 * g_xy;
                     let a_yy = s2 + p2 * g_yy;
                     let det_a = max(a_xx * a_yy - a_xy * a_xy, 1e-12);
-                    let inv_det_a = 1.0 / det_a;
+                    inv_det_a = 1.0 / det_a;
                     let q_r = (a_yy * r_x * r_x - 2.0 * a_xy * r_x * r_y + a_xx * r_y * r_y) * inv_det_a;
                     dist_sq = max(dot(diff_n, diff_n) - p2 * q_r, 0.0) / s2;
-                    let area_ratio = clamp(s2 * sqrt(inv_det_a), 0.0025, 1.0);
-                    aa_flux = pow(area_ratio, 0.775) * demag_atten * rim_fade;
                 }
             } else {
+                clamped_px = max(natural_px, 1.45);
                 let ang_rad_eff = clamp((clamped_px / px_per_rad) * d_aber, 1e-8, 0.015);
                 dist_sq = dot(diff, diff) / (ang_rad_eff * ang_rad_eff);
-                let aa_ratio = clamp(natural_px / clamped_px, 0.05, 1.0);
-                aa_flux = pow(aa_ratio, 1.55);
             }
             if dist_sq < 1.0 {
-                var col = s.color_and_temp.rgb;
+                let aa_flux = select(
+                    pow(clamp(natural_px / clamped_px, 0.05, 1.0), 1.55),
+                    pow(clamp(s2 * sqrt(inv_det_a), 0.0025, 1.0), 0.775) * demag_atten * rim_fade,
+                    use_aniso_aa,
+                );
+                let col_temp = star_entries[cell.start + k].color_and_temp;
+                var col = col_temp.rgb;
                 var star_beam = 1.0;
                 if has_shift {
-                    let s_rest = sky_sample_planck_lut(s.color_and_temp.a);
-                    let s_eff = sky_sample_planck_lut(max(raw_doppler, 0.0) * s.color_and_temp.a);
-                    let spec = spectral_catalog_star_hdr_from_lut(col, s.color_and_temp.a, raw_doppler, s_rest, s_eff);
+                    let s_rest = sky_sample_planck_lut(col_temp.a);
+                    let s_eff = sky_sample_planck_lut(max(raw_doppler, 0.0) * col_temp.a);
+                    let spec = spectral_catalog_star_hdr_from_lut(col, col_temp.a, raw_doppler, s_rest, s_eff);
                     col = spec.rgb;
                     star_beam = spec.a;
                 }
@@ -1142,9 +1162,17 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         // (`g_ray_obs <= 0.015`, where even 50,000 K plasma drops below 750 K) so receding at high gamma
         // never introduces a sharp brightness or step-count dent on the horizon rim.
         let disk_visible = has_disk && (g_ray_obs > 0.015);
-        // Inside `weak_b_min` (or inside horizon), ALL 360° of pixels trace exact GP/Kerr RK4 geodesics;
+        // When receding from a Black Hole at extreme Lorentz factor (`γ > 100`, `g_ray_obs <= 0.005`),
+        // SR aberration expands its distant `15 r_s` lensing halo across the entire rear viewport even
+        // while Doppler shift pushes the disk, photon ring, stars, and Milky Way below 250 K pitch-black
+        // radio. Skip full Kerr RK4 on those invisible rear pixels and tighten the RK4 collar while the
+        // accretion disk is redshifted out (`0.005 < g_ray_obs <= 0.015`).
+        let deep_redshift_black = doppler_on && (g_ray_obs <= 0.005) && (dist_u > 4.0);
+        let rk4_b_min = select(weak_b_min, min(weak_b_min, 8.0), has_disk && !disk_visible && dist_u > 18.0);
+        let rk4_r_entry = select(r_rk4, max(rk4_b_min * 2.1, 18.0), has_disk && !disk_visible && dist_u > 18.0);
+        // Inside `rk4_b_min` (or inside horizon), ALL 360° of pixels trace exact GP/Kerr RK4 geodesics;
         // everywhere outside -> 0-loop exact finite-distance Schwarzschild deflection.
-        let use_rk4 = (dist_u <= weak_b_min) || (t_ca_bh > 0.0 && b_bh <= weak_b_min);
+        let use_rk4 = !deep_redshift_black && ((dist_u <= rk4_b_min) || (t_ca_bh > 0.0 && b_bh <= rk4_b_min));
         let visor_mode_bh = sky.time_spin_flags.w;
         let has_fg_stars = (sky.fg_star0_pos_and_r.w > 0.0) || (sky.fg_star1_pos_and_r.w > 0.0);
         let d_aber_ext_bh = sky_aberration_jacobian(rd_world);
@@ -1155,8 +1183,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         );
 
         var t_entry_u = 0.0;
-        if use_rk4 && dist_u > r_rk4 {
-            let half_chord_pre = sqrt(max(r_rk4 * r_rk4 - b2_bh, 0.0));
+        if use_rk4 && dist_u > rk4_r_entry {
+            let half_chord_pre = sqrt(max(rk4_r_entry * rk4_r_entry - b2_bh, 0.0));
             t_entry_u = max(t_ca_bh - half_chord_pre, 0.0);
         }
         // Check foreground stars sitting strictly IN FRONT of the Black Hole / RK4 sphere
@@ -1210,17 +1238,17 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         } else {
             var start_pos_u = cam_pos_u;
             var start_q_hat = q_local_cam;
-            if dist_u > r_rk4 {
+            if dist_u > rk4_r_entry {
                 let t_shift = t_entry_u;
                 start_pos_u = p_ca_bh + coord_dir_local * (t_shift - t_ca_bh);
                 t_entry_m = t_shift * metric_r;
                 var start_vel_u = coord_dir_local;
-                // Exact analytical entry-leg deflection from `dist_u` -> `r_rk4`
+                // Exact analytical entry-leg deflection from `dist_u` -> `rk4_r_entry`
                 if b_bh > 1e-4 {
                     let s_cam = sqrt(max(1.0 - b2_bh / (dist_u * dist_u), 0.0));
-                    let s_rk4 = sqrt(max(1.0 - b2_bh / (r_rk4 * r_rk4), 0.0));
+                    let s_rk4 = sqrt(max(1.0 - b2_bh / (rk4_r_entry * rk4_r_entry), 0.0));
                     let alpha_in = max(
-                        weak_field_tail_angle(r_rk4, b_bh, s_rk4) - weak_field_tail_angle(dist_u, b_bh, s_cam),
+                        weak_field_tail_angle(rk4_r_entry, b_bh, s_rk4) - weak_field_tail_angle(dist_u, b_bh, s_cam),
                         0.0,
                     );
                     let inward = -p_ca_bh / b_bh;
@@ -1236,7 +1264,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             state.q_hat = start_q_hat;
             min_r = dist_u;
             var r_cur = length(state.pos);
-            let r_exit = r_rk4 * 1.04;
+            let r_exit = rk4_r_entry * 1.04;
             let fg0_in_rk4 = (sky.fg_star0_pos_and_r.w > 0.0)
                 && (length(sky.fg_star0_pos_and_r.xyz) < r_exit + sky.fg_star0_pos_and_r.w * 1.4);
             let fg1_in_rk4 = (sky.fg_star1_pos_and_r.w > 0.0)
@@ -1250,8 +1278,12 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             let vol_jitter = gr_interleaved_gradient_noise(pixel_xy);
             let torus_max_y = min(r_out_rs * 0.42, 5.2);
             // Smooth C1 step-size transition (eliminates sudden accretion-disk opacity jump at r = 16 r_s)
-            let torus_dt_cap = mix(0.36, 0.48, smoothstep(10.0, 22.0, dist_u));
-            let max_steps = select(96, 112, has_disk);
+            // and smoothly coarsens steps for distant, heavily redshifted accretion disks (`dist_u > 200`, `g < 0.06`).
+            let base_dt_cap = mix(0.36, 0.48, smoothstep(10.0, 22.0, dist_u));
+            let far_dim_w = smoothstep(120.0, 240.0, dist_u) * smoothstep(0.10, 0.04, g_ray_obs);
+            let torus_dt_cap = mix(base_dt_cap, 0.78, far_dim_w);
+            let far_dim_disk = (dist_u > 200.0) && (g_ray_obs < 0.06);
+            let max_steps = select(72, 112, disk_visible && !far_dim_disk);
             var last_dr_ds = 0.0;
 
             for (var step = 0; step < max_steps; step = step + 1) {
@@ -1393,9 +1425,9 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
             exit_travel_prefix_u = t_entry_u + ray_travel_u;
             if !hit_horizon && !hit_fg_in_rk4 && t_ca_bh > 0.0 {
                 // Smooth C1 blend in BOTH impact parameter `b_bh` and distance `dist_u` so crossing
-                // `r = weak_b_min = 15 r_s` NEVER causes a 1-frame horizon/star pop.
-                let dist_collar = smoothstep(weak_b_min - 1.5, weak_b_min + 2.5, dist_u);
-                let collar_t = smoothstep(weak_b_min - 5.0, weak_b_min, b_bh) * dist_collar;
+                // `r = rk4_b_min` NEVER causes a 1-frame horizon/star pop.
+                let dist_collar = smoothstep(rk4_b_min - 1.5, rk4_b_min + 2.5, dist_u);
+                let collar_t = smoothstep(rk4_b_min - min(5.0, rk4_b_min * 0.35), rk4_b_min, b_bh) * dist_collar;
                 if collar_t > 1e-4 {
                     let wf_dir = weak_field_einstein_deflect_finite(coord_dir_local, p_ca_bh, b_bh, t_ca_bh, dist_u);
                     escaped_dir_local = normalize(mix(escaped_dir_local, wf_dir, collar_t));
@@ -1427,7 +1459,8 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
         var ring_col = vec3<f32>(0.0);
         if use_rk4 && !hit_horizon && dist_u > 1.35 && total_deflect > 2.15 {
             let photon_ring_scale = select(0.035, 0.42, has_disk);
-            let photon_ring = smoothstep(2.15, 3.05, total_deflect) * photon_ring_scale;
+            let ring_beam = select(1.0, smoothstep(0.015, 0.14, g_ray_obs), doppler_on);
+            let photon_ring = smoothstep(2.15, 3.05, total_deflect) * photon_ring_scale * ring_beam;
             ring_col = sky_lut_star_rgb(clamp(12000.0 * g_ray_obs, 2000.0, 50000.0), 1.8) * photon_ring;
         }
 

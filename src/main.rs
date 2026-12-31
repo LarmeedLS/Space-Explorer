@@ -341,6 +341,7 @@ fn main() {
         .init_resource::<crate::gr::WormholeTraversalCooldown>()
         // Lightweight FPS & hardware resource benchmark telemetry (`/tmp/space-perf.txt`)
         .init_resource::<crate::perf::PerfTelemetryState>()
+        .init_resource::<crate::perf::RenderPerfDiagnostics>()
         // Precomputed physically-based Bruneton/Hillaire atmosphere LUT bank (~432 KB VRAM total)
         .init_resource::<crate::atmosphere::AtmosphereLutBank>()
         .init_resource::<crate::relativity::PlanckSpectralLut>()

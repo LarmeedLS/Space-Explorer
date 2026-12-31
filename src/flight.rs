@@ -291,7 +291,23 @@ pub fn shuttle_time_system(
                     } else {
                         f64::MAX
                     };
-                    let max_d_tau = vel_cap.min(accel_cap).min(grav_cap).min(phase_cap).max(1e-8);
+                    // Keep per-frame rapidity drop Δθ = (a/c) * d_tau <= 0.006 (~0.3% discrete
+                    // Euler vs continuous hyperbolic braking error, 5x smaller than the 1.5%
+                    // lead_margin) so 20x-1000x fast-forward during low-FPS hitches never
+                    // accumulates overshoot and slams into the destination star or planet.
+                    let rap_cap = if shuttle.autopilot_mode == AutopilotMode::Lorentz
+                        && shuttle.autopilot_phase == AutopilotPhase::Decelerating
+                    {
+                        (0.006 * config.c / accel).max(1e-6)
+                    } else {
+                        f64::MAX
+                    };
+                    let max_d_tau = vel_cap
+                        .min(accel_cap)
+                        .min(grav_cap)
+                        .min(phase_cap)
+                        .min(rap_cap)
+                        .max(1e-8);
                     if d_tau > max_d_tau {
                         d_tau = max_d_tau;
                         throttled = true;
@@ -358,9 +374,18 @@ impl FpsTracker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn fps_tracking_system(
     time: Res<Time>,
     mut tracker: ResMut<FpsTracker>,
+    perf_telemetry: Option<Res<crate::perf::PerfTelemetryState>>,
+    mut perf_diag: Option<ResMut<crate::perf::RenderPerfDiagnostics>>,
+    optics: Option<Res<crate::relativity::RelativisticOpticsConfig>>,
+    nav: Option<Res<crate::navigation::NavigationComputer>>,
+    engine_light: Option<Res<MainEngineLightState>>,
+    shuttle_query: Query<&RelativisticState, With<Shuttle>>,
+    camera_query: Query<&crate::camera::SpaceCamera>,
+    rcs_cloud_query: Query<&RcsParticleCloud>,
 ) {
     let dt = time.delta_secs_f64();
     if dt > 0.0001 {
@@ -369,30 +394,187 @@ pub fn fps_tracking_system(
         // Consistent ~0.2s time constant exponential smoothing across any FPS
         let alpha = (1.0 - (-5.0 * dt).exp()).clamp(0.01, 1.0);
         tracker.smoothed_fps = tracker.smoothed_fps * (1.0 - alpha) + current_fps * alpha;
-        tracker.smoothed_frame_time_ms = tracker.smoothed_frame_time_ms * (1.0 - alpha) + current_ms * alpha;
+        tracker.smoothed_frame_time_ms =
+            tracker.smoothed_frame_time_ms * (1.0 - alpha) + current_ms * alpha;
 
         // Diagnostic Performance Alert: Detect frame time hitch exceeding 50ms (drops below 20 FPS)
         // Suppresses alerts during the first 3.0 seconds of engine startup (asset loading & shader pipeline compilation)
         if current_ms >= 50.0 && time.elapsed_secs() > 3.0 {
-            if let Some((ref op_desc, timestamp)) = tracker.recent_texture_op {
-                let elapsed_ms = timestamp.elapsed().as_secs_f64() * 1000.0;
-                if elapsed_ms < 1500.0 {
-                    warn!(
-                        "[PerfAlert] Frame hitch detected: {:.1} ms ({:.1} FPS, smoothed: {:.1} FPS) -> Correlated with texture operation '{}' finished {:.1} ms ago",
-                        current_ms, current_fps, tracker.smoothed_fps, op_desc, elapsed_ms
-                    );
-                } else {
-                    warn!(
-                        "[PerfAlert] Frame hitch detected: {:.1} ms ({:.1} FPS, smoothed: {:.1} FPS)",
-                        current_ms, current_fps, tracker.smoothed_fps
-                    );
+            let now = std::time::Instant::now();
+            let mut suppressed_note = String::new();
+            if let Some(ref mut diag) = perf_diag {
+                if let Some(last) = diag.last_hitch_log {
+                    if now.duration_since(last).as_secs_f64() < 0.5 {
+                        diag.suppressed_hitches = diag.suppressed_hitches.saturating_add(1);
+                        if current_ms > diag.worst_suppressed_ms {
+                            diag.worst_suppressed_ms = current_ms;
+                        }
+                        return;
+                    }
                 }
-            } else {
-                warn!(
-                    "[PerfAlert] Frame hitch detected: {:.1} ms ({:.1} FPS, smoothed: {:.1} FPS)",
-                    current_ms, current_fps, tracker.smoothed_fps
-                );
+                if diag.suppressed_hitches > 0 {
+                    suppressed_note = format!(
+                        " (+{} hitches in last 0.5s, peak {:.1} ms)",
+                        diag.suppressed_hitches, diag.worst_suppressed_ms
+                    );
+                    diag.suppressed_hitches = 0;
+                    diag.worst_suppressed_ms = 0.0;
+                }
+                diag.last_hitch_log = Some(now);
             }
+
+            let hw = perf_telemetry
+                .as_deref()
+                .map(|p| p.hardware_snapshot())
+                .unwrap_or_default();
+            let bottleneck = crate::perf::classify_bottleneck(
+                hw.gpu_util_pct,
+                hw.cpu_core_pct,
+                hw.cpu_total_pct,
+            );
+            let gpu_pct_str = hw
+                .gpu_util_pct
+                .map(|g| format!("{:.0}%", g))
+                .unwrap_or_else(|| "N/A".to_string());
+            let cpu_pct_str = hw
+                .cpu_core_pct
+                .map(|c| format!("{:.0}%", c))
+                .unwrap_or_else(|| "N/A".to_string());
+
+            let (sky_str, shd_str, star_rebucket_note) = if let Some(ref diag) = perf_diag {
+                let sky = if diag.sky_curved {
+                    let body = if diag.curved_body_name.is_empty() {
+                        "Compact"
+                    } else {
+                        diag.curved_body_name.as_str()
+                    };
+                    format!(
+                        "Curved({} @ {:.1}r_s, fg={}, max_cell={})",
+                        body, diag.curved_dist_rs, diag.curved_fg_stars, diag.star_max_cell
+                    )
+                } else {
+                    format!(
+                        "Flat(entries={}, max_cell={})",
+                        diag.star_entries, diag.star_max_cell
+                    )
+                };
+                let shd = if diag.shadows_rt {
+                    format!(
+                        "RT-BVH(lights={}, occ={})",
+                        diag.active_dir_lights, diag.local_shadow_occluders
+                    )
+                } else {
+                    format!("Raster(lights={})", diag.active_dir_lights)
+                };
+                let rebucket = diag
+                    .recent_star_rebucket
+                    .as_ref()
+                    .and_then(|(desc, ts)| {
+                        let age_ms = ts.elapsed().as_secs_f64() * 1000.0;
+                        if age_ms < 1500.0 {
+                            Some(format!("StarRebucket '{}' ({:.0} ms ago)", desc, age_ms))
+                        } else {
+                            None
+                        }
+                    });
+                (sky, shd, rebucket)
+            } else {
+                ("Unknown".to_string(), "Unknown".to_string(), None)
+            };
+
+            let rcs_puffs = rcs_cloud_query
+                .get_single()
+                .map(|c| c.puffs.len())
+                .unwrap_or(0);
+            let plume_str = engine_light
+                .as_deref()
+                .map(|e| {
+                    if e.active_throttle > 0.02 || e.ghost_count > 0 {
+                        format!(
+                            "ON(thr={:.2}, ghosts={}, rcs={})",
+                            e.active_throttle, e.ghost_count, rcs_puffs
+                        )
+                    } else {
+                        format!("IDLE(rcs={})", rcs_puffs)
+                    }
+                })
+                .unwrap_or_else(|| format!("IDLE(rcs={})", rcs_puffs));
+
+            let cam_str = camera_query
+                .get_single()
+                .map(|c| {
+                    let mode = match c.mode {
+                        crate::camera::CameraViewMode::Cockpit => "Cockpit",
+                        crate::camera::CameraViewMode::Chase => "Chase",
+                    };
+                    format!("{}({:.1}x)", mode, c.optical_zoom)
+                })
+                .unwrap_or_else(|_| "Unknown".to_string());
+
+            let gamma = shuttle_query
+                .get_single()
+                .map(|r| r.gamma)
+                .unwrap_or(1.0);
+            let (aber_str, dop_str) = optics
+                .as_deref()
+                .map(|o| {
+                    (
+                        if o.aberration_enabled { "ON" } else { "OFF" },
+                        if o.doppler_enabled { "ON" } else { "OFF" },
+                    )
+                })
+                .unwrap_or(("?", "?"));
+            let loc_str = nav
+                .as_deref()
+                .map(|n| {
+                    let body = n
+                        .closest_body_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(n.target_name.as_str());
+                    let alt = n
+                        .closest_altitude_m
+                        .or(n.altitude_m)
+                        .map(crate::navigation::format_nav_distance)
+                        .unwrap_or_else(|| "N/A".to_string());
+                    format!("{} ({})", body, alt)
+                })
+                .unwrap_or_else(|| "Space".to_string());
+
+            let tex_note = tracker.recent_texture_op.as_ref().and_then(|(op_desc, ts)| {
+                let elapsed_ms = ts.elapsed().as_secs_f64() * 1000.0;
+                if elapsed_ms < 1500.0 {
+                    Some(format!("Tex '{}' ({:.0} ms ago)", op_desc, elapsed_ms))
+                } else {
+                    None
+                }
+            });
+            let recent_events = match (tex_note, star_rebucket_note) {
+                (Some(t), Some(s)) => format!(" -> Recent: {}; {}", t, s),
+                (Some(t), None) => format!(" -> Recent: {}", t),
+                (None, Some(s)) => format!(" -> Recent: {}", s),
+                (None, None) => String::new(),
+            };
+
+            warn!(
+                "[PerfAlert] Hitch {:.1} ms ({:.1} FPS, avg {:.1}){}: {} (GPU={} CPU={}) | Sky={} | Shd={} | Plumes={} | Cam={} | γ={:.2} Aber={} Dop={} | Loc={}{}",
+                current_ms,
+                current_fps,
+                tracker.smoothed_fps,
+                suppressed_note,
+                bottleneck,
+                gpu_pct_str,
+                cpu_pct_str,
+                sky_str,
+                shd_str,
+                plume_str,
+                cam_str,
+                gamma,
+                aber_str,
+                dop_str,
+                loc_str,
+                recent_events,
+            );
         }
     }
 }
@@ -656,7 +838,8 @@ mod main_engine_plume_shader_types {
         pub geom_and_power: Vec4,
         /// x: smooth detachment pinch progress [0..1] (0 while attached -> 1 if left behind by boost),
         /// y: thermal cooling color shift [0..1] (0 white-hot -> 1 deep cooling ember),
-        /// z: vacuum lateral expansion scale [1.0..1.8] as density drops, w: unused
+        /// z: vacuum lateral expansion scale [1.0..1.8] as density drops,
+        /// w: original active flame length at cutoff (m) so rotational bend never snaps straight
         pub style: Vec4,
     }
 
@@ -798,6 +981,10 @@ pub struct MainEngineLightState {
     pub linear_color: Vec3,
     /// Per-engine luminous flux in lumens (already modulated by throttle, visor, and flicker)
     pub per_engine_lumens: f32,
+    /// Current effective main-engine throttle (`0.0..1.4`) for performance telemetry
+    pub active_throttle: f32,
+    /// Active trailing detached plume puff count for performance telemetry
+    pub ghost_count: usize,
 }
 
 impl Default for MainEngineLightState {
@@ -808,6 +995,8 @@ impl Default for MainEngineLightState {
             world_range_m: 180.0,
             linear_color: Vec3::new(1.0, 0.52, 0.14),
             per_engine_lumens: 0.0,
+            active_throttle: 0.0,
+            ghost_count: 0,
         }
     }
 }
@@ -3606,11 +3795,28 @@ pub fn shuttle_input_system(
 
 const LOW_TIER_MAX_DETACHED_CLOUDS: usize = 12;
 const MAX_DETACHED_CLOUD_DIST_M: f32 = 620.0;
+const PLUME_DESPAWN_FADE: f32 = 1.0e-5;
+
+/// C²-smooth terminal taper on top of exponential radiative cooling so detached/blowdown plumes
+/// dim smoothly all the way down to strictly sub-8-bit black (`< 1e-5`, `0/255` in sRGB even at
+/// full HDR boost) before despawning, preventing any sudden visibility pop in slow-motion.
+#[inline]
+fn smooth_plume_fade(raw_fade: f32) -> f32 {
+    const FLOOR: f32 = 0.005;
+    const KNEE: f32 = 0.16;
+    if raw_fade <= FLOOR {
+        return 0.0;
+    }
+    let u = ((raw_fade - FLOOR) / (KNEE - FLOOR)).clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    raw_fade * s * s
+}
 
 #[derive(Clone, Copy, Default)]
 struct DetachedPlumeCloud {
     back_m: f32,
     front_m: f32,
+    orig_len_m: f32,
     peak_thr: f32,
     peak_str: f32,
     fade: f32,
@@ -3630,8 +3836,6 @@ pub struct EnginePlumeAnimState {
     flow_phase: f32,
     shock_phase: f32,
     prev_proper_time: f64,
-    prev_velocity: bevy::math::DVec3,
-    has_prev_velocity: bool,
     had_ghosts_last_frame: bool,
 }
 
@@ -3689,7 +3893,6 @@ pub fn update_engine_plumes(
         anim.was_thrusting = false;
         anim.slat_heat = 0.0;
         anim.smoothed_bend = Vec2::ZERO;
-        anim.has_prev_velocity = false;
     }
     anim.prev_proper_time = rel_state.proper_time;
 
@@ -3826,24 +4029,20 @@ pub fn update_engine_plumes(
         };
         anim.anim_time = (anim.anim_time + dt_wall * anim_scale) % 10_000.0;
 
-        // Measure the ship's REAL forward coordinate acceleration along its nose (-Z).
-        // When holding [X] retro-brake, grounded, or hovering stationary against gravity,
-        // `real_fwd_accel` is 0 so cooling blowdown plumes NEVER falsely detach.
-        let dt_sim_real = (dt_wall as f64) * (time_scale.max(0.0) as f64);
-        let real_fwd_accel = if anim.has_prev_velocity
-            && dt_sim_real > 1e-9
-            && shuttle.landed_body.is_none()
+        // Equivalence Principle: gravity accelerates the ship and its exhaust gas identically in
+        // free-fall, so ONLY genuine forward *proper* thrust acceleration (not gravitational infall
+        // toward a planet or black hole, and not while held stationary by [X] retro-brake or landed)
+        // causes the ship to pull away from an already-ejected cooling flame cloud.
+        let real_fwd_accel = if shuttle.landed_body.is_none()
+            && !shuttle.braking_active
+            && shuttle.thruster_forward > 0.0
+            && shuttle.current_proper_accel > 0.5
         {
-            let ship_fwd_world = shuttle_tf_opt
-                .map(|tf| (tf.rotation * Vec3::NEG_Z).as_dvec3())
-                .unwrap_or(bevy::math::DVec3::NEG_Z);
-            let dv_fwd = (rel_state.velocity - anim.prev_velocity).dot(ship_fwd_world);
-            (dv_fwd / dt_sim_real).max(0.0) as f32
+            (shuttle.current_proper_accel * (shuttle.thruster_forward.clamp(0.0, 1.0) as f64))
+                as f32
         } else {
             0.0
         };
-        anim.prev_velocity = rel_state.velocity;
-        anim.has_prev_velocity = true;
 
         // Exact 1:1 physical acceleration up to 120 m/s^2, smoothly log-compressed for relativistic
         // boosts (25 Mm/s^2 -> ~5,500 m/s^2 visual inertial drift).
@@ -3863,17 +4062,18 @@ pub fn update_engine_plumes(
             let dist_u = ((cloud.back_m - (MAX_DETACHED_CLOUD_DIST_M - 160.0)) / 160.0)
                 .clamp(0.0, 1.0);
             let dist_fade = 1.0 - dist_u * dist_u * (3.0 - 2.0 * dist_u);
-            cloud.fade = (-cloud.age * cloud.cool_rate).exp() * dist_fade;
-            let delayed_ground_fade =
-                (-(cloud.age - max_ground_transit_delay).max(0.0) * cloud.cool_rate).exp();
+            cloud.fade = smooth_plume_fade((-cloud.age * cloud.cool_rate).exp() * dist_fade);
+            let delayed_ground_fade = smooth_plume_fade(
+                (-(cloud.age - max_ground_transit_delay).max(0.0) * cloud.cool_rate).exp(),
+            );
             let alive_fade = cloud.fade.max(if max_ground_transit_delay > 0.001 {
                 delayed_ground_fade
             } else {
                 0.0
             });
-            alive_fade > 0.006
+            alive_fade > PLUME_DESPAWN_FADE
                 && cloud.back_m < cloud.front_m - 1.5
-                && cloud.back_m < MAX_DETACHED_CLOUD_DIST_M - 6.0
+                && cloud.back_m < MAX_DETACHED_CLOUD_DIST_M - 1.0
         });
 
         if target_throttle > 0.001 {
@@ -3891,6 +4091,7 @@ pub fn update_engine_plumes(
                 let new_cloud = DetachedPlumeCloud {
                     back_m: 0.0,
                     front_m: cur_len,
+                    orig_len_m: cur_len,
                     peak_thr: anim.active_throttle,
                     peak_str: cur_str,
                     fade: 1.0,
@@ -3931,11 +4132,14 @@ pub fn update_engine_plumes(
         anim.flow_phase = (anim.flow_phase + dt_wall * anim_scale * flow_speed) % 10_000.0;
         anim.shock_phase = (anim.shock_phase + dt_wall * anim_scale * 11.0) % std::f32::consts::TAU;
 
-        // Subtle inertial tail bend from pitch/yaw rotation and lateral/vertical thrust
+        // Inertial exhaust lag behind the swinging aft nozzles at +Z:
+        // `-(omega x +Z) = (-omega.y, +omega.x, 0)`, plus linear acceleration lag `-rcs_linear`.
+        // Yaw left (omega.y > 0) swings the tail right (+X), so the exhaust lags left (-X);
+        // pitch down (omega.x < 0) swings the tail up (+Y), so the exhaust lags down (-Y).
         let omega = shuttle.angular_velocity;
         let target_bend = Vec2::new(
-            (omega.y * 8.5 - shuttle.rcs_linear.x * 2.5).clamp(-6.0, 6.0),
-            (-omega.x * 8.5 - shuttle.rcs_linear.y * 2.5).clamp(-4.5, 4.5),
+            (-omega.y * 8.5 - shuttle.rcs_linear.x * 2.5).clamp(-6.0, 6.0),
+            (omega.x * 8.5 - shuttle.rcs_linear.y * 2.5).clamp(-4.5, 4.5),
         );
         let bend_alpha = 1.0 - (-7.5 * dt_sim_ramp).exp();
         anim.smoothed_bend = anim.smoothed_bend.lerp(target_bend, bend_alpha);
@@ -3949,7 +4153,9 @@ pub fn update_engine_plumes(
         // Detached fireballs within 260 m continue illuminating nearby terrain & ground impact pools
         let prox = (1.0 - (c.back_m.max(0.0) / 260.0)).clamp(0.0, 1.0);
         let delayed_ground_fade = if max_ground_transit_delay > 0.001 {
-            (-(c.age - max_ground_transit_delay).max(0.0) * c.cool_rate).exp()
+            smooth_plume_fade(
+                (-(c.age - max_ground_transit_delay).max(0.0) * c.cool_rate).exp(),
+            )
         } else {
             0.0
         };
@@ -3981,7 +4187,7 @@ pub fn update_engine_plumes(
     let mut box_len = active_len;
     let mut max_expand_scale = 1.0_f32;
     for c in &anim.detached {
-        if c.fade > 0.006 {
+        if c.fade > PLUME_DESPAWN_FADE {
             // Ramp detachment transition smoothly over the first 10 m once real acceleration pulls
             // the ship ahead of the cooling cloud.
             let du_raw = (c.back_m / 10.0).clamp(0.0, 1.0);
@@ -3996,7 +4202,7 @@ pub fn update_engine_plumes(
                     c.peak_thr,
                     c.peak_str * c.fade * flicker,
                 ),
-                style: Vec4::new(detach_u, cool_shift, expand_scale, 0.0),
+                style: Vec4::new(detach_u, cool_shift, expand_scale, c.orig_len_m),
             });
             box_len = box_len.max(c.front_m);
         } else if max_ground_transit_delay > 0.001 {
@@ -4030,9 +4236,11 @@ pub fn update_engine_plumes(
 
     // Update both volumetric 3D main engine plume boxes & per-engine shader uniforms
     for (plume, mut transform, material_handle) in plume_query.iter_mut() {
-        // Widen the volume while a cooling blowdown plume or detached rear face expands into vacuum
-        let mut box_w = MAIN_PLUME_BOX_WIDTH * (1.0 + 0.65 * (max_expand_scale - 1.0));
-        let mut box_h = MAIN_PLUME_BOX_HEIGHT * (1.0 + 0.75 * (max_expand_scale - 1.0));
+        // Widen the volume while a cooling blowdown plume expands into vacuum or bends under rotation
+        let mut box_w = MAIN_PLUME_BOX_WIDTH * (1.0 + 0.65 * (max_expand_scale - 1.0))
+            + smoothed_bend.x.abs() * 2.2;
+        let mut box_h = MAIN_PLUME_BOX_HEIGHT * (1.0 + 0.75 * (max_expand_scale - 1.0))
+            + smoothed_bend.y.abs() * 2.2;
         let mut ground_plane = Vec4::new(0.0, 0.0, 0.0, 1.0e6);
         let mut wash_radius_m = 0.0_f32;
         let mut wash_eff_str = 0.0_f32;
@@ -4071,8 +4279,8 @@ pub fn update_engine_plumes(
                 for c in &anim.detached {
                     if c.back_m < z_hit + 4.0 && c.front_m > z_hit {
                         let ground_age = (c.age - t_transit).max(0.0);
-                        let ground_fade = (-ground_age * c.cool_rate).exp();
-                        if ground_fade > 0.006 {
+                        let ground_fade = smooth_plume_fade((-ground_age * c.cool_rate).exp());
+                        if ground_fade > PLUME_DESPAWN_FADE {
                             let c_imp_frac = (1.0 - z_hit / c.front_m.max(1.0)).clamp(0.0, 1.0);
                             let c_soft = (c_imp_frac / 0.28).clamp(0.0, 1.0);
                             let c_smooth = c_soft * c_soft * (3.0 - 2.0 * c_soft);
@@ -4174,6 +4382,8 @@ pub fn update_engine_plumes(
         state.world_range_m = world_range_m;
         state.linear_color = light_rgb;
         state.per_engine_lumens = ref_base_lumens * light_mult * visor_dim * flicker;
+        state.active_throttle = active_thr;
+        state.ghost_count = ghost_count;
     }
 }
 
@@ -4283,11 +4493,17 @@ pub fn update_rcs_plumes_system(
         *last_time_scale = raw_time_scale;
 
         // 1. Compute ship's active inertial acceleration in world orientation (zero while coasting)
-        let thrust_local = Vec3::new(
+        let mut thrust_local = Vec3::new(
             shuttle.thruster_strafe,
             shuttle.thruster_vertical,
             -shuttle.thruster_forward,
         );
+        if thrust_local.length_squared() <= 1e-4
+            && shuttle.braking_active
+            && shuttle.rcs_linear.length_squared() > 1e-4
+        {
+            thrust_local = shuttle.rcs_linear;
+        }
         let accel_mag = shuttle.current_proper_accel as f32;
         let ship_accel_world = if accel_mag > 0.5 && thrust_local.length_squared() > 1e-4 {
             let accel_dir_world = ship_rot * thrust_local.normalize();

@@ -8273,16 +8273,14 @@ fn test_landed_surface_gravity_telemetry_nonzero() {
 
 #[test]
 fn test_rcs_thruster_couple_and_translation_coupling() {
+    let emitters = crate::world::build_rcs_nozzle_emitters();
     let throttle_for = |label: &str, rcs_torque: Vec3, rcs_linear: Vec3| -> f32 {
-        let spec = crate::world::RCS_THRUSTER_NOZZLES
+        let idx = crate::world::RCS_THRUSTER_NOZZLES
             .iter()
-            .find(|s| s.label == label)
+            .position(|s| s.label == label)
             .unwrap_or_else(|| panic!("Missing RCS nozzle '{}'", label));
-        let pos = Vec3::from_array(spec.pos);
-        let exhaust = Vec3::from_array(spec.exhaust_dir).normalize();
-        let force_dir = -exhaust;
-        let torque_axis = pos.cross(force_dir).normalize_or_zero();
-        compute_rcs_thruster_throttle(torque_axis, force_dir, rcs_torque, rcs_linear)
+        let e = emitters[idx];
+        compute_rcs_thruster_throttle(e.torque_axis, e.force_dir, rcs_torque, rcs_linear)
     };
 
     // Idle: every nozzle must remain completely off
@@ -8300,15 +8298,15 @@ fn test_rcs_thruster_couple_and_translation_coupling() {
     assert_eq!(throttle_for("Bow Fwd Dorsal Port", Vec3::X, Vec3::ZERO), 0.0);
     assert_eq!(throttle_for("Stern Wing Ventral Port", Vec3::X, Vec3::ZERO), 0.0);
 
-    // Yaw Left (+Y): Forward-angled Port Bow Louver (differential retro-yaw!) + tilted Starboard Bow & Port Stern (top & bottom) dishes fire
-    assert!(throttle_for("Bow Diagonal Louver Port", Vec3::Y, Vec3::ZERO) > 0.9);
+    // Yaw Left (+Y): tilted Starboard Bow & Port Stern (top & bottom) dishes fire; forward retro louvers stay off
+    assert_eq!(throttle_for("Bow Diagonal Louver Port", Vec3::Y, Vec3::ZERO), 0.0);
+    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::Y, Vec3::ZERO), 0.0);
     assert!(throttle_for("Bow Mid Dorsal Starboard", Vec3::Y, Vec3::ZERO) > 0.6);
     assert!(throttle_for("Wing Mid Dorsal Port", Vec3::Y, Vec3::ZERO) > 0.4);
     assert!(
         throttle_for("Stern Wing Ventral Port", Vec3::Y, Vec3::ZERO) > 0.35,
         "Bottom-rear Stern Wing Ventral Port must also fire symmetrically on Yaw Left"
     );
-    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::Y, Vec3::ZERO), 0.0);
 
     // Roll Left (+Z): Port Dorsal & Starboard Ventral wide dishes fire; opposites stay off
     assert!(throttle_for("Wing Mid Dorsal Port", Vec3::Z, Vec3::ZERO) > 0.9);
@@ -8321,15 +8319,15 @@ fn test_rcs_thruster_couple_and_translation_coupling() {
     assert_eq!(throttle_for("Bow Fwd Dorsal Starboard", Vec3::Z, Vec3::ZERO), 0.0);
     assert_eq!(throttle_for("Bow Fwd Ventral Port", Vec3::Z, Vec3::ZERO), 0.0);
 
-    // Linear Strafe Right (+X): Port Diagonal Louver + Port tilted dishes (including bottom-rear Stern Wing Ventral Port!) fire
-    assert!(throttle_for("Bow Diagonal Louver Port", Vec3::ZERO, Vec3::X) > 0.55);
+    // Linear Strafe Right (+X): Port tilted circular dishes fire; forward retro louvers stay off on Q/D strafe
+    assert_eq!(throttle_for("Bow Diagonal Louver Port", Vec3::ZERO, Vec3::X), 0.0);
+    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::ZERO, Vec3::X), 0.0);
     assert!(throttle_for("Bow Mid Dorsal Port", Vec3::ZERO, Vec3::X) > 0.8);
     assert!(throttle_for("Stern Dorsal Port", Vec3::ZERO, Vec3::X) > 0.45);
     assert!(
         throttle_for("Stern Wing Ventral Port", Vec3::ZERO, Vec3::X) > 0.35,
         "Bottom-rear Stern Wing Ventral Port must also fire symmetrically on Strafe Right [D]"
     );
-    assert_eq!(throttle_for("Bow Diagonal Louver Starboard", Vec3::ZERO, Vec3::X), 0.0);
 
     // Linear Lift Up (+Y): all 12 Ventral circular dishes fire; Dorsal stays off
     assert!(throttle_for("Bow Fwd Ventral Port", Vec3::ZERO, Vec3::Y) > 0.9);
@@ -8623,11 +8621,31 @@ fn test_rcs_plumes_system_animates_and_hides_when_idle() {
         compute_rcs_thruster_throttle(
             bow_louver_port.torque_axis,
             bow_louver_port.force_dir,
+            Vec3::NEG_X,
+            Vec3::ZERO,
+        ),
+        0.0,
+        "Bow Diagonal Louver must stay off during pitch down"
+    );
+    assert_eq!(
+        compute_rcs_thruster_throttle(
+            bow_louver_port.torque_axis,
+            bow_louver_port.force_dir,
             Vec3::X,
             Vec3::ZERO,
         ),
         0.0,
-        "Bow Diagonal Louver must stay off during pure pitch"
+        "Bow Diagonal Louver must stay off during pitch up"
+    );
+    assert_eq!(
+        compute_rcs_thruster_throttle(
+            bow_louver_port.torque_axis,
+            bow_louver_port.force_dir,
+            Vec3::ZERO,
+            Vec3::X,
+        ),
+        0.0,
+        "Bow Diagonal Louver must stay off during Q/D lateral strafe"
     );
 }
 
@@ -8697,7 +8715,7 @@ fn test_main_engine_spectral_color_continuous_and_plumes_scale_with_throttle() {
         .resource_mut::<Assets<MainEnginePlumeMaterial>>()
         .add(MainEnginePlumeMaterial {
             uniform_data: MainEnginePlumeUniformData::default(),
-            ghosts: ghosts_buf,
+            ghosts: ghosts_buf.clone(),
             ship_bvh_nodes: bvh_nodes_buf,
             ship_bvh_tris: bvh_tris_buf,
         });
@@ -8817,7 +8835,7 @@ fn test_main_engine_burnout_spam_independent_and_slowmo_flow_continuous() {
         .resource_mut::<Assets<MainEnginePlumeMaterial>>()
         .add(MainEnginePlumeMaterial {
             uniform_data: MainEnginePlumeUniformData::default(),
-            ghosts: ghosts_buf,
+            ghosts: ghosts_buf.clone(),
             ship_bvh_nodes: bvh_nodes_buf,
             ship_bvh_tris: bvh_tris_buf,
         });
@@ -8885,10 +8903,25 @@ fn test_main_engine_burnout_spam_independent_and_slowmo_flow_continuous() {
         d_phase_release > 0.0 && d_phase_release < 0.20,
         "Flow speed must stay continuous across thrust cutoff in slow-mo, got {d_phase_release}"
     );
-    // Coasting for 0.35 s simulation time (70 ticks at 0.005 s sim dt) must cool blowdown completely out
+    // Coasting for 0.35 s simulation time (70 ticks at 0.005 s sim dt) must cool blowdown smoothly
+    // down to strictly sub-8-bit black (`g_str < 0.0005`) before despawning with zero visual pop.
+    let mut last_live_g_str = f32::MAX;
     for _ in 0..70 {
-        step(&mut app);
+        let u = step(&mut app);
+        if u.active_and_meta.z >= 1.0 {
+            let buf = app
+                .world()
+                .resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+                .get(&ghosts_buf)
+                .unwrap();
+            let bytes = buf.data.as_ref().unwrap();
+            last_live_g_str = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        }
     }
+    assert!(
+        last_live_g_str < 0.0005,
+        "Detached/blowdown plume must dim down to sub-8-bit black before despawning (zero pop), last_live_g_str={last_live_g_str}"
+    );
     let u_cooled = app
         .world()
         .resource::<Assets<MainEnginePlumeMaterial>>()
@@ -8975,5 +9008,464 @@ fn test_main_engine_burnout_spam_independent_and_slowmo_flow_continuous() {
         u_brake.active_and_meta.x > MAIN_PLUME_LEN_IDLE * 3.0,
         "Braking backward velocity must ignite main engine plumes, got active_len={}",
         u_brake.active_and_meta.x
+    );
+
+    // 6. Inertial bend sign: yaw left (`omega.y > 0`) swings tail right (+X) -> exhaust lags left (-X);
+    //    pitch down (`omega.x < 0`) swings tail up (+Y) -> exhaust lags down (-Y).
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.braking_active = false;
+        s.rcs_linear = Vec3::ZERO;
+        s.thruster_forward = 1.0;
+        s.angular_velocity = Vec3::new(-1.0, 1.0, 0.0); // pitch down + yaw left
+    }
+    for _ in 0..40 {
+        step(&mut app);
+    }
+    let u_bend = app
+        .world()
+        .resource::<Assets<MainEnginePlumeMaterial>>()
+        .get(&plume_mat)
+        .unwrap()
+        .uniform_data;
+    assert!(
+        u_bend.bend_and_visor.x < -1.0,
+        "Yaw left (omega.y > 0) must bend plume left (-X), got bend.x={}",
+        u_bend.bend_and_visor.x
+    );
+    assert!(
+        u_bend.bend_and_visor.y < -1.0,
+        "Pitch down (omega.x < 0) must bend plume down (-Y), got bend.y={}",
+        u_bend.bend_and_visor.y
+    );
+    assert!(
+        u_bend.throttle_and_dims.y > MAIN_PLUME_BOX_WIDTH + 4.0
+            && u_bend.throttle_and_dims.z > MAIN_PLUME_BOX_HEIGHT + 4.0,
+        "Plume bounding box must widen with bend so curved jets never clip box walls: w={} h={}",
+        u_bend.throttle_and_dims.y,
+        u_bend.throttle_and_dims.z
+    );
+}
+
+#[test]
+fn test_equivalence_principle_freefall_gravity_never_detaches_cooling_plume() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig {
+        time_scale: 1.0,
+        ..Default::default()
+    });
+    app.insert_resource(Assets::<StandardMaterial>::default());
+    app.insert_resource(Assets::<MainEnginePlumeMaterial>::default());
+    app.insert_resource(Assets::<bevy::render::storage::ShaderStorageBuffer>::default());
+    app.insert_resource(MainEngineLightState::default());
+
+    let ghosts_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            GpuDetachedPlume::default(),
+        ]));
+    let bvh_nodes_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuBvhNode {
+                aabb_min: Vec3::ZERO,
+                left_first: 1,
+                aabb_max: Vec3::ZERO,
+                tri_count: 0,
+            },
+        ]));
+    let bvh_tris_buf = app
+        .world_mut()
+        .resource_mut::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .add(bevy::render::storage::ShaderStorageBuffer::from(vec![
+            crate::bvh::GpuShadowTriangle::default(),
+        ]));
+    let plume_mat = app
+        .world_mut()
+        .resource_mut::<Assets<MainEnginePlumeMaterial>>()
+        .add(MainEnginePlumeMaterial {
+            uniform_data: MainEnginePlumeUniformData::default(),
+            ghosts: ghosts_buf.clone(),
+            ship_bvh_nodes: bvh_nodes_buf,
+            ship_bvh_tris: bvh_tris_buf,
+        });
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState {
+                proper_time: 10.0,
+                ..Default::default()
+            },
+            Transform::IDENTITY,
+        ))
+        .id();
+    app.world_mut().spawn((
+        EnginePlume {
+            center_x: -18.45,
+            center_y: -3.125,
+            nozzle_z: 80.08,
+        },
+        MeshMaterial3d(plume_mat.clone()),
+        Transform::IDENTITY,
+    ));
+    app.add_systems(Update, update_engine_plumes);
+
+    let read_first_ghost_back_m = |app: &App| -> f32 {
+        let buf = app
+            .world()
+            .resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+            .get(&ghosts_buf)
+            .unwrap();
+        let bytes = buf.data.as_ref().unwrap();
+        f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
+
+    // 1. Spool up main engines briefly
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 1.0;
+        s.current_proper_accel = 250.0;
+    }
+    for _ in 0..8 {
+        app.world_mut()
+            .get_mut::<RelativisticState>(shuttle_ent)
+            .unwrap()
+            .proper_time += 0.016;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+    }
+
+    // 2. Cut thrust and free-fall nose-first into a 20.8 km/s^2 gravity well (Sagittarius A* at 13.3 r_s):
+    //    coordinate velocity accelerates rapidly along -Z, while proper acceleration is 0.0 m/s^2.
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 0.0;
+        s.current_proper_accel = 0.0;
+    }
+    for _ in 0..5 {
+        {
+            let mut rs = app
+                .world_mut()
+                .get_mut::<RelativisticState>(shuttle_ent)
+                .unwrap();
+            rs.proper_time += 0.016;
+            rs.velocity.z -= 20_800.0 * 0.016;
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+
+        let u = app
+            .world()
+            .resource::<Assets<MainEnginePlumeMaterial>>()
+            .get(&plume_mat)
+            .unwrap()
+            .uniform_data;
+        assert!(u.active_and_meta.z >= 1.0, "Cooling blowdown plume should still be alive");
+        let back_m = read_first_ghost_back_m(&app);
+        assert!(
+            back_m.abs() < 1e-4,
+            "Equivalence Principle: gravitational free-fall must NOT detach cooling plume, got back_m={back_m}"
+        );
+    }
+
+    // 3. Re-ignite main engines with genuine forward proper thrust -> NOW the cooling cloud detaches!
+    {
+        let mut s = app.world_mut().get_mut::<Shuttle>(shuttle_ent).unwrap();
+        s.thruster_forward = 1.0;
+        s.current_proper_accel = 1_000.0;
+    }
+    for _ in 0..3 {
+        app.world_mut()
+            .get_mut::<RelativisticState>(shuttle_ent)
+            .unwrap()
+            .proper_time += 0.016;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+    }
+    let back_m_after_thrust = read_first_ghost_back_m(&app);
+    assert!(
+        back_m_after_thrust > 0.5,
+        "Genuine forward proper thrust MUST pull the ship away from the cooling plume, got back_m={back_m_after_thrust}"
+    );
+}
+
+#[test]
+fn test_lorentz_deceleration_rapidity_cap_prevents_high_timescale_overshoot() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig {
+        c: crate::relativity::REAL_C,
+        time_scale: 20.0,
+    });
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(crate::navigation::NavigationComputer {
+        distance_m: 72.0 * 149_597_870_700.0,
+        relative_speed: crate::relativity::REAL_C * 0.999_999_944,
+        ..Default::default()
+    });
+    app.add_systems(Update, shuttle_time_system);
+
+    let mut shuttle = Shuttle::default();
+    shuttle.autopilot_mode = AutopilotMode::Lorentz;
+    shuttle.autopilot_phase = AutopilotPhase::Decelerating;
+    shuttle.flight_plan.valid = true;
+    shuttle.flight_plan.planned_accel = 25_000_000.0;
+    shuttle.flight_plan.planned_arrival_dist_m = 10_000_000.0;
+
+    // Simulate gamma ~ 3,000 during Galactic Center approach
+    let mut rel_state = RelativisticState::default();
+    rel_state.rapidity = DVec3::new(0.0, 0.0, -8.70);
+    rel_state.update_from_rapidity(crate::relativity::REAL_C);
+
+    app.world_mut().spawn((shuttle, rel_state));
+
+    // Advance with a 50 ms frame hitch at 20x fast-forward (raw_d_tau = 1.0 s)
+    app.world_mut()
+        .resource_mut::<Time<()>>()
+        .advance_by(std::time::Duration::from_millis(50));
+    app.update();
+
+    let step = app.world().resource::<SimulationStepState>();
+    let delta_rap = (25_000_000.0 / crate::relativity::REAL_C) * step.d_tau;
+    assert!(
+        step.throttled_for_autopilot && step.d_tau > 0.01 && delta_rap <= 0.0061,
+        "Lorentz Decelerating must cap per-frame rapidity step Δθ <= 0.006 at 20x + 50ms hitch, got Δθ={:.5} (d_tau={:.4}s)",
+        delta_rap,
+        step.d_tau
+    );
+}
+
+#[test]
+fn test_kerr_ergosphere_braking_stops_infall_and_fires_hover_thrusters() {
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(crate::gr::GravitationalFieldState::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    let mut keys = ButtonInput::<KeyCode>::default();
+    keys.press(KeyCode::KeyX);
+    app.insert_resource(keys);
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    app.insert_resource(Time::<()>::default());
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn(win);
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let sgra_mass = 4.30e6 * crate::gr::SOLAR_MASS_KG;
+    let r_s = crate::gr::schwarzschild_radius_m(sgra_mass, c);
+    app.world_mut().spawn((
+        UniversalPosition(DVec3::ZERO),
+        crate::celestial::CelestialBody {
+            physical_radius: r_s,
+            mass_kg: sgra_mass,
+        },
+        crate::celestial::BodyVelocity(DVec3::ZERO),
+        crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
+            mass_kg: sgra_mass,
+            accretion_inner_m: 3.0 * r_s,
+            accretion_outer_m: 20.0 * r_s,
+            kerr_spin: 0.90,
+        },
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
+    ));
+
+    // Place shuttle at r = 1.076 r_s on the equator (inside spinning Sgr A*'s Kerr ergosphere where
+    // |v_river| = sqrt(v_rad^2 + v_lt^2) > c, even though r > r_s and v_rad < c), falling inward at 0.77c,
+    // nose pointing straight at Sagittarius A* (-X).
+    let start_r = 1.076 * r_s;
+    let mut rel_state = RelativisticState::default();
+    rel_state.rapidity = crate::relativity::rapidity_from_velocity(DVec3::new(-0.77 * c, 0.0, 0.0), c);
+    rel_state.update_from_rapidity(c);
+    let tf_nose_in = Transform::from_translation(Vec3::ZERO).looking_to(Vec3::NEG_X, Vec3::Y);
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            rel_state,
+            UniversalPosition(DVec3::new(start_r, 0.0, 0.0)),
+            tf_nose_in,
+            GlobalTransform::default(),
+        ))
+        .id();
+
+    app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
+
+    for _ in 0..60 {
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+
+    let upos = app.world().get::<UniversalPosition>(shuttle_ent).unwrap();
+    let shuttle = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+    let final_r = (upos.0 + shuttle.position_residual).length();
+    let r_hat = (upos.0 + shuttle.position_residual).normalize();
+    let radial_coord_speed = shuttle.gp_coord_velocity.dot(r_hat).abs();
+
+    assert!(
+        final_r > 1.03 * r_s,
+        "Braking [X] inside Kerr ergosphere must arrest infall outside horizon instead of plunging in (final r = {:.4} r_s)",
+        final_r / r_s
+    );
+    assert!(
+        radial_coord_speed < 500.0,
+        "Radial coordinate velocity must decay to ~0 while hovering in Kerr ergosphere, got {:.1} m/s",
+        radial_coord_speed
+    );
+    assert!(
+        shuttle.rcs_linear.z > 0.5,
+        "Nose-in hover near Sgr A* must fire bow retro louvers (rcs_linear.z > 0.5), got {:?}",
+        shuttle.rcs_linear
+    );
+    assert!(
+        shuttle.current_proper_accel > 8_000_000.0 && shuttle.current_grav_accel > 8_000_000.0,
+        "Hovering near Sgr A* must report true GR proper hover accel & gravity (> 8 Mm/s²), got accel={:.1}, grav={:.1}",
+        shuttle.current_proper_accel,
+        shuttle.current_grav_accel
+    );
+    // In settled ZAMO hover inside the Kerr ergosphere, ACCEL must closely match GRAVITY (no 8x artificial spike!)
+    let accel_grav_ratio = shuttle.current_proper_accel / shuttle.current_grav_accel;
+    assert!(
+        (accel_grav_ratio - 1.0).abs() < 0.08,
+        "Settled Kerr ZAMO hover ACCEL must match GRAVITY (got ratio {:.3}: accel={:.1}, grav={:.1})",
+        accel_grav_ratio,
+        shuttle.current_proper_accel,
+        shuttle.current_grav_accel
+    );
+
+    // Releasing [X] for 1 slow-mo step must NOT cause an instant velocity jump (observed speed continuity!)
+    let v_before_release = app
+        .world()
+        .get::<RelativisticState>(shuttle_ent)
+        .unwrap()
+        .velocity;
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::KeyX);
+    app.world_mut().resource_mut::<RelativisticConfig>().time_scale = 0.01;
+    app.world_mut()
+        .resource_mut::<Time<()>>()
+        .advance_by(std::time::Duration::from_millis(16));
+    app.update();
+    let v_after_release = app
+        .world()
+        .get::<RelativisticState>(shuttle_ent)
+        .unwrap()
+        .velocity;
+    let jump_m_s = (v_after_release - v_before_release).length();
+    assert!(
+        jump_m_s < 250_000.0,
+        "Releasing [X] inside Kerr ergosphere must keep observed velocity continuous (no fake 200,000 km/s jump!), got Δv = {:.1} m/s",
+        jump_m_s
+    );
+}
+
+#[test]
+fn test_static_hover_near_horizon_zero_fake_speed_and_fires_main_engines_tail_down() {
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(crate::gr::GravitationalFieldState::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    let mut keys = ButtonInput::<KeyCode>::default();
+    keys.press(KeyCode::KeyX);
+    app.insert_resource(keys);
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    app.insert_resource(Time::<()>::default());
+
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn(win);
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let sgra_mass = 4.30e6 * crate::gr::SOLAR_MASS_KG;
+    let r_s = crate::gr::schwarzschild_radius_m(sgra_mass, c);
+    app.world_mut().spawn((
+        UniversalPosition(DVec3::ZERO),
+        crate::celestial::CelestialBody {
+            physical_radius: r_s,
+            mass_kg: sgra_mass,
+        },
+        crate::celestial::BodyVelocity(DVec3::ZERO),
+        crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
+            mass_kg: sgra_mass,
+            accretion_inner_m: 3.0 * r_s,
+            accretion_outer_m: 20.0 * r_s,
+            kerr_spin: 0.90,
+        },
+        Transform::IDENTITY,
+        GlobalTransform::IDENTITY,
+    ));
+
+    // Place shuttle at r = 1.12 r_s (just outside ergosphere), tail toward Sgr A* (nose pointing +X outward)
+    let start_r = 1.12 * r_s;
+    let tf_tail_in = Transform::from_translation(Vec3::ZERO).looking_to(Vec3::X, Vec3::Y);
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState::default(),
+            UniversalPosition(DVec3::new(start_r, 0.0, 0.0)),
+            tf_tail_in,
+            GlobalTransform::default(),
+        ))
+        .id();
+
+    app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
+
+    for _ in 0..60 {
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(50));
+        app.update();
+    }
+
+    let shuttle = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+    let rel = app.world().get::<RelativisticState>(shuttle_ent).unwrap();
+    assert!(
+        rel.velocity.length() < 50.0,
+        "Static hover at 1.12 r_s must report ~0 m/s observed speed (no fake +43,000 km/s opening drift!), got {:.1} m/s",
+        rel.velocity.length()
+    );
+    assert!(
+        shuttle.rcs_linear.z < -0.8,
+        "Tail-down hover near Sgr A* must fire main engines (rcs_linear.z < -0.8), got {:?}",
+        shuttle.rcs_linear
     );
 }

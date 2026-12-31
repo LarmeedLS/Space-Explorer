@@ -24,7 +24,7 @@
 
 - **Per-Pixel Relativistic Ray-Tracing & 1:1 Floating-Origin Engine**:
   - 64-bit double-precision universal coordinates (`UniversalPosition(DVec3)`) with automatic 106-bit Knuth TwoSum residual compensation for all entities beyond `1 ly` from Sol, 1PN General Relativistic perihelion precession in `KeplerOrbit` (Star S2, Star S4714 & Mercury), non-spherical $J_2$ oblateness & Haumea triaxial $C_{22}$ gravity harmonics, and exact curved `KeplerOrbit` substep midpoint synchronization across Leapfrog substeps.
-  - Unified physical solar/stellar ray-tracing (`lighting.rs`) with analytical finite-disk eclipses, Bruneton–Hillaire atmospheric sunset/sunrise RGB reddening, planetary ring shadows, multi-star hull illumination (Sol, Star S2, Star S4714, Neutron Stars, accreting BH disks), and per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`).
+  - Unified physical solar/stellar ray-tracing (`lighting.rs`) with analytical finite-disk eclipses, continuous irregular-moon shadow terminators (**Phobos** & **Deimos**), Bruneton–Hillaire atmospheric sunset/sunrise RGB reddening, planetary ring shadows, local **Station Alpha** & asteroid shadows, multi-star hull illumination (Sol, Star S2, Star S4714, Neutron Stars, accreting BH disks), per-pixel stackless SAH BVH2 ray-traced ship self-shadows (`200,929` triangles, toggleable with raster cascades in `[F9]`), and per-pixel GPU ray-traced ship hull sky & planetshine reflections (`ship_sky_ibl.wgsl`).
   - Per-pixel analytical ray-tracing for **Sol**, **Star S2** & **Star S4714**, **Terra** (16K day/night dusk/dawn city lights, clouds, ocean glint, mountain relief), all planets, moons, rings, and GPU software-BVH ray-tracing for irregular 3D moon meshes (**Phobos** & **Deimos**).
   - Physically precomputed 2D transmittance & multi-scattering Rayleigh/Mie atmospheric LUTs (`atmosphere.rs`) for **Terra**, **Venus**, **Mars**, **Titan**, **Uranus**, and **Neptune**, with directional twilight/daytime-sky star visibility masking, far-field high-$\gamma$ atmospheric precision, and smooth surface touchdown/liftoff.
 
@@ -34,7 +34,7 @@
   - **Real 3D Hipparcos, Milky Way & Constellation Overlay (`24,000 + 4,000` Stars)**: Combines ~9,250 real Hipparcos/HYG/Gliese stars (authentic constellations with toggleable 3D lines & famous star labels via <kbd>U</kbd> / <kbd>Shift+U</kbd>), a 3D Milky Way disk/spiral-arms/bulge aligned to the true `60.2°` galactic plane, a diffuse Milky Way band with Great Rift dust lane, and a 4,000-star Nuclear Star Cluster around Sagittarius A\* — featuring real-time 3D light-year parallax and non-blocking async GPU spatial re-bucketing for seamless Einstein rings anywhere in the galaxy.
 
 - **Flight Dynamics, Autopilots & Cockpit Avionics**:
-  - True 6-DOF vacuum flight with toggleable Rotational SAS damping, continuously tunable manual boost acceleration (<kbd>1</kbd> / <kbd>2</kbd> or <kbd>&amp;</kbd> / <kbd>é</kbd>), `0.0001×–1000×` time scale, emergency retro-braking, and line-of-sight adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
+  - True 6-DOF vacuum flight with toggleable Rotational SAS damping, **22 model-aligned 3D volumetric RCS thruster plumes** (`rcs_plume.wgsl`) with Newtonian puff inertia, **3D volumetric ray-marched main engine plumes** (`main_engine_plume.wgsl`) with relativistic spectral color shifting, BVH-shadowed hull & planetary surface firelight, and radial ground-impingement flame spreading, continuously tunable manual boost acceleration (<kbd>1</kbd> / <kbd>2</kbd> or <kbd>&amp;</kbd> / <kbd>é</kbd>), `0.0001×–1000×` time scale, emergency retro-braking, and line-of-sight adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
   - **Autopilot Modes**: Target Focus (<kbd>F</kbd>), Force-Focus with free roll (<kbd>Ctrl+F</kbd>), momentum-preserving release (<kbd>Shift+F</kbd>), physical **Circular Orbit Insertion (<kbd>J</kbd>)**, predictive **Hyperdrive Warp (<kbd>H</kbd>)**, and **Lorentz Brachistochrone (<kbd>L</kbd>)**.
   - **Cockpit HUD, Diagnostics & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Orbital Radar (<kbd>N</kbd>)** zooming up to `40 kly`, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, scrollable in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**, and opt-in **3D Collision & GR Boundary Wireframes (<kbd>F10</kbd> / `--debug-collisions`)**.
   - **Dual Camera System & Optical Telephoto Zoom (<kbd>V</kbd>)**: First-person Cockpit and Third-person Chase cameras with free-look orbit, distance zoom, **`1×–500×` optical telephoto zoom** (<kbd>Shift+Scroll</kbd> / <kbd>Shift/Ctrl+Numpad5</kbd>), and terrain ground-clearance protection.
@@ -115,7 +115,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Lateral Strafe** | `A` / `D` (`Q` / `D` on AZERTY) | Port / starboard translation thrusters |
 | **Vertical Thrusters / Liftoff** | `Space` / `C` | Dorsal / ventral thrust; `Space` lifts straight off surfaces |
 | **Boost (Afterburner)** | `Left Shift` | High-acceleration impulse burn (tunable via `1`/`2` or `&`/`é`) |
-| **Target / Local Retro-Brake** | `X` | Cancels spin and matches velocity with closest dominant body (or station within 20–100 km) |
+| **Target / Local Retro-Brake** | `X` | Cancels spin and matches velocity with closest dominant body (or station within 130 km) |
 | **Universal Solar Brake** | `Shift + X` | Brakes to 0 m/s in the Solar rest frame |
 | **Pitch & Yaw Steering** | `Mouse` or `Arrow Keys` | Attitude control (yaw steering remains active while landed) |
 | **Roll Steering** | `Q` / `E` (`A` / `E` on AZERTY) | Axial roll rotation |
@@ -190,10 +190,11 @@ Space-Explorer/
 │   ├── fonts/               # UI fonts (DejaVu Sans & Mono)
 │   ├── icons/               # Window/taskbar PNG icon & Windows .exe ICO resource
 │   ├── models/              # Spacecraft & irregular moon 3D glTF models (ship, phobos, deimos)
-│   ├── shaders/             # Per-pixel ray-tracing, CIE 1931 spectral, ship sky IBL, LUT atmosphere, unified sky & 3D volumetric GR WGSL shaders
+│   ├── shaders/             # Per-pixel ray-tracing, CIE 1931 spectral, ship sky IBL/BVH shadows, volumetric RCS & main engine plumes, LUT atmosphere, unified sky & 3D volumetric GR WGSL shaders
 │   └── textures/planets/    # High-resolution planetary KTX2 textures & ring maps
 ├── docs/
 │   ├── CELESTIAL_OBJECTS.md # Catalog of all 47 navigable celestial bodies, S-stars & compact objects
+│   ├── HUD_GUIDE.md         # Full Cockpit HUD panel-by-panel telemetry, symbol & GR field reference
 │   ├── PHYSICS_AND_RELATIVITY.md # Special & General Relativity, atmospheres & coordinate precision guide
 │   └── DEBUG_COLLISIONS.md  # `[F10]` / `--debug-collisions` 3D wireframe color & physics reference
 ├── src/
@@ -203,7 +204,7 @@ Space-Explorer/
 │   ├── relativity.rs        # Rapidity, 3D Lorentz boosts, Planckian LUT, GP/Kerr-Schild river gravity & J2/C22 math
 │   ├── gr.rs                # General Relativity telemetry, Schiff precession, tidal torque, foreground lensing & wormholes
 │   ├── raytrace.rs          # Shared ray-proxy culling, offscreen/uniform helpers & compact-object metadata
-│   ├── bvh.rs               # Software BVH builder & GPU storage buffers for irregular 3D moons
+│   ├── bvh.rs               # Software SAH BVH2 builder & GPU storage buffers for irregular 3D moons & ship hull shadows/occlusion
 │   ├── atmosphere.rs        # Precomputed 2D Rayleigh + Mie transmittance & multi-scattering LUTs
 │   ├── lighting.rs          # Unified physical solar/stellar ray engine, eclipses, ring shadows & ship sky IBL
 │   ├── ephemeris.rs         # Offline J2000 planetary ephemeris & ICRS coordinate transforms

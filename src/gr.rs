@@ -666,10 +666,10 @@ pub fn gravitational_field_system(
             *gr_log_timer = 0.0;
             let obj_name = best_log_name.unwrap_or("Compact Object");
             info!(
-                "[GR] '{}' | dist={:.2} km ({:.1} r_s) | v={:.2} km/s (β={:.4}) | γ_sr={:.3} γ_grav={:.4} | v_esc={:.2}%c | g={:.1} m/s² | tidal={:.2} g | gyro={:.3}°/s | ang={:.1}°/s | sas={} | time={:.4}x | res={:.2} m | AP={:?}",
+                "[GR] '{}' | dist={:.2} km ({} r_s) | v={:.2} km/s (β={:.4}) | γ_sr={:.3} γ_grav={:.4} | v_esc={:.2}%c | g={:.1} m/s² | tidal={:.2} g | gyro={:.3}°/s | ang={:.1}°/s | sas={} | time={:.4}x | res={:.2} m | AP={:?}",
                 obj_name,
                 best_dist_m / 1_000.0,
-                best_r_over_rs,
+                crate::ui::format_rs_ratio(best_r_over_rs),
                 rel_state.velocity.length() / 1_000.0,
                 rel_state.beta,
                 rel_state.gamma,
