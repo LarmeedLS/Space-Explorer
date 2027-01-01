@@ -35,9 +35,9 @@
 
 - **Flight Dynamics, Autopilots & Cockpit Avionics**:
   - True 6-DOF vacuum flight with toggleable Rotational SAS damping, **22 model-aligned 3D volumetric RCS thruster plumes** (`rcs_plume.wgsl`) with Newtonian puff inertia, **3D volumetric ray-marched main engine plumes** (`main_engine_plume.wgsl`) with relativistic spectral color shifting, BVH-shadowed hull & planetary surface firelight, and radial ground-impingement flame spreading, continuously tunable manual boost acceleration (<kbd>1</kbd> / <kbd>2</kbd> or <kbd>&amp;</kbd> / <kbd>é</kbd>), `0.0001×–1000×` time scale, emergency retro-braking, and line-of-sight adaptive bow floodlights / belly landing light (<kbd>B</kbd>).
-  - **Autopilot Modes**: Target Focus (<kbd>F</kbd>), Force-Focus with free roll (<kbd>Ctrl+F</kbd>), momentum-preserving release (<kbd>Shift+F</kbd>), physical **Circular Orbit Insertion (<kbd>J</kbd>)**, predictive **Hyperdrive Warp (<kbd>H</kbd>)**, and **Lorentz Brachistochrone (<kbd>L</kbd>)**.
-  - **Cockpit HUD, Diagnostics & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Orbital Radar (<kbd>N</kbd>)** zooming up to `40 kly`, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, scrollable in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**, and opt-in **3D Collision & GR Boundary Wireframes (<kbd>F10</kbd> / `--debug-collisions`)**.
-  - **Dual Camera System & Optical Telephoto Zoom (<kbd>V</kbd>)**: First-person Cockpit and Third-person Chase cameras with free-look orbit, distance zoom, **`1×–500×` optical telephoto zoom** (<kbd>Shift+Scroll</kbd> / <kbd>Shift/Ctrl+Numpad5</kbd>), and terrain ground-clearance protection.
+  - **Autopilot Modes**: Target Focus (<kbd>F</kbd>), Force-Focus with free roll (<kbd>Ctrl+F</kbd>), **Retro-Focus / tail-to-target lock (<kbd>Alt+F</kbd>)**, momentum-preserving release (<kbd>Shift+F</kbd>), physical **Circular Orbit Insertion (<kbd>J</kbd>)**, predictive **Hyperdrive Warp (<kbd>H</kbd>)**, and **Lorentz Brachistochrone (<kbd>L</kbd>)**.
+  - **Cockpit HUD, Diagnostics & Instruments**: Minimal HUD by default (<kbd>I</kbd> / <kbd>Shift+I</kbd> / <kbd>Ctrl+I</kbd>), $\beta$ velocity tape, logarithmic $\gamma$ meter, aberration cone indicator, interactive **Universal Orbital Radar (<kbd>N</kbd>)** with true-scale celestial disks, rotating non-spherical silhouettes, live ship orbit, Black Hole singularity pinpoints & `40 kly` zoom, close-range 3D Black Hole singularity HUD markers, **Variable Canopy Visor & Solar Filter (<kbd>K</kbd>)**, scrollable in-cockpit **MFD Settings & Help Overlay (<kbd>F9</kbd>)**, and opt-in **3D Collision & GR Boundary Wireframes (<kbd>F10</kbd> / `--debug-collisions`)**.
+  - **Dual Camera System & Optical Telephoto Zoom (<kbd>V</kbd>)**: First-person Cockpit and Third-person Chase cameras with unrestricted 360° zero-roll free-look orbit, distance zoom, **`1×–500×` optical telephoto zoom** (<kbd>Shift+Scroll</kbd> / <kbd>Shift/Ctrl+Numpad5</kbd>), and terrain ground-clearance protection.
 
 ---
 
@@ -127,6 +127,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | **Forward / Reverse Cruise Lock** | `Ctrl + W/S` (`Ctrl + Z/S`) or `Ctrl + Click` | Locks continuous thrust (add `Shift` for boosted cruise) |
 | **Target Focus / Release** | `F` / `Shift + F` | Smoothly aligns nose to target (`Shift + F` preserves orbital spin on release) |
 | **Force-Focus (Free Roll)** | `Ctrl + F` | Keeps pitch/yaw locked dead-center while allowing unbraked `Q`/`E` (`A`/`E`) roll |
+| **Retro-Focus (Tail Lock)** | `Alt + F` | Locks ship tail (`+Z`) onto target & nose radially outward for full main-engine hovers / escapes |
 | **Circular Orbit Insertion** | `J` | Physically slews & burns into a circular orbit (prograde when facing center, directional otherwise) |
 | **Hyperdrive Warp Autopilot** | `H` | Predictive high-speed warp autopilot with arrival braking |
 | **Lorentz Brachistochrone** | `L` | Predictive relativistic accelerate → flip → retro-burn trajectory |
@@ -144,7 +145,7 @@ Supports both **QWERTY** and **AZERTY** physical keyboard layouts:
 | Action | Key / Input | Notes |
 | :--- | :--- | :--- |
 | **Toggle Camera View** | `V` | Switches between First-Person Cockpit and Third-Person Chase |
-| **Free-Look Orbit** | Hold `Alt` / `F3` / `Numpad 2,4,6,8` (`5` resets) | Orbits camera freely around the ship |
+| **Free-Look Orbit** | Hold `Alt` / `F3` / `Numpad 2,4,6,8` (`5` resets) | Unrestricted 360° vertical & horizontal zero-roll orbit around the ship |
 | **Chase Camera Distance** | `Scroll Wheel` | Smoothly moves chase camera closer / farther |
 | **Optical Telephoto Zoom** | `Shift + Scroll` or `Shift/Ctrl + Numpad 5` | Smooth `1×–500×` optical zoom (`Numpad 5` or `Shift + Middle Click` resets) |
 | **Unlock / Lock Mouse Cursor** | `Tab` | Releases cursor for radar interaction or window management |

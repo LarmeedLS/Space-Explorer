@@ -74,6 +74,7 @@ Only shown near **RX J1856.5-3754** (Neutron Star), **Gaia BH1**, or **Sagittari
 ## 2. Left Docked Panel — `UNIVERSAL ORBITAL RADAR` (`N` to toggle)
 
 - **Top-down 2D map** of the ecliptic `(X, Z)` plane with zoom from inner planets up to `40 kly` (`Shift+N` cycles radar zoom/mode; **Right-Click** on the radar toggles centering between the active body/ship and Sol).
+- **True-Scale Disks, Silhouettes & Live Ship Orbit:** Zooming in resolves planets, moons, rotating non-spherical silhouettes (**Haumea**, **Methone**, **Phobos**, **Deimos**), and Black Hole Event Horizons (with photon-sphere ring, translucent accretion annulus, and central white-magenta `r = 0` singularity pinpoint) at true scale, alongside your ship's live osculating orbit (hidden inside Event Horizons).
 - **`SCALE:`** Current map radius (e.g., `2.20 AU`, `2285.08 AU`, `30.0 kly`) and auto/manual zoom tier tag.
 - **`CENTER:`** Object currently centered on the radar (e.g., `SOL`, `TERRA`, `SAGITTARIUS A*`).
 - **`CTR:` / `SOL:` & `SHIP:`** Your distance from the radar center and `(X, Z)` offset on the ecliptic plane.
@@ -133,7 +134,8 @@ Shows how relativistic aberration compresses the forward hemisphere (`180°` at 
 
 ## 5. On-Screen Reticles, Crosshair & Bottom Bar
 
-- **Center Crosshair (`+`):** Shown in Cockpit mode, during Free-Look, or while Paused. Hovering over any unlocked celestial body displays `>> NAME << [DISTANCE]` so you can lock it with `G` or Middle-Click.
+- **Center Crosshair (`+`):** Shown in Cockpit mode, during Free-Look, or while Paused. Hovering over any unlocked celestial body displays `>> NAME << [DISTANCE]` so you can lock it with `G` or Middle-Click. Within `30 r_s` of an unlocked Black Hole, hovering its accretion disk or Event Horizon shows `>> NAME << [dist • r=... r_s]`, while hovering directly over the central singularity dot (`≤ 24 px`) shows `>> NAME SINGULARITY <<` (or `INSIDE HORIZON`).
+- **Close-Range Singularity Pinpoint:** Within `30 r_s` of any Black Hole, a subtle magenta ring and center dot marks the exact apparent `r = 0` singularity even when the Black Hole is not targeted (hides automatically when the HUD is hidden).
 - **Cyan/Green Target Bracket (`[APPARENT]`):** Marks where your locked target **visually appears** in your camera (including relativistic aberration).
 - **Amber Target Bracket (`[TRUE]`):** Appears automatically whenever aberration shifts a target by `>= 50 px` (or `>= 0.8°`), showing where the target **physically is** in the rest frame compared to its aberrated mirage.
 - **Autopilot Center Banner:** Appears during active `H` (Warp) or `L` (Lorentz) flights summarizing the pre-calculated flight plan (peak $\gamma$, planned acceleration, estimated $\Delta\tau$ and $\Delta t$).

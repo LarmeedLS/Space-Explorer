@@ -3,6 +3,34 @@
 All notable changes to **Space-Explorer** are documented in this file.
 Each version section (`## [vX.Y.Z]`) is automatically published as the GitHub Release notes when pushing a new version.
 
+## [v0.7.8] - 2027-01-01
+
+### Features
+- **Universal Orbital Radar True-Scale Overhaul (`src/radar.rs`)**:
+  - Upgraded close-range radar markers into true-scale anti-aliased celestial disks when zoomed in, including Event Horizon disks, photon-sphere rings, translucent accretion-disk annuli, and a crisp white-magenta central singularity pinpoint (`r = 0`) for resolved Black Holes.
+  - Added live rotating non-spherical silhouettes for triaxial ellipsoids (**Haumea**, **Methone**) and irregular 3D heightmap moons (**Phobos**, **Deimos**).
+  - Added live ship osculating orbit plotting (shown automatically in orbit or after `[J]`, and cleanly suppressed when inside a Black Hole Event Horizon) plus zero-sagitta adaptive orbit subdivision eliminating body-to-line offset and "bouncing" on eccentric or zoomed orbits (Mercury, Terra, Saturn, Methone, S-stars, and GR-precessing orbits near Sagittarius A\*).
+- **Retro-Focus / Anti-Focus Mode (`Alt + F`) (`src/flight.rs`, `src/flight/attitude.rs`, `src/ui/hud_full.rs`, `src/ui/hud_minimal.rs`)**:
+  - Added **`Alt + F`** target lock that aligns the ship's **tail (`+Z`)** directly onto the locked target and nose (`-Z`) straight radially outward toward the Universe — enabling full main-engine hovers and escape burns above a Black Hole Event Horizon without flying in reverse.
+- **Unrestricted 360° Camera Orbit with Zero Parasitic Roll (`src/camera.rs`, `src/flight.rs`, `src/ui/hud_full.rs`)**:
+  - Removed the $\pm 89^\circ$ vertical pitch lock in Chase and Free-Look orbit so mouse and Numpad camera orbiting revolves freely 360° over the poles and underneath the ship while preserving a level horizon (zero spherical holonomy roll drift) and shortest-arc recentering (`Numpad 5`).
+- **Close-Range Black Hole Singularity Markers & Two-Tier Crosshair Hover (`src/navigation.rs`, `src/ui/hud_full.rs`, `src/main.rs`)**:
+  - Added a subtle close-range (`r ≤ 30 r_s`) 3D HUD pinpoint (`SingularityMarkerUi`) marking the apparent singularity center (`r = 0`) of any nearby Black Hole even when untargeted (hides cleanly when HUD is hidden).
+  - Upgraded untargeted Black Hole crosshair hover to use true visible accretion-disk / Event Horizon angular radii instead of the ray-tracing bounding envelope: hovering the accretion disk or horizon shows `>> <NAME> << [dist • r=... r_s]`, while hovering within `24 px` of the singularity dot shows `>> <NAME> SINGULARITY <<` (or `INSIDE HORIZON`).
+- **Singularity-Free Finite-Thrust `[X]` Retro-Braking Across & Inside Event Horizons (`src/relativity.rs`, `src/flight/gravity.rs`, `src/flight.rs`)**:
+  - Replaced the hard near-horizon brake cutoff (`1.005 r_s`) with a singularity-free local 4-velocity RK4 damper (`gp_step_rk4_with_proper_accel`) governed by finite maximum damper proper acceleration: holds exact static / Kerr ZAMO hover wherever thrust suffices, smoothly saturates at 100% thrust across `r = r_s` with zero cutoff cliff or `atanh` divergence, and actively fires outward at full damper `ACCEL` matching the thruster plumes inside `r < r_s` (while superluminal spacetime inflow still guarantees inescapable infall).
+
+### Bug Fixes
+- **Circular Aberrated Star Glow & Near-Horizon Star / Einstein-Ring Optics (`assets/shaders/starfield.wgsl`, `assets/shaders/unified_sky_common.wgsl`, `src/celestial/textures.rs`, `src/main.rs`)**:
+  - Replaced square high-$\gamma$ aberrated star glow boxes with isotropic circular Gaussian PSFs and tightened Bloom thresholds.
+  - Scaled gravitational-lensing step size by `optical_zoom` so zooming into Einstein rings and gravitationally distorted stars keeps them crisp instead of fading out, and tightened close-horizon star PSFs to eliminate dark overlap borders between tightly packed stars.
+- **Black Hole Horizon Lighting, 360° Lensed Accretion Reflections & RK4 Horizon Seam Fixes (`assets/shaders/ship_sky_ibl.wgsl`, `assets/shaders/unified_sky_common.wgsl`, `src/lighting.rs`, `src/world.rs`)**:
+  - Eliminated false warm hull reflections originating from behind an expanded Black Hole shadow, calibrated the ADAF accretion torus to a physical `2,650 K` bulk temperature with radial cooling and 360° lensed annular hull lighting, removed the `300 km/s` reflection brightness jump, unified $C^1$ smooth disk width across `1.5 r_s`, and tuned specular response to prevent a liquid-chrome mirror look under extreme aberration.
+  - Used the exact uncapped Schwarzschild shadow half-angle (`178.5°` at `1.0001 r_s`) and escape-cone solid-angle scaling to eliminate stray background-star wing glints and wrong-side accretion reflections right above the Event Horizon.
+  - Fixed close-range horizon RK4 step-count seam lines, screen-space checkerboard artifacts, and photon-ring dents inside Sagittarius A\*'s accretion torus.
+- **Ray-Traced BVH Ship Shadow Stability (`assets/shaders/ship_sky_ibl.wgsl`, `assets/shaders/main_engine_plume.wgsl`, `src/bvh.rs`)**:
+  - Fixed axis-aligned BVH ray-box precision flicker on Corvette self-shadows during high-$\gamma$ CMB glow and near Sagittarius A\*.
+
 ## [v0.7.7] - 2026-12-30
 
 ### Features
