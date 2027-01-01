@@ -1460,6 +1460,11 @@ pub fn shuttle_input_system(
         }
     }
 
+    let is_landed = query
+        .iter()
+        .next()
+        .map_or(false, |(s, _, _, _, _)| s.landed_body.is_some());
+
     let numpad_active = numpad_pitch_dir != 0.0 || numpad_yaw_dir != 0.0;
     if numpad_active {
         let len = (numpad_pitch_dir * numpad_pitch_dir + numpad_yaw_dir * numpad_yaw_dir).sqrt();
@@ -1469,16 +1474,22 @@ pub fn shuttle_input_system(
         for mut cam in camera_query.iter_mut() {
             let numpad_pan_speed = 1.6f32 / cam.optical_zoom.max(1.0);
             cam.free_look_active = true;
-            cam.target_look_yaw += norm_yaw * numpad_pan_speed * dt_real;
-            cam.target_look_pitch = (cam.target_look_pitch + norm_pitch * numpad_pan_speed * dt_real).clamp(-1.30, 1.30);
+            cam.apply_look_delta(
+                norm_yaw * numpad_pan_speed * dt_real,
+                norm_pitch * numpad_pan_speed * dt_real,
+                is_landed,
+            );
         }
     }
 
     if numpad_center {
         for mut cam in camera_query.iter_mut() {
             cam.free_look_active = false;
-            cam.target_look_yaw = 0.0;
-            cam.target_look_pitch = 0.0;
+            // Wrap current smoothed angles to shortest (-PI, PI] before zeroing target so
+            // Numpad 5 after multiple 360° loops returns smoothly via the shortest arc (no unwind spin).
+            cam.look_yaw = crate::camera::wrap_angle_pi(cam.look_yaw);
+            cam.look_pitch = crate::camera::wrap_angle_pi(cam.look_pitch);
+            cam.reset_look();
             cam.target_optical_zoom = crate::camera::MIN_OPTICAL_ZOOM;
         }
     }
@@ -1495,34 +1506,28 @@ pub fn shuttle_input_system(
     let orbit_sens = shuttle_sens / active_optical_zoom;
 
     if is_free_look || numpad_active {
-        let is_landed = query.iter().next().map_or(false, |(s, _, _, _, _)| s.landed_body.is_some());
         for mut cam in camera_query.iter_mut() {
-            cam.target_look_yaw -= mouse_delta.x * orbit_sens;
-            let pitch_max = if is_landed {
-                let dy = cam.chase_height - 0.5;
-                let dz = cam.chase_distance;
-                let pitch_down = dy.atan2(dz);
-                let r_chase = (dy * dy + dz * dz).sqrt();
-                let min_elevation = (-8.5f32 + cam.chase_distance * 0.01).min(0.0);
-                let safe_val = ((min_elevation - 0.5) / r_chase).clamp(-1.0, 1.0);
-                pitch_down - safe_val.asin()
-            } else {
-                1.30
-            };
-            cam.target_look_pitch =
-                (cam.target_look_pitch - mouse_delta.y * orbit_sens).clamp(-1.30, pitch_max.max(-1.30));
+            cam.apply_look_delta(-mouse_delta.x * orbit_sens, -mouse_delta.y * orbit_sens, is_landed);
         }
     } else {
+        let decay = (-12.0 * dt_real).exp();
         for mut cam in camera_query.iter_mut() {
-            let decay = (-12.0 * dt_real).exp();
-            cam.target_look_yaw *= decay;
-            cam.target_look_pitch *= decay;
+            // Wrap into (-PI, PI] before decaying so releasing Alt after a 360° loop never unwinds
+            let ty = crate::camera::wrap_angle_pi(cam.target_look_yaw);
+            let tp = crate::camera::wrap_angle_pi(cam.target_look_pitch);
+            cam.look_yaw = ty + crate::camera::wrap_angle_pi(cam.look_yaw - ty);
+            cam.look_pitch = tp + crate::camera::wrap_angle_pi(cam.look_pitch - tp);
+            cam.target_look_yaw = ty * decay;
+            cam.target_look_pitch = tp * decay;
             if cam.target_look_yaw.abs() < 0.0001 {
                 cam.target_look_yaw = 0.0;
             }
             if cam.target_look_pitch.abs() < 0.0001 {
                 cam.target_look_pitch = 0.0;
             }
+            cam.target_look_quat = (Quat::from_rotation_y(cam.target_look_yaw)
+                * Quat::from_rotation_x(cam.target_look_pitch))
+            .normalize();
         }
     }
 

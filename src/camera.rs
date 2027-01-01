@@ -38,8 +38,89 @@ pub struct SpaceCamera {
     pub target_look_yaw: f32,
     pub look_pitch: f32,
     pub target_look_pitch: f32,
+    /// Smoothed 3D free-orbit look orientation relative to the shuttle (`Quat::IDENTITY` = centered).
+    /// Replaces clamped Euler angles so both vertical and horizontal camera orbit are unrestricted 360°.
+    pub look_quat: Quat,
+    /// Target 3D free-orbit look orientation relative to the shuttle.
+    pub target_look_quat: Quat,
     pub free_look_active: bool,
     pub rear_view_active: bool,
+}
+
+/// Wraps an angle in radians into `(-PI, PI]` so recentering after multi-turn 360° orbits
+/// always takes the shortest arc back to `0`.
+#[inline]
+pub fn wrap_angle_pi(angle: f32) -> f32 {
+    let w = (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    if w <= -std::f32::consts::PI {
+        std::f32::consts::PI
+    } else {
+        w
+    }
+}
+
+impl SpaceCamera {
+    /// Returns true if the camera is currently rotated away from the default forward/centered view.
+    #[inline]
+    pub fn is_look_offset(&self) -> bool {
+        self.look_quat.angle_between(Quat::IDENTITY) > 0.02
+            || wrap_angle_pi(self.look_yaw).abs() > 0.02
+            || wrap_angle_pi(self.look_pitch).abs() > 0.02
+    }
+
+    /// Resets target look orientation cleanly to centered forward (`Quat::IDENTITY`).
+    #[inline]
+    pub fn reset_look(&mut self) {
+        self.target_look_quat = Quat::IDENTITY;
+        self.target_look_yaw = 0.0;
+        self.target_look_pitch = 0.0;
+    }
+
+    /// Sets both live and target look orientation from Euler `(yaw, pitch)` radians (helper for tests).
+    #[allow(dead_code)]
+    pub fn set_look_euler(&mut self, yaw: f32, pitch: f32) {
+        let q = (Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)).normalize();
+        self.look_quat = q;
+        self.target_look_quat = q;
+        self.look_yaw = yaw;
+        self.target_look_yaw = yaw;
+        self.look_pitch = pitch;
+        self.target_look_pitch = pitch;
+    }
+
+    /// Applies an incremental yaw (`+Y`) and pitch (`+X`) orbit delta with unrestricted 360°
+    /// vertical & horizontal motion and ZERO parasitic camera roll (horizon always stays level
+    /// with the ship's horizontal plane — drawing an up/left/down/right square never slants the view).
+    /// When `is_landed` in Chase view, keeps pitch safely above the ground plane.
+    pub fn apply_look_delta(&mut self, d_yaw: f32, d_pitch: f32, is_landed: bool) {
+        if d_yaw.abs() < 1e-8 && d_pitch.abs() < 1e-8 {
+            return;
+        }
+        if is_landed && self.mode == CameraViewMode::Chase {
+            let dy = self.chase_height - 0.5;
+            let dz = self.chase_distance;
+            let pitch_down = dy.atan2(dz);
+            let r_chase = (dy * dy + dz * dz).sqrt();
+            let min_elevation = (-8.5f32 + self.chase_distance * 0.01).min(0.0);
+            let safe_val = ((min_elevation - 0.5) / r_chase).clamp(-1.0, 1.0);
+            let pitch_max = (pitch_down - safe_val.asin()).max(-1.30);
+            self.target_look_yaw += d_yaw;
+            self.target_look_pitch = (self.target_look_pitch + d_pitch).clamp(-1.48, pitch_max);
+        } else {
+            // In the inverted hemisphere (cos(pitch) < 0), flip yaw sign so moving mouse/numpad
+            // left still pans left on screen while keeping roll strictly zero.
+            let yaw_sign = if self.target_look_pitch.cos() >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            self.target_look_yaw += d_yaw * yaw_sign;
+            self.target_look_pitch += d_pitch;
+        }
+        self.target_look_quat = (Quat::from_rotation_y(self.target_look_yaw)
+            * Quat::from_rotation_x(self.target_look_pitch))
+        .normalize();
+    }
 }
 
 /// Secondary 3D camera (order 1, Layer 1) synced identically to `SpaceCamera` that renders the player ship
@@ -62,6 +143,8 @@ impl Default for SpaceCamera {
             target_look_yaw: 0.0,
             look_pitch: 0.0,
             target_look_pitch: 0.0,
+            look_quat: Quat::IDENTITY,
+            target_look_quat: Quat::IDENTITY,
             free_look_active: false,
             rear_view_active: false,
         }
@@ -153,34 +236,39 @@ pub fn camera_follow_system(
         }
         synced_fov = Some(target_fov);
 
-        // 2. Subpixel camera look smoothing (filters mouse packet discrete steps)
+        // 2. Subpixel zero-roll camera look smoothing (unrestricted 360° vertical + horizontal orbit)
+        cam.target_look_quat = (Quat::from_rotation_y(cam.target_look_yaw)
+            * Quat::from_rotation_x(cam.target_look_pitch))
+        .normalize();
         let rot_blend = (1.0 - (-45.0 * dt).exp()).clamp(0.0, 1.0);
         cam.look_yaw += (cam.target_look_yaw - cam.look_yaw) * rot_blend;
         cam.look_pitch += (cam.target_look_pitch - cam.look_pitch) * rot_blend;
+        cam.look_quat = (Quat::from_rotation_y(cam.look_yaw)
+            * Quat::from_rotation_x(cam.look_pitch))
+        .normalize();
 
-        let rear_yaw = if cam.rear_view_active {
-            std::f32::consts::PI
+        let head_rot = if cam.rear_view_active {
+            (cam.look_quat * Quat::from_rotation_y(std::f32::consts::PI)).normalize()
         } else {
-            0.0
+            cam.look_quat
         };
 
         match cam.mode {
             CameraViewMode::Cockpit => {
-                let head_rot = Quat::from_euler(EulerRot::YXZ, cam.look_yaw + rear_yaw, cam.look_pitch, 0.0);
                 // Cockpit view: placed at eye position on the shuttle, rotated by head look
                 cam_tf.translation = shuttle_tf.rotation * cam.cockpit_offset;
                 cam_tf.rotation = (shuttle_tf.rotation * head_rot).normalize();
             }
             CameraViewMode::Chase => {
-                // Chase view: positioned behind and above the shuttle, orbiting with look angles.
-                // Analytically computed without look_at matrix inversion to guarantee zero singularity jitter.
+                // Chase view: positioned behind and above the shuttle, orbiting with 3D quaternion look.
+                // Analytically computed without look_at matrix inversion to guarantee zero singularity jitter
+                // across full 360° vertical and horizontal orbits.
                 let pivot = Vec3::new(0.0, 0.5, 0.0);
                 let dy = cam.chase_height - 0.5;
                 let dz = cam.chase_distance;
                 let pitch_down = dy.atan2(dz);
                 let base_cam_rot = Quat::from_rotation_x(-pitch_down);
 
-                let head_rot = Quat::from_euler(EulerRot::YXZ, cam.look_yaw + rear_yaw, cam.look_pitch, 0.0);
                 let orbit_offset = head_rot * Vec3::new(0.0, dy, dz);
                 let cam_pos = pivot + orbit_offset;
 
@@ -475,8 +563,7 @@ mod tests {
         cam.chase_distance = 350.0;
         cam.target_chase_distance = 350.0;
         cam.chase_height = 75.0;
-        cam.look_pitch = 1.274; // ~73 deg
-        cam.target_look_pitch = 1.274;
+        cam.set_look_euler(0.0, 1.274); // ~73 deg
 
         let cam_ent = app.world_mut().spawn((
             cam,
@@ -556,6 +643,91 @@ mod tests {
         assert!(
             (overlay_fov - main_fov).abs() < 1e-6,
             "ShipOverlayCamera FOV must stay identically synced to SpaceCamera FOV"
+        );
+    }
+
+    #[test]
+    fn test_unrestricted_360_vertical_pitch_orbit_and_zero_roll() {
+        let mut cam = SpaceCamera::default();
+        cam.mode = CameraViewMode::Chase;
+
+        // 1. Continuous 360° upward pitch in 72 steps of 5° each (passes smoothly over poles and returns to identity)
+        let step_rad = 5.0_f32.to_radians();
+        let mut saw_overhead = false;
+        let mut saw_inverted = false;
+        for step in 1..=72 {
+            cam.apply_look_delta(0.0, step_rad, false);
+            assert!(cam.target_look_quat.is_finite());
+            let fwd = cam.target_look_quat * Vec3::NEG_Z;
+            let right = cam.target_look_quat * Vec3::X;
+            // Camera right axis must ALWAYS stay strictly horizontal (zero parasitic roll!)
+            assert!(
+                right.y.abs() < 1e-5,
+                "Camera right axis must stay level (roll=0) at step {step}, got {:?}",
+                right
+            );
+            if step == 18 {
+                assert!(fwd.y > 0.99, "At +90° pitch, camera forward must point +Y, got {:?}", fwd);
+                saw_overhead = true;
+            } else if step == 36 {
+                assert!(fwd.z > 0.99, "At +180° pitch, camera forward must point +Z, got {:?}", fwd);
+                assert!(cam.target_look_quat.angle_between(Quat::IDENTITY) > 3.0);
+                saw_inverted = true;
+            }
+        }
+        assert!(saw_overhead && saw_inverted);
+        assert!(
+            cam.target_look_quat.angle_between(Quat::IDENTITY) < 1e-3,
+            "Full 360° vertical pitch must return cleanly to default orientation, got angle {:.4} rad",
+            cam.target_look_quat.angle_between(Quat::IDENTITY)
+        );
+
+        // 2. Drawing a square (up -> left -> down -> right) must NEVER induce camera roll/slant!
+        cam.reset_look();
+        let a = 45.0_f32.to_radians();
+        cam.apply_look_delta(0.0, a, false);   // up
+        cam.apply_look_delta(a, 0.0, false);   // left
+        let right_mid = cam.target_look_quat * Vec3::X;
+        assert!(
+            right_mid.y.abs() < 1e-5,
+            "Diagonal look (up + left) must stay strictly level with ship horizontal, got right={:?}",
+            right_mid
+        );
+        cam.apply_look_delta(0.0, -a, false);  // down
+        cam.apply_look_delta(-a, 0.0, false);  // right
+        assert!(
+            cam.target_look_quat.angle_between(Quat::IDENTITY) < 1e-5,
+            "Up/left/down/right square must return to exact zero-roll identity, got angle {:.5} rad",
+            cam.target_look_quat.angle_between(Quat::IDENTITY)
+        );
+
+        // 3. While inverted (180° pitch), panning left (+d_yaw) must pan screen-left (camera -X), not inverted!
+        cam.reset_look();
+        cam.apply_look_delta(0.0, std::f32::consts::PI, false);
+        let fwd_inv = cam.target_look_quat * Vec3::NEG_Z;
+        let screen_left_inv = -(cam.target_look_quat * Vec3::X);
+        cam.apply_look_delta(0.25, 0.0, false);
+        let fwd_after_left = cam.target_look_quat * Vec3::NEG_Z;
+        assert!(
+            fwd_after_left.dot(screen_left_inv) > 0.20 && fwd_after_left.dot(fwd_inv) > 0.90,
+            "Panning left while upside-down must still pan toward screen-left, got {:?}",
+            fwd_after_left
+        );
+
+        // 4. When landed in Chase mode, downward/groundward pitch stops above ground while yaw stays free
+        cam.reset_look();
+        for _ in 0..40 {
+            cam.apply_look_delta(0.0, 0.05, true);
+        }
+        let dy = cam.chase_height - 0.5;
+        let dz = cam.chase_distance;
+        let min_elev = (-8.5f32 + cam.chase_distance * 0.01).min(0.0);
+        let pos_y = 0.5 + (cam.target_look_quat * Vec3::new(0.0, dy, dz)).y;
+        assert!(
+            pos_y >= min_elev - 0.5,
+            "Landed Chase camera pitch must stop cleanly above ground floor ({:.2} m), got {:.2} m",
+            min_elev,
+            pos_y
         );
     }
 }

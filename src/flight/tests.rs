@@ -8091,7 +8091,10 @@ fn test_optical_zoom_shortcuts_and_sensitivity_scaling() {
     }
 
     // 2. Shift + Middle-Click resets optical zoom to 1.0 without altering look angles
-    app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap().target_look_yaw = 0.5;
+    app.world_mut()
+        .get_mut::<SpaceCamera>(cam_ent)
+        .unwrap()
+        .set_look_euler(0.5, 0.0);
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .press(MouseButton::Middle);
@@ -8174,7 +8177,7 @@ fn test_optical_zoom_shortcuts_and_sensitivity_scaling() {
         let mut cam = app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap();
         cam.optical_zoom = 10.0;
         cam.target_optical_zoom = 10.0;
-        cam.target_look_yaw = 0.0;
+        cam.reset_look();
     }
     app.world_mut()
         .resource_mut::<Events<MouseMotion>>()
@@ -8196,7 +8199,10 @@ fn test_optical_zoom_shortcuts_and_sensitivity_scaling() {
         .get_mut::<Shuttle>(shuttle_ent)
         .unwrap()
         .mouse_sensitivity = Vec2::splat(base_sens * 2.0);
-    app.world_mut().get_mut::<SpaceCamera>(cam_ent).unwrap().target_look_yaw = 0.0;
+    app.world_mut()
+        .get_mut::<SpaceCamera>(cam_ent)
+        .unwrap()
+        .reset_look();
     app.world_mut()
         .resource_mut::<Events<MouseMotion>>()
         .send(MouseMotion {

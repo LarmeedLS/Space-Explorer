@@ -1865,7 +1865,7 @@ pub fn update_ui_system(
                 Color::srgb(0.2, 0.95, 1.0),
             )
         } else if shuttle.flight_assist {
-            let free_str = if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 || camera.free_look_active {
+            let free_str = if camera.is_look_offset() || camera.free_look_active {
                 " • [FREE-LOOK ACTIVE]"
             } else {
                 ""
@@ -1875,7 +1875,7 @@ pub fn update_ui_system(
                 Color::srgb(0.2, 1.0, 0.4),
             )
         } else {
-            let free_str = if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 || camera.free_look_active {
+            let free_str = if camera.is_look_offset() || camera.free_look_active {
                 " • [FREE-LOOK ACTIVE]"
             } else {
                 ""
@@ -1909,14 +1909,14 @@ pub fn update_ui_system(
 
         let view_str = match camera.mode {
             CameraViewMode::Cockpit => {
-                if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 {
+                if camera.is_look_offset() {
                     format!("COCKPIT [LOOK]{}", zoom_suffix)
                 } else {
                     format!("COCKPIT [V]{}", zoom_suffix)
                 }
             }
             CameraViewMode::Chase => {
-                if camera.look_yaw.abs() > 0.02 || camera.look_pitch.abs() > 0.02 {
+                if camera.is_look_offset() {
                     format!("CHASE [ORBIT] ({:.0}m){}", camera.chase_distance, zoom_suffix)
                 } else {
                     format!("CHASE [V] ({:.0}m){}", camera.chase_distance, zoom_suffix)
@@ -2628,8 +2628,7 @@ pub fn crosshair_hover_system(
 
     let is_cockpit = space_cam.mode == CameraViewMode::Cockpit;
     let is_freelook = space_cam.free_look_active
-        || space_cam.look_yaw.abs() > 0.02
-        || space_cam.look_pitch.abs() > 0.02
+        || space_cam.is_look_offset()
         || pause.0;
 
     // Crosshair is active in first-person (cockpit) or during active free-look / pause

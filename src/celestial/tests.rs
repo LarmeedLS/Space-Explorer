@@ -2687,10 +2687,7 @@ fn test_haumea_polar_spotlight_gate_and_tip_landing_optics() {
     cam2.mode = crate::camera::CameraViewMode::Chase;
     cam2.chase_distance = 145.0;
     cam2.target_chase_distance = 145.0;
-    cam2.look_yaw = 1.5;
-    cam2.target_look_yaw = 1.5;
-    cam2.look_pitch = 0.25;
-    cam2.target_look_pitch = 0.25;
+    cam2.set_look_euler(1.5, 0.25);
     app2.world_mut().spawn((cam2, Transform::IDENTITY));
 
     app2.add_systems(
