@@ -1755,6 +1755,49 @@ pub fn sync_ship_shadow_mode_system(
     }
 }
 
+/// Computes the apparent rest-frame light direction (unit vector pointing FROM ship TOWARD
+/// the lensed accretion disk / escape-cone photon ring), gravitational frequency shift factor
+/// `g_disk`, horizon fade `[0, 1]`, and angular disk radius `sin_r` for a Black Hole's
+/// accretion disk at radial distance `d_bh` from a Schwarzschild radius `r_s`.
+///
+/// - Far outside (`r_u >= 1.85`): light arrives directly from `+to_bh` with `g_disk ≈ 1.0`
+///   (preserving warm golden-amber ADAF disk illumination, including inside the foreground torus).
+/// - Passing through the photon sphere (`r_u: 1.85 -> 1.28`): gravitational lensing bends the
+///   visible accretion disk & photon ring smoothly around the sky into the opposite escape
+///   cone (`-to_bh`), while `+to_bh` becomes a `> 180°` pitch-black shadow.
+/// - Deep outside the horizon (`1.002 < r_u <= 1.28`): light arrives strictly from `-to_bh`
+///   with strong gravitational blueshift `g_disk = (0.91 / sqrt(1 - 1/r_u)).clamp(0.85, 6.0)`.
+pub(crate) fn compute_black_hole_disk_light_params(
+    to_bh: DVec3,
+    d_bh: f64,
+    r_s: f64,
+    accretion_outer_m: f64,
+) -> Option<(DVec3, f32, f32, f32)> {
+    if r_s <= 1.0 || d_bh <= r_s * 1.002 {
+        return None;
+    }
+    let r_u = d_bh / r_s;
+    let horizon_fade = ((r_u - 1.002) / 0.08).clamp(0.0, 1.0) as f32;
+    let swing_u = ((1.85 - r_u) / (1.85 - 1.28)).clamp(0.0, 1.0);
+    let swing_s = swing_u * swing_u * (3.0 - 2.0 * swing_u);
+    let swing_theta = swing_s * std::f64::consts::PI;
+    let disk_axis = if to_bh.y.abs() < 0.95 { DVec3::Y } else { DVec3::X };
+    let tangent_disk = to_bh.cross(disk_axis).normalize_or_zero();
+    let disk_dir_rest = (to_bh * swing_theta.cos() + tangent_disk * swing_theta.sin())
+        .normalize_or_zero();
+    let g_obs = (1.0 / (1.0 - 1.0 / r_u).max(1e-4).sqrt()).clamp(1.0, 6.0);
+    let g_disk = (g_obs * 0.91).clamp(0.85, 6.0) as f32;
+    let raw_sin_r = (accretion_outer_m / d_bh.max(1.0)).clamp(0.0, 0.85);
+    let sin_r = if r_u < 1.5 {
+        let shadow_ang = crate::lighting::black_hole_shadow_half_angle_rad(r_u);
+        let escape_sin = (std::f64::consts::PI - shadow_ang).sin().clamp(0.05, 0.85);
+        raw_sin_r.min(escape_sin) as f32
+    } else {
+        raw_sin_r as f32
+    };
+    Some((disk_dir_rest, g_disk, horizon_fade, sin_r))
+}
+
 /// Dynamically aligns the single unified physical `SunDirectionalLight` using
 /// `crate::lighting::eval_solar_ray_at_point` (real finite-disk eclipses, Bruneton/Hillaire
 /// atmospheric RGB transmittance, Saturn/Uranus ring shadows, Neutron Star proximity,
@@ -1967,6 +2010,7 @@ pub fn sun_light_tracking_system(
                     atmosphere: atmo,
                     ring,
                     ellipsoid: ellipsoid_opt.map(|e| (e, inv_rot)),
+                    black_hole_rs_m: 0.0,
                 })
             })
             .collect();
@@ -1996,8 +2040,39 @@ pub fn sun_light_tracking_system(
             .as_ref()
             .map(|cfg| cfg.c)
             .unwrap_or(crate::relativity::REAL_C);
-        // (unit_dir_rest, base_lux, prox_factor, rest_color, rest_temp_k, max_lux_cap, sin_ang_r)
-        let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32, f32)> = None;
+
+        // Compute local Schwarzschild gravitational blueshift factor `g_obs >= 1.0` from the
+        // nearest compact object (smoothly continuous across the Event Horizon) so external
+        // starlight, lensed accretion-disk light, and metallic sky reflections shift blue
+        // authentically deep inside a Black Hole's gravity well.
+        let mut local_grav_blueshift = 1.0_f64;
+        for (c_upos, compact, body_opt) in compact_stars_query.iter() {
+            let r_s = compact.schwarzschild_radius_m(c_now);
+            if r_s <= 1.0 {
+                continue;
+            }
+            let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+            let is_bh = compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+            let d_c = crate::coords::relative_pos_compensated(
+                c_upos.0,
+                shuttle_upos.0,
+                shuttle_residual,
+            )
+            .length();
+            let r_u = d_c / r_s;
+            let g_here = if r_u > 1.001 && (!is_bh || r_u < 100.0) {
+                (1.0 / (1.0 - 1.0 / r_u).max(1e-4).sqrt()).clamp(1.0, 6.0)
+            } else if is_bh && r_u <= 1.001 {
+                let core_fade = ((r_u - 0.12) / 0.88).clamp(0.0, 1.0);
+                1.0 + 5.0 * core_fade
+            } else {
+                1.0
+            };
+            local_grav_blueshift = local_grav_blueshift.max(g_here);
+        }
+
+        // (unit_dir_rest, base_lux, prox_factor, rest_color, rest_temp_k, max_lux_cap, sin_ang_r, grav_doppler)
+        let mut best_alt_star: Option<(DVec3, f32, f32, LinearRgba, f32, f32, f32, f32)> = None;
 
         // 3a. Orbiting luminous main-sequence/giant stars (e.g. Star S2: 7 R_sol, 28,500 K B0V):
         //     Exact Planck visible-band (550 nm) luminosity ratio L_V / L_V,sol.
@@ -2012,29 +2087,35 @@ pub fn sun_light_tracking_system(
             let star_lux = (4_500.0 * visor_dim * star_prox).clamp(0.0, 11_500.0);
             if star_lux > sol_lux && star_lux > 0.5 {
                 let dir_rest = to_star / d_star;
-                // Check eclipse by nearby compact-object shadows (e.g. Sgr A* eclipsing Star S2)
+                // Check eclipse by nearby compact-object shadows (e.g. Sgr A* eclipsing Star S2,
+                // including wide-angle `> 90°` Black Hole shadow inside the photon sphere!)
                 let mut shadow_vis = 1.0_f32;
                 for (c_upos, compact, body_opt) in compact_stars_query.iter() {
                     let r_s = compact.schwarzschild_radius_m(c_now);
                     let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
                     let is_bh = compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
-                    let occ_r = if is_bh {
-                        (2.598_076_211_353_316 * r_s).max(r_phys)
-                    } else {
-                        r_phys
-                    };
                     let to_occ = crate::coords::relative_pos_compensated(
                         c_upos.0,
                         shuttle_upos.0,
                         shuttle_residual,
                     );
                     let d_occ = to_occ.length();
-                    if d_occ > occ_r && d_occ < d_star {
+                    let r_star_ang = (star_r / d_star).clamp(1e-7, 0.999).asin();
+                    if is_bh && r_s > 1.0 && d_occ > 1.0 && d_occ < d_star {
+                        let r_u = d_occ / r_s;
+                        let r_occ_ang = crate::lighting::black_hole_shadow_half_angle_rad(r_u);
+                        let cos_a = (to_occ / d_occ).dot(dir_rest).clamp(-1.0, 1.0);
+                        let alpha = cos_a.acos();
+                        shadow_vis *= crate::lighting::eval_solar_disk_visibility(
+                            alpha,
+                            r_occ_ang,
+                            r_star_ang,
+                        ) as f32;
+                    } else if !is_bh && d_occ > r_phys && d_occ < d_star {
                         let cos_a = (to_occ / d_occ).dot(dir_rest).clamp(-1.0, 1.0);
                         if cos_a > 0.0 {
                             let alpha = cos_a.acos();
-                            let r_occ_ang = (occ_r / d_occ).clamp(0.0, 1.0).asin();
-                            let r_star_ang = (star_r / d_star).clamp(1e-7, 0.999).asin();
+                            let r_occ_ang = (r_phys / d_occ).clamp(0.0, 1.0).asin();
                             shadow_vis *= crate::lighting::eval_solar_disk_visibility(
                                 alpha,
                                 r_occ_ang,
@@ -2044,7 +2125,7 @@ pub fn sun_light_tracking_system(
                     }
                 }
                 let eff_lux = star_lux * shadow_vis;
-                if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| eff_lux > prev) {
+                if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _, _)| eff_lux > prev) {
                     let rest_col = crate::relativity::blackbody_temperature_to_linear_rgb(star_temp_k);
                     let sin_r = (star_r / d_star).clamp(0.0, 0.85) as f32;
                     best_alt_star = Some((
@@ -2055,6 +2136,7 @@ pub fn sun_light_tracking_system(
                         star_temp_k,
                         12_000.0,
                         sin_r,
+                        local_grav_blueshift as f32,
                     ));
                 }
             }
@@ -2081,7 +2163,7 @@ pub fn sun_light_tracking_system(
                     let ns_prox = solar_proximity_illuminance_factor(ns_eq_au);
                     let ns_lux = (4_500.0 * visor_dim * ns_prox * grav_dim).clamp(0.0, 5_800.0);
                     if ns_lux > sol_lux && ns_lux > 1.0 {
-                        if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| ns_lux > prev) {
+                        if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _, _)| ns_lux > prev) {
                             let sin_r = (r_crust / d_ns).clamp(0.0, 0.85) as f32;
                             best_alt_star = Some((
                                 to_c / d_ns,
@@ -2091,40 +2173,54 @@ pub fn sun_light_tracking_system(
                                 28_000.0,
                                 6_500.0,
                                 sin_r,
+                                1.0,
                             ));
                         }
                     }
                 }
                 crate::gr::CompactObjectKind::BlackHole => {
-                    // Quiescent ADAF accretion disk (~3 L_sun visible, 4,000 K warm golden-amber):
-                    // illuminates hull smoothly when orbiting close outside the event horizon.
+                    // Quiescent ADAF accretion disk (~3 L_sun visible, 3,800 K rest amber):
+                    // Far outside (`r >= 3.2 r_s`) shines warm amber from `+to_bh`; inside the
+                    // photon sphere (`r < 1.5 r_s`) gravitational lensing swings all visible disk
+                    // light into the rear escape cone (`-to_bh`) with strong gravitational blueshift.
                     if compact.accretion_outer_m > compact.accretion_inner_m
                         && compact.accretion_outer_m > 1.0
                     {
                         let d_bh = to_c.length();
-                        if d_bh > r_s * 1.05 {
-                            let horizon_fade = ((d_bh / r_s - 1.05) / 0.45).clamp(0.0, 1.0) as f32;
-                            // ~3 L_sun visible -> equivalent 1 AU distance = sqrt(3) AU ≈ 1.732 AU
-                            let disk_eq_au = (d_bh / au) / 3.0_f64.sqrt();
-                            let disk_prox = solar_proximity_illuminance_factor(disk_eq_au);
-                            let disk_lux = (4_500.0 * visor_dim * disk_prox * horizon_fade).clamp(0.0, 6_500.0);
-                            if disk_lux > sol_lux && disk_lux > 1.0 {
-                                if best_alt_star.map_or(true, |(_, prev, _, _, _, _, _)| disk_lux > prev) {
-                                    let disk_temp = 3_800.0_f32;
-                                    let disk_col =
-                                        crate::relativity::blackbody_temperature_to_linear_rgb(disk_temp);
-                                    let sin_r = (compact.accretion_outer_m / d_bh.max(1.0))
-                                        .clamp(0.0, 0.85)
-                                        as f32;
-                                    best_alt_star = Some((
-                                        to_c / d_bh,
-                                        disk_lux,
-                                        disk_prox * horizon_fade,
-                                        disk_col,
-                                        disk_temp,
-                                        7_500.0,
-                                        sin_r,
-                                    ));
+                        if d_bh > 1.0 {
+                            if let Some((disk_dir_rest, g_disk, horizon_fade, sin_r)) =
+                                compute_black_hole_disk_light_params(
+                                    to_c / d_bh,
+                                    d_bh,
+                                    r_s,
+                                    compact.accretion_outer_m,
+                                )
+                            {
+                                // ~3 L_sun visible -> equivalent 1 AU distance = sqrt(3) AU ≈ 1.732 AU
+                                let disk_eq_au = (d_bh / au) / 3.0_f64.sqrt();
+                                let disk_prox = solar_proximity_illuminance_factor(disk_eq_au);
+                                let disk_lux =
+                                    (4_500.0 * visor_dim * disk_prox * horizon_fade).clamp(0.0, 6_500.0);
+                                if disk_lux > sol_lux && disk_lux > 1.0 {
+                                    if best_alt_star
+                                        .map_or(true, |(_, prev, _, _, _, _, _, _)| disk_lux > prev)
+                                    {
+                                        let disk_temp = 2_650.0_f32;
+                                        let disk_col =
+                                            crate::relativity::blackbody_temperature_to_linear_rgb(
+                                                disk_temp,
+                                            );
+                                        best_alt_star = Some((
+                                            disk_dir_rest,
+                                            disk_lux,
+                                            disk_prox * horizon_fade,
+                                            disk_col,
+                                            disk_temp,
+                                            7_500.0,
+                                            sin_r,
+                                            g_disk,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2142,6 +2238,7 @@ pub fn sun_light_tracking_system(
             star_temp_k,
             lux_cap,
             star_sin_r,
+            star_grav_doppler,
         )) = best_alt_star
         {
             let apparent_to_star = if aberration_on {
@@ -2158,24 +2255,25 @@ pub fn sun_light_tracking_system(
                 star_dir_rest
             };
             let (star_col, star_beaming) = if doppler_on {
-                if let Some(rel) = rel_state_opt {
-                    let d = if rel.rapidity.length_squared() > 1e-12 {
+                let d_kin = if let Some(rel) = rel_state_opt {
+                    if rel.rapidity.length_squared() > 1e-12 {
                         crate::relativity::relativistic_doppler_factor_from_rapidity(
                             star_dir_rest,
                             rel.rapidity,
                         ) as f32
                     } else {
                         1.0_f32
-                    };
-                    let (tinted, b) = crate::relativity::blackbody_star_doppler_tinted(
-                        star_rest_col,
-                        star_temp_k,
-                        d,
-                    );
-                    (tinted, b.clamp(0.0, 4.0))
+                    }
                 } else {
-                    (star_rest_col, 1.0)
-                }
+                    1.0_f32
+                };
+                let d = d_kin * star_grav_doppler;
+                let (tinted, b) = crate::relativity::blackbody_star_doppler_tinted(
+                    star_rest_col,
+                    star_temp_k,
+                    d,
+                );
+                (tinted, b.clamp(0.0, 4.0))
             } else {
                 (star_rest_col, 1.0)
             };
@@ -2234,11 +2332,44 @@ pub fn sun_light_tracking_system(
                 r_phys
             };
             if shadow_r > 0.0 {
-                refl_candidates.push((
-                    compact_upos.0,
-                    shadow_r,
-                    crate::lighting::planetshine_bounce_for_body(None, is_bh_shadow),
-                ));
+                let mut occ_bounce =
+                    crate::lighting::planetshine_bounce_for_body(None, is_bh_shadow);
+                if is_bh_shadow
+                    && r_s > 1.0
+                    && compact.accretion_outer_m > compact.accretion_inner_m
+                    && compact.accretion_outer_m > 1.0
+                {
+                    let d_bh = (compact_upos.0 - shuttle_upos.0).length().max(1.0);
+                    let r_u = d_bh / r_s;
+                    let shadow_ang = crate::lighting::black_hole_shadow_half_angle_rad(r_u);
+                    // Smooth C1 angular width across ALL radii (zero discontinuity at r = 1.5 r_s):
+                    // far out it tracks the disk outer rim; inside/near the accretion disk it
+                    // smoothly expands to fill ~68% of the remaining open sky around the shadow.
+                    let open_sky_rad = (std::f64::consts::PI - shadow_ang).max(0.08);
+                    let inside_t = ((compact.accretion_outer_m * 1.8 - d_bh)
+                        / (compact.accretion_outer_m * 1.2))
+                        .clamp(0.0, 1.0);
+                    let inside_s = inside_t * inside_t * (3.0 - 2.0 * inside_t);
+                    let far_width =
+                        ((compact.accretion_outer_m / d_bh).atan() - shadow_ang).clamp(0.08, 0.95);
+                    let near_width = (open_sky_rad * 0.68).clamp(0.12, 1.35);
+                    let disk_width_rad = far_width * (1.0 - inside_s) + near_width * inside_s;
+                    let disk_eq_au = (d_bh / au) / 3.0_f64.sqrt();
+                    let prox = solar_proximity_illuminance_factor(disk_eq_au);
+                    let interior_fade = if r_u < 1.0 {
+                        let t = ((r_u - 0.12) / 0.88).clamp(0.0, 1.0) as f32;
+                        t * t * t
+                    } else {
+                        1.0
+                    };
+                    let disk_strength = (prox * 1.45 * interior_fade).clamp(0.0, 2.2);
+                    if disk_strength > 0.002 {
+                        // Keep .w == 0.0 so the Black Hole shadow stays pitch-black inside the
+                        // silhouette, while .xyz packs (disk_strength, disk_width_rad, temp/10000).
+                        occ_bounce = Vec4::new(disk_strength, disk_width_rad as f32, 0.265, 0.0);
+                    }
+                }
+                refl_candidates.push((compact_upos.0, shadow_r, occ_bounce));
                 sky_occluders.push(crate::lighting::SolarOccluderBody {
                     entity: Entity::PLACEHOLDER,
                     position: compact_upos.0,
@@ -2246,6 +2377,7 @@ pub fn sun_light_tracking_system(
                     atmosphere: None,
                     ring: None,
                     ellipsoid: None,
+                    black_hole_rs_m: if is_bh_shadow { r_s } else { 0.0 },
                 });
             }
         }
@@ -2262,6 +2394,7 @@ pub fn sun_light_tracking_system(
             vel,
             beta,
             gamma,
+            local_grav_blueshift,
             aberration_on,
             doppler_on,
             visor_dim,
@@ -2421,7 +2554,7 @@ pub fn sun_light_tracking_system(
                 star_disk_and_local_occ: Vec4::new(
                     active_star_sin_r,
                     local_occ_count as f32,
-                    0.0,
+                    local_grav_blueshift as f32,
                     0.0,
                 ),
                 engine_light_pos_and_range: aux
@@ -3578,5 +3711,57 @@ mod tests {
         app.update();
         assert!(app.world().get::<bevy::pbr::NotShadowCaster>(hull_ent).is_none());
         assert_eq!(app.world().resource::<bevy::pbr::DirectionalLightShadowMap>().size, 4096);
+    }
+
+    #[test]
+    fn test_black_hole_disk_light_swings_to_blue_escape_cone_inside_photon_sphere() {
+        let r_s = 12_700_000_000.0_f64;
+        let outer_m = 20.0 * r_s;
+        let to_bh = DVec3::NEG_Z; // Black Hole straight ahead (-Z)
+
+        // 1. Far outside (r = 10 r_s): light arrives from +to_bh with warm amber ADAF color
+        let (dir_far, g_far, fade_far, _) =
+            compute_black_hole_disk_light_params(to_bh, 10.0 * r_s, r_s, outer_m)
+                .expect("r = 10 r_s must be active");
+        assert!(
+            dir_far.dot(to_bh) > 0.999,
+            "At r = 10 r_s, disk light must arrive from +to_bh, got {:?}",
+            dir_far
+        );
+        assert!((fade_far - 1.0).abs() < 1e-4);
+        let rest_col = crate::relativity::blackbody_temperature_to_linear_rgb(2_650.0);
+        let (far_col, _) = crate::relativity::blackbody_star_doppler_tinted(rest_col, 2_650.0, g_far);
+        assert!(
+            far_col.red > far_col.blue,
+            "At r = 10 r_s, ADAF disk light must stay warm amber (got {:?})",
+            far_col
+        );
+
+        // 2. Deep inside photon sphere (r = 1.15 r_s, escaping outward at beta = 0.426c):
+        //    light MUST swing 180° to -to_bh (rear escape cone) and shift icy blue-white (B > R).
+        let (dir_near, g_near, fade_near, _) =
+            compute_black_hole_disk_light_params(to_bh, 1.15 * r_s, r_s, outer_m)
+                .expect("r = 1.15 r_s must remain active outside horizon");
+        assert!(
+            dir_near.dot(-to_bh) > 0.999,
+            "At r = 1.15 r_s, all visible disk light must arrive from rear escape cone (-to_bh), got {:?}",
+            dir_near
+        );
+        assert!(fade_near > 0.95 && g_near > 2.4);
+        let rap_away = (-to_bh) * 0.426_f64.atanh();
+        let d_kin = crate::relativity::relativistic_doppler_factor_from_rapidity(dir_near, rap_away) as f32;
+        let (near_col, _) = crate::relativity::blackbody_star_doppler_tinted(
+            rest_col,
+            2_650.0,
+            d_kin * g_near,
+        );
+        assert!(
+            near_col.blue > near_col.red,
+            "At r = 1.15 r_s escaping at 0.426c, escape-cone light must be icy blue (got {:?})",
+            near_col
+        );
+
+        // 3. Inside Event Horizon (r = 0.95 r_s): exterior disk light turns off cleanly
+        assert!(compute_black_hole_disk_light_params(to_bh, 0.95 * r_s, r_s, outer_m).is_none());
     }
 }

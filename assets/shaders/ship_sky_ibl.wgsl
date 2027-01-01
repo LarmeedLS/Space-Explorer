@@ -16,6 +16,7 @@
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 }
 #import space_explorer::relativity_ray::{
+    aberrate_dir_from_rapidity,
     unaberrate_ray_from_rapidity,
     doppler_from_rest_dir,
 }
@@ -593,7 +594,7 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
     let fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
 
     // Analytical occlusion & planetshine bounce from the 2 largest nearby celestial bodies
-    let edge_soft = 0.012 + roughness * 0.055;
+    let edge_soft = 0.025 + roughness * 0.11;
     let occ0 = eval_occluder_reflection(
         r_rest,
         ship_sky.occ0_dir_and_sin_r,
@@ -628,13 +629,19 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
     }
 
     // 2. Relativistic sky reflection (only when not occluded by a planet/moon/black hole)
+    let grav_blueshift = max(ship_sky.star_disk_and_local_occ.z, 1.0);
+    // Smooth, threshold-free Doppler evaluation (eliminates any sudden brightness step at beta = 0.001)
+    let doppler_active = doppler_on;
     var sky_refl = vec3<f32>(0.0);
     if sky_vis > 0.001 && sky_exposure > 0.001 {
-        let doppler_active = doppler_on && beta > 0.001;
-
-        let d_refl = select(
+        let d_kin = select(
             1.0,
             max(doppler_from_rest_dir(r_rest, flight_dir, beta, gamma), 0.001),
+            doppler_on && beta > 1e-6,
+        );
+        let d_refl = select(
+            1.0,
+            max(d_kin * grav_blueshift, 0.001),
             doppler_active,
         );
 
@@ -643,19 +650,22 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
 
         // 2b. Roughness-convolved relativistic Milky Way star-cone sheen (smooth, noise-free on satin titanium)
         var cone_glow = vec3<f32>(0.0);
-        if doppler_active && beta > 0.35 {
+        if doppler_active && (beta > 0.35 || grav_blueshift > 1.25) {
             let u_beta = clamp((beta - 0.35) / 0.65, 0.0, 1.0);
-            let d_apex = max(gamma * (1.0 + beta), 1.0);
+            let u_grav = clamp((grav_blueshift - 1.25) / 2.75, 0.0, 1.0);
+            let d_apex = max(gamma * (1.0 + beta) * grav_blueshift, 1.0);
             let d_rel = clamp(d_refl / d_apex, 0.0, 1.0);
             let gal_sin_b = abs(dot(r_rest, GALACTIC_NORTH));
             let gal_band = 0.45 + 0.55 * exp(-gal_sin_b * gal_sin_b * 12.0);
             let uv_ease = 1.0 / (1.0 + pow(max(d_refl - 90.0, 0.0) / 110.0, 2.0));
             let t_star = clamp(d_refl * 5800.0, 1000.0, 24000.0);
             let star_col = spectral_star_rgb(t_star, 1.5);
-            // Smoothly scales with roughness lobe integration & forward beaming
+            // Smoothly scales with roughness lobe integration & forward/gravitational beaming
             let lobe_pow = mix(3.2, 1.6, roughness);
             let u2 = u_beta * u_beta;
-            let cone_strength = (u2 * u2) * pow(max(d_rel, 1e-4), lobe_pow) * gal_band * uv_ease * 1.45;
+            let kin_strength = (u2 * u2) * pow(max(d_rel, 1e-4), lobe_pow) * 1.45;
+            let grav_strength = (u_grav * u_grav) * pow(max(d_rel, 1e-4), 1.2) * 0.85;
+            let cone_strength = max(kin_strength, grav_strength) * gal_band * uv_ease;
             cone_glow = star_col * cone_strength;
         }
 
@@ -665,7 +675,162 @@ fn eval_ship_relativistic_sky_reflection(pbr_input: pbr_types::PbrInput) -> vec3
         sky_refl = (star_glints + cone_glow + cont_refl) * (sky_vis * sky_exposure);
     }
 
-    return (fresnel * (sky_refl + planet_spec) + planet_diffuse) * visor;
+    // 3. 360° Lensed Black Hole Accretion Disk & Einstein Photon Ring reflections + multi-directional
+    //    annular hull illumination (strictly outside the pitch-black shadow; 0 on diskless BHs).
+    let is_bh_accretion_occ = ship_sky.occ0_dir_and_sin_r.w > 0.0005
+        && ship_sky.occ0_albedo_and_lit.a <= 0.0001
+        && ship_sky.occ0_albedo_and_lit.x > 0.001;
+    var bh_disk_spec = vec3<f32>(0.0);
+    var bh_disk_diffuse = vec3<f32>(0.0);
+    if is_bh_accretion_occ {
+        let occ_dir = ship_sky.occ0_dir_and_sin_r.xyz;
+        let sin_r = ship_sky.occ0_dir_and_sin_r.w;
+        let cos_lim = select(
+            sqrt(max(1.0 - sin_r * sin_r, 0.0)),
+            1.0 - sin_r,
+            sin_r > 1.0,
+        );
+        let shadow_ang = acos(clamp(cos_lim, -1.0, 1.0));
+        let disk_strength = ship_sky.occ0_albedo_and_lit.x;
+        let disk_width = max(ship_sky.occ0_albedo_and_lit.y, 0.06);
+        let disk_temp_k = max(ship_sky.occ0_albedo_and_lit.z * 10000.0, 1500.0);
+        // Smooth gravitational blueshift for accretion plasma (strictly >= 1.0 so far-range rest
+        // color has ZERO step drop when crossing beta = 0.001).
+        let g_disk = max(grav_blueshift * 0.94, 1.0);
+
+        // 3a. Per-pixel specular reflection of the razor-bright Einstein photon ring + lensed disk.
+        //     Outside the photon sphere (`sin_r < 0.95`), allow a smooth foreground accretion-plasma
+        //     sheen for rays traversing the glowing foreground torus in front of the shadow;
+        //     at/inside the photon sphere (`sin_r >= 0.95`), strictly 0 inside the pitch-black shadow.
+        let fg_plasma_vis = smoothstep(0.95, 0.62, sin_r) * 0.48;
+        let disk_refl_vis = max(sky_vis, fg_plasma_vis);
+        if disk_refl_vis > 0.001 {
+            let d_kin_r = select(
+                1.0,
+                max(doppler_from_rest_dir(r_rest, flight_dir, beta, gamma), 0.001),
+                doppler_on && beta > 1e-6,
+            );
+            let d_disk_r = select(
+                1.0,
+                clamp(d_kin_r * g_disk, 0.15, 16.0),
+                doppler_on,
+            );
+            let r_ang = acos(clamp(dot(r_rest, occ_dir), -1.0, 1.0));
+            let d_pos = max(r_ang - shadow_ang, 0.0);
+            let eff_w = disk_width + roughness * 0.42;
+            let ring_w = 0.055 + roughness * 0.22;
+            let photon_ring = exp(-(d_pos * d_pos) / (ring_w * ring_w)) * (0.90 / (1.0 + roughness * 2.2));
+            let disk_halo = exp(-d_pos / eff_w) * (1.0 - smoothstep(eff_w * 2.4, eff_w * 4.2, d_pos))
+                * (1.0 / (1.0 + roughness * 1.8));
+            // Match the visual ADAF disk's radial cooling: hot inner ring (~3,200 K) -> warm orange outer torus (~1,800 K)
+            let local_rest_temp = mix(disk_temp_k * 1.22, disk_temp_k * 0.68, smoothstep(0.0, eff_w * 1.35, d_pos));
+            let disk_col_r = spectral_star_rgb(clamp(local_rest_temp * d_disk_r, 1100.0, 24000.0), 1.35);
+            let disk_beam_r = select(1.0, clamp(pow(d_disk_r, 0.72), 0.25, 2.35), doppler_on);
+            // Soft tone-compression keeps satin titanium looking metallic rather than clipped liquid chrome
+            let raw_spec = disk_col_r
+                * (disk_strength * disk_beam_r * (photon_ring * 1.05 + disk_halo * 0.95) * disk_refl_vis);
+            bh_disk_spec = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.42);
+        }
+
+        // 3b. 4-quadrant 360° annular diffuse + satin metallic sheen from the surrounding accretion ring
+        //     (illuminates top/bottom/left/right hull plates & bevels like a ring of blazing suns)
+        let ring_ang = clamp(shadow_ang + disk_width * 0.34, 0.06, 3.08);
+        let cr = cos(ring_ang);
+        let sr = sin(ring_ang);
+        let up_ref = select(
+            vec3<f32>(0.0, 1.0, 0.0),
+            vec3<f32>(1.0, 0.0, 0.0),
+            abs(occ_dir.y) > 0.92,
+        );
+        let t1 = normalize(cross(occ_dir, up_ref));
+        let t2 = cross(occ_dir, t1);
+        let q0 = normalize(occ_dir * cr + t1 * sr);
+        let q1 = normalize(occ_dir * cr - t1 * sr);
+        let q2 = normalize(occ_dir * cr + t2 * sr);
+        let q3 = normalize(occ_dir * cr - t2 * sr);
+        let spec_pow = mix(14.0, 2.8, roughness);
+        let spec_norm = mix(0.68, 0.32, roughness);
+        var ring_irrad = vec3<f32>(0.0);
+        var ring_spec_lobe = vec3<f32>(0.0);
+        for (var qi = 0u; qi < 4u; qi = qi + 1u) {
+            var q_rest = q0;
+            if qi == 1u {
+                q_rest = q1;
+            } else if qi == 2u {
+                q_rest = q2;
+            } else if qi == 3u {
+                q_rest = q3;
+            }
+            var q_app = q_rest;
+            if aber_on && dot(rapidity, rapidity) > 1e-10 {
+                q_app = aberrate_dir_from_rapidity(q_rest, rapidity);
+            }
+            let ndotl = max(dot(N, q_app), 0.0);
+            if ndotl > 0.001 {
+                let d_kin_q = select(
+                    1.0,
+                    max(doppler_from_rest_dir(q_rest, flight_dir, beta, gamma), 0.001),
+                    doppler_on && beta > 1e-6,
+                );
+                let d_disk_q = select(
+                    1.0,
+                    clamp(d_kin_q * g_disk, 0.15, 16.0),
+                    doppler_on,
+                );
+                let q_col = spectral_star_rgb(clamp(disk_temp_k * d_disk_q, 1100.0, 24000.0), 1.35);
+                let q_beam = select(1.0, clamp(pow(d_disk_q, 0.85), 0.25, 2.8), doppler_on);
+                ring_irrad += q_col * (ndotl * q_beam * 0.25);
+
+                let H = normalize(q_app + V);
+                let ndoth = max(dot(N, H), 0.0);
+                let lobe = pow(ndoth, spec_pow) * spec_norm * ndotl;
+                ring_spec_lobe += q_col * (lobe * q_beam * 0.26);
+            }
+        }
+        let diff_alb = base_rgb * mix(1.0, 0.38, metallic);
+        bh_disk_diffuse = diff_alb * ring_irrad * (disk_strength * 0.65);
+        bh_disk_spec += ring_spec_lobe * disk_strength;
+    }
+
+    // 4. Close-range extended stellar photosphere reflection (Sol, Star S2, S4714, Neutron Star):
+    //    When a luminous star subtends a large disk in the sky (`star_sin_r > 0.04`), reflect its
+    //    entire blazing photosphere across the metallic hull & canopy glass instead of just a pinpoint.
+    var star_disk_spec = vec3<f32>(0.0);
+    let star_sin_r_refl = clamp(ship_sky.star_disk_and_local_occ.x, 0.0, 0.85);
+    if !is_bh_accretion_occ && sky_vis > 0.01 && star_sin_r_refl > 0.04 && sun_scale > 0.05 {
+        var sun_dir_app = sun_dir;
+        if aber_on && dot(rapidity, rapidity) > 1e-10 {
+            sun_dir_app = aberrate_dir_from_rapidity(sun_dir, rapidity);
+        }
+        // Read active primary star light color (0 when eclipsed behind a planet/moon)
+        var star_rgb = vec3<f32>(0.0);
+        let n_dir_l = view_bindings::lights.n_directional_lights;
+        for (var li = 0u; li < n_dir_l; li = li + 1u) {
+            let dl = &view_bindings::lights.directional_lights[li];
+            if (*dl).skip == 0u && dot((*dl).direction_to_light.xyz, sun_dir_app) > 0.85 {
+                let lc = (*dl).color.rgb;
+                let pk = max(lc.r, max(lc.g, lc.b));
+                if pk > 1e-3 {
+                    star_rgb = lc / pk;
+                }
+                break;
+            }
+        }
+        if max(star_rgb.r, max(star_rgb.g, star_rgb.b)) > 0.01 {
+            let star_ang = asin(star_sin_r_refl);
+            let r_star_ang = acos(clamp(dot(r_rest, sun_dir), -1.0, 1.0));
+            let soft_rim = 0.025 + roughness * 0.24;
+            let disk_hit = 1.0 - smoothstep(star_ang * 0.82, star_ang + soft_rim, r_star_ang);
+            let corona_halo = exp(-max(r_star_ang - star_ang, 0.0) / (0.08 + roughness * 0.22)) * 0.45;
+            let size_fade = smoothstep(0.04, 0.14, star_sin_r_refl);
+            let prox_boost = clamp(sun_scale, 0.5, 2.2);
+            let rough_energy = 1.0 / (1.0 + roughness * 1.4);
+            star_disk_spec = star_rgb
+                * ((disk_hit * 2.1 + corona_halo) * size_fade * prox_boost * rough_energy * sky_vis);
+        }
+    }
+
+    return (fresnel * (sky_refl + bh_disk_spec + star_disk_spec + planet_spec) + planet_diffuse + bh_disk_diffuse) * visor;
 }
 
 @fragment
@@ -847,17 +1012,17 @@ fn fragment(
 
         let refl_rgb = eval_ship_relativistic_sky_reflection(pbr_input);
         let raw_lit = out.color.rgb + refl_rgb;
-        // Soft-shoulder non-emissive hull specular highlights right below Bevy's Bloom threshold (1.8)
-        // so bright solar reflections on the metallic nose stay crisp white without spawning a giant
-        // 500px grey Bloom halo/visor smudge over background stars. Emissive LEDs/HUDs stay untouched.
+        // Soft-shoulder non-emissive hull highlights so normal 1 AU solar reflections stay crisp
+        // with zero grey bloom smudge, while blazing close-range photospheres & accretion rings
+        // still reach luminous specular gleam (~2.35 HDR) on metallic bevels and canopy glass.
         let peak_lit = max(raw_lit.r, max(raw_lit.g, raw_lit.b));
         let emissive_peak = max(
             pbr_input.material.emissive.r,
             max(pbr_input.material.emissive.g, pbr_input.material.emissive.b),
         );
-        if peak_lit > 1.35 && emissive_peak < 0.05 {
-            let excess = peak_lit - 1.35;
-            let knee_peak = 1.35 + (excess / (1.0 + excess * 2.6));
+        if peak_lit > 1.55 && emissive_peak < 0.05 {
+            let excess = peak_lit - 1.55;
+            let knee_peak = 1.55 + (excess / (1.0 + excess * 1.25));
             out.color = vec4<f32>(raw_lit * (knee_peak / peak_lit), out.color.a);
         } else {
             out.color = vec4<f32>(raw_lit, out.color.a);

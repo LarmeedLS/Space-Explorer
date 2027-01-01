@@ -1346,6 +1346,7 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                 }
 
                 // Exact 4-stage RK4 in strong-field core (r <= 5 r_s), fast 2-stage RK2 outside (2x faster)
+                let r_prev = r_cur;
                 if r_cur <= 5.0 {
                     state = gr_gp_kerr_rk4_step(state, ds, spin);
                 } else {
@@ -1355,6 +1356,20 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                 let step_len_u = length(seg_vec);
                 let step_dir = select(state.q_hat, seg_vec / step_len_u, step_len_u > 1e-6);
                 r_cur = length(state.pos);
+
+                // Clip final plunging step cleanly to the smooth `r = r_capture` sphere so adjacent
+                // rays never show an N vs N+1 step-count seam line across the foreground accretion haze,
+                // while preserving grazing prograde Kerr rays that turn back outward (`dr_ds_end > 0`).
+                let r_hat_end = state.pos / max(r_cur, 1e-4);
+                let dr_ds_end = dot(state.q_hat, r_hat_end) + sqrt(1.0 / max(r_cur, 0.015));
+                let crossed_capture = (r_prev > r_capture) && (r_cur <= r_capture) && (dr_ds_end <= 0.0);
+                let clip_f = select(
+                    1.0,
+                    clamp((r_prev - r_capture) / max(r_prev - r_cur, 1e-4), 0.0, 1.0),
+                    crossed_capture,
+                );
+                let eff_end = mix(prev_pos, state.pos, clip_f);
+                let eff_step_len_u = step_len_u * clip_f;
 
                 if any_fg_in_rk4 && step_len_u > 1e-6 {
                     if fg0_in_rk4 {
@@ -1397,8 +1412,13 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                     }
                 }
 
-                if disk_visible && (min(abs(prev_pos.y), abs(state.pos.y)) < torus_max_y) {
-                    let p_sample = mix(prev_pos, state.pos, vol_jitter);
+                if disk_visible && eff_step_len_u > 1e-5 && (min(abs(prev_pos.y), abs(eff_end.y)) < torus_max_y) {
+                    // Use smooth midpoint integration close to the Event Horizon (eliminates visible
+                    // screen-space IGN checkerboard/mesh moire on the close-up foreground disk veil),
+                    // blending gentle jitter back in only at distant radii.
+                    let jitter_amp = smoothstep(3.5, 9.0, dist_u) * 0.45;
+                    let sample_t = 0.5 + (vol_jitter - 0.5) * jitter_amp;
+                    let p_sample = mix(prev_pos, eff_end, sample_t);
                     let r_cyl_sq = p_sample.x * p_sample.x + p_sample.z * p_sample.z;
                     if r_cyl_sq < r_out_rs * r_out_rs && r_cyl_sq > (r_in_rs * 0.90) * (r_in_rs * 0.90) {
                         let v_sample = eval_volumetric_accretion_sample(
@@ -1414,17 +1434,17 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                         );
                         let sigma_t = v_sample.a;
                         if sigma_t > 1e-5 {
-                            let d_tau = sigma_t * step_len_u;
+                            let d_tau = sigma_t * eff_step_len_u;
                             let seg_trans = exp(-d_tau);
                             let int_weight = select(
-                                step_len_u * (1.0 - 0.5 * d_tau),
+                                eff_step_len_u * (1.0 - 0.5 * d_tau),
                                 (1.0 - seg_trans) / sigma_t,
                                 d_tau > 1e-3,
                             );
                             disk_accum += disk_trans * v_sample.rgb * int_weight;
                             disk_trans *= seg_trans;
                             if disk_first_travel_u > 1.0e11 && (1.0 - disk_trans) >= 0.20 {
-                                disk_first_travel_u = ray_travel_u + step_len_u * vol_jitter;
+                                disk_first_travel_u = ray_travel_u + eff_step_len_u * sample_t;
                             }
                             if disk_trans < 0.015 {
                                 break;
@@ -1432,7 +1452,11 @@ fn eval_curved_unified_sky(obs_dir: vec3<f32>, pixel_xy: vec2<f32>) -> vec4<f32>
                         }
                     }
                 }
-                ray_travel_u += step_len_u;
+                ray_travel_u += eff_step_len_u;
+                if crossed_capture {
+                    hit_horizon = true;
+                    break;
+                }
             }
 
             // Only mark captured if the ray did not clear the photon sphere (prevents blocky step-limit

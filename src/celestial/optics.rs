@@ -699,6 +699,7 @@ pub fn celestial_optics_system(
                 atmosphere: atmo,
                 ring: None,
                 ellipsoid: None,
+                black_hole_rs_m: 0.0,
             }
         })
         .collect();
@@ -2283,6 +2284,7 @@ pub fn earth_optics_system(
             atmosphere: None,
             ring: None,
             ellipsoid: None,
+            black_hole_rs_m: 0.0,
         })
         .collect();
     let earth_eclipse_occs = crate::lighting::find_body_eclipse_occluders(

@@ -35,6 +35,34 @@ pub struct SolarOccluderBody<'a> {
     /// `Deimos`, `Haumea`, `Methone`) paired with its inverse world rotation (`world -> local`),
     /// so non-spherical bodies cast exact silhouette solar shadows matching their 3D surface.
     pub ellipsoid: Option<(&'a crate::celestial::EllipsoidRadii, DQuat)>,
+    /// Schwarzschild radius `r_s` in meters when this occluder is a Black Hole shadow (`0.0` for
+    /// normal planets/moons/neutron stars). Enables exact curved-spacetime wide-angle shadow
+    /// occlusion (`> 90°` inside the photon sphere `r < 1.5 r_s`).
+    pub black_hole_rs_m: f64,
+}
+
+/// Exact Schwarzschild curved-spacetime Black Hole shadow half-angle (radians in `[0, pi]`)
+/// measured from `+to_bh` as a function of radial ratio `r_over_rs = d / r_s`.
+///
+/// - `r_over_rs >= 1.5` (outside photon sphere): `asin(3*sqrt(3)/2 * sqrt(1 - 1/r_u) / r_u)` in `[0°, 90°]`.
+/// - `1.0 < r_over_rs < 1.5` (inside photon sphere): smoothly wraps past `90°` toward `148.2°` (`cos = -0.85`).
+/// - `r_over_rs <= 1.0` (inside Event Horizon): continuous wrap from `148.2°` to full `180°` enclosure.
+#[inline]
+pub fn black_hole_shadow_half_angle_rad(r_over_rs: f64) -> f64 {
+    const B_CRIT_RS: f64 = 2.598_076_211_353_316;
+    if r_over_rs >= 1.5 {
+        let sin_a = (B_CRIT_RS * (1.0 - 1.0 / r_over_rs).max(0.0).sqrt() / r_over_rs)
+            .clamp(0.0, 1.0);
+        sin_a.asin()
+    } else if r_over_rs > 1.0 {
+        let sin_a = (B_CRIT_RS * (1.0 - 1.0 / r_over_rs).max(0.0).sqrt() / r_over_rs)
+            .clamp(0.0, 1.0);
+        let neg_cos = (1.0 - sin_a * sin_a).max(0.0).sqrt();
+        (-0.85 * neg_cos).clamp(-1.0, 1.0).acos()
+    } else {
+        let core_t = ((1.0 - r_over_rs) / 0.85).clamp(0.0, 1.0);
+        (-(0.85 + 0.15 * core_t)).clamp(-1.0, 1.0).acos()
+    }
 }
 
 /// Result of tracing a physical solar ray from a point `P` toward Sol.
@@ -822,6 +850,21 @@ fn eval_sky_ray_transmittance(
             }
         }
 
+        if occ.black_hole_rs_m > 1.0 {
+            let r_u = dist_body / occ.black_hole_rs_m;
+            let r_occ_ang = black_hole_shadow_half_angle_rad(r_u);
+            let cos_a = (to_body / dist_body.max(1.0)).dot(d_rest).clamp(-1.0, 1.0);
+            let alpha = cos_a.acos();
+            if alpha < r_occ_ang + r_ray_ang + 0.03 {
+                let disk_vis = eval_solar_disk_visibility(alpha, r_occ_ang, r_ray_ang);
+                if disk_vis <= 1e-5 {
+                    return DVec3::ZERO;
+                }
+                trans *= disk_vis;
+            }
+            continue;
+        }
+
         if dist_body <= occ.radius_m {
             if to_body.dot(d_rest) > 0.0 {
                 return DVec3::ZERO;
@@ -901,6 +944,7 @@ pub fn evaluate_relativistic_sky_lighting(
     velocity: DVec3,
     beta: f64,
     gamma: f64,
+    grav_blueshift: f64,
     aberration_on: bool,
     doppler_on: bool,
     visor_dim: f32,
@@ -909,6 +953,8 @@ pub fn evaluate_relativistic_sky_lighting(
     // 1. Pre-filter nearby occluders (angular radius > ~0.1 deg or within ring range) & compute resting sky solid angle
     let mut active_occs: Vec<(&SolarOccluderBody<'_>, DVec3, f64, f64)> = Vec::new();
     let mut blocked_solid_frac = 0.0_f64;
+    let mut nearest_bh_escape_dir: Option<DVec3> = None;
+    let mut nearest_bh_ru = f64::INFINITY;
 
     for occ in occluders {
         if occ.radius_m <= 0.0 {
@@ -922,9 +968,16 @@ pub fn evaluate_relativistic_sky_lighting(
 
         if dist < r_outer * 600.0 || dist < ring_reach {
             active_occs.push((occ, to_body, dist, r_outer));
-            if dist < occ.radius_m {
-                // Inside a Black Hole's photon-capture shadow radius (`2.598 r_s`): smoothly wrap
-                // shadow solid-angle fraction from 0.50 (photon sphere) toward 0.98 (interior core)
+            if occ.black_hole_rs_m > 1.0 {
+                let r_u = dist / occ.black_hole_rs_m;
+                let shadow_ang = black_hole_shadow_half_angle_rad(r_u);
+                // Exact spherical-cap solid-angle fraction: 0 at 0°, 0.5 at 90°, 1.0 at 180°
+                blocked_solid_frac += 0.5 * (1.0 - shadow_ang.cos());
+                if r_u < nearest_bh_ru && dist > 1.0 {
+                    nearest_bh_ru = r_u;
+                    nearest_bh_escape_dir = Some((-to_body) / dist);
+                }
+            } else if dist < occ.radius_m {
                 let interior_t = (1.0 - dist / occ.radius_m).clamp(0.0, 1.0);
                 blocked_solid_frac += 0.50 + 0.48 * interior_t;
             } else {
@@ -939,16 +992,19 @@ pub fn evaluate_relativistic_sky_lighting(
     let base_ambient = LinearRgba::new(0.35, 0.45, 0.65, 1.0);
     let rest_sky_vis = (1.0 - blocked_solid_frac.min(0.98)) as f32;
     let rest_ambient = 4.0 * rest_sky_vis;
+    let g_shift = grav_blueshift.clamp(1.0, 8.0);
 
     let flight_dir = if rapidity.length_squared() > 1e-12 {
         rapidity.normalize()
     } else if velocity.length_squared() > 1e-6 {
         velocity.normalize()
+    } else if let Some(esc) = nearest_bh_escape_dir {
+        esc
     } else {
         DVec3::NEG_Z
     };
 
-    if !doppler_on || beta <= 0.40 {
+    if !doppler_on || (beta <= 0.40 && g_shift <= 1.25) {
         return RelativisticSkyLighting {
             light_ray_dir: (-flight_dir).as_vec3(),
             color: LinearRgba::new(0.35, 0.65, 1.0, 1.0),
@@ -961,24 +1017,33 @@ pub fn evaluate_relativistic_sky_lighting(
 
     let eff_rapidity = if rapidity.length_squared() > 1e-12 {
         rapidity
-    } else {
+    } else if beta > 1e-9 {
         let b_safe = beta.clamp(0.0, 0.999_999_999_999);
         flight_dir * b_safe.atanh()
+    } else {
+        DVec3::ZERO
     };
 
-    // Orthonormal basis around forward flight vector
-    let up_hint = if flight_dir.y.abs() > 0.9 {
+    // Orthonormal basis around forward flight vector (or open Black Hole escape cone when hovering)
+    let bundle_axis = if beta > 0.05 {
+        flight_dir
+    } else {
+        nearest_bh_escape_dir.unwrap_or(flight_dir)
+    };
+    let up_hint = if bundle_axis.y.abs() > 0.9 {
         DVec3::X
     } else {
         DVec3::Y
     };
-    let t1 = flight_dir.cross(up_hint).normalize();
-    let t2 = flight_dir.cross(t1).normalize();
+    let t1 = bundle_axis.cross(up_hint).normalize();
+    let t2 = bundle_axis.cross(t1).normalize();
 
     let u_beta = ((beta as f32 - 0.40) / 0.60).clamp(0.0, 1.0);
+    let u_grav = (((g_shift as f32) - 1.25) / 2.75).clamp(0.0, 1.0);
     // Balanced diffuse sky-beam lux (per-pixel specular sky & star reflections live in ship_sky_ibl.wgsl)
-    let star_peak_lux = u_beta.powf(5.0) * 2_900.0;
-    let d_apex = (gamma * (1.0 + beta)).max(1.0) as f32;
+    let star_peak_lux = (u_beta.powf(5.0) * 2_900.0).max(u_grav.powf(2.0) * 1_650.0);
+    let g_shift_f32 = g_shift as f32;
+    let d_apex = ((gamma * (1.0 + beta)).max(1.0) * g_shift) as f32;
 
     // 32 deterministic Fibonacci rays: 1 exact forward apex + 24 forward-cone rays + 7 flank/aft rays.
     // Sampling in rest-frame cos(theta_rest) automatically matches the Lorentz aberration Jacobian at ANY gamma.
@@ -1010,12 +1075,16 @@ pub fn evaluate_relativistic_sky_lighting(
         };
 
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let d_rest = (flight_dir * cos_t + (t1 * phi.cos() + t2 * phi.sin()) * sin_t).normalize();
+        let d_rest = (bundle_axis * cos_t + (t1 * phi.cos() + t2 * phi.sin()) * sin_t).normalize();
 
-        let d_local =
+        let d_kin = if eff_rapidity.length_squared() > 1e-12 {
             crate::relativity::relativistic_doppler_factor_from_rapidity(d_rest, eff_rapidity)
-                as f32;
-        let d_obs = if aberration_on {
+                as f32
+        } else {
+            1.0_f32
+        };
+        let d_local = d_kin * g_shift_f32;
+        let d_obs = if aberration_on && eff_rapidity.length_squared() > 1e-12 {
             crate::relativity::aberrate_direction_from_rapidity(d_rest, eff_rapidity)
         } else {
             d_rest
@@ -1092,7 +1161,7 @@ pub fn evaluate_relativistic_sky_lighting(
     };
 
     // Ambient sky light tracks the ACTUAL unoccluded sky color & visibility — no fake blue glow in shadow.
-    let ambient_tint_t = (cone_vis * u_beta.powi(2)).clamp(0.0, 1.0);
+    let ambient_tint_t = (cone_vis * u_beta.powi(2).max(u_grav.powi(2))).clamp(0.0, 1.0);
     let ambient_color = LinearRgba::new(
         base_ambient.red * (1.0 - ambient_tint_t) + beam_color.red * 0.65 * ambient_tint_t,
         base_ambient.green * (1.0 - ambient_tint_t) + beam_color.green * 0.72 * ambient_tint_t,
@@ -1145,7 +1214,8 @@ mod ship_sky_material {
         pub eclipse_params: Vec4,
         /// Unit inverse ship rotation quaternion (`world -> ship-local`) for per-pixel BVH self-shadow ray-tracing.
         pub inv_ship_rot: Vec4,
-        /// x = active star angular radius `sin(R_star / dist)` (0..0.85), y = local occluder count (0..32)
+        /// x = active star angular radius `sin(R_star / dist)` (0..0.85), y = local occluder count (0..32),
+        /// z = local gravitational blueshift factor `g_obs >= 1.0` near compact objects, w = reserved.
         pub star_disk_and_local_occ: Vec4,
         /// Symmetric main-engine firelight in ship-local meters: xyz = (+18.45, -3.125, active_z_m), w = hull range (m)
         pub engine_light_pos_and_range: Vec4,
@@ -1247,18 +1317,12 @@ pub fn pack_ship_reflection_occluders(
             const B_CRIT_RS: f64 = 2.598_076_211_353_316;
             let r_s = radius_m / B_CRIT_RS;
             let r_u = dist / r_s.max(1.0);
-            if r_u >= 1.5 {
-                let sin_alpha = (B_CRIT_RS * (1.0 - 1.0 / r_u).max(0.0).sqrt() / r_u).clamp(0.0, 1.0);
-                sin_alpha
-            } else if r_u > 1.0 {
-                let sin_alpha = (B_CRIT_RS * (1.0 - 1.0 / r_u).max(0.0).sqrt() / r_u).clamp(0.0, 1.0);
-                let neg_cos = (1.0 - sin_alpha * sin_alpha).max(0.0).sqrt();
-                // Smoothly wrap from 90 deg (w=1.0) at r=1.5 r_s toward ~138 deg (w=1.75) at horizon
-                1.0 + 0.75 * neg_cos
+            let alpha = black_hole_shadow_half_angle_rad(r_u);
+            if alpha <= std::f64::consts::FRAC_PI_2 {
+                alpha.sin().clamp(0.0, 1.0)
             } else {
-                // Inside Event Horizon (`r <= 1.0 r_s`): wrap cleanly from 138 deg (w=1.75) to full 180 deg (w=2.0)
-                let core_t = ((1.0 - r_u) / 0.85).clamp(0.0, 1.0);
-                1.75 + 0.25 * core_t
+                // `cos_lim = 1.0 - w` in ship_sky_ibl.wgsl -> `w = 1.0 - cos(alpha)` in (1.0, 2.0]
+                (1.0 - alpha.cos()).clamp(1.0, 2.0)
             }
         } else {
             (radius_m / dist).clamp(0.0, 0.9999)
@@ -1411,6 +1475,7 @@ mod tests {
                 atmosphere: Some(&bank.terra),
                 ring: None,
                 ellipsoid: None,
+                black_hole_rs_m: 0.0,
             },
             SolarOccluderBody {
                 entity: luna_ent,
@@ -1419,6 +1484,7 @@ mod tests {
                 atmosphere: None,
                 ring: None,
                 ellipsoid: None,
+                black_hole_rs_m: 0.0,
             },
         ];
 
@@ -1452,6 +1518,7 @@ mod tests {
             vel,
             beta,
             gamma,
+            1.0,
             true,
             true,
             1.0,
@@ -1473,6 +1540,7 @@ mod tests {
             atmosphere: Some(&bank.terra),
             ring: None,
             ellipsoid: None,
+            black_hole_rs_m: 0.0,
         }];
         let blocked = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1480,6 +1548,7 @@ mod tests {
             vel,
             beta,
             gamma,
+            1.0,
             true,
             true,
             1.0,
@@ -1507,6 +1576,7 @@ mod tests {
             atmosphere: None,
             ring: None,
             ellipsoid: None,
+            black_hole_rs_m: 0.0,
         }];
         let horizon = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1514,6 +1584,7 @@ mod tests {
             vel,
             beta,
             gamma,
+            1.0,
             true,
             true,
             1.0,
@@ -1540,6 +1611,7 @@ mod tests {
             atmosphere: Some(&bank.terra),
             ring: None,
             ellipsoid: None,
+            black_hole_rs_m: 0.0,
         }];
         let horizon_atmo = evaluate_relativistic_sky_lighting(
             DVec3::ZERO,
@@ -1547,6 +1619,7 @@ mod tests {
             vel,
             beta,
             gamma,
+            1.0,
             true,
             true,
             1.0,
@@ -1570,6 +1643,7 @@ mod tests {
             vel_cmb,
             beta_cmb,
             gamma_cmb,
+            1.0,
             true,
             true,
             1.0,
@@ -1599,6 +1673,7 @@ mod tests {
             atmosphere: None,
             ring: None,
             ellipsoid: Some((&phobos_ell, DQuat::IDENTITY)),
+            black_hole_rs_m: 0.0,
         }];
 
         let behind_lobe = phobos_pos + DVec3::new(1_500.0, 0.0, 12_800.0);
@@ -1721,6 +1796,7 @@ mod tests {
             atmosphere: None,
             ring: None,
             ellipsoid: Some((&haumea, DQuat::IDENTITY)),
+            black_hole_rs_m: 0.0,
         }];
         let res = eval_solar_ray_at_point(ship_pos, sol_pos, &occluders);
         assert!(
@@ -1728,6 +1804,64 @@ mod tests {
             "Occluder behind Sol must never panic or eclipse Sol (got vis={}, rgb={:?})",
             res.geometric_visibility,
             res.rgb_transmittance
+        );
+    }
+
+    #[test]
+    fn test_black_hole_photon_sphere_wide_angle_shadow_and_blue_escape_cone() {
+        // Ship at r = 1.15 r_s outside Sagittarius A* (BH ahead at -Z), escaping outward (+Z) at 0.426c.
+        let r_s = 12_700_000_000.0_f64;
+        let bh_pos = DVec3::new(0.0, 0.0, -(1.15 * r_s));
+        let shadow_r = 2.598_076_211_353_316 * r_s;
+        let alpha = black_hole_shadow_half_angle_rad(1.15);
+        assert!(
+            alpha > std::f64::consts::FRAC_PI_2 + 0.4,
+            "At r=1.15 r_s, BH shadow half-angle must exceed 90° (got {:.1}°)",
+            alpha.to_degrees()
+        );
+
+        let bh_occ = [SolarOccluderBody {
+            entity: Entity::PLACEHOLDER,
+            position: bh_pos,
+            radius_m: shadow_r,
+            atmosphere: None,
+            ring: None,
+            ellipsoid: None,
+            black_hole_rs_m: r_s,
+        }];
+        let beta = 0.426_f64;
+        let gamma = 1.0 / (1.0 - beta * beta).sqrt();
+        let g_obs = 1.0 / (1.0 - 1.0 / 1.15_f64).sqrt(); // ~2.769x
+        let vel_away = DVec3::new(0.0, 0.0, beta * crate::relativity::REAL_C);
+        let rap_away = DVec3::new(0.0, 0.0, beta.atanh());
+
+        let sky = evaluate_relativistic_sky_lighting(
+            DVec3::ZERO,
+            rap_away,
+            vel_away,
+            beta,
+            gamma,
+            g_obs,
+            true,
+            true,
+            1.0,
+            &bh_occ,
+        );
+        // Light ray must shine FROM the rear escape cone (+Z) TOWARD the Black Hole (-Z), i.e. light_ray_dir.z < -0.9
+        assert!(
+            sky.illuminance_lux > 50.0,
+            "Open rear escape cone at r=1.15 r_s with g=2.77x must emit sky light, got {} lux",
+            sky.illuminance_lux
+        );
+        assert!(
+            sky.light_ray_dir.z < -0.85,
+            "Escape-cone light must travel from +Z toward BH (-Z), got {:?}",
+            sky.light_ray_dir
+        );
+        assert!(
+            sky.color.blue > sky.color.red,
+            "Gravitationally + kinematically blueshifted escape cone must be blue, got {:?}",
+            sky.color
         );
     }
 }
