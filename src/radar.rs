@@ -1983,6 +1983,7 @@ pub fn update_orbital_radar_system(
         min_dot_r: i32,
         is_black_hole: bool,
         accretion_px: Option<(f64, f64)>,
+        ergo_radii_m: Option<DVec3>,
         ellipsoid: Option<&'a EllipsoidRadii>,
         rotation: bevy::math::DQuat,
     }
@@ -1996,9 +1997,31 @@ pub fn update_orbital_radar_system(
             effective_radar_body_geometry(target, body_opt, compact_opt, ell_opt, c_now);
         let true_r_px = phys_r_m * px_per_m;
         let accretion_px = accretion_m.map(|(rin, rout)| (rin * px_per_m, rout * px_per_m));
+        let ergo_radii_m = if is_black_hole && phys_r_m > 0.0 {
+            compact_opt.and_then(|co| {
+                if co.kerr_spin.abs() > 1e-3 {
+                    let eq_m = crate::relativity::kerr_ergosphere_radius_m(
+                        0.0,
+                        phys_r_m,
+                        co.kerr_spin,
+                        c_now,
+                    );
+                    if eq_m > phys_r_m {
+                        Some(DVec3::new(eq_m, phys_r_m, eq_m))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let reach_px = accretion_px
             .map(|(_, rout)| rout.max(true_r_px * 1.5))
             .unwrap_or(true_r_px)
+            .max(ergo_radii_m.map(|e| e.x * px_per_m).unwrap_or(0.0))
             .max(3.0);
 
         let dx = px_f - RADAR_CX as f64;
@@ -2022,6 +2045,7 @@ pub fn update_orbital_radar_system(
                 min_dot_r,
                 is_black_hole,
                 accretion_px,
+                ergo_radii_m,
                 ellipsoid: ell_opt,
                 rotation,
             });
@@ -2059,6 +2083,24 @@ pub fn update_orbital_radar_system(
                         r_photon_px,
                         [color[0], ((color[1] as u16 + 220) / 2) as u8, 120, 85],
                     );
+                }
+                // Kerr Ergosphere (Electric Indigo, matching 3D `[F10]` debug wireframe):
+                // shown only when the equatorial bulge clears the Event Horizon by >= 2.5 px
+                // (hides cleanly when zoomed out or for slow-spinning Black Holes like Gaia BH1).
+                if let Some(ergo_radii_m) = b.ergo_radii_m {
+                    let ergo_eq_px = ergo_radii_m.x * px_per_m;
+                    if (ergo_eq_px - b.true_r_px) >= 2.5 && ergo_eq_px <= 1_400.0 {
+                        draw_scaled_ellipsoid_disc(
+                            buf,
+                            b.px_f,
+                            b.py_f,
+                            ergo_radii_m,
+                            b.rotation,
+                            px_per_m,
+                            [122, 133, 255, 38],
+                            [122, 133, 255, 220],
+                        );
+                    }
                 }
                 // Pitch-black Event Horizon disk at exact 1.0 r_s with a crisp luminous horizon rim
                 draw_scaled_body_disc(buf, b.px_f, b.py_f, b.true_r_px, [4, 5, 10, 245], color);
@@ -3058,6 +3100,59 @@ mod tests {
             buf[off_idx] < 20 && buf[off_idx + 1] < 20,
             "Surrounding Event Horizon interior must remain pitch-black, got {:?}",
             &buf[off_idx..off_idx + 4]
+        );
+    }
+
+    #[test]
+    fn test_black_hole_radar_ergosphere_visibility_gap_and_indigo_ring() {
+        let c = crate::relativity::REAL_C;
+        let r_s = 12.69e9; // Sagittarius A*
+
+        // 1. Sgr A* (a* = 0.90) zoomed in (r_horizon = 50 px -> ergo gap ~4.3 px >= 2.5 px):
+        //    Draws Electric Indigo Ergosphere outside Event Horizon!
+        let eq_sgra = crate::relativity::kerr_ergosphere_radius_m(0.0, r_s, 0.90, c);
+        let px_per_m_close = 50.0 / r_s;
+        assert!(
+            (eq_sgra - r_s) * px_per_m_close >= 2.5,
+            "Zoomed-in Sgr A* must clear 2.5 px ergosphere gap"
+        );
+        let mut buf = vec![0u8; RADAR_PIXEL_SIZE * RADAR_PIXEL_SIZE * 4];
+        draw_scaled_ellipsoid_disc(
+            &mut buf,
+            RADAR_CX as f64,
+            RADAR_CY as f64,
+            DVec3::new(eq_sgra, r_s, eq_sgra),
+            bevy::math::DQuat::IDENTITY,
+            px_per_m_close,
+            [122, 133, 255, 38],
+            [122, 133, 255, 220],
+        );
+        draw_scaled_body_disc(
+            &mut buf,
+            RADAR_CX as f64,
+            RADAR_CY as f64,
+            50.0,
+            [4, 5, 10, 245],
+            [255, 130, 35, 255],
+        );
+        // Sample pixel at the equatorial Ergosphere rim (~54 px right of center): strong blue/indigo channel
+        let rim_x = (RADAR_CX as f64 + eq_sgra * px_per_m_close).round() as usize;
+        let rim_y = RADAR_CY as usize;
+        let rim_idx = (rim_y * RADAR_PIXEL_SIZE + rim_x) * 4;
+        assert!(
+            buf[rim_idx + 2] > 150 && buf[rim_idx + 2] > buf[rim_idx],
+            "Ergosphere rim pixel must show Electric Indigo (B > R), got {:?}",
+            &buf[rim_idx..rim_idx + 4]
+        );
+
+        // 2. Slow-spinning Gaia BH1 (a* = 0.15) at the same 50 px Event Horizon zoom:
+        //    Ergosphere gap (~0.14 px) is < 2.5 px -> cleanly suppressed!
+        let r_s_gaia = 28_410.0;
+        let eq_gaia = crate::relativity::kerr_ergosphere_radius_m(0.0, r_s_gaia, 0.15, c);
+        let px_per_m_gaia = 50.0 / r_s_gaia;
+        assert!(
+            (eq_gaia - r_s_gaia) * px_per_m_gaia < 2.5,
+            "Slow-spinning Gaia BH1 must suppress overlapping Ergosphere on radar at normal zooms"
         );
     }
 }

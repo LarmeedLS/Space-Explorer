@@ -384,6 +384,23 @@ pub fn draw_collision_debug_wireframes_system(
                 Color::srgba(1.0, 0.16, 0.22, 0.90),
                 |_| r_s_live,
             );
+            // Kerr Ergosphere / Static-Limit shell (|v_river(r, θ)| == c) for spinning Black Holes:
+            // touches Event Horizon at the spin poles (±Y) and bulges into an oblate shell at the equator.
+            if let Some(co) = compact_opt {
+                if co.kerr_spin.abs() > 1e-3 {
+                    let spin = co.kerr_spin;
+                    draw_sampled_surface_wireframe(
+                        &mut gizmos,
+                        raw_rel,
+                        body_drot,
+                        10,
+                        20,
+                        40,
+                        Color::srgba(0.48, 0.52, 1.0, 0.82),
+                        |u| crate::relativity::kerr_ergosphere_radius_m(u.y, r_s_live, spin, c),
+                    );
+                }
+            }
             // Photon Sphere (r = 1.5 r_s)
             draw_orthogonal_shell_rings(
                 &mut gizmos,
@@ -655,5 +672,36 @@ mod tests {
                 assert!(patch_span_m.is_finite() && patch_span_m >= min_patch_span && patch_span_m <= max_patch_span);
             }
         }
+    }
+
+    #[test]
+    fn test_kerr_ergosphere_wireframe_poles_and_equatorial_bulge() {
+        let c = REAL_C;
+        let r_s = 12.69e9; // Sagittarius A*
+
+        // 1. Spinning Kerr Black Hole (a* = 0.90): touches Event Horizon at ±Y poles, bulges at equator
+        let r_pole = crate::relativity::kerr_ergosphere_radius_m(1.0, r_s, 0.90, c);
+        let r_south = crate::relativity::kerr_ergosphere_radius_m(-1.0, r_s, 0.90, c);
+        let r_mid = crate::relativity::kerr_ergosphere_radius_m(0.5, r_s, 0.90, c);
+        let r_eq = crate::relativity::kerr_ergosphere_radius_m(0.0, r_s, 0.90, c);
+        assert!((r_pole - r_s).abs() < 1e-3, "North pole must touch r_s");
+        assert!((r_south - r_s).abs() < 1e-3, "South pole must touch r_s");
+        assert!(
+            r_eq > r_mid && r_mid > r_s && r_eq > 1.05 * r_s && r_eq < 1.25 * r_s,
+            "Sgr A* Ergosphere must bulge monotonically toward equator (~1.086 r_s), got mid={:.4}, eq={:.4}",
+            r_mid / r_s,
+            r_eq / r_s
+        );
+        // Verify exact |v_river(r_eq)| == c on the solved equatorial boundary
+        let v_eq = crate::relativity::gp_river_velocity(DVec3::new(r_eq, 0.0, 0.0), r_s, 0.90, DVec3::Y, c);
+        assert!(
+            (v_eq.length() / c - 1.0).abs() < 1e-5,
+            "Solved Ergosphere equator must satisfy |v_river| == c (got {:.6} c)",
+            v_eq.length() / c
+        );
+
+        // 2. Non-spinning Schwarzschild Black Hole (a* = 0): Ergosphere collapses cleanly to r_s
+        let r_schw = crate::relativity::kerr_ergosphere_radius_m(0.0, r_s, 0.0, c);
+        assert!((r_schw - r_s).abs() < 1e-3);
     }
 }

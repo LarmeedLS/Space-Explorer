@@ -786,6 +786,42 @@ pub fn gp_river_velocity(
     }
 }
 
+/// Solves for the exact Kerr Ergosphere (static-limit) outer radius `r_ergo(θ)` (meters) where
+/// `|v_river(r, θ)| == c` in our Gullstrand–Painlevé / Kerr–Schild chart.
+///
+/// - At the spin poles (`|cos_theta| == 1`): touches the Event Horizon (`r_ergo == r_s`).
+/// - At the equator (`cos_theta == 0`): bulges outward into an oblate shell (`~1.086 r_s` for
+///   Sagittarius A* at `a* = 0.90`), matching the exact static-hover / ZAMO transition boundary.
+/// - For non-spinning black holes (`a* == 0`): collapses identically to `r_s`.
+pub fn kerr_ergosphere_radius_m(cos_theta: f64, r_s: f64, kerr_spin: f64, c: f64) -> f64 {
+    if r_s <= 1e-6 || c <= 1.0 {
+        return r_s.max(0.0);
+    }
+    let a_star = kerr_spin.clamp(-0.998, 0.998);
+    let mu = cos_theta.clamp(-1.0, 1.0);
+    let sin_theta = (1.0 - mu * mu).max(0.0).sqrt();
+    if a_star.abs() <= 1e-6 || sin_theta <= 1e-9 {
+        return r_s;
+    }
+
+    // Both `r_s / r` and `(ω_Kerr(r, θ) * r * sin θ / c)²` decrease strictly monotonically for `r >= r_s`.
+    // Bisect cleanly on `[r_s, 2.0 * r_s]` to `< 1e-8 * r_s` accuracy.
+    let mut lo = r_s;
+    let mut hi = r_s * 2.0;
+    let unit_dir = DVec3::new(sin_theta, mu, 0.0);
+    let c2 = c * c;
+    for _ in 0..28 {
+        let mid = 0.5 * (lo + hi);
+        let v_river = gp_river_velocity(unit_dir * mid, r_s, a_star, DVec3::Y, c);
+        if v_river.length_squared() > c2 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// Exact Euler–Lagrange geodesic acceleration of local raindrop-frame 4-velocity spatial component
 /// `u_loc = γ_loc * v_loc` with respect to Gullstrand–Painlevé time `T`:
 ///

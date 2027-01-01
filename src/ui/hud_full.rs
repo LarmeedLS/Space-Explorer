@@ -532,7 +532,7 @@ pub fn setup_ui(
                             ..default()
                         },
                     )).with_children(|list| {
-                let legend_entries: [(&str, &str, Color); 12] = [
+                let legend_entries: [(&str, &str, Color); 13] = [
                     (
                         "Spherical Surface",
                         "Planets, moons, stars, Station Alpha, and Neutron Star solid crust",
@@ -564,6 +564,11 @@ pub fn setup_ui(
                         Color::srgba(1.0, 0.16, 0.22, 0.95),
                     ),
                     (
+                        "Kerr Ergosphere",
+                        "Oblate static-limit shell (|v_river| = c) around spinning black holes",
+                        Color::srgba(0.48, 0.52, 1.0, 0.95),
+                    ),
+                    (
                         "Photon Sphere (1.5 r_s)",
                         "Unstable circular photon orbit radius around black holes",
                         Color::srgba(1.0, 0.80, 0.22, 0.95),
@@ -575,7 +580,7 @@ pub fn setup_ui(
                     ),
                     (
                         "Singularity Core",
-                        "Infall termination floor (0.08 r_s inside Event Horizon)",
+                        "Infall termination floor (0.02 r_s inside Event Horizon)",
                         Color::srgba(1.0, 0.15, 0.95, 0.95),
                     ),
                     (
