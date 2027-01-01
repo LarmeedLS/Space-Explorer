@@ -9469,3 +9469,171 @@ fn test_static_hover_near_horizon_zero_fake_speed_and_fires_main_engines_tail_do
         shuttle.rcs_linear
     );
 }
+
+#[test]
+fn test_alt_f_retro_focus_tail_locks_target_survives_roll_and_toggles_cleanly() {
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(RelativisticConfig::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.insert_resource(Events::<bevy::input::mouse::MouseMotion>::default());
+    app.insert_resource(Events::<bevy::input::mouse::MouseWheel>::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+
+    app.world_mut().spawn((Window::default(), bevy::window::PrimaryWindow));
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    // Place target at -X (directly to port of default -Z nose)
+    let tgt_pos = DVec3::new(-1.0e10, 0.0, 0.0);
+    let tgt_ent = app
+        .world_mut()
+        .spawn((
+            crate::celestial::CelestialBody {
+                physical_radius: 1.0e8,
+                mass_kg: 1.0e28,
+            },
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+            crate::celestial::NavTarget {
+                name: "Sagittarius A*",
+                classification: "Supermassive Black Hole",
+                radius_m: 1.0e8,
+            },
+            UniversalPosition(tgt_pos),
+            Transform::default(),
+            GlobalTransform::default(),
+        ))
+        .id();
+
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            Shuttle::default(),
+            RelativisticState::default(),
+            UniversalPosition(DVec3::ZERO),
+            Transform::IDENTITY,
+            GlobalTransform::default(),
+        ))
+        .id();
+
+    {
+        let mut nav = app.world_mut().resource_mut::<crate::navigation::NavigationComputer>();
+        nav.target_entity = Some(tgt_ent);
+        nav.target_name = "Sagittarius A*".to_string();
+        nav.is_occluded = true; // Verify Alt+F bypasses occlusion like Ctrl+F
+    }
+
+    app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
+
+    // 1. Press Alt + F -> must engage Retro-Focus (tail +Z toward target, nose -Z toward +X away)
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.press(KeyCode::AltLeft);
+        kb.press(KeyCode::KeyF);
+    }
+    app.world_mut()
+        .resource_mut::<Time<()>>()
+        .advance_by(std::time::Duration::from_millis(20));
+    app.update();
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::AltLeft);
+        kb.release(KeyCode::KeyF);
+        kb.clear_just_pressed(KeyCode::KeyF);
+    }
+    {
+        let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        assert!(
+            s.retro_align && s.force_align && s.align_to_target && s.autopilot_mode == AutopilotMode::AlignOnly,
+            "Alt+F must engage Retro-Focus even when occluded"
+        );
+    }
+
+    // 2. Let ship finish smooth slew (~5 seconds) + hold roll (KeyQ = AZERTY 'A') to verify roll survives
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyQ);
+    for _ in 0..140 {
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(40));
+        app.update();
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::KeyQ);
+
+    {
+        let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        let tf = app.world().get::<Transform>(shuttle_ent).unwrap();
+        let nose = tf.forward().as_vec3();
+        let away_from_tgt = Vec3::X; // target is at -X, so away is +X
+        assert!(
+            s.retro_align && s.force_align && s.align_locked,
+            "Retro-Focus must survive A/E roll and achieve dead-center lock"
+        );
+        assert!(
+            nose.dot(away_from_tgt) > 0.999,
+            "Retro-Focus must point nose straight AWAY from target (+X), got {:?}",
+            nose
+        );
+    }
+
+    // 3. Press Ctrl + F -> must smoothly switch from Retro-Focus to forward Force-Focus
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.press(KeyCode::ControlLeft);
+        kb.press(KeyCode::KeyF);
+    }
+    app.world_mut()
+        .resource_mut::<Time<()>>()
+        .advance_by(std::time::Duration::from_millis(20));
+    app.update();
+    {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.release(KeyCode::ControlLeft);
+        kb.release(KeyCode::KeyF);
+        kb.clear_just_pressed(KeyCode::KeyF);
+    }
+    {
+        let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        assert!(
+            !s.retro_align && s.force_align && !s.align_locked,
+            "Ctrl+F from Retro-Focus must switch to forward Force-Focus and unlock to slew 180 deg"
+        );
+    }
+
+    // 4. Press Alt + F twice -> first engages Retro-Focus, second disengages cleanly
+    for pass in 0..2 {
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.press(KeyCode::AltLeft);
+            kb.press(KeyCode::KeyF);
+        }
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(20));
+        app.update();
+        {
+            let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            kb.release(KeyCode::AltLeft);
+            kb.release(KeyCode::KeyF);
+            kb.clear_just_pressed(KeyCode::KeyF);
+        }
+        let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+        if pass == 0 {
+            assert!(s.retro_align && s.align_to_target, "Alt+F from Ctrl+F must switch to Retro-Focus");
+        } else {
+            assert!(
+                !s.retro_align && !s.force_align && !s.align_to_target && s.autopilot_mode == AutopilotMode::Off,
+                "Second Alt+F must cleanly disengage Retro-Focus"
+            );
+        }
+    }
+}

@@ -1620,6 +1620,7 @@ pub(crate) fn resolve_surface_collisions(
                         shuttle.align_to_target = false;
                         shuttle.align_locked = false;
                         shuttle.force_align = false;
+                        shuttle.retro_align = false;
                         shuttle.tracking_braking = false;
                         if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
                             shuttle.autopilot_mode = AutopilotMode::Off;
@@ -1643,6 +1644,7 @@ pub(crate) fn resolve_surface_collisions(
                     shuttle.align_to_target = false;
                     shuttle.align_locked = false;
                     shuttle.force_align = false;
+                    shuttle.retro_align = false;
                     shuttle.tracking_braking = false;
                     if shuttle.autopilot_mode == AutopilotMode::AlignOnly {
                         shuttle.autopilot_mode = AutopilotMode::Off;

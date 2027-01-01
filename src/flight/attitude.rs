@@ -199,6 +199,7 @@ pub(crate) fn step_angular_dynamics(
         shuttle.mouse_accum = Vec2::ZERO;
         shuttle.align_to_target = false;
         shuttle.force_align = false;
+        shuttle.retro_align = false;
         shuttle.align_locked = false;
         return dt_f32 as f64;
     }
@@ -230,6 +231,7 @@ pub(crate) fn step_angular_dynamics(
             shuttle.angular_velocity = release_omega;
         }
         shuttle.align_to_target = false;
+        shuttle.retro_align = false;
         shuttle.align_locked = false;
         shuttle.tracking_braking = false;
         shuttle.tracking_brake_to_zero = false;
@@ -300,7 +302,8 @@ pub(crate) fn step_angular_dynamics(
                     && to_target_dist > 1.0
                 {
                     let fwd = transform.forward().as_vec3();
-                    let t_dir = (to_target / to_target_dist).as_vec3();
+                    let raw_t_dir = (to_target / to_target_dist).as_vec3();
+                    let t_dir = if shuttle.retro_align { -raw_t_dir } else { raw_t_dir };
                     let angle_to_t_deg = fwd.dot(t_dir).clamp(-1.0, 1.0).acos().to_degrees();
                     let brake_omega = if shuttle.force_align {
                         Vec3::new(shuttle.angular_velocity.x, shuttle.angular_velocity.y, 0.0)
@@ -469,7 +472,8 @@ pub(crate) fn step_angular_dynamics(
                         let dir = if let Some(steer_d) = ap_steer_dir {
                             steer_d.as_vec3()
                         } else {
-                            (to_target / to_target_dist).as_vec3()
+                            let raw_dir = (to_target / to_target_dist).as_vec3();
+                            if shuttle.retro_align { -raw_dir } else { raw_dir }
                         };
 
                         let target_rot = parallel_transport_facing(
@@ -613,12 +617,14 @@ pub(crate) fn step_angular_dynamics(
             } else {
                 shuttle.align_to_target = false;
                 shuttle.force_align = false;
+                shuttle.retro_align = false;
                 shuttle.align_locked = false;
                 shuttle.tracking_braking = false;
             }
         } else {
             shuttle.align_to_target = false;
             shuttle.force_align = false;
+            shuttle.retro_align = false;
             shuttle.align_locked = false;
             shuttle.tracking_braking = false;
         }
@@ -880,7 +886,8 @@ pub(crate) fn finalize_attitude_and_angular_telemetry(
                 );
                 let dist_post = to_target_post.length();
                 if dist_post > 1.0 {
-                    let dir_post = (to_target_post / dist_post).as_vec3();
+                    let raw_dir_post = (to_target_post / dist_post).as_vec3();
+                    let dir_post = if shuttle.retro_align { -raw_dir_post } else { raw_dir_post };
                     let tgt_v = target_vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
                     let v_rel = rel_state.velocity - tgt_v;
                     let n = to_target_post.cross(v_rel).normalize_or_zero().as_vec3();

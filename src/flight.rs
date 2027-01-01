@@ -653,6 +653,9 @@ pub struct Shuttle {
     /// Persistent Force-Focus lock (Ctrl+F): focuses even behind obstacles and stays locked
     /// while rolling (`A`/`E`) or maneuvering; cleared by `F`, `T`, `Y`, `G` or target clear.
     pub force_align: bool,
+    /// True when Retro-Focus (`Alt+F`) is active: locks the ship's TAIL (`+Z`) onto the target so
+    /// the nose (`-Z`) points directly away toward the Universe (full main-engine escape posture).
+    pub retro_align: bool,
     /// True once `AlignOnly` has acquired the target (`< 2°`) so orbital angular tracking follows
     /// circular/elliptical orbits dead-center without lagging behind the 30°/s acquisition slew cap.
     pub align_locked: bool,
@@ -771,6 +774,7 @@ impl Default for Shuttle {
             locked_boost: false,
             align_to_target: false,
             force_align: false,
+            retro_align: false,
             align_locked: false,
             last_align_ang_vel_local: Vec3::ZERO,
             active_track_speed_deg: TARGET_ALIGN_SPEED_DEG,
@@ -1334,9 +1338,10 @@ pub fn shuttle_input_system(
         )
     }).unwrap_or(false);
 
+    let alt_focus_chord = alt_pressed && keyboard.just_pressed(KeyCode::KeyF);
     let is_free_look = pause.0
         || camera_query.iter().any(|c| c.free_look_active)
-        || alt_pressed
+        || (alt_pressed && !alt_focus_chord)
         || in_autonomous_flight;
 
     // 2. Read mouse motion
@@ -1584,6 +1589,9 @@ pub fn shuttle_input_system(
         //    and Momentum-Preserving Release (`Shift + F`):
         //    - `Ctrl + F`: Force-focuses locked target even behind obstacles, survives `A`/`E` roll
         //      and maneuvering; released by pressing `F`, `Shift + F`, `T`, `Y`, `G`, or clearing target.
+        //    - `Alt + F`: Retro-Focus / Anti-Focus (tail `+Z` locked onto target, nose `-Z` straight
+        //      away toward the Universe for full main-engine Black Hole / planet escapes; survives
+        //      occlusion and `A`/`E` roll). Pressing `Alt + F` again or `F` disengages cleanly.
         //    - `Shift + F`: Releases active focus lock while transferring instantaneous orbital rotation
         //      velocity into `angular_velocity` (keeps ship spinning with angular momentum).
         //    - `F` (alone): Toggles normal target alignment (respects occlusion) or cancels focus cleanly.
@@ -1594,6 +1602,7 @@ pub fn shuttle_input_system(
                 || (mouse_buttons.just_pressed(MouseButton::Middle) && !shift_pressed))
         {
             shuttle.force_align = false;
+            shuttle.retro_align = false;
             shuttle.align_to_target = false;
             shuttle.align_locked = false;
             shuttle.tracking_braking = false;
@@ -1621,12 +1630,41 @@ pub fn shuttle_input_system(
             });
             if in_autonomous_flight {
                 // Ignore manual tracking toggle while full autopilot (Hyperdrive, Lorentz, OrbitInsert) is running
+            } else if alt_pressed && !ctrl_pressed && !shift_pressed {
+                if shuttle.retro_align && shuttle.autopilot_mode == AutopilotMode::AlignOnly {
+                    // Toggle Retro-Focus OFF cleanly on second Alt+F press
+                    shuttle.autopilot_mode = AutopilotMode::Off;
+                    shuttle.autopilot_phase = AutopilotPhase::Idle;
+                    shuttle.align_to_target = false;
+                    shuttle.force_align = false;
+                    shuttle.retro_align = false;
+                    shuttle.align_locked = false;
+                    shuttle.tracking_braking = false;
+                    shuttle.tracking_brake_to_zero = false;
+                    shuttle.angular_velocity = Vec3::ZERO;
+                    info!("[AUTOPILOT] Retro-Focus [Alt+F] disengaged");
+                } else if nav.target_entity.is_some() {
+                    shuttle.force_align = true;
+                    shuttle.retro_align = true;
+                    shuttle.autopilot_mode = AutopilotMode::AlignOnly;
+                    shuttle.autopilot_phase = AutopilotPhase::Aligning;
+                    shuttle.braking_active = false;
+                    shuttle.occlusion_warning_timer = 0.0;
+                    initiate_target_alignment_smart(
+                        &mut shuttle,
+                        &transform,
+                        nav_target_dir_world.map(|d| -d),
+                    );
+                    info!("[AUTOPILOT] Retro-Focus [Alt+F] tail-locked onto '{}' (nose away)", nav.target_name);
+                }
             } else if ctrl_pressed {
                 if nav.target_entity.is_some() {
                     let already_focusing_same = shuttle.autopilot_mode == AutopilotMode::AlignOnly
                         && shuttle.align_to_target
+                        && !shuttle.retro_align
                         && shuttle.last_aligned_target == nav.target_entity;
                     shuttle.force_align = true;
+                    shuttle.retro_align = false;
                     shuttle.autopilot_mode = AutopilotMode::AlignOnly;
                     shuttle.autopilot_phase = AutopilotPhase::Aligning;
                     shuttle.braking_active = false;
@@ -1636,11 +1674,12 @@ pub fn shuttle_input_system(
                     }
                     info!("[AUTOPILOT] Force-Focus [Ctrl+F] locked onto '{}'", nav.target_name);
                 }
-            } else if shuttle.autopilot_mode == AutopilotMode::AlignOnly || shuttle.force_align {
+            } else if shuttle.autopilot_mode == AutopilotMode::AlignOnly || shuttle.force_align || shuttle.retro_align {
                 shuttle.autopilot_mode = AutopilotMode::Off;
                 shuttle.autopilot_phase = AutopilotPhase::Idle;
                 shuttle.align_to_target = false;
                 shuttle.force_align = false;
+                shuttle.retro_align = false;
                 shuttle.align_locked = false;
                 shuttle.tracking_braking = false;
                 shuttle.tracking_brake_to_zero = false;
@@ -1669,6 +1708,7 @@ pub fn shuttle_input_system(
                 shuttle.occlusion_warning_timer = 3.5; // Inhibit normal alignment through planetary obstacles
             } else if nav.target_entity.is_some() {
                 shuttle.force_align = false;
+                shuttle.retro_align = false;
                 shuttle.autopilot_mode = AutopilotMode::AlignOnly;
                 shuttle.autopilot_phase = AutopilotPhase::Aligning;
                 shuttle.braking_active = false;
@@ -1678,6 +1718,7 @@ pub fn shuttle_input_system(
                 shuttle.autopilot_phase = AutopilotPhase::Idle;
                 shuttle.align_to_target = false;
                 shuttle.force_align = false;
+                shuttle.retro_align = false;
                 shuttle.align_locked = false;
                 shuttle.tracking_braking = false;
                 shuttle.tracking_brake_to_zero = false;
@@ -1749,6 +1790,7 @@ pub fn shuttle_input_system(
                     let needs_prebrake = (rel_state.velocity - ref_vel).length() > 15.0;
 
                     shuttle.force_align = false;
+                    shuttle.retro_align = false;
                     shuttle.autopilot_mode = AutopilotMode::Hyperdrive;
                     if needs_prebrake {
                         shuttle.flight_plan.valid = false;
@@ -1863,6 +1905,7 @@ pub fn shuttle_input_system(
                     let needs_prebrake = (rel_state.velocity - ref_vel).length() > 15.0;
 
                     shuttle.force_align = false;
+                    shuttle.retro_align = false;
                     shuttle.autopilot_mode = AutopilotMode::Lorentz;
                     if needs_prebrake {
                         shuttle.flight_plan.valid = false;
@@ -1995,6 +2038,7 @@ pub fn shuttle_input_system(
                         );
 
                         shuttle.force_align = false;
+                        shuttle.retro_align = false;
                         shuttle.autopilot_mode = AutopilotMode::OrbitInsert;
                         shuttle.autopilot_phase = AutopilotPhase::Aligning;
                         shuttle.flight_plan.valid = false;
@@ -2034,6 +2078,7 @@ pub fn shuttle_input_system(
             shuttle.autopilot_phase = AutopilotPhase::Idle;
             shuttle.align_to_target = false;
             shuttle.force_align = false;
+            shuttle.retro_align = false;
             shuttle.align_locked = false;
             shuttle.tracking_braking = false;
             shuttle.tracking_brake_to_zero = false;
@@ -2066,6 +2111,7 @@ pub fn shuttle_input_system(
             shuttle.locked_boost = false;
             shuttle.align_to_target = false;
             shuttle.force_align = false;
+            shuttle.retro_align = false;
             shuttle.align_locked = false;
             shuttle.autopilot_mode = AutopilotMode::Off;
             shuttle.autopilot_phase = AutopilotPhase::Idle;

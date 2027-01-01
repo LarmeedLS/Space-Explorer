@@ -64,7 +64,7 @@ Only shown near **RX J1856.5-3754** (Neutron Star), **Gaia BH1**, or **Sagittari
 ### Status Lines (Bottom of Top-Left Panel)
 1. **Flight Assist / Autopilot / Alert Line:**
    - `ROTATIONAL SAS: [ACTIVE]` / `[OFF - RAW TUMBLE]` (`W` to toggle), plus `• [FREE-LOOK ACTIVE]` when looking around (`Alt` / `F3` / Numpad).
-   - Active autopilot mode & phase (`[AIM/F]`, `[FORCE AIM/Ctrl+F]`, `[ORBIT/J]` with remaining `Δv`, `[WARP/H]`, `[LORENTZ/L]`).
+   - Active autopilot mode & phase (`[AIM/F]`, `[FORCE AIM/Ctrl+F]`, `[RETRO AIM/Alt+F]`, `[ORBIT/J]` with remaining `Δv`, `[WARP/H]`, `[LORENTZ/L]`).
    - Pause banner (`SIMULATION: [PAUSED ...]`), wormhole traversal notice, line-of-sight occlusion warning, orbit-insert warning, or red Event Horizon / Singularity warnings.
 2. **`CANOPY VISOR:`** Current visor transmittance mode (`CLEAR 100%`, `POLARIZED 25%`, or `SOLAR FILTER 1% H-ALPHA`, cycled via `K`).
 3. **`BOW FLOODLIGHTS:`** Current hull searchlight / landing-light state (`OFF`, `FLOOD`, or `HIGH BEAM`, cycled via `B`).

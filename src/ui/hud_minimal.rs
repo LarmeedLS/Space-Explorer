@@ -136,6 +136,8 @@ pub fn hud_display_update_system(
         status_tags.push("[LORENTZ AP]".to_string());
     } else if shuttle.autopilot_mode == crate::flight::AutopilotMode::OrbitInsert {
         status_tags.push("[ORBIT AP]".to_string());
+    } else if shuttle.retro_align {
+        status_tags.push("[RETRO AIM]".to_string());
     } else if shuttle.force_align {
         status_tags.push("[FORCE AIM]".to_string());
     } else if shuttle.braking_active {

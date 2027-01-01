@@ -1641,6 +1641,8 @@ pub fn update_orbital_radar_system(
             if nav.is_occluded {
                 shuttle.occlusion_warning_timer = 3.5;
             } else {
+                shuttle.force_align = false;
+                shuttle.retro_align = false;
                 shuttle.autopilot_mode = AutopilotMode::AlignOnly;
                 shuttle.autopilot_phase = AutopilotPhase::Aligning;
                 shuttle.braking_active = false;
