@@ -318,25 +318,28 @@ fn sample_unified_sky(
     //    so `g_det` and `demag_atten` remain exact across 1x..500x optical zoom without underflow.
     let optical_zoom = max(abs(view.clip_from_view[1][1]) * 0.41421356, 1.0);
     let px_per_rad = max(0.5 * view.viewport.w * abs(view.clip_from_view[1][1]), 200.0);
-    // Match `starfield.wgsl` bit-for-bit across all 4 (Aberration x Doppler) toggle states:
-    // tighten star radii ONLY when aberration is ON, using exact overflow-free `ln(cosh(zeta)) == ln(gamma)`.
+    // Match `starfield.wgsl` bit-for-bit across all 4 (Aberration x Doppler) toggle states,
+    // and include GR gravitational sky compression (`g_grav > 1`) near compact-object horizons
+    // so packed stars inside the overhead escape cone stay crisp pinpoints instead of overlapping blobs.
     let aber_zeta = length(sky.aber_rapidity_and_beta.xyz);
     let ln_gamma_aber = select(
         0.0,
         max(aber_zeta - 0.6931472 + log(1.0 + exp(-2.0 * aber_zeta)), 0.0),
         sky.time_spin_flags.z > 0.5 && aber_zeta > 1e-4,
     );
-    let size_comp = clamp(1.0 / (1.0 + 0.085 * ln_gamma_aber), 0.58, 1.0);
+    let grav_compress = max(sky.visor_grav_and_comp_t.z, 1.0);
+    let ln_grav = log(grav_compress);
+    let size_comp = clamp(1.0 / (1.0 + 0.085 * ln_gamma_aber + 0.35 * ln_grav), 0.38, 1.0);
 
     let dx_len_raw = length(d_lens_dx);
     let dy_len_raw = length(d_lens_dy);
     let raw_max_step = max(dx_len_raw, dy_len_raw);
     let safe_d_aber = max(d_aber, 1e-4);
-    // Normalize derivatives by SR aberration Jacobian `d_aber` so `lens_step` measures PURE
-    // gravitational lensing compression (invariant to ship Lorentz factor gamma and optical zoom).
-    // Prevents `rim_fade`, `j_scale`, and `area_ratio` from blurring or blackening forward stars
-    // inside the relativistic cone at gamma >= 20 while still smoothing photon-sphere sparkles.
-    let lens_step = raw_max_step / safe_d_aber;
+    // Normalize derivatives by BOTH SR aberration Jacobian `d_aber` AND `optical_zoom` so
+    // `lens_step` measures PURE gravitational lensing compression (strictly invariant to ship
+    // Lorentz factor gamma AND optical telephoto zoom 1x..500x). Prevents Einstein-ring star
+    // arcs from shrinking, dimming, or disappearing when zooming in!
+    let lens_step = (raw_max_step * optical_zoom) / safe_d_aber;
     let has_valid_deriv = (dx_len_raw > 1e-8) && (dy_len_raw > 1e-8);
     let has_jacobian = has_valid_deriv && (lens_step < 0.08);
     let j_scale = select(1.0, min(1.0, 0.0135 / max(lens_step, 1e-8)), has_jacobian);
@@ -420,7 +423,8 @@ fn sample_unified_sky(
                     let r_x = dot(diff_n, jx_n);
                     let r_y = dot(diff_n, jy_n);
                     s2 = max(natural_px * natural_px, 1e-6);
-                    let p2 = 1.40 * 1.40;
+                    let p_aa = mix(1.40, 1.05, smoothstep(1.2, 4.0, grav_compress));
+                    let p2 = p_aa * p_aa;
                     let a_xx = s2 + p2 * g_xx;
                     let a_xy = p2 * g_xy;
                     let a_yy = s2 + p2 * g_yy;
@@ -456,7 +460,10 @@ fn sample_unified_sky(
                 if star_beam > 1e-5 {
                     let raw_star_hdr = col * (star_gain * star_beam * brightness * aa_flux);
                     let peak_c = max(max(raw_star_hdr.r, raw_star_hdr.g), raw_star_hdr.b);
-                    let halo_u = smoothstep(1.6, 12.0, peak_c);
+                    // Dampen overlapping 2.5x Airy halos under dense gravitational sky compression
+                    // near Black Hole horizons (`grav_compress > 1.15`) while keeping flat-sky halos intact.
+                    let grav_halo_damp = clamp(1.0 / (1.0 + 0.65 * max(grav_compress - 1.15, 0.0)), 0.18, 1.0);
+                    let halo_u = smoothstep(1.6, 12.0, peak_c) * grav_halo_damp;
                     let max_r = 1.0 + 1.5 * halo_u;
                     let max_dist_sq = max_r * max_r;
                     if dist_sq < max_dist_sq {
@@ -465,13 +472,15 @@ fn sample_unified_sky(
                             raw_star_hdr * (24.0 / (24.0 + peak_c)),
                             peak_c > 1e-5,
                         );
+                        // Smooth, tight optical PSF (`exp(-4.6 * dist_sq)`) eliminates hard polka-dot
+                        // borders on gravitationally beamed stars so close pairs blend naturally.
                         let core = select(
                             0.0,
-                            exp(-2.55 * dist_sq) * smoothstep(1.0, 0.18, dist_sq),
+                            exp(-4.6 * dist_sq) * smoothstep(1.0, 0.12, dist_sq),
                             dist_sq < 1.0,
                         );
-                        let halo = halo_u * 0.18 * exp(-0.82 * dist_sq)
-                            * smoothstep(max_dist_sq, 0.35, dist_sq);
+                        let halo = halo_u * 0.14 * exp(-1.15 * dist_sq)
+                            * smoothstep(max_dist_sq, 0.25, dist_sq);
                         acc += star_hdr * (core + halo);
                     }
                 }

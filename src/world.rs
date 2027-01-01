@@ -2344,15 +2344,16 @@ pub fn sun_light_tracking_system(
                     let shadow_ang = crate::lighting::black_hole_shadow_half_angle_rad(r_u);
                     // Smooth C1 angular width across ALL radii (zero discontinuity at r = 1.5 r_s):
                     // far out it tracks the disk outer rim; inside/near the accretion disk it
-                    // smoothly expands to fill ~68% of the remaining open sky around the shadow.
-                    let open_sky_rad = (std::f64::consts::PI - shadow_ang).max(0.08);
+                    // smoothly fills ~68% of the remaining open sky around the shadow, shrinking
+                    // cleanly all the way down to the tiny escape coin right above `1.0001 r_s`.
+                    let open_sky_rad = (std::f64::consts::PI - shadow_ang).max(0.01);
                     let inside_t = ((compact.accretion_outer_m * 1.8 - d_bh)
                         / (compact.accretion_outer_m * 1.2))
                         .clamp(0.0, 1.0);
                     let inside_s = inside_t * inside_t * (3.0 - 2.0 * inside_t);
                     let far_width =
                         ((compact.accretion_outer_m / d_bh).atan() - shadow_ang).clamp(0.08, 0.95);
-                    let near_width = (open_sky_rad * 0.68).clamp(0.12, 1.35);
+                    let near_width = (open_sky_rad * 0.65).clamp(0.01, 1.35);
                     let disk_width_rad = far_width * (1.0 - inside_s) + near_width * inside_s;
                     let disk_eq_au = (d_bh / au) / 3.0_f64.sqrt();
                     let prox = solar_proximity_illuminance_factor(disk_eq_au);
@@ -2362,7 +2363,16 @@ pub fn sun_light_tracking_system(
                     } else {
                         1.0
                     };
-                    let disk_strength = (prox * 1.45 * interior_fade).clamp(0.0, 2.2);
+                    // Weight hull ring glow by the actual open escape-cone solid angle inside the
+                    // photon sphere so hovering at r = 1.0001 r_s (tiny ~3° overhead coin) never
+                    // casts sudden wrong-side reflections across the hull.
+                    let cone_scale = if r_u < 1.5 {
+                        let open_solid_frac = (0.5 * (1.0 + shadow_ang.cos())).clamp(0.0, 1.0);
+                        ((open_solid_frac / 0.5).clamp(0.0, 1.0)).powf(0.55) as f32
+                    } else {
+                        1.0
+                    };
+                    let disk_strength = (prox * 1.45 * interior_fade * cone_scale).clamp(0.0, 2.2);
                     if disk_strength > 0.002 {
                         // Keep .w == 0.0 so the Black Hole shadow stays pitch-black inside the
                         // silhouette, while .xyz packs (disk_strength, disk_width_rad, temp/10000).

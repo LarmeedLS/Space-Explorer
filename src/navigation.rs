@@ -120,6 +120,10 @@ pub struct TrueTargetReticleUi;
 #[derive(Component)]
 pub struct TrueTargetReticleText;
 
+/// UI Marker for the subtle close-range Black Hole singularity center (`r = 0`) pinpoint
+#[derive(Component)]
+pub struct SingularityMarkerUi;
+
 /// UI Marker for the off-screen directional chevron indicator
 #[derive(Component)]
 #[allow(dead_code)]
@@ -906,6 +910,35 @@ pub fn setup_navigation_ui(mut commands: Commands, asset_server: Res<AssetServer
                 },
             ));
         });
+
+    // 3. Subtle close-range Black Hole Singularity center (r = 0) pinpoint
+    commands
+        .spawn((
+            SingularityMarkerUi,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Px(12.0),
+                height: Val::Px(12.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.2)),
+                display: Display::None,
+                ..default()
+            },
+            BorderColor(Color::srgba(1.0, 0.35, 0.65, 0.85)),
+            BorderRadius::MAX,
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Node {
+                    width: Val::Px(4.0),
+                    height: Val::Px(4.0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 0.88, 0.96, 0.96)),
+                BorderRadius::MAX,
+            ));
+        });
 }
 
 /// Updates position and visibility of both the apparent holographic reticle and the true rest-frame reticle
@@ -1008,6 +1041,148 @@ pub fn update_navigation_reticle_system(
         } else if true_node.as_ref().display != Display::None {
             true_node.display = Display::None;
         }
+    }
+}
+
+/// Returns the clamped world-space projection point for a Black Hole singularity (`r = 0`)
+/// if the ship is within `30 r_s` and the apparent center lies in front of the camera.
+fn singularity_marker_proj_point(
+    bh_upos: DVec3,
+    bh_translation: Vec3,
+    compact: &crate::raytrace::GravitatingCompactObject,
+    physical_radius_opt: Option<f64>,
+    shuttle_upos: DVec3,
+    shuttle_residual: DVec3,
+    cam_pos: Vec3,
+    cam_forward: Vec3,
+    c_now: f64,
+) -> Option<(f64, Vec3)> {
+    let r_s = compact.schwarzschild_radius_m(c_now);
+    let r_phys = physical_radius_opt.unwrap_or(11_500.0);
+    let is_bh = compact.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+    if !is_bh || r_s <= 1.0 {
+        return None;
+    }
+
+    let true_dist = crate::coords::relative_pos_compensated(bh_upos, shuttle_upos, shuttle_residual)
+        .length();
+    let r_u = true_dist / r_s;
+    if r_u > 30.0 {
+        return None;
+    }
+
+    let rel_f64 = bh_translation.as_dvec3() - cam_pos.as_dvec3();
+    let dist_render = rel_f64.length();
+    if dist_render <= 1e-3 {
+        return None;
+    }
+    let dir = (rel_f64 / dist_render).as_vec3();
+    if cam_forward.dot(dir) <= 0.0 {
+        return None;
+    }
+
+    let proj_point = if dist_render > 100_000.0 {
+        cam_pos + dir * 100_000.0
+    } else {
+        bh_translation
+    };
+    Some((r_u, proj_point))
+}
+
+/// Shows a subtle pinpoint HUD marker at the apparent center (`r = 0` singularity) of the nearest
+/// Black Hole whenever the ship is within `30 r_s` — even when the Black Hole is not targeted.
+pub fn update_singularity_marker_system(
+    camera_query: Query<(&Camera, &Transform), With<crate::camera::SpaceCamera>>,
+    shuttle_query: Query<(&UniversalPosition, &Shuttle), With<Shuttle>>,
+    bh_query: Query<(
+        &UniversalPosition,
+        &Transform,
+        &crate::raytrace::GravitatingCompactObject,
+        Option<&crate::celestial::CelestialBody>,
+    )>,
+    config: Option<Res<crate::relativity::RelativisticConfig>>,
+    hud_state: Option<Res<crate::ui::HudDisplayState>>,
+    mut marker_query: Query<
+        &mut Node,
+        (
+            With<SingularityMarkerUi>,
+            Without<TargetReticleUi>,
+            Without<TrueTargetReticleUi>,
+        ),
+    >,
+) {
+    let Ok(mut marker_node) = marker_query.get_single_mut() else {
+        return;
+    };
+
+    if hud_state
+        .as_ref()
+        .map_or(false, |h| h.mode == crate::ui::HudDisplayMode::Hidden)
+    {
+        if marker_node.as_ref().display != Display::None {
+            marker_node.display = Display::None;
+        }
+        return;
+    }
+
+    let Ok((camera, cam_tf)) = camera_query.get_single() else {
+        return;
+    };
+    let Ok((shuttle_upos, shuttle)) = shuttle_query.get_single() else {
+        return;
+    };
+
+    let c_now = config
+        .as_ref()
+        .map(|cfg| cfg.c)
+        .unwrap_or(crate::relativity::REAL_C);
+    let cam_global = GlobalTransform::from(*cam_tf);
+    let cam_forward = cam_global.forward().as_vec3();
+    let cam_pos = cam_global.translation();
+
+    let mut best_screen_pos: Option<Vec2> = None;
+    let mut best_ru = f64::INFINITY;
+
+    for (bh_upos, bh_tf, compact, body_opt) in bh_query.iter() {
+        let Some((r_u, proj_point)) = singularity_marker_proj_point(
+            bh_upos.0,
+            bh_tf.translation,
+            compact,
+            body_opt.map(|b| b.physical_radius),
+            shuttle_upos.0,
+            shuttle.position_residual,
+            cam_pos,
+            cam_forward,
+            c_now,
+        ) else {
+            continue;
+        };
+        if r_u >= best_ru {
+            continue;
+        }
+
+        if let Ok(screen_pos) = camera.world_to_viewport(&cam_global, proj_point) {
+            best_ru = r_u;
+            best_screen_pos = Some(screen_pos);
+        }
+    }
+
+    if let Some(pos) = best_screen_pos {
+        let target_left = (pos.x - 6.0).round();
+        let target_top = (pos.y - 6.0).round();
+        let pos_changed = match (marker_node.as_ref().left, marker_node.as_ref().top) {
+            (Val::Px(l), Val::Px(t)) => {
+                (l - target_left).abs() >= 0.5 || (t - target_top).abs() >= 0.5
+            }
+            _ => true,
+        };
+        if marker_node.as_ref().display != Display::Flex || pos_changed {
+            marker_node.display = Display::Flex;
+            marker_node.left = Val::Px(target_left);
+            marker_node.top = Val::Px(target_top);
+        }
+    } else if marker_node.as_ref().display != Display::None {
+        marker_node.display = Display::None;
     }
 }
 
@@ -1920,5 +2095,93 @@ mod tests {
                 "Sgr A* S-stars must always sort deterministically by semi-major axis after Sagittarius A*"
             );
         }
+    }
+
+    #[test]
+    fn test_singularity_marker_visibility_threshold_and_hud_hide() {
+        let sgra_mass = 4_300_000.0 * crate::gr::SOLAR_MASS_KG;
+        let c = crate::relativity::REAL_C;
+        let compact = crate::raytrace::GravitatingCompactObject {
+            kind: crate::gr::CompactObjectKind::BlackHole,
+            mass_kg: sgra_mass,
+            kerr_spin: 0.90,
+            accretion_inner_m: 0.0,
+            accretion_outer_m: 0.0,
+        };
+        let r_s = compact.schwarzschild_radius_m(c);
+
+        // 1. Beyond 30 r_s (50 r_s): no singularity marker
+        assert!(
+            singularity_marker_proj_point(
+                DVec3::ZERO,
+                Vec3::new(0.0, 0.0, -50_000.0),
+                &compact,
+                None,
+                DVec3::new(0.0, 0.0, 50.0 * r_s),
+                DVec3::ZERO,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                c,
+            )
+            .is_none(),
+            "Singularity marker must stay hidden beyond 30 r_s"
+        );
+
+        // 2. Within 30 r_s (10 r_s) and in front of camera: produces clamped projection point
+        let hit = singularity_marker_proj_point(
+            DVec3::ZERO,
+            Vec3::new(0.0, 0.0, -500_000.0),
+            &compact,
+            None,
+            DVec3::new(0.0, 0.0, 10.0 * r_s),
+            DVec3::ZERO,
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            c,
+        );
+        let (r_u, proj) = hit.expect("Singularity marker must trigger at 10 r_s");
+        assert!((r_u - 10.0).abs() < 1e-6);
+        assert!((proj.z - (-100_000.0)).abs() < 1e-2, "Projection must clamp to 100 km along sightline");
+
+        // 3. Behind camera (+Z when looking -Z): hidden
+        assert!(
+            singularity_marker_proj_point(
+                DVec3::ZERO,
+                Vec3::new(0.0, 0.0, 50_000.0),
+                &compact,
+                None,
+                DVec3::new(0.0, 0.0, 5.0 * r_s),
+                DVec3::ZERO,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                c,
+            )
+            .is_none(),
+            "Singularity marker must stay hidden when behind the camera"
+        );
+
+        // 4. Hidden HUD mode always forces Display::None on SingularityMarkerUi
+        let mut app = App::new();
+        app.insert_resource(crate::ui::HudDisplayState {
+            mode: crate::ui::HudDisplayMode::Hidden,
+            ..default()
+        });
+        let marker_ent = app
+            .world_mut()
+            .spawn((
+                SingularityMarkerUi,
+                Node {
+                    display: Display::Flex,
+                    ..default()
+                },
+            ))
+            .id();
+        app.add_systems(Update, update_singularity_marker_system);
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(marker_ent).unwrap().display,
+            Display::None,
+            "Singularity marker must hide immediately when HUD is hidden"
+        );
     }
 }

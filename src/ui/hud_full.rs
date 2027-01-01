@@ -2593,21 +2593,67 @@ pub fn ship_flashlight_ui_system(
 }
 
 
+/// Tight pixel radius around a close-range Black Hole's apparent center (`r = 0`) that switches
+/// crosshair hover readout from the Black Hole / accretion disk to `>> <NAME> SINGULARITY <<`.
+const SINGULARITY_HOVER_CORE_PX: f32 = 24.0;
+
+/// Computes the screen-space hover radius (pixels) for a Black Hole from its true visual
+/// accretion disk or Event Horizon shadow — NOT its inflated ray-tracing bounding envelope.
+fn black_hole_hover_radius_px(
+    true_dist_m: f64,
+    r_s: f64,
+    accretion_outer_m: f64,
+    half_fov_rad: f32,
+    window_height: f32,
+) -> f32 {
+    // Outside the visible accretion torus, match the glowing disk edge (~0.88 * accretion_outer_m)
+    // or the 2.6 r_s photon-capture shadow for bare black holes (e.g., Gaia BH1).
+    // Once inside the outer disk, shrink hover radius to the Event Horizon shadow (2.6 r_s)
+    // so the whole starfield doesn't falsely show the Black Hole label.
+    let visible_disk_m = if accretion_outer_m > 0.0 {
+        (accretion_outer_m * 0.88).max(2.6 * r_s)
+    } else {
+        2.6 * r_s
+    };
+    let visual_r_m = if true_dist_m > visible_disk_m * 1.05 {
+        visible_disk_m
+    } else {
+        2.6 * r_s
+    };
+    let tan_half_fov = half_fov_rad.clamp(1e-4, 1.45).tan().max(1e-4);
+    let pixel_radius = if true_dist_m > visual_r_m * 1.02 {
+        let ang_r = (visual_r_m / true_dist_m).clamp(0.0, 0.999).asin() as f32;
+        ((ang_r.tan() / tan_half_fov) * (window_height * 0.5)).min(window_height * 0.48)
+    } else {
+        // Very close to / inside the Event Horizon shadow: cap cleanly to central horizon view
+        window_height * 0.38
+    };
+    (pixel_radius + 18.0).max(42.0)
+}
+
 /// Dynamically manages flight crosshair visibility and identifies any navigation object under the crosshair
 pub fn crosshair_hover_system(
-    camera_query: Query<(&Camera, &Transform, &SpaceCamera)>,
+    camera_query: Query<(&Camera, &Transform, &SpaceCamera, Option<&Projection>)>,
     pause: Res<SimulationPause>,
     hud_state: Option<Res<HudDisplayState>>,
     nav: Option<Res<crate::navigation::NavigationComputer>>,
+    config: Option<Res<RelativisticConfig>>,
     time: Option<Res<Time>>,
     mut last_scan_secs: Local<f64>,
     windows: Query<&Window, With<PrimaryWindow>>,
     shuttle_query: Query<(&UniversalPosition, &Shuttle), With<Shuttle>>,
-    targets_query: Query<(Entity, &crate::celestial::NavTarget, &UniversalPosition, &Transform)>,
+    targets_query: Query<(
+        Entity,
+        &crate::celestial::NavTarget,
+        &UniversalPosition,
+        &Transform,
+        Option<&crate::raytrace::GravitatingCompactObject>,
+        Option<&crate::celestial::CelestialBody>,
+    )>,
     mut crosshair_query: Query<&mut Node, With<FlightCrosshairUi>>,
     mut hover_text_query: Query<&mut Text, With<CrosshairHoverText>>,
 ) {
-    let Ok((camera, cam_tf, space_cam)) = camera_query.get_single() else {
+    let Ok((camera, cam_tf, space_cam, proj_opt)) = camera_query.get_single() else {
         return;
     };
     let cam_global = GlobalTransform::from(*cam_tf);
@@ -2659,55 +2705,113 @@ pub fn crosshair_hover_system(
     let Ok((shuttle_upos, shuttle)) = shuttle_query.get_single() else {
         return;
     };
+    let c_now = config
+        .as_ref()
+        .map(|cfg| cfg.c)
+        .unwrap_or(crate::relativity::REAL_C);
 
     let screen_center = Vec2::new(window.width() * 0.5, window.height() * 0.5);
+    let half_fov_rad = match proj_opt {
+        Some(Projection::Perspective(p)) => (p.fov * 0.5).clamp(1e-4, 1.45),
+        _ => (60.0_f32.to_radians() / space_cam.optical_zoom.max(0.1)) * 0.5,
+    };
     let cam_forward = cam_global.forward().normalize();
     let cam_pos = cam_global.translation();
 
-    let mut closest_target = None;
+    // (entity, name, true_dist_m, Option<(r_over_rs, is_singularity_core)>)
+    let mut closest_target: Option<(Entity, &str, f64, Option<(f64, bool)>)> = None;
     let mut min_pixel_dist = f32::MAX;
 
-    for (ent, target, target_upos, target_tf) in targets_query.iter() {
-        let to_target = target_tf.translation - cam_pos;
-        let dist_render = to_target.length();
+    for (ent, target, target_upos, target_tf, compact_opt, body_opt) in targets_query.iter() {
+        let rel_f64 = target_tf.translation.as_dvec3() - cam_pos.as_dvec3();
+        let dist_render = rel_f64.length();
         if dist_render < 0.1 {
             continue;
         }
 
-        let dir = to_target / dist_render;
+        let dir = (rel_f64 / dist_render).as_vec3();
         if cam_forward.dot(dir) <= 0.0 {
             // Behind camera
             continue;
         }
 
-        if let Ok(viewport_pos) = camera.world_to_viewport(&cam_global, target_tf.translation) {
+        let proj_pt = if dist_render > 100_000.0 {
+            cam_pos + dir * 100_000.0
+        } else {
+            target_tf.translation
+        };
+
+        if let Ok(viewport_pos) = camera.world_to_viewport(&cam_global, proj_pt) {
             let pixel_dist = (viewport_pos - screen_center).length();
 
-            // Compute target's apparent pixel size + generous hover bracket
-            let render_radius = target_tf.scale.x;
-            let ang_radius = (render_radius / dist_render).clamp(0.0, 1.5);
-            let pixel_radius = ang_radius * (window.height() / 1.05);
-            let hover_tolerance = (pixel_radius + 36.0).max(42.0);
+            let true_dist = crate::coords::relative_pos_compensated(
+                target_upos.0,
+                shuttle_upos.0,
+                shuttle.position_residual,
+            )
+            .length();
+            let bh_info = compact_opt.and_then(|co| {
+                let r_s = co.schwarzschild_radius_m(c_now);
+                let r_phys = body_opt.map(|b| b.physical_radius).unwrap_or(11_500.0);
+                let is_bh = co.kind == crate::gr::CompactObjectKind::BlackHole || r_s >= r_phys;
+                if is_bh && r_s > 1.0 {
+                    Some((r_s, co.accretion_outer_m, true_dist / r_s))
+                } else {
+                    None
+                }
+            });
+
+            // Compute target's apparent pixel size + hover bracket
+            let hover_tolerance = if let Some((r_s, acc_outer, _)) = bh_info {
+                black_hole_hover_radius_px(
+                    true_dist,
+                    r_s,
+                    acc_outer,
+                    half_fov_rad,
+                    window.height(),
+                )
+            } else {
+                let render_radius = target_tf.scale.x;
+                let ang_radius = ((render_radius as f64) / dist_render).clamp(0.0, 1.5) as f32;
+                let pixel_radius = ang_radius * (window.height() / 1.05);
+                (pixel_radius + 36.0).max(42.0)
+            };
 
             if pixel_dist <= hover_tolerance && pixel_dist < min_pixel_dist {
                 min_pixel_dist = pixel_dist;
-                let true_dist = crate::coords::relative_pos_compensated(
-                    target_upos.0,
-                    shuttle_upos.0,
-                    shuttle.position_residual,
-                )
-                .length();
-                closest_target = Some((ent, target.name, true_dist));
+                let bh_hover = bh_info.map(|(_, _, r_u)| {
+                    (r_u, r_u <= 30.0 && pixel_dist <= SINGULARITY_HOVER_CORE_PX)
+                });
+                closest_target = Some((ent, target.name, true_dist, bh_hover));
             }
         }
     }
 
     let locked_entity = nav.as_ref().and_then(|n| n.target_entity);
-    if let Some((ent, name, dist)) = closest_target {
+    if let Some((ent, name, dist, bh_hover_opt)) = closest_target {
         // Suppress duplicate crosshair label when hovering over the already-locked target
         // (Target Lock HUD already displays its name and live telemetry).
         if locked_entity == Some(ent) {
             clear_text_if_nonempty(&mut hover_text);
+        } else if let Some((r_u, is_singularity_core)) = bh_hover_opt.filter(|&(ru, _)| ru <= 30.0) {
+            let dist_str = crate::navigation::format_nav_distance(dist);
+            let rs_str = format_rs_ratio(r_u);
+            let status = if r_u <= 1.0 {
+                format!("INSIDE HORIZON • r={} r_s", rs_str)
+            } else {
+                format!("{} • r={} r_s", dist_str, rs_str)
+            };
+            if is_singularity_core {
+                set_text_if_changed(
+                    &mut hover_text,
+                    format!(">> {} SINGULARITY <<\n[{}]", name.to_uppercase(), status),
+                );
+            } else {
+                set_text_if_changed(
+                    &mut hover_text,
+                    format!(">> {} <<\n[{}]", name.to_uppercase(), status),
+                );
+            }
         } else {
             let dist_str = crate::navigation::format_nav_distance(dist);
             set_text_if_changed(
@@ -2717,6 +2821,41 @@ pub fn crosshair_hover_system(
         }
     } else {
         clear_text_if_nonempty(&mut hover_text);
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn test_black_hole_hover_radius_matches_visible_disk_and_separates_singularity_core() {
+        let r_s = 12.69e9;
+        let acc_outer = 12.0 * r_s;
+        let half_fov = 30.0_f32.to_radians();
+        let win_h = 1050.0;
+
+        // At r = 21 r_s (exact scenario from Screenshot_20270101_184710):
+        // Hover tolerance must stay tightly bounded to the glowing accretion disk (~520 px),
+        // NOT the inflated 25 r_s raytracing bounding envelope (~1200 px)!
+        let tol_21 = black_hole_hover_radius_px(21.0 * r_s, r_s, acc_outer, half_fov, win_h);
+        assert!(
+            tol_21 < 600.0 && tol_21 > 200.0,
+            "At 21 r_s, Sgr A* hover radius must match visible accretion disk (~500px), got {:.1}px",
+            tol_21
+        );
+        // Empty starfield ~900 px away from Sgr A* center must NOT trigger hover
+        assert!(900.0 > tol_21);
+        // Singularity core label must only trigger tightly around the center pinpoint (<= 24 px)
+        assert!(SINGULARITY_HOVER_CORE_PX <= 28.0 && SINGULARITY_HOVER_CORE_PX >= 16.0);
+
+        // Bare Black Hole (Gaia BH1, accretion_outer = 0): hover matches 2.6 r_s shadow (~135 px at 21 r_s)
+        let tol_bare = black_hole_hover_radius_px(21.0 * r_s, r_s, 0.0, half_fov, win_h);
+        assert!(
+            tol_bare < 200.0 && tol_bare > 80.0,
+            "Bare Black Hole at 21 r_s must hover only over its 2.6 r_s shadow, got {:.1}px",
+            tol_bare
+        );
     }
 }
 

@@ -9643,3 +9643,103 @@ fn test_alt_f_retro_focus_tail_locks_target_survives_roll_and_toggles_cleanly() 
         }
     }
 }
+
+#[test]
+fn test_braking_inside_event_horizon_fires_real_accel_and_smoothly_falls() {
+    let mut app = App::new();
+    let c = crate::relativity::REAL_C;
+    app.insert_resource(RelativisticConfig { c, time_scale: 1.0 });
+    app.insert_resource(SimulationPause(false));
+    app.insert_resource(SimulationStepState::default());
+    app.insert_resource(Time::<()>::default());
+    app.insert_resource(ButtonInput::<KeyCode>::default());
+    app.insert_resource(ButtonInput::<MouseButton>::default());
+    app.insert_resource(crate::navigation::NavigationComputer::default());
+    app.insert_resource(crate::gr::GravitationalFieldState::default());
+    app.insert_resource(crate::ui::SettingsOverlayState::default());
+    app.add_event::<bevy::input::mouse::MouseMotion>();
+    app.add_event::<bevy::input::mouse::MouseWheel>();
+    let mut win = Window::default();
+    win.cursor_options.grab_mode = bevy::window::CursorGrabMode::Locked;
+    app.world_mut().spawn(win);
+    app.world_mut().spawn((
+        SpaceCamera::default(),
+        Camera::default(),
+        Transform::default(),
+        GlobalTransform::default(),
+    ));
+
+    let sgra_mass = 4.297e6 * crate::gr::SOLAR_MASS_KG;
+    let r_s = 2.0 * crate::raytrace::GRAVITATIONAL_CONSTANT * sgra_mass / (c * c);
+    let sgra_ent = app
+        .world_mut()
+        .spawn((
+            crate::celestial::CelestialBody {
+                physical_radius: r_s,
+                mass_kg: sgra_mass,
+            },
+            crate::raytrace::GravitatingCompactObject {
+                kind: crate::gr::CompactObjectKind::BlackHole,
+                mass_kg: sgra_mass,
+                kerr_spin: 0.90,
+                accretion_inner_m: r_s * 1.16,
+                accretion_outer_m: r_s * 12.0,
+            },
+            crate::celestial::NavTarget {
+                name: "Sagittarius A*",
+                classification: "Supermassive Black Hole",
+                radius_m: r_s,
+            },
+            UniversalPosition(DVec3::ZERO),
+            crate::coords::UniversalPositionResidual(DVec3::ZERO),
+            crate::celestial::BodyVelocity(DVec3::ZERO),
+            Transform::IDENTITY,
+        ))
+        .id();
+
+    // Start inside the Event Horizon (r = 0.85 r_s), tail pointed inward toward Sgr A* (-X)
+    let r_start = 0.85 * r_s;
+    let mut shuttle = Shuttle::default();
+    shuttle.gp_active_body = Some(sgra_ent);
+    let shuttle_ent = app
+        .world_mut()
+        .spawn((
+            shuttle,
+            RelativisticState::default(),
+            UniversalPosition(DVec3::new(r_start, 0.0, 0.0)),
+            Transform::IDENTITY.looking_to(Vec3::X, Vec3::Y),
+        ))
+        .id();
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::KeyX);
+    app.add_systems(Update, (shuttle_time_system, shuttle_input_system).chain());
+
+    for _ in 0..20 {
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(20));
+        app.update();
+    }
+
+    let s = app.world().get::<Shuttle>(shuttle_ent).unwrap();
+    let pos = app.world().get::<UniversalPosition>(shuttle_ent).unwrap().0 + s.position_residual;
+    let r_end = pos.length();
+    assert!(
+        s.current_proper_accel > 100_000_000.0 && s.current_proper_accel.is_finite(),
+        "Holding [X] inside Event Horizon must apply & report finite full damper ACCEL matching thrusters (got {:.1})",
+        s.current_proper_accel
+    );
+    assert!(
+        s.rcs_linear.length() > 0.5,
+        "Holding [X] inside Event Horizon must fire outward thrusters matching ACCEL (got {:?})",
+        s.rcs_linear
+    );
+    assert!(
+        r_end < r_start && r_end.is_finite(),
+        "Holding [X] inside Event Horizon must still fall inexorably inward ({:.4} -> {:.4} r_s)",
+        r_start / r_s,
+        r_end / r_s
+    );
+}

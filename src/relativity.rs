@@ -997,15 +997,70 @@ pub fn gp_decompose_observed_rapidity(
 }
 
 /// Adaptive 4th-order Runge–Kutta (RK4) Gullstrand–Painlevé / Kerr-Schild geodesic integrator
+/// Exact local 4-velocity rate `du_loc / dT` induced by a finite proper acceleration `a_prop`
+/// (in `m/s²`) in Gullstrand–Painlevé time `T`:
+///
+///   (du_loc / dT)_thrust = a_∥ + a_⊥ / γ_loc
+///
+/// Completely singularity-free for all finite `u_loc ∈ ℝ³` (`γ_loc = sqrt(1 + |u_loc|²/c²) ≥ 1`).
+#[inline]
+pub fn gp_proper_accel_to_du_dt(u_loc: DVec3, a_prop: DVec3, c: f64) -> DVec3 {
+    if a_prop.length_squared() <= 1e-24 {
+        return DVec3::ZERO;
+    }
+    let u2 = u_loc.length_squared();
+    let inv_gamma = 1.0 / (1.0 + u2 / (c * c).max(1.0)).sqrt();
+    if u2 <= 1e-18 {
+        return a_prop;
+    }
+    let u_hat = u_loc / u2.sqrt();
+    let a_par = u_hat * a_prop.dot(u_hat);
+    let a_perp = a_prop - a_par;
+    a_par + a_perp * inv_gamma
+}
+
+/// 4th-order Runge–Kutta integrator for exact Gullstrand–Painlevé / Kerr–Schild geodesics
 /// operating on body-relative 106-bit coordinates `(rel_hi, rel_lo)` and local raindrop-frame
 /// 4-velocity `u_loc = γ_loc * v_loc` over GP time step `dt_gp`.
 ///
 /// Returns `(new_rel_hi, new_rel_lo, new_u_loc, hit_singularity_core)`.
 #[allow(clippy::too_many_arguments)]
 pub fn gp_step_rk4(
+    rel_hi: DVec3,
+    rel_lo: DVec3,
+    u_loc: DVec3,
+    r_s: f64,
+    kerr_spin: f64,
+    spin_axis: DVec3,
+    c: f64,
+    dt_gp: f64,
+    substeps: usize,
+    enforce_core_floor: bool,
+) -> (DVec3, DVec3, DVec3, bool) {
+    gp_step_rk4_with_proper_accel(
+        rel_hi,
+        rel_lo,
+        u_loc,
+        DVec3::ZERO,
+        r_s,
+        kerr_spin,
+        spin_axis,
+        c,
+        dt_gp,
+        substeps,
+        enforce_core_floor,
+    )
+}
+
+/// 4th-order Runge–Kutta integrator for exact Gullstrand–Painlevé / Kerr–Schild trajectories
+/// under continuous proper acceleration `proper_accel_world` (e.g. saturated `[X]` dampers near
+/// or inside an Event Horizon). Completely free of coordinate singularities for all `r > 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn gp_step_rk4_with_proper_accel(
     mut rel_hi: DVec3,
     mut rel_lo: DVec3,
     mut u_loc: DVec3,
+    proper_accel_world: DVec3,
     r_s: f64,
     kerr_spin: f64,
     spin_axis: DVec3,
@@ -1039,25 +1094,29 @@ pub fn gp_step_rk4(
 
         // RK4 stage 1
         let k1_r = u_loc_to_v_loc(u_loc, c) + gp_river_velocity(r0, r_s, kerr_spin, spin_axis, c);
-        let k1_u = gp_geodesic_u_accel(r0, u_loc, r_s, kerr_spin, spin_axis, c);
+        let k1_u = gp_geodesic_u_accel(r0, u_loc, r_s, kerr_spin, spin_axis, c)
+            + gp_proper_accel_to_du_dt(u_loc, proper_accel_world, c);
 
         // RK4 stage 2
         let r2 = r0 + k1_r * (0.5 * h);
         let u2 = u_loc + k1_u * (0.5 * h);
         let k2_r = u_loc_to_v_loc(u2, c) + gp_river_velocity(r2, r_s, kerr_spin, spin_axis, c);
-        let k2_u = gp_geodesic_u_accel(r2, u2, r_s, kerr_spin, spin_axis, c);
+        let k2_u = gp_geodesic_u_accel(r2, u2, r_s, kerr_spin, spin_axis, c)
+            + gp_proper_accel_to_du_dt(u2, proper_accel_world, c);
 
         // RK4 stage 3
         let r3 = r0 + k2_r * (0.5 * h);
         let u3 = u_loc + k2_u * (0.5 * h);
         let k3_r = u_loc_to_v_loc(u3, c) + gp_river_velocity(r3, r_s, kerr_spin, spin_axis, c);
-        let k3_u = gp_geodesic_u_accel(r3, u3, r_s, kerr_spin, spin_axis, c);
+        let k3_u = gp_geodesic_u_accel(r3, u3, r_s, kerr_spin, spin_axis, c)
+            + gp_proper_accel_to_du_dt(u3, proper_accel_world, c);
 
         // RK4 stage 4
         let r4 = r0 + k3_r * h;
         let u4 = u_loc + k3_u * h;
         let k4_r = u_loc_to_v_loc(u4, c) + gp_river_velocity(r4, r_s, kerr_spin, spin_axis, c);
-        let k4_u = gp_geodesic_u_accel(r4, u4, r_s, kerr_spin, spin_axis, c);
+        let k4_u = gp_geodesic_u_accel(r4, u4, r_s, kerr_spin, spin_axis, c)
+            + gp_proper_accel_to_du_dt(u4, proper_accel_world, c);
 
         let dr = (k1_r + k2_r * 2.0 + k3_r * 2.0 + k4_r) * (h / 6.0);
         let du = (k1_u + k2_u * 2.0 + k3_u * 2.0 + k4_u) * (h / 6.0);
@@ -4231,6 +4290,67 @@ mod tests {
             naive_err_m > 10_000.0,
             "Naive f32 path exhibits multi-km block error at 5.24 AU (got {:.0} m)",
             naive_err_m
+        );
+    }
+
+    #[test]
+    fn test_gp_step_rk4_with_proper_accel_singularity_free_hover_and_inside_horizon() {
+        let c = REAL_C;
+        let mass = 4.297e6 * crate::gr::SOLAR_MASS_KG;
+        let r_s = 2.0 * GRAVITATIONAL_CONSTANT * mass / (c * c);
+
+        // 1. Exact GR hover equilibrium outside horizon (r = 1.05 r_s):
+        //    `u_loc = +gamma_hover * v_r` with `a_prop = gamma_hover * GM / r^2` keeps r constant.
+        let r_hover = 1.05 * r_s;
+        let v_r = c * (r_s / r_hover).sqrt();
+        let gamma_hover = 1.0 / (1.0 - r_s / r_hover).sqrt();
+        let u_hover = DVec3::new(gamma_hover * v_r, 0.0, 0.0);
+        let a_hover = DVec3::new(gamma_hover * GRAVITATIONAL_CONSTANT * mass / (r_hover * r_hover), 0.0, 0.0);
+        let (r_hi, r_lo, u_end, hit_core) = gp_step_rk4_with_proper_accel(
+            DVec3::new(r_hover, 0.0, 0.0),
+            DVec3::ZERO,
+            u_hover,
+            a_hover,
+            r_s,
+            0.0,
+            DVec3::Y,
+            c,
+            1.0,
+            32,
+            true,
+        );
+        assert!(!hit_core);
+        let r_after = (r_hi + r_lo).length();
+        assert!(
+            (r_after - r_hover).abs() < 1.0,
+            "Exact GR proper hover accel must hold radius within < 1 m over 1s (drift={:.4} m)",
+            r_after - r_hover
+        );
+        assert!((u_end - u_hover).length() / u_hover.length() < 1e-6);
+
+        // 2. Inside Event Horizon (r = 0.70 r_s) with huge outward proper acceleration (500 Mm/s^2):
+        //    Completely finite (zero NaN/Inf) AND still strictly infalling (cannot escape!).
+        let r_in = 0.70 * r_s;
+        let (r_hi_in, r_lo_in, u_in_end, _) = gp_step_rk4_with_proper_accel(
+            DVec3::new(r_in, 0.0, 0.0),
+            DVec3::ZERO,
+            DVec3::ZERO,
+            DVec3::new(500_000_000.0, 0.0, 0.0),
+            r_s,
+            0.90,
+            DVec3::Y,
+            c,
+            2.0,
+            64,
+            true,
+        );
+        let r_in_after = (r_hi_in + r_lo_in).length();
+        assert!(r_in_after.is_finite() && u_in_end.is_finite(), "RK4 inside horizon must remain strictly finite");
+        assert!(
+            r_in_after < r_in,
+            "Even 500 Mm/s^2 outward thrust inside r = 0.70 r_s must remain strictly infalling ({:.4} -> {:.4} r_s)",
+            r_in / r_s,
+            r_in_after / r_s
         );
     }
 }

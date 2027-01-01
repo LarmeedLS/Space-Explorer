@@ -54,7 +54,7 @@ use flight::{
 };
 use navigation::{
     navigation_targeting_system, setup_navigation_ui, update_navigation_reticle_system,
-    update_target_screen_position_system, NavigationComputer,
+    update_singularity_marker_system, update_target_screen_position_system, NavigationComputer,
 };
 use radar::update_orbital_radar_system;
 use relativity::{relativistic_config_system, RelativisticConfig, RelativisticOpticsConfig};
@@ -578,6 +578,7 @@ fn main() {
             PostUpdate,
             (
                 update_navigation_reticle_system,
+                update_singularity_marker_system,
                 crosshair_hover_system,
                 constellations::update_constellation_overlay_system,
                 debug_collisions::draw_collision_debug_wireframes_system,

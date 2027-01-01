@@ -45,8 +45,10 @@ pub struct SolarOccluderBody<'a> {
 /// measured from `+to_bh` as a function of radial ratio `r_over_rs = d / r_s`.
 ///
 /// - `r_over_rs >= 1.5` (outside photon sphere): `asin(3*sqrt(3)/2 * sqrt(1 - 1/r_u) / r_u)` in `[0°, 90°]`.
-/// - `1.0 < r_over_rs < 1.5` (inside photon sphere): smoothly wraps past `90°` toward `148.2°` (`cos = -0.85`).
-/// - `r_over_rs <= 1.0` (inside Event Horizon): continuous wrap from `148.2°` to full `180°` enclosure.
+/// - `1.0 < r_over_rs < 1.5` (inside photon sphere): exact Schwarzschild wide-angle wrap `90° -> 180°`
+///   (`125.3°` at `1.15 r_s`, `165.2°` at `1.01 r_s`, `178.5°` at `1.0001 r_s`), eliminating stray star
+///   reflections outside the shrinking overhead escape coin right above the horizon.
+/// - `r_over_rs <= 1.0` (inside Event Horizon): smooth wrap toward full `180°` core enclosure.
 #[inline]
 pub fn black_hole_shadow_half_angle_rad(r_over_rs: f64) -> f64 {
     const B_CRIT_RS: f64 = 2.598_076_211_353_316;
@@ -58,10 +60,10 @@ pub fn black_hole_shadow_half_angle_rad(r_over_rs: f64) -> f64 {
         let sin_a = (B_CRIT_RS * (1.0 - 1.0 / r_over_rs).max(0.0).sqrt() / r_over_rs)
             .clamp(0.0, 1.0);
         let neg_cos = (1.0 - sin_a * sin_a).max(0.0).sqrt();
-        (-0.85 * neg_cos).clamp(-1.0, 1.0).acos()
+        (-neg_cos).clamp(-1.0, 1.0).acos()
     } else {
         let core_t = ((1.0 - r_over_rs) / 0.85).clamp(0.0, 1.0);
-        (-(0.85 + 0.15 * core_t)).clamp(-1.0, 1.0).acos()
+        (-(0.88 + 0.12 * core_t)).clamp(-1.0, 1.0).acos()
     }
 }
 
@@ -1815,9 +1817,15 @@ mod tests {
         let shadow_r = 2.598_076_211_353_316 * r_s;
         let alpha = black_hole_shadow_half_angle_rad(1.15);
         assert!(
-            alpha > std::f64::consts::FRAC_PI_2 + 0.4,
-            "At r=1.15 r_s, BH shadow half-angle must exceed 90° (got {:.1}°)",
+            alpha > std::f64::consts::FRAC_PI_2 + 0.5,
+            "At r=1.15 r_s, BH shadow half-angle must exceed 120° (got {:.1}°)",
             alpha.to_degrees()
+        );
+        let alpha_horizon = black_hole_shadow_half_angle_rad(1.0001);
+        assert!(
+            alpha_horizon.to_degrees() > 177.0,
+            "At r=1.0001 r_s, exact Schwarzschild shadow must enclose >177° (got {:.2}°)",
+            alpha_horizon.to_degrees()
         );
 
         let bh_occ = [SolarOccluderBody {

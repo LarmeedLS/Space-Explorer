@@ -775,7 +775,7 @@ pub fn compute_ship_osculating_orbit(
     }
     let r_vec = ship_pos - body_pos;
     let r = r_vec.length();
-    if r <= body_radius_m * 0.5 || !r.is_finite() {
+    if r <= body_radius_m || !r.is_finite() {
         return None;
     }
     let v_vec = ship_vel - body_vel;
@@ -1871,6 +1871,7 @@ pub fn update_orbital_radar_system(
             let mut dom_g = 0.0_f64;
             let mut dom_body: Option<(DVec3, DVec3, f64, f64)> = None;
             let mut centered_body: Option<(f64, DVec3, DVec3, f64, f64)> = None;
+            let mut inside_event_horizon = false;
 
             for (ent, target, pos, body_opt, compact_opt, ell_opt, _, vel_opt) in all_targets_query.iter() {
                 let mass_kg = compact_opt
@@ -1887,7 +1888,11 @@ pub fn update_orbital_radar_system(
                 }
                 let g = (crate::raytrace::GRAVITATIONAL_CONSTANT * mass_kg) / (r_m * r_m);
                 let b_vel = vel_opt.map(|v| v.0).unwrap_or(DVec3::ZERO);
-                let b_rad = effective_radar_body_geometry(target, body_opt, compact_opt, ell_opt, c_now).0;
+                let (b_rad, is_bh, _) =
+                    effective_radar_body_geometry(target, body_opt, compact_opt, ell_opt, c_now);
+                if is_bh && r_m <= b_rad {
+                    inside_event_horizon = true;
+                }
                 if g > dom_g {
                     dom_g = g;
                     dom_body = Some((pos.0, b_vel, mass_kg, b_rad));
@@ -1897,16 +1902,20 @@ pub fn update_orbital_radar_system(
                 }
             }
 
-            let chosen_orbit = centered_body
-                .filter(|(cg, _, _, _, _)| dom_g <= 0.0 || *cg >= dom_g * 0.05)
-                .and_then(|(_, bp, bv, bm, br)| {
-                    compute_ship_osculating_orbit(ship_pos_full, ship_vel, bp, bv, bm, br, c_now)
-                })
-                .or_else(|| {
-                    dom_body.and_then(|(bp, bv, bm, br)| {
+            let chosen_orbit = if inside_event_horizon {
+                None
+            } else {
+                centered_body
+                    .filter(|(cg, _, _, _, _)| dom_g <= 0.0 || *cg >= dom_g * 0.05)
+                    .and_then(|(_, bp, bv, bm, br)| {
                         compute_ship_osculating_orbit(ship_pos_full, ship_vel, bp, bv, bm, br, c_now)
                     })
-                });
+                    .or_else(|| {
+                        dom_body.and_then(|(bp, bv, bm, br)| {
+                            compute_ship_osculating_orbit(ship_pos_full, ship_vel, bp, bv, bm, br, c_now)
+                        })
+                    })
+            };
 
             if let Some(orb) = chosen_orbit {
                 let r_max_px = (orb.apoapsis_m / view_radius_m) * (RADAR_MAX_R as f64);
@@ -2053,6 +2062,14 @@ pub fn update_orbital_radar_system(
                 }
                 // Pitch-black Event Horizon disk at exact 1.0 r_s with a crisp luminous horizon rim
                 draw_scaled_body_disc(buf, b.px_f, b.py_f, b.true_r_px, [4, 5, 10, 245], color);
+                // Central singularity pinpoint (`r = 0`) inside resolved Black Hole Event Horizons
+                if b.true_r_px >= 4.0 {
+                    let halo_r = if b.true_r_px >= 10.0 { 2.5 } else { 1.6 };
+                    let halo_col = [235, 70, 185, 130];
+                    let core_col = [255, 235, 255, 255];
+                    draw_scaled_body_disc(buf, b.px_f, b.py_f, halo_r, halo_col, halo_col);
+                    draw_scaled_body_disc(buf, b.px_f, b.py_f, 1.15, core_col, core_col);
+                }
             } else {
                 // True-scale planet/moon/star disk (or rotating non-spherical triaxial/irregular shape)
                 let fill = if b.name == "Sol" {
@@ -2997,5 +3014,50 @@ mod tests {
                 "Adaptive orbit curve must pass dead-center through Methone at phase={phase_rad:.4} rad"
             );
         }
+    }
+
+    #[test]
+    fn test_ship_osculating_orbit_suppressed_inside_event_horizon() {
+        let sgra_mass = 4_300_000.0 * crate::gr::SOLAR_MASS_KG;
+        let c = crate::relativity::REAL_C;
+        let r_s = 2.0 * crate::raytrace::GRAVITATIONAL_CONSTANT * sgra_mass / (c * c);
+        // Ship inside Event Horizon (r = 0.774 r_s): no bound Keplerian orbit may be plotted
+        let orb_in = compute_ship_osculating_orbit(
+            DVec3::new(0.774 * r_s, 0.0, 0.0),
+            DVec3::new(-0.93 * c, 0.0, 0.35 * c),
+            DVec3::ZERO,
+            DVec3::ZERO,
+            sgra_mass,
+            r_s,
+            c,
+        );
+        assert!(
+            orb_in.is_none(),
+            "Ship inside Event Horizon (r <= r_s) must NEVER produce an osculating orbit ellipse"
+        );
+    }
+
+    #[test]
+    fn test_black_hole_radar_draws_central_singularity_pinpoint() {
+        let mut buf = vec![0u8; RADAR_PIXEL_SIZE * RADAR_PIXEL_SIZE * 4];
+        let halo_col = [235, 70, 185, 130];
+        let core_col = [255, 235, 255, 255];
+        draw_scaled_body_disc(&mut buf, RADAR_CX as f64, RADAR_CY as f64, 30.0, [4, 5, 10, 245], [255, 130, 35, 255]);
+        draw_scaled_body_disc(&mut buf, RADAR_CX as f64, RADAR_CY as f64, 2.5, halo_col, halo_col);
+        draw_scaled_body_disc(&mut buf, RADAR_CX as f64, RADAR_CY as f64, 1.15, core_col, core_col);
+        let cx = RADAR_CX as usize;
+        let cy = RADAR_CY as usize;
+        let c_idx = (cy * RADAR_PIXEL_SIZE + cx) * 4;
+        let off_idx = ((cy - 12) * RADAR_PIXEL_SIZE + cx) * 4;
+        assert!(
+            buf[c_idx] > 220 && buf[c_idx + 2] > 220,
+            "Singularity center pixel must be bright white-magenta, got {:?}",
+            &buf[c_idx..c_idx + 4]
+        );
+        assert!(
+            buf[off_idx] < 20 && buf[off_idx + 1] < 20,
+            "Surrounding Event Horizon interior must remain pitch-black, got {:?}",
+            &buf[off_idx..off_idx + 4]
+        );
     }
 }

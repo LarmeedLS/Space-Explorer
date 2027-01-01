@@ -796,60 +796,117 @@ pub(crate) fn step_gravity_and_position_integration(
             let mut u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
             let mut v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
             let mut hovered_by_dampers = false;
+            let mut saturated_brake_accel = DVec3::ZERO;
 
-            // Physical river-aware Emergency Retro-Brake `[X]`:
-            // - Outside the horizon (`r > 1.005 r_s` and radial river `v_rad < 0.999 c`), dampers
-            //   fight the radial spacetime river to stop infall (`v_coord · r̂ -> 0`).
-            //   - Outside the Kerr ergosphere (`|v_river| <= 0.975 c`): full static hover (`v_coord -> 0`).
-            //   - Entering/inside the Kerr ergosphere (`|v_river| > 0.975 c` due to azimuthal Lense–Thirring
-            //     frame-dragging `v_lt`): smoothly blends into the exact minimum-thrust Kerr **ZAMO**
-            //     (Zero Angular Momentum Observer, `v_coord -> v_lt`), holding constant radius with
-            //     `v_loc = -v_rad`, `γ_loc == γ_GR`, and `ACCEL == GRAVITY` (no artificial `γ = 31x` spike).
-            // - Inside the Event Horizon (`r <= 1.005 r_s` or `v_rad >= 0.999 c`), hovering is
-            //   physically impossible — dampers can only zero excess local motion while the superluminal
-            //   spacetime river continues sweeping the ship inexorably inward.
+            // Singularity-free finite-thrust Emergency Retro-Brake `[X]` in Gullstrand–Painlevé spacetime:
+            // - Every ship has a finite maximum damper proper acceleration `a_damper_max` (scaling with
+            //   surface gravity & boost authority).
+            // - Hovering at constant radius requires `a_hover = g_newton / sqrt(1 - β_eq²)` which is
+            //   satisfiable whenever `1 - β_eq² > (g_newton / a_damper_max)²` (zero division, zero `atanh(>=1)`):
+            //   - Outside the Kerr ergosphere: holds full static hover (`v_coord -> 0`).
+            //   - Inside the Kerr ergosphere: blends smoothly into minimum-thrust ZAMO co-rotation (`v_coord -> v_lt`).
+            // - Once gravity exceeds `a_damper_max` (very close to, right at, AND inside the Event Horizon):
+            //   instead of an abrupt cutoff or silent free-fall, the dampers smoothly saturate at `100%`
+            //   (`a_damper_max`) outward against infall via exact RK4 (`du_loc/dT = a_∥ + a_⊥/γ - (∇v_river)^T u_loc`),
+            //   reporting exact `ACCEL = a_damper_max` matching the roaring thrusters while the superluminal
+            //   river (`|v_river| >= c > |v_loc|`) continues sweeping the ship smoothly across and inside `r_s`.
             if shuttle.braking_active {
                 let brake_factor = (-4.0 * d_tau).exp();
                 let r_hat_start = rel_start / rel_start.length().max(1.0);
                 let v_rad_comp = v_river_start.dot(r_hat_start) * r_hat_start;
-                let v_rad_mag = v_rad_comp.length();
                 let v_lt_comp = v_river_start - v_rad_comp;
-                let can_hover = r_start > r_s * 1.005 && v_rad_mag < 0.999 * config.c;
-                if can_hover && !shuttle.brake_to_universal {
+                let g_newton_start =
+                    (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (r_start * r_start).max(1.0);
+                let g_horizon = (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg)
+                    / (r_s * r_s).max(1.0);
+                let boost_scale = (shuttle.boost_accel_m_s2 / 25_000_000.0).clamp(1.0, 20.0);
+                let gamma_damper_cap = 141.4 * boost_scale;
+                let a_damper_max = (g_horizon * gamma_damper_cap).max(shuttle.boost_accel_m_s2 * 20.0);
+
+                if !shuttle.brake_to_universal {
                     let v_river_beta = v_river_start.length() / config.c.max(1.0);
                     let zamo_u = ((v_river_beta - 0.985) / (0.998 - 0.985)).clamp(0.0, 1.0);
                     let zamo_t = zamo_u * zamo_u * (3.0 - 2.0 * zamo_u);
                     let v_coord_target = v_lt_comp * zamo_t;
+                    let v_eq = v_coord_target - v_river_start;
+                    let beta_eq_sq = v_eq.length_squared() / (config.c * config.c).max(1.0);
+                    let g_ratio = g_newton_start / a_damper_max.max(1.0);
+                    let hover_margin = 1.0 - beta_eq_sq - g_ratio * g_ratio;
                     let v_coord_now = v_loc + v_river_start;
                     let v_excess = v_coord_now - v_coord_target;
-                    let v_coord_new = v_coord_target + v_excess * brake_factor;
-                    let mut v_loc_new = v_coord_new - v_river_start;
-                    if v_loc_new.length() >= 0.999_999 * config.c {
-                        v_loc_new = v_loc_new.normalize() * (0.999_999 * config.c);
-                    }
-                    shuttle.gp_local_rapidity =
-                        crate::relativity::rapidity_from_velocity(v_loc_new, config.c);
-                    u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
-                    v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
-                    hovered_by_dampers = true;
 
-                    // Drive realistic outward hover thrusters & proper acceleration readout (`γ_loc * GM/r²`)
-                    let gamma_loc_hover = shuttle.gp_local_rapidity.length().cosh().max(1.0);
-                    let g_newton_start =
-                        (crate::relativity::GRAVITATIONAL_CONSTANT * mass_kg) / (r_start * r_start);
-                    let anti_grav_world = r_hat_start * (g_newton_start * gamma_loc_hover);
-                    let brake_vel_world = -v_excess * (4.0 * gamma_loc_hover);
-                    apply_hover_and_brake_thruster_visuals(
-                        shuttle,
-                        transform,
-                        anti_grav_world,
-                        brake_vel_world,
-                        user_active_thrust,
-                    );
+                    if hover_margin > 0.0 {
+                        let max_beta_hover = (1.0 - g_ratio * g_ratio)
+                            .max(0.0)
+                            .sqrt()
+                            .min(0.999_999);
+                        let v_coord_new = v_coord_target + v_excess * brake_factor;
+                        let mut v_loc_new = v_coord_new - v_river_start;
+                        let v_loc_limit = max_beta_hover * config.c;
+                        if v_loc_new.length() > v_loc_limit {
+                            v_loc_new = v_loc_new.normalize() * v_loc_limit;
+                        }
+                        shuttle.gp_local_rapidity =
+                            crate::relativity::rapidity_from_velocity(v_loc_new, config.c);
+                        u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
+                        v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
+                        hovered_by_dampers = true;
+
+                        // Drive realistic outward hover thrusters & proper acceleration readout (`γ_loc * GM/r²`)
+                        let gamma_loc_hover = shuttle.gp_local_rapidity.length().cosh().max(1.0);
+                        let anti_grav_world = r_hat_start * (g_newton_start * gamma_loc_hover);
+                        let brake_vel_world = -v_excess * (4.0 * gamma_loc_hover);
+                        let mut total_world = anti_grav_world + brake_vel_world;
+                        if total_world.length() > a_damper_max {
+                            total_world = total_world.normalize() * a_damper_max;
+                        }
+                        apply_hover_and_brake_thruster_visuals(
+                            shuttle,
+                            transform,
+                            total_world,
+                            DVec3::ZERO,
+                            user_active_thrust,
+                        );
+                    } else {
+                        // Saturated full-power damper thrust (near, at, and inside the Event Horizon):
+                        // completely smooth & singularity-free — gravity smoothly overtakes `a_damper_max`.
+                        let gamma_loc_now =
+                            (1.0 + u_loc.length_squared() / (config.c * config.c).max(1.0)).sqrt();
+                        let desired_pull =
+                            r_hat_start * (g_newton_start * gamma_loc_now) - v_excess * (4.0 * gamma_loc_now);
+                        let brake_dir = if desired_pull.length_squared() > 1e-12 {
+                            desired_pull.normalize()
+                        } else {
+                            r_hat_start
+                        };
+                        saturated_brake_accel = brake_dir * a_damper_max;
+                        apply_hover_and_brake_thruster_visuals(
+                            shuttle,
+                            transform,
+                            saturated_brake_accel,
+                            DVec3::ZERO,
+                            user_active_thrust,
+                        );
+                    }
                 } else {
-                    shuttle.gp_local_rapidity *= brake_factor;
+                    // Shift + X (Universal frame brake in GP chart): smoothly arrest local rapidity
+                    // and drive thruster visuals strictly proportional to actual deceleration applied.
+                    let old_rap = shuttle.gp_local_rapidity;
+                    let new_rap = old_rap * brake_factor;
+                    let delta_rap = new_rap - old_rap;
+                    shuttle.gp_local_rapidity = new_rap;
                     u_loc = crate::relativity::rapidity_to_u_loc(shuttle.gp_local_rapidity, config.c);
                     v_loc = crate::relativity::u_loc_to_v_loc(u_loc, config.c);
+                    if d_tau > 1e-9 && delta_rap.length() > 1e-9 {
+                        let a_local_world = delta_rap * (config.c / d_tau);
+                        apply_hover_and_brake_thruster_visuals(
+                            shuttle,
+                            transform,
+                            DVec3::ZERO,
+                            a_local_world,
+                            user_active_thrust,
+                        );
+                    }
                 }
             }
 
@@ -947,12 +1004,16 @@ pub(crate) fn step_gravity_and_position_integration(
                     .max((v_coord_start.length() / r_start) * 0.5);
                 let dr_sub = (v_coord_start.length() * dt_coordinate / (0.02 * r_start)).ceil();
                 let ang_sub = (omega_ang * dt_coordinate / 0.04).ceil();
-                let substeps = dr_sub.max(ang_sub).clamp(1.0, 2048.0) as usize;
+                let acc_sub = (saturated_brake_accel.length() * dt_coordinate
+                    / (0.25 * config.c).max(1.0))
+                    .ceil();
+                let substeps = dr_sub.max(ang_sub).max(acc_sub).clamp(1.0, 2048.0) as usize;
 
-                crate::relativity::gp_step_rk4(
+                crate::relativity::gp_step_rk4_with_proper_accel(
                     rel_hi_start,
                     rel_lo_start,
                     u_loc,
+                    saturated_brake_accel,
                     r_s,
                     kerr_spin,
                     spin_axis,

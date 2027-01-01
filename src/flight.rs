@@ -3688,13 +3688,9 @@ pub fn shuttle_input_system(
             shuttle.angular_velocity *= brake_factor as f32;
 
             if gp_handles_brake {
-                if !shuttle.gp_singularity_warning && shuttle.gp_coord_velocity.length() > 0.5 {
-                    let brake_dir_world = -shuttle.gp_coord_velocity.normalize().as_vec3();
-                    let local_brake = transform.rotation.inverse() * brake_dir_world;
-                    let strength = (shuttle.gp_coord_velocity.length() as f32 / 15.0).clamp(0.25, 1.0);
-                    shuttle.rcs_linear = (shuttle.rcs_linear + local_brake * strength)
-                        .clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
-                }
+                // Linear braking, hover thrust, saturated near/inside-horizon thrust, and matching
+                // thruster visuals + `current_proper_accel` are handled atomically inside
+                // `step_gravity_and_position_integration` so `ACCEL` and plumes always agree 100%.
             } else {
                 let is_close_station_prebrake = shuttle.autopilot_phase == AutopilotPhase::PreBraking
                     && nav.distance_m < 0.25 * config.c
